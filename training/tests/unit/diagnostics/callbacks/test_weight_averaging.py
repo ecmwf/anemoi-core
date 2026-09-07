@@ -78,3 +78,13 @@ def test_weight_averaging_syncs_fixed_buffers_without_averaging_them() -> None:
     callback._average_model.update_parameters(model)
 
     assert callback._average_model.module.indices.item() == 1
+
+
+def test_should_update_respects_step_schedule() -> None:
+    callback = EMAWeightAveraging(update_every_n_steps=5, update_starting_at_step=100)
+
+    assert not callback.should_update(step_idx=0)
+    assert not callback.should_update(step_idx=95)
+    assert not callback.should_update(step_idx=101)
+    assert callback.should_update(step_idx=100)
+    assert callback.should_update(step_idx=105)

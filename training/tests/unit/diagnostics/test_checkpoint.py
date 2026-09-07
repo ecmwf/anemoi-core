@@ -21,6 +21,7 @@ from pytorch_lightning.demos.boring_classes import BoringModel
 from torch import nn
 
 from anemoi.training.diagnostics.callbacks import AnemoiCheckpoint
+from anemoi.training.diagnostics.callbacks.weight_averaging import EMAWeightAveraging
 from anemoi.training.utils.jsonify import map_config_to_primitives
 from anemoi.utils.checkpoints import load_metadata
 from anemoi.utils.config import DotDict
@@ -222,3 +223,42 @@ def test_training_checkpoint_has_its_own_uuid(tmp_path: str, callback: AnemoiChe
                 assert training_uuid != inference_uuid
 
     shutil.rmtree(tmp_path)
+
+
+class TrainedDummyModule(DummyModule):
+    """DummyModule that trains the inner model, so averaged and raw weights differ."""
+
+    def training_step(self, batch: torch.Tensor, batch_idx: int) -> torch.Tensor:
+        del batch_idx
+        return self.model(batch).abs().mean()
+
+    def configure_optimizers(self) -> torch.optim.Optimizer:
+        return torch.optim.SGD(self.model.parameters(), lr=0.1)
+
+
+def test_inference_checkpoint_holds_averaged_weights(tmp_path: str, metadata: dict, config: DictConfig) -> None:
+    dirpath = Path(tmp_path) / "averaged_inference"
+    steps = 4
+    callback = AnemoiCheckpoint(dirpath=str(dirpath), filename="{step}", save_last=True, every_n_train_steps=steps)
+
+    trainer = Trainer(
+        default_root_dir=str(dirpath),
+        accelerator="cpu",
+        callbacks=[EMAWeightAveraging(decay=0.9), callback],
+        max_steps=steps,
+        limit_train_batches=2,
+        limit_val_batches=0,
+        num_sanity_val_steps=0,
+        logger=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    trainer.fit(TrainedDummyModule(config=config, metadata=metadata))
+
+    saved = torch.load(dirpath / "last.ckpt", weights_only=False)
+    averaged = saved["state_dict"]["model.fc1.weight"]
+    raw = saved["current_model_state"]["model.fc1.weight"]
+    assert not torch.equal(averaged, raw)
+
+    inference_model = torch.load(dirpath / "inference-last.ckpt", weights_only=False)
+    assert torch.equal(inference_model.fc1.weight, averaged)

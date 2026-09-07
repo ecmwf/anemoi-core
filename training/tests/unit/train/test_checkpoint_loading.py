@@ -25,6 +25,7 @@ from anemoi.training.checkpoint.builder import reject_unsupported_warm_start
 from anemoi.training.checkpoint.exceptions import CheckpointConfigError
 from anemoi.training.checkpoint.runner import checkpoint_pipeline_configured, run_checkpoint_pipeline
 from anemoi.training.data.loading import SynchronizedLoadingPolicy
+from anemoi.training.diagnostics.callbacks.weight_averaging import EMAWeightAveraging
 from anemoi.training.tasks.forecaster import Forecaster
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.train import AnemoiTrainer
@@ -138,6 +139,50 @@ def test_on_load_checkpoint_applies_corrections_regardless_of_weights_initialize
 
     assert corrected == [checkpoint]
     assert module._ckpt_model_name_to_index == {"data": DummyIndex().name_to_index}
+
+
+def test_on_load_checkpoint_warns_when_averaged_weights_are_dropped(caplog: pytest.LogCaptureFixture) -> None:
+    state_dict = {f"model.{key}": value.clone() for key, value in DummyModel(offset=1.0).state_dict().items()}
+    checkpoint = {
+        "state_dict": state_dict,
+        "current_model_state": dict(state_dict),
+        "averaging_state": {"n_averaged": torch.tensor(3)},
+        "hyper_parameters": _resume_hyper_parameters(),
+    }
+    module = _make_dummy_module(DummyModel(offset=1.0))
+
+    module._trainer = SimpleNamespace(callbacks=[], datamodule=None)
+    with caplog.at_level(logging.WARNING):
+        BaseTrainingModule.on_load_checkpoint(module, checkpoint)
+    assert "weight averaging" in caplog.text
+
+    caplog.clear()
+    module._trainer = SimpleNamespace(callbacks=[EMAWeightAveraging()], datamodule=None)
+    with caplog.at_level(logging.WARNING):
+        BaseTrainingModule.on_load_checkpoint(module, checkpoint)
+    assert "weight averaging" not in caplog.text
+
+
+def test_on_load_checkpoint_corrects_both_weight_copies(monkeypatch: pytest.MonkeyPatch) -> None:
+    from anemoi.training.checkpoint.loading import base as loading_base
+
+    def adds_layout_version(ckpt: dict, _model: torch.nn.Module) -> dict:
+        ckpt["state_dict"]["layout_version"] = torch.tensor(1)
+        return ckpt
+
+    monkeypatch.setattr(loading_base, "_trainable_edge_perm_fix", adds_layout_version)
+    state_dict = {f"model.{key}": value.clone() for key, value in DummyModel(offset=1.0).state_dict().items()}
+    checkpoint = {
+        "state_dict": state_dict,
+        "current_model_state": dict(state_dict),
+        "hyper_parameters": {"data_indices": {"data": DummyIndex()}},
+    }
+    module = _make_dummy_module(DummyModel(offset=1.0))
+
+    BaseTrainingModule.on_load_checkpoint(module, checkpoint)
+
+    assert "layout_version" in checkpoint["state_dict"]
+    assert "layout_version" in checkpoint["current_model_state"]
 
 
 def test_validate_transfer_learning_add_dataset() -> None:
