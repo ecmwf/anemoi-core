@@ -60,8 +60,6 @@ def register_gradient_scaling_hooks(
             continue
         if skip_grad_scaling is not None and any(skip_name in name for skip_name in skip_grad_scaling):
             continue
-        if getattr(param, "_skip_grad_scaling", False):
-            continue
         param.register_hook(lambda grad: grad * float(model_comm_group_size))
 
 
