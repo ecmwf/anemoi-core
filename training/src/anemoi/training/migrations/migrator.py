@@ -39,6 +39,8 @@ _CONFIG_MIGRATION_KEY = "migration_state"
 
 LOGGER = logging.getLogger(__name__)
 
+MIGRATOR_VERSION = "1.0.0"
+
 
 class IncompatibleConfigError(IncompatibleObjectError):
     """The provided config cannot be migrated because it is to old/recent."""
