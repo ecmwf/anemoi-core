@@ -32,6 +32,42 @@ _TENSOR_DIMENSIONS = {
 }
 _TENSOR_ORDER = {dimension: position for position, dimension in enumerate(_TENSOR_DIMENSIONS)}
 
+# Keeps the slope of a vector length finite where two vectors are equal.
+NORM_EPSILON = 1e-20
+
+
+def pointwise_energy_score(pred: torch.Tensor, target: torch.Tensor, alpha: float) -> torch.Tensor:
+    """Kernel energy score of a small vector at each point, for use inside other losses.
+
+    The score of ``EnergyScoreLoss`` with ``norm_over: variables`` and unit weights, if the vector's components were
+    the variables, but as a plain function: the vector axis is chosen freely, nothing is scaled or reduced, and
+    ``alpha`` mixes the fair and the standard score as for ``CRPS`` (1 is ``fair: true``, 0 is ``fair: false``).
+    Each length has ``NORM_EPSILON`` added inside its square root, so its slope stays finite where two vectors
+    are equal.
+
+    Parameters
+    ----------
+    pred : torch.Tensor
+        Ensemble ``[..., member, vector, grid]``.
+    target : torch.Tensor
+        Truth ``[..., vector, grid]``.
+    alpha : float
+        Mix of fair and standard score, as for ``CRPS``. For one-dimensional vectors the score is the kernel CRPS.
+
+    Returns
+    -------
+    torch.Tensor
+        ``[..., grid]``.
+    """
+
+    def length(x: torch.Tensor) -> torch.Tensor:
+        return (x.square().sum(-2) + NORM_EPSILON).sqrt()
+
+    members = pred.shape[-3]
+    error = length(pred - target.unsqueeze(-3)).mean(-2)
+    spread = sum(length(pred[..., i, :, :] - pred[..., j, :, :]) for i in range(members) for j in range(i + 1, members))
+    return error - (alpha / (members * (members - 1)) + (1.0 - alpha) / members**2) * spread
+
 
 class EnergyScoreLoss(BaseLoss):
     """Energy score whose multivariate outcome spans the chosen dimensions.

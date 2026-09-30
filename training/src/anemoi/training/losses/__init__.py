@@ -17,6 +17,7 @@ from .graph_edge_crps import GraphEdgeCRPSLoss
 from .graph_edge_energy_score import GraphEdgeEnergyScoreLoss
 from .graph_energy_score import GraphEnergyScoreLoss
 from .graph_laplacian_smoothness import GraphLaplacianSmoothnessLoss
+from .graph_orientation_score import GraphOrientationScoreLoss
 from .graph_variogram_score import GraphVariogramScoreLoss
 from .huber import HuberLoss
 from .kcrps import CRPS
@@ -47,6 +48,7 @@ __all__ = [
     "GraphEdgeEnergyScoreLoss",
     "GraphEnergyScoreLoss",
     "GraphLaplacianSmoothnessLoss",
+    "GraphOrientationScoreLoss",
     "GraphVariogramScoreLoss",
     "HuberLoss",
     "LogCoshLoss",

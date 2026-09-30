@@ -101,8 +101,13 @@ class BaseGraphScoreLoss(BaseLoss):
         self._compute_local_score_tensor = torch.compile(self._compute_local_score_tensor, **options)
 
     @property
-    def needs_shard_layout_info(self) -> bool:
+    def needs_full_grid(self) -> bool:
+        """Whether the score needs every grid point at once, so sharded inputs are gathered first."""
         return self.graph is not None
+
+    @property
+    def needs_shard_layout_info(self) -> bool:
+        return self.needs_full_grid
 
     def _prepare_for_aggregation(
         self,
@@ -279,7 +284,7 @@ class BaseGraphScoreLoss(BaseLoss):
         )
 
         is_sharded = grid_shard_slice is not None
-        is_model_sharded = self.graph is not None and is_sharded
+        is_model_sharded = self.needs_full_grid and is_sharded
         pred_for_score, target_for_score = y_pred_ens, y_target
         channel_shard_sizes = None
         if is_model_sharded:

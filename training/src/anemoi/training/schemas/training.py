@@ -24,6 +24,7 @@ from pydantic import (
     model_validator,
 )
 
+from anemoi.graphs.schemas.edge_schemas import CutoffEdgeSchema, KNNEdgeSchema
 from anemoi.models.schemas.schema_utils import DatasetDict
 from anemoi.training.utils.enums import EnergyScoreDimension
 from anemoi.utils.schemas import BaseModel
@@ -380,6 +381,26 @@ class GraphVariogramScoreLossSchema(GraphScoreLossSchema):
     fair: bool = True
 
 
+class GraphOrientationScoreLossSchema(GraphScoreLossSchema):
+    """Energy score of local edge directions from neighbour differences, see ``GraphOrientationScoreLoss``."""
+
+    target_: Literal["anemoi.training.losses.GraphOrientationScoreLoss"] = Field(..., alias="_target_")
+    difference_edges: KNNEdgeSchema | CutoffEdgeSchema | None = None
+    "Edge builder whose edges into a point give its difference neighbours. None takes the 16 nearest points."
+    pooling_edges: KNNEdgeSchema | CutoffEdgeSchema | None = None
+    "Edge builder whose edges into a point give the points averaged over. None takes the 128 nearest points."
+    fair: bool = True
+    steepness_weight: NonNegativeFloat = 1.0
+    "Weight of the total steepness J_ee + J_nn next to the two direction components. 0 leaves it out."
+    fold_weights: dict[PositiveInt, NonNegativeFloat] | None = None
+    """Weight of the part repeating n times per turn, for even orders n of at least 4, e.g. {4: 1.0, 6: 1.0} for
+    square blocks and for triangles and hexagons. None leaves them out. The Triton kernels take at most two."""
+    chunk_variables: PositiveInt | None = None
+    "Number of variables worked on at once in both passes. None works on all of them together."
+    backend: Literal["torch", "triton"] = "torch"
+    "PyTorch operations, or the Triton kernels on the GPU."
+
+
 class GraphEdgeCRPSLossSchema(GraphScoreLossSchema):
     target_: Literal["anemoi.training.losses.GraphEdgeCRPSLoss"] = Field(..., alias="_target_")
     loss_graph: GraphScoreGraphSchema
@@ -500,6 +521,7 @@ class MultiScaleLossSchema(BaseModel):
         | GraphEnergyScoreLossSchema
         | EnergyScoreLossSchema
         | GraphVariogramScoreLossSchema
+        | GraphOrientationScoreLossSchema
         | GraphEdgeCRPSLossSchema
         | GraphEdgeEnergyScoreLossSchema
         | BaseLossSchema
@@ -670,6 +692,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.GraphEnergyScoreLoss": "graph_energy_score",
     "anemoi.training.losses.EnergyScoreLoss": "energy_score",
     "anemoi.training.losses.GraphVariogramScoreLoss": "graph_variogram_score",
+    "anemoi.training.losses.GraphOrientationScoreLoss": "graph_orientation_score",
     "anemoi.training.losses.GraphEdgeCRPSLoss": "graph_edge_crps",
     "anemoi.training.losses.GraphEdgeEnergyScoreLoss": "graph_edge_energy_score",
     "anemoi.training.losses.GraphLaplacianSmoothnessLoss": "graph_laplacian_smoothness",
@@ -714,6 +737,7 @@ class CombinedLossSchema(BaseLossSchema):
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
             | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
             | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
+            | Annotated[GraphOrientationScoreLossSchema, Tag("graph_orientation_score")]
             | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
             | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
             | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_laplacian_smoothness")]
@@ -777,6 +801,7 @@ LossSchemas = Annotated[
     | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
     | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
     | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
+    | Annotated[GraphOrientationScoreLossSchema, Tag("graph_orientation_score")]
     | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
     | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
     | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_laplacian_smoothness")]
