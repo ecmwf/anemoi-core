@@ -13,6 +13,7 @@ import os
 from abc import ABC
 from abc import abstractmethod
 from typing import Optional
+from typing import Union
 
 import torch
 from torch import Tensor
@@ -33,6 +34,7 @@ from anemoi.models.distributed.khop_edges import shard_graph_to_local
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.layers.block import GraphConvMapperBlock
 from anemoi.models.layers.block import GraphTransformerMapperBlock
+from anemoi.models.layers.block import QKNormMode
 from anemoi.models.layers.block import TransformerMapperBlock
 from anemoi.models.layers.mlp import MLP
 from anemoi.models.layers.mlp import MLPImplementation
@@ -154,7 +156,7 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
         mlp_hidden_ratio: float,
         edge_dim: int,
         attn_channels: Optional[int] = None,
-        qk_norm: bool = False,
+        qk_norm: Union[bool, QKNormMode] = False,
         mlp_implementation: MLPImplementation = "mlp",
         cpu_offload: bool = False,
         layer_kernels: DotDict = None,
@@ -188,7 +190,7 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
             None, defaults to the hidden dimension. This allows reducing the
             number of channels used for the attention computation without
             changing the width of the surrounding MLPs.
-        qk_norm : bool, optional
+        qk_norm : bool or {"off", "unfused", "fused"}, optional
             Whether to use query and key normalization, default False
         mlp_implementation: MLPImplementation
             Implementation of feed-forward blocks in mapper layers.
@@ -492,7 +494,7 @@ class GraphTransformerForwardMapper(GraphTransformerBaseMapper):
         mlp_hidden_ratio: float,
         edge_dim: int,
         attn_channels: Optional[int] = None,
-        qk_norm: bool = False,
+        qk_norm: Union[bool, QKNormMode] = False,
         mlp_implementation: MLPImplementation = "mlp",
         cpu_offload: bool = False,
         layer_kernels: DotDict = None,
@@ -526,7 +528,7 @@ class GraphTransformerForwardMapper(GraphTransformerBaseMapper):
             None, defaults to the hidden dimension. This allows reducing the
             number of channels used for the attention computation without
             changing the width of the surrounding MLPs.
-        qk_norm : bool, optional
+        qk_norm : bool or {"off", "unfused", "fused"}, optional
             Whether to use query and key normalization, default False
         mlp_implementation: MLPImplementation
             Implementation of feed-forward blocks in mapper layers.
@@ -612,7 +614,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         mlp_hidden_ratio: float,
         edge_dim: int,
         attn_channels: Optional[int] = None,
-        qk_norm: bool = False,
+        qk_norm: Union[bool, QKNormMode] = False,
         mlp_implementation: MLPImplementation = "mlp",
         initialise_data_extractor_zero: bool = False,
         cpu_offload: bool = False,
@@ -647,7 +649,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
             None, defaults to the hidden dimension. This allows reducing the
             number of channels used for the attention computation without
             changing the width of the surrounding MLPs.
-        qk_norm : bool, optional
+        qk_norm : bool or {"off", "unfused", "fused"}, optional
             Whether to use query and key normalization, default False
         mlp_implementation: MLPImplementation
             Implementation of feed-forward blocks in mapper layers.

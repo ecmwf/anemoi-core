@@ -11,6 +11,7 @@ from typing import Tuple
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from anemoi.models.layers.conv import GraphTransformerConv
 from anemoi.models.triton.utils import edge_index_to_csc
@@ -19,6 +20,7 @@ from anemoi.models.triton.utils import is_triton_available
 if is_triton_available():
     from anemoi.models.triton.gt import graph_transformer_attention
     from anemoi.models.triton.gt import graph_transformer_attention_conv
+    from anemoi.models.triton.gt import graph_transformer_attention_qk_norm
 
 
 @pytest.fixture(autouse=True)
@@ -274,3 +276,181 @@ def test_graph_transformer_vs_reference_backward_src_tiling(degree: int, expecte
     torch.testing.assert_close(out_triton, out_ref, atol=tolerance, rtol=0)
     for got, expected, name in zip(grads_triton, grads_ref, ("queries", "keys", "values", "edges")):
         torch.testing.assert_close(got, expected, atol=tolerance, rtol=0, msg=f"{name} gradient mismatch")
+
+
+# (n_src, n_dst, dst degree): together they reach every degree-based dispatch of the
+# kernels, i.e. mean dst degree < 4, 4..8, 8..16, >= 16 and mean src degree < 4 (k
+# normalised per gather), 4..16 (k stats) and >= 16 (fp32 LN(k) rows).
+DISPATCH_GRAPHS = [
+    (64, 16, 2),
+    (16, 64, 3),
+    (8, 64, 6),
+    (32, 32, 10),
+    (24, 16, 20),
+    (20, 40, 20),
+]
+
+
+def _qk_norm_reference(query, key, value, edge_attr, edge_index, gamma_q, gamma_k, eps=1e-5):
+    """Unfused reference: fp32 LayerNorm of q and k over the head channels, then pyg attention."""
+    d = query.shape[-1]
+    q_hat = F.layer_norm(query, (d,), gamma_q, None, eps)
+    k_hat = F.layer_norm(key, (d,), gamma_k, None, eps)
+    return GraphTransformerConv(out_channels=d).forward(q_hat, k_hat, value, edge_attr, edge_index)
+
+
+def _check_against_reference(edge_index, n_src, n_dst, h, d, qk_norm, tolerance=1e-4):
+    csc, perm, reverse = edge_index_to_csc(edge_index, num_nodes=(n_src, n_dst), reverse=True)
+    m = edge_index.shape[1]
+
+    query = torch.randn((n_dst, h, d), requires_grad=True)
+    key = torch.randn((n_src, h, d), requires_grad=True)
+    value = torch.randn((n_src, h, d), requires_grad=True)
+    edge_attr = torch.randn((m, h, d), requires_grad=True)
+    leaves = [query, key, value, edge_attr]
+    if qk_norm:
+        gamma_q = (1.0 + 0.3 * torch.randn(d)).requires_grad_()
+        gamma_k = (1.0 + 0.3 * torch.randn(d)).requires_grad_()
+        leaves += [gamma_q, gamma_k]
+        kwargs = {"gamma_q": gamma_q, "gamma_k": gamma_k}
+    else:
+        kwargs = {}
+    # a dense upstream gradient: unlike out.sum() it exercises every gradient term
+    d_out = torch.randn((n_dst, h, d))
+
+    out_triton = graph_transformer_attention_conv(query, key, value, edge_attr[perm], csc, reverse, **kwargs)
+    grads_triton = torch.autograd.grad(out_triton, leaves, d_out)
+
+    if qk_norm:
+        out_ref = _qk_norm_reference(query, key, value, edge_attr, edge_index, gamma_q, gamma_k)
+    else:
+        out_ref = GraphTransformerConv(out_channels=d).forward(query, key, value, edge_attr, edge_index)
+    grads_ref = torch.autograd.grad(out_ref, leaves, d_out)
+
+    torch.testing.assert_close(out_triton, out_ref, atol=tolerance, rtol=0)
+    names = ("queries", "keys", "values", "edges", "gamma_q", "gamma_k")
+    for got, expected, name in zip(grads_triton, grads_ref, names):
+        # gamma grads sum over all rows, so they scale with the graph size
+        atol = tolerance * max(1.0, expected.abs().max().item()) if name.startswith("gamma") else tolerance
+        torch.testing.assert_close(got, expected, atol=atol, rtol=0, msg=f"{name} gradient mismatch")
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("qk_norm", [False, True])
+@pytest.mark.parametrize("h,d", [(2, 4), (4, 16), (6, 6)])
+@pytest.mark.parametrize("n_src,n_dst,degree", DISPATCH_GRAPHS)
+def test_graph_transformer_vs_reference_dispatch(n_src: int, n_dst: int, degree: int, h: int, d: int, qk_norm: bool):
+    """Forward and backward match the reference on every degree-dependent kernel path."""
+    edge_index, _m = build_regular_bipartite_graph(n_src, n_dst, degree)
+    _check_against_reference(edge_index, n_src, n_dst, h, d, qk_norm)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("qk_norm", [False, True])
+@pytest.mark.parametrize("h,d", [(2, 4), (6, 4), (2, 6), (6, 6)])
+def test_graph_transformer_vs_reference_irregular(h: int, d: int, qk_norm: bool):
+    """Random degrees, including dst nodes without edges and src nodes without edges."""
+    n_src, n_dst = 12, 30
+    edge_index, _m = build_bipartite_graph(n_src, n_dst)
+    _check_against_reference(edge_index, n_src, n_dst, h, d, qk_norm)
+
+
+@pytest.mark.slow
+def test_graph_transformer_qk_norm_offset_inputs():
+    """The LayerNorm uses centred (two-pass) statistics: a large common offset must not cost precision."""
+    n_src, n_dst, h, d = 16, 64, 4, 16
+    edge_index, m = build_regular_bipartite_graph(n_src, n_dst, 6)
+    csc, perm, reverse = edge_index_to_csc(edge_index, num_nodes=(n_src, n_dst), reverse=True)
+    query = 3 * torch.randn((n_dst, h, d)) + 100
+    key = 3 * torch.randn((n_src, h, d)) + 100
+    value, edge_attr = torch.randn((n_src, h, d)), torch.randn((m, h, d))
+    gamma_q, gamma_k = torch.ones(d), torch.ones(d)
+
+    out = graph_transformer_attention_conv(
+        query, key, value, edge_attr[perm], csc, reverse, gamma_q=gamma_q, gamma_k=gamma_k
+    )
+    q64, k64, v64, e64, gq64, gk64 = (x.double() for x in (query, key, value, edge_attr, gamma_q, gamma_k))
+    out_ref = _qk_norm_reference(q64, k64, v64, e64, edge_index, gq64, gk64)
+    torch.testing.assert_close(out.double(), out_ref, atol=1e-4, rtol=0)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_graph_transformer_qk_norm_low_precision(dtype: torch.dtype):
+    """Low-precision inputs: fp32 math inside, outputs and gradients in the input dtype, gamma grads in fp32."""
+    n_src, n_dst, h, d = 16, 64, 4, 16
+    edge_index, m = build_regular_bipartite_graph(n_src, n_dst, 6)
+    csc, perm, reverse = edge_index_to_csc(edge_index, num_nodes=(n_src, n_dst), reverse=True)
+    query = torch.randn((n_dst, h, d), dtype=dtype, requires_grad=True)
+    key = torch.randn((n_src, h, d), dtype=dtype, requires_grad=True)
+    value = torch.randn((n_src, h, d), dtype=dtype, requires_grad=True)
+    edge_attr = torch.randn((m, h, d), dtype=dtype, requires_grad=True)
+    gamma_q = torch.ones(d, requires_grad=True)
+    gamma_k = torch.ones(d, requires_grad=True)
+    leaves = (query, key, value, edge_attr, gamma_q, gamma_k)
+
+    out = graph_transformer_attention_conv(
+        query, key, value, edge_attr[perm], csc, reverse, gamma_q=gamma_q, gamma_k=gamma_k
+    )
+    assert out.dtype == dtype
+    grads = torch.autograd.grad(out, leaves, torch.randn_like(out))
+    for leaf, grad in zip(leaves, grads):
+        assert grad.dtype == leaf.dtype
+        assert torch.isfinite(grad).all()
+
+    out_ref = _qk_norm_reference(
+        *(x.detach().float() for x in (query, key, value, edge_attr)), edge_index, gamma_q.detach(), gamma_k.detach()
+    )
+    torch.testing.assert_close(out.float(), out_ref, atol=2e-2, rtol=0)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("h,d", [(2, 4), (6, 6)])
+def test_graph_transformer_attention_qk_norm_opcheck(h: int, d: int):
+    """Check the ``graph_transformer_attention_qk_norm`` custom op is registered correctly."""
+    n_src, n_dst = 4, 10
+    edge_index, m = build_bipartite_graph(n_src, n_dst)
+    (row, colptr), perm, (rowptr, _edge_ids, edge_dst_csr, csr_pos) = edge_index_to_csc(
+        edge_index, num_nodes=(n_src, n_dst), reverse=True
+    )
+
+    query = torch.randn((n_dst, h, d), requires_grad=True)
+    key = torch.randn((n_src, h, d), requires_grad=True)
+    value = torch.randn((n_src, h, d), requires_grad=True)
+    edge_attr_csc = torch.randn((m, h, d), requires_grad=True)
+    gamma_q = torch.randn(d, requires_grad=True)
+    gamma_k = torch.randn(d, requires_grad=True)
+
+    torch.library.opcheck(
+        graph_transformer_attention_qk_norm,
+        (query, key, value, edge_attr_csc, gamma_q, gamma_k, row, colptr, rowptr, edge_dst_csr, csr_pos, 1e-5),
+    )
+
+
+@pytest.mark.slow
+def test_graph_transformer_qk_norm_deterministic_gamma_grads():
+    """Under torch.use_deterministic_algorithms the gamma gradients are bitwise reproducible and match the default."""
+    n_src, n_dst, h, d = 16, 64, 4, 16
+    edge_index, m = build_regular_bipartite_graph(n_src, n_dst, 6)
+    csc, perm, reverse = edge_index_to_csc(edge_index, num_nodes=(n_src, n_dst), reverse=True)
+    query, key = torch.randn((n_dst, h, d)), torch.randn((n_src, h, d))
+    value, edge_attr = torch.randn((n_src, h, d)), torch.randn((m, h, d))[perm]
+    gamma_q = torch.randn(d, requires_grad=True)
+    gamma_k = torch.randn(d, requires_grad=True)
+    d_out = torch.randn((n_dst, h, d))
+
+    def gamma_grads():
+        out = graph_transformer_attention_conv(
+            query, key, value, edge_attr, csc, reverse, gamma_q=gamma_q, gamma_k=gamma_k
+        )
+        return torch.autograd.grad(out, (gamma_q, gamma_k), d_out)
+
+    default = gamma_grads()
+    torch.use_deterministic_algorithms(True)
+    try:
+        first, second = gamma_grads(), gamma_grads()
+    finally:
+        torch.use_deterministic_algorithms(False)
+    for a, b, c in zip(first, second, default):
+        assert torch.equal(a, b)
+        torch.testing.assert_close(a, c, atol=1e-5, rtol=1e-5)

@@ -828,3 +828,64 @@ def test_GraphTransformerMapperBlock_forward_backward(init_mapper, mapper_block)
         assert (
             param.grad.shape == param.shape
         ), f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+
+
+@pytest.mark.parametrize(
+    "qk_norm,expected",
+    [(False, "off"), (None, "off"), (True, "unfused"), ("off", "off"), ("unfused", "unfused"), ("fused", "fused")],
+)
+def test_resolve_qk_norm(qk_norm, expected):
+    assert anemoi.models.layers.block.resolve_qk_norm(qk_norm) == expected
+
+
+def test_resolve_qk_norm_invalid():
+    with pytest.raises(ValueError, match="qk_norm must be one of"):
+        anemoi.models.layers.block.resolve_qk_norm("on")
+
+
+def _processor_block(qk_norm, layer_kernels=None, graph_attention_backend="pyg"):
+    return GraphTransformerProcessorBlock(
+        in_channels=32,
+        hidden_dim=64,
+        out_channels=32,
+        edge_dim=11,
+        layer_kernels=layer_kernels if layer_kernels is not None else load_layer_kernels(),
+        num_heads=4,
+        bias=True,
+        update_src_nodes=False,
+        qk_norm=qk_norm,
+        graph_attention_backend=graph_attention_backend,
+    )
+
+
+@pytest.mark.parametrize("qk_norm", ["off", "unfused", "fused"])
+def test_GraphTransformerProcessorBlock_qk_norm_modes(qk_norm):
+    block = _processor_block(qk_norm)
+    assert block.qk_norm == qk_norm
+    assert hasattr(block, "q_norm") == (qk_norm != "off")
+    # the pyg backend cannot fuse; "fused" falls back to the unfused layers
+    assert not block.fuse_qk_norm
+
+
+def test_qk_norm_modes_share_state_dict():
+    """Checkpoints move freely between the unfused and fused qk_norm modes."""
+    assert _processor_block("unfused").state_dict().keys() == _processor_block("fused").state_dict().keys()
+
+
+def test_qk_norm_fused_pyg_matches_unfused():
+    """On the pyg fallback, "fused" computes exactly what "unfused" does."""
+    torch.manual_seed(0)
+    unfused, fused = _processor_block("unfused"), _processor_block("fused")
+    fused.load_state_dict(unfused.state_dict())
+    query, key = torch.randn(10, 4, 8), torch.randn(10, 4, 8)
+    for got, expected in zip(fused._apply_qk_norm(query, key), unfused._apply_qk_norm(query, key)):
+        torch.testing.assert_close(got, expected, atol=0, rtol=0)
+
+
+def test_qk_norm_fused_rejects_unfusable_norm():
+    layer_kernels = load_layer_kernels(
+        kernel_config={"QueryNorm": {"_target_": "torch.nn.LayerNorm", "_partial_": True, "bias": True}}
+    )
+    with pytest.raises(ValueError, match="qk_norm='fused' requires"):
+        _processor_block("fused", layer_kernels=layer_kernels)
+    _processor_block("unfused", layer_kernels=layer_kernels)  # any norm layer is fine unfused
