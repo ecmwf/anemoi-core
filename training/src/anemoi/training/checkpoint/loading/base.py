@@ -252,7 +252,10 @@ def apply_checkpoint_corrections(
 
     1. ``chunking_fix`` — only when the processor declares the geometry it reads
        (see :func:`_chunking_fix_applicable`);
-    2. ``trainable_edge_perm_fix`` — takes the live model.
+    2. ``trainable_edge_perm_fix`` — takes the live model;
+    3. :func:`~anemoi.training.checkpoint.modifiers.peft.restore_checkpoint_adapters`
+       — rebuilds the PEFT adapters the checkpoint's metadata records on the live
+       model, so the strict load that follows matches every key.
 
     Each migration's return value is the checkpoint the next step works on.
     Both migrations change only old-format entries, so running them on a
@@ -285,7 +288,12 @@ def apply_checkpoint_corrections(
             "chunking_fix not applied: the checkpoint declares no usable processor num_layers/num_chunks "
             "(e.g. a NoOpProcessor autoencoder, or a raw state_dict save)",
         )
-    return _trainable_edge_perm_fix(checkpoint, model)
+    checkpoint = _trainable_edge_perm_fix(checkpoint, model)
+
+    from anemoi.training.checkpoint.modifiers.peft import restore_checkpoint_adapters
+
+    restore_checkpoint_adapters(checkpoint, model)
+    return checkpoint
 
 
 def preserve_anemoi_metadata(model: nn.Module, checkpoint_data: dict[str, Any]) -> None:
