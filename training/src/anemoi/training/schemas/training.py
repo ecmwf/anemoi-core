@@ -392,6 +392,9 @@ class GraphOrientationScoreLossSchema(GraphScoreLossSchema):
     fair: bool = True
     steepness_weight: NonNegativeFloat = 1.0
     "Weight of the total steepness J_ee + J_nn next to the two direction components. 0 leaves it out."
+    steepness_fit: Literal["absolute", "squared"] = "absolute"
+    """Fit J to the absolute steepnesses, or to their squares and score the square root of the averaged J, which
+    treats every direction of a straight edge alike."""
     fold_weights: dict[PositiveInt, NonNegativeFloat] | None = None
     """Weight of the part repeating n times per turn, for even orders n of at least 4, e.g. {4: 1.0, 6: 1.0} for
     square blocks and for triangles and hexagons. None leaves them out. The Triton kernels take at most two."""

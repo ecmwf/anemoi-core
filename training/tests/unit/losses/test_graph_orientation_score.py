@@ -20,6 +20,7 @@ from anemoi.models.layers.spectral_helpers import legendre_gauss_weights
 from anemoi.models.schemas.schema_utils import DatasetDict
 from anemoi.training.losses import CombinedLoss, GraphOrientationScoreLoss, MultiscaleLossWrapper, get_loss_function
 from anemoi.training.losses.energy_score import pointwise_energy_score
+from anemoi.training.losses.graph_orientation_score import ROOT_FLOOR
 from anemoi.training.schemas.training import GraphOrientationScoreLossSchema, LossSchemas, MultiScaleLossSchema
 
 
@@ -31,6 +32,7 @@ def octahedral_lons_per_lat(nlat: int) -> list[int]:
 
 NLAT = 32
 LONS_PER_LAT = octahedral_lons_per_lat(NLAT)
+LONS_PER_LAT_O64 = octahedral_lons_per_lat(64)
 EARTH_RADIUS_KM = 6371.0
 
 
@@ -258,6 +260,144 @@ def test_total_steepness_scores_edges_whose_directions_cancel() -> None:
     assert score(1.0) > 5 * score(0.0)
 
 
+def tangent_gradient(loss: GraphOrientationScoreLoss, point: int, angle: float) -> np.ndarray:
+    """Vector in the tangent plane of ``point``, at ``angle`` from its east direction, in the loss's own geometry."""
+    _, east, north = (frame[point].numpy() for frame in loss._frames())
+    return np.cos(angle) * east + np.sin(angle) * north
+
+
+def test_squared_fit_of_a_linear_field_is_its_gradient_squared() -> None:
+    """For a field that changes linearly in a point's tangent plane, the local squared fit is exactly g g^T."""
+    loss = make_loss(48, difference_edges=knn(33), pooling_edges=knn(128), steepness_fit="squared")
+    points = loss.geometry[:, :3].numpy()
+    tables = loss.tables(torch.float64)
+    typical = float(loss.typical_length)
+    for point in (len(points) // 2 + 7, len(points) // 5, 3):
+        for angle in np.deg2rad([0.0, 20.0, 45.0, 100.0, 160.0]):
+            gradient = tangent_gradient(loss, point, angle)
+            values = torch.from_numpy(points @ gradient)
+            differences = values[tables["near"][point]] - values[point]
+            q_ee, q_nn, q_en = (tables["fit"][point] @ differences**2).numpy()
+            expected = typical**2 * np.array([np.cos(angle) ** 2, np.sin(angle) ** 2, np.cos(angle) * np.sin(angle)])
+            np.testing.assert_allclose([q_ee, q_nn, q_en], expected, atol=1e-12 * typical**2)
+
+
+def test_square_root_gives_the_vector_of_the_matrix_square_root() -> None:
+    """Away from straight edges, the closed form equals the square root from the eigenvalues of Q."""
+    generator = torch.Generator().manual_seed(3)
+    root = torch.randn(200, 2, 2, dtype=torch.float64, generator=generator)
+    q = root @ root.mT + 0.3 * torch.eye(2, dtype=torch.float64)
+    vector = torch.stack([q[:, 0, 0] - q[:, 1, 1], 2 * q[:, 0, 1], q[:, 0, 0] + q[:, 1, 1]], dim=-1)
+    values, vectors = torch.linalg.eigh(q)
+    square_root = vectors @ torch.diag_embed(values.sqrt()) @ vectors.mT
+    expected = torch.stack(
+        [
+            square_root[:, 0, 0] - square_root[:, 1, 1],
+            2 * square_root[:, 0, 1],
+            0.3 * (square_root[:, 0, 0] + square_root[:, 1, 1]),
+        ],
+        dim=-1,
+    )
+    result = GraphOrientationScoreLoss.square_root(vector[..., None], 0.3)[..., 0]
+    torch.testing.assert_close(result, expected, rtol=1e-3, atol=0.0)
+
+
+def test_square_root_sets_eigenvalues_below_0_to_0() -> None:
+    """A fitted Q with eigenvalues (3, -1), or both below 0, scores as diag(3, 0), or as no steepness at all."""
+    q_ee, q_nn = 3.0, -1.0
+    vector = torch.tensor([[[q_ee - q_nn], [0.0], [q_ee + q_nn]], [[1.0], [0.0], [-3.0]]], dtype=torch.float64)
+    result = GraphOrientationScoreLoss.square_root(vector, 1.0)[..., 0]
+    expected = GraphOrientationScoreLoss.square_root(torch.tensor([[3.0], [0.0], [3.0]], dtype=torch.float64), 1.0)
+    torch.testing.assert_close(result[0], expected[:, 0])
+    torch.testing.assert_close(result[1], torch.zeros(3, dtype=torch.float64), atol=1e-4, rtol=0.0)
+
+
+def test_square_root_of_a_straight_edge_keeps_its_direction_and_steepness() -> None:
+    """Q = g g^T has determinant 0; the small term under its root costs only a little of the direction strength."""
+    angle = np.deg2rad(35.0)
+    size = 2.5
+    vector = torch.tensor([[np.cos(2 * angle)], [np.sin(2 * angle)], [1.0]], dtype=torch.float64) * size**2
+    a, b, steepness = GraphOrientationScoreLoss.square_root(vector, 0.5)[:, 0].tolist()
+    assert np.isclose(0.5 * np.arctan2(b, a), angle)
+    assert np.isclose(steepness, 0.5 * size * np.sqrt(1 + 2 * ROOT_FLOOR))
+    assert np.isclose(np.hypot(a, b) / (steepness / 0.5), 1 / (1 + 2 * ROOT_FLOOR))
+
+
+def test_squared_fit_treats_every_direction_of_a_linear_field_alike() -> None:
+    """Direction, direction strength and steepness of a linear field barely depend on how it lies on the grid."""
+    lat, lon = grid(48)
+    loss = make_loss(48, difference_edges=knn(33), pooling_edges=knn(128), steepness_fit="squared")
+    points = loss.geometry[:, :3].numpy()
+    tables = loss.tables(torch.float64)
+    typical = float(loss.typical_length)
+    equator = int(np.argmin(np.abs(lat) + np.abs(lon - 0.3)))
+    middle = int(np.argmin(np.abs(lat - 0.8) + np.abs(lon - 0.3)))
+    for point in (equator, middle):
+        strengths, steepnesses = [], []
+        for angle in np.deg2rad(np.arange(0.0, 180.0, 7.5)):
+            field = torch.from_numpy(points @ tangent_gradient(loss, point, angle))[:, None]
+            v_0, v_1, v_2 = loss.direction(field, tables)[point, :, 0].tolist()
+            error = (0.5 * np.arctan2(v_1, v_0) - angle + np.pi / 2) % np.pi - np.pi / 2
+            assert abs(np.rad2deg(error)) < 0.1
+            strengths.append(np.hypot(v_0, v_1) / v_2)
+            steepnesses.append(v_2 / typical)
+        assert max(strengths) / min(strengths) < 1.04
+        assert min(strengths) > 0.92
+        np.testing.assert_allclose(steepnesses, 1.0, atol=0.015)
+
+
+def noisy_ensemble(base: np.ndarray, members: int = 4) -> tuple[torch.Tensor, torch.Tensor]:
+    generator = torch.Generator().manual_seed(6)
+    field = torch.from_numpy(base)
+    noise = torch.randn(1, 1, members + 1, len(base), 1, dtype=torch.float64, generator=generator)
+    values = field[None, None, None, :, None] + 0.01 * noise
+    return values[:, :, :members], values[:, :, members:]
+
+
+def squared_score_gradient(base: np.ndarray, nlat: int = 32) -> torch.Tensor:
+    loss = make_loss(nlat, difference_edges=knn(17), pooling_edges=knn(64), steepness_fit="squared")
+    pred, target = noisy_ensemble(base)
+    pred.requires_grad_()
+    loss(pred, target).backward()
+    return pred.grad
+
+
+def test_squared_fit_has_gradients_of_normal_size_at_straight_edges_and_flat_fields() -> None:
+    lat, lon = grid()
+    points = unit_vectors(lat, lon)
+    edge = squared_score_gradient(np.tanh(points @ np.array([0.3, 0.5, 0.81]) / 0.05))
+    flat = squared_score_gradient(np.zeros(len(lat)))
+    rough = squared_score_gradient(np.random.default_rng(1).standard_normal(len(lat)))
+    assert torch.isfinite(edge).all()
+    assert torch.isfinite(flat).all()
+    assert edge.abs().max() < 3 * rough.abs().max()
+    assert flat.abs().max() < 3 * rough.abs().max()
+
+
+def test_squared_fit_has_finite_gradients_for_constant_fields() -> None:
+    n_points = sum(LONS_PER_LAT)
+    pred = torch.zeros(1, 1, 3, n_points, 1, requires_grad=True)
+    make_loss(steepness_fit="squared")(pred, torch.zeros(1, 1, 1, n_points, 1)).backward()
+    assert torch.isfinite(pred.grad).all()
+
+
+def test_squared_fit_passes_gradcheck() -> None:
+    loss = make_loss(8, difference_edges=knn(7), pooling_edges=knn(10), steepness_fit="squared", steepness_weight=0.7)
+    n_points = loss.geometry.shape[0]
+    generator = torch.Generator().manual_seed(8)
+    pred = torch.randn(1, 1, 3, n_points, 2, dtype=torch.float64, generator=generator).requires_grad_()
+    target = torch.randn(1, 1, n_points, 2, dtype=torch.float64, generator=generator)
+    assert torch.autograd.gradcheck(
+        lambda x: loss._compute_local_score_tensor(x, target, None, None, None, None),
+        (pred,),
+    )
+
+
+def test_rejects_an_unknown_steepness_fit() -> None:
+    with pytest.raises(ValueError, match="steepness_fit"):
+        make_loss(steepness_fit="cubed")
+
+
 def folded(nlat: int = 64, neighbours: int = 25, **fold_weights: float) -> GraphOrientationScoreLoss:
     """Loss with the n-fold parts, on a grid fine enough for the patterns below."""
     weights = {int(order.removeprefix("order_")): weight for order, weight in fold_weights.items()}
@@ -430,6 +570,7 @@ def scores_and_gradient(
     fair: bool = True,
     steepness_weight: float = 1.0,
     fold_weights: dict | None = None,
+    steepness_fit: str = "absolute",
     **edges: dict,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Scores and the slope of a weighted sum of them, for fixed random inputs on the GPU.
@@ -444,6 +585,7 @@ def scores_and_gradient(
         fair=fair,
         steepness_weight=steepness_weight,
         fold_weights=fold_weights,
+        steepness_fit=steepness_fit,
         **edges,
     ).cuda()
     generator = torch.Generator().manual_seed(5)
@@ -537,6 +679,101 @@ def test_triton_with_fold_parts_passes_gradcheck() -> None:
         fast_mode=True,
         nondet_tol=1e-12,
     )
+
+
+@needs_gpu
+@pytest.mark.parametrize("edges", [{}, CUTOFF_O64], ids=["nearest", "cutoff"])
+@pytest.mark.parametrize("members", [2, 3, 5])
+@pytest.mark.parametrize("chunk_variables", [None, 1])
+@pytest.mark.parametrize("fair", [True, False])
+def test_triton_matches_autograd_with_the_squared_fit_in_float64(
+    members: int,
+    chunk_variables: int | None,
+    fair: bool,
+    edges: dict,
+) -> None:
+    """The squared fit, whose reference is the torch backend."""
+    kwargs = {"fair": fair, "steepness_fit": "squared", **edges}
+    expected, expected_grad = scores_and_gradient("torch", torch.float64, members, **kwargs)
+    scores, grad = scores_and_gradient("triton", torch.float64, members, chunk_variables, **kwargs)
+    torch.testing.assert_close(scores, expected, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(grad, expected_grad, rtol=1e-9, atol=1e-11)
+
+
+@needs_gpu
+@pytest.mark.parametrize("steepness_weight", [0.0, 0.3])
+def test_triton_matches_autograd_with_the_squared_fit_for_other_steepness_weights(steepness_weight: float) -> None:
+    kwargs = {"steepness_weight": steepness_weight, "steepness_fit": "squared"}
+    expected, expected_grad = scores_and_gradient("torch", torch.float64, 3, **kwargs)
+    scores, grad = scores_and_gradient("triton", torch.float64, 3, 1, **kwargs)
+    torch.testing.assert_close(scores, expected, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(grad, expected_grad, rtol=1e-9, atol=1e-11)
+
+
+@needs_gpu
+def test_triton_matches_autograd_with_the_squared_fit_and_fold_parts() -> None:
+    kwargs = {"steepness_fit": "squared", "fold_weights": {4: 1.0, 6: 0.5}, "difference_edges": knn(25)}
+    expected, expected_grad = scores_and_gradient("torch", torch.float64, 3, **kwargs)
+    scores, grad = scores_and_gradient("triton", torch.float64, 3, **kwargs)
+    torch.testing.assert_close(scores, expected, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(grad, expected_grad, rtol=1e-9, atol=1e-11)
+
+
+@needs_gpu
+@pytest.mark.parametrize("members", [2, 4])
+def test_triton_with_the_squared_fit_in_float32_is_as_accurate_as_autograd_float32(members: int) -> None:
+    """Away from the rings next to the poles, whose few points make the squared fit badly conditioned in float32.
+
+    There, the float32 slopes of both backends are off by up to about 1e-4, sometimes more for one backend and
+    sometimes for the other; they are only checked to be finite.
+    """
+    expected, expected_grad = scores_and_gradient("torch", torch.float64, members, steepness_fit="squared")
+    ring = LONS_PER_LAT_O64[0]
+    away = torch.zeros(expected_grad.shape[-2], dtype=torch.bool, device=expected_grad.device)
+    away[ring:-ring] = True
+    errors = {}
+    for backend in ("torch", "triton"):
+        scores, grad = scores_and_gradient(backend, torch.float32, members, steepness_fit="squared")
+        assert torch.isfinite(grad).all()
+        errors[backend] = (
+            (scores - expected).norm() / expected.norm(),
+            (grad - expected_grad)[..., away, :].norm() / expected_grad[..., away, :].norm(),
+        )
+    # As with the n-fold parts, the kernels take more steps than the plain operations, each rounded in float32.
+    assert errors["triton"][0] <= 4 * errors["torch"][0] + 1e-7
+    assert errors["triton"][1] <= 4 * errors["torch"][1] + 1e-7
+
+
+@needs_gpu
+def test_triton_with_the_squared_fit_passes_gradcheck() -> None:
+    loss = GraphOrientationScoreLoss(
+        graph_data=graph_data(8),
+        difference_edges=knn(7),
+        pooling_edges=knn(10),
+        chunk_variables=1,
+        steepness_fit="squared",
+        steepness_weight=0.7,
+        backend="triton",
+    ).cuda()
+    n_points = loss.geometry.shape[0]
+    generator = torch.Generator().manual_seed(4)
+    pred = torch.randn(1, 1, 3, n_points, 2, dtype=torch.float64, generator=generator).cuda().requires_grad_()
+    target = torch.randn(1, 1, n_points, 2, dtype=torch.float64, generator=generator).cuda()
+    # The backward kernels add in whatever order the GPU runs them, which changes the last bits between runs.
+    assert torch.autograd.gradcheck(
+        lambda x: loss._compute_local_score_tensor(x, target, None, None, None, None),
+        (pred,),
+        nondet_tol=1e-12,
+    )
+
+
+@needs_gpu
+def test_triton_with_the_squared_fit_has_finite_gradients_for_constant_fields() -> None:
+    loss = make_loss(64, steepness_fit="squared", backend="triton").cuda()
+    n_points = loss.geometry.shape[0]
+    pred = torch.zeros(1, 1, 3, n_points, 2, device="cuda", requires_grad=True)
+    loss(pred, torch.zeros(1, 1, 1, n_points, 2, device="cuda")).backward()
+    assert torch.isfinite(pred.grad).all()
 
 
 @needs_gpu
@@ -688,6 +925,19 @@ def test_schema_takes_fold_weights() -> None:
         fold_weights={4: 1.0, 6: 0.5},
     )
     assert schema.fold_weights == {4: 1.0, 6: 0.5}
+
+
+def test_schema_takes_the_steepness_fit() -> None:
+    schema = GraphOrientationScoreLossSchema(
+        _target_="anemoi.training.losses.GraphOrientationScoreLoss",
+        steepness_fit="squared",
+    )
+    assert schema.steepness_fit == "squared"
+    with pytest.raises(ValidationError):
+        GraphOrientationScoreLossSchema(
+            _target_="anemoi.training.losses.GraphOrientationScoreLoss",
+            steepness_fit="cubed",
+        )
 
 
 def test_schema_checks_the_edge_builders() -> None:

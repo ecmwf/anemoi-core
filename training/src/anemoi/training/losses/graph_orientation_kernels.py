@@ -30,6 +30,11 @@ worked out from the positions of the points as they go, in float64. The kernels 
 5. ``_fit_backward``: for each point, the slope with respect to the three fitted numbers, taken back through the
    normal equations to its differences, and added into its own value and its neighbours' values.
 
+With ``steepness_fit: squared``, kernel 1 fits the squared steepnesses, and kernel 2 replaces the averaged matrix by
+its square root before the score; it then keeps the slope of the score with respect to the averaged numbers that go
+into the square root, so kernel 3 reads them as they are. Kernel 5 takes the slope of a squared steepness back to
+the difference.
+
 With ``fold_weights``, each kernel also handles up to two n-fold parts. Kernel 1 fits the local gradient g to the
 plain differences, in the same pass, and writes |g| (cos n a, sin n a) for each order n; kernel 2 averages these
 parts, each turned into the averaging point's east and north directions, and scores them with the rest of the
@@ -48,6 +53,7 @@ import triton
 import triton.language as tl
 
 from anemoi.training.losses.energy_score import NORM_EPSILON
+from anemoi.training.losses.graph_orientation_score import ROOT_FLOOR
 
 _BLOCK_POINTS = 32
 # Columns of the geometry table: position (3), east direction x and y (2), inverse squared reach, inverse sum.
@@ -203,7 +209,7 @@ def _fit_forward(
     typical_length,  # [1], float64
     full,  # [point, 6, field]
     folds,  # [point, 2 FOLDS, field]: (c, s) of each n-fold part; unused without them
-    constants,  # [5], see _constants
+    constants,  # [6], see _constants
     n_points,
     n_fields,
     NEIGHBOURS: tl.constexpr,
@@ -212,6 +218,7 @@ def _fit_forward(
     FOLDS: tl.constexpr,
     ORDER_0: tl.constexpr,
     ORDER_1: tl.constexpr,
+    SQUARED: tl.constexpr,
 ):
     p = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)
     f = tl.program_id(1) * BLOCK_F + tl.arange(0, BLOCK_F)
@@ -267,6 +274,8 @@ def _fit_forward(
         g12 += d1 * d2
         x_q = tl.load(x + q64[:, None] * n_fields + f[None, :], mask=valid[:, None] & in_fields[None, :], other=0.0)
         steepness = tl.abs(x_q - x_p) * scale.to(dtype)[:, None]
+        if SQUARED:
+            steepness = steepness * steepness
         right_0 += d0.to(dtype)[:, None] * steepness
         right_1 += d1.to(dtype)[:, None] * steepness
         right_2 += d2.to(dtype)[:, None] * steepness
@@ -322,7 +331,7 @@ def _average_forward(
     slope,  # [point, group, member, COMPONENTS]
     n_points,
     n_groups,
-    constants,  # [5], see _constants
+    constants,  # [6], see _constants
     ROW: tl.constexpr,
     MEMBERS: tl.constexpr,
     MEMBERS_P2: tl.constexpr,  # padded size of member + truth
@@ -331,6 +340,7 @@ def _average_forward(
     ORDER_0: tl.constexpr,
     ORDER_1: tl.constexpr,
     COMPONENTS: tl.constexpr,  # 3 + 2 FOLDS
+    SQUARED: tl.constexpr,
 ):
     p = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)
     group = tl.program_id(1)
@@ -394,9 +404,30 @@ def _average_forward(
     _, _, _, weights_0, weights_1, weights_2 = _entry_weights(east_x, east_y, north_x, north_y, north_z)
     v_0 = tl.sum(weights_0.to(dtype)[:, :, None] * averaged, axis=1)
     v_1 = tl.sum(weights_1.to(dtype)[:, :, None] * averaged, axis=1)
-    # The weight goes onto the entry weights before the sum: with Triton 3.5.1, scaling the sum itself gave slopes of
-    # this component that were off by about 1e-6 in float64, though the score was right.
-    v_2 = tl.sum((steepness_weight * weights_2.to(dtype))[:, :, None] * averaged, axis=1)
+    if SQUARED:
+        # The averages are (a, b, t) = (Q_ee - Q_nn, 2 Q_en, Q_ee + Q_nn) of the squared fit, and the vector is that
+        # of the square root of Q with its eigenvalues below 0 set to 0, see GraphOrientationScoreLoss.square_root.
+        root_floor = tl.load(constants + 5)
+        a = v_0
+        b = v_1
+        trace = tl.sum(weights_2.to(dtype)[:, :, None] * averaged, axis=1)
+        spread = tl.sqrt(a * a + b * b + norm_epsilon)
+        rises = trace + spread >= 0.0
+        both_rise = trace - spread >= 0.0
+        larger = tl.where(rises, 0.5 * (trace + spread), 0.0)
+        smaller = tl.where(both_rise, 0.5 * (trace - spread), 0.0)
+        eigenvalue_sum = larger + smaller
+        floor_squared = root_floor * root_floor
+        root = tl.sqrt(larger * smaller + floor_squared * eigenvalue_sum * eigenvalue_sum + norm_epsilon)
+        s = tl.sqrt(eigenvalue_sum + 2.0 * root + norm_epsilon)
+        strength = (larger - smaller) / (s * spread)
+        v_0 = strength * a
+        v_1 = strength * b
+        v_2 = steepness_weight * s
+    else:
+        # The weight goes onto the entry weights before the sum: with Triton 3.5.1, scaling the sum itself gave
+        # slopes of this component that were off by about 1e-6 in float64, though the score was right.
+        v_2 = tl.sum((steepness_weight * weights_2.to(dtype))[:, :, None] * averaged, axis=1)
     is_truth = (m == MEMBERS)[None, :]
     t_0 = tl.sum(tl.where(is_truth, v_0, 0.0), axis=1)
     t_1 = tl.sum(tl.where(is_truth, v_1, 0.0), axis=1)
@@ -437,13 +468,39 @@ def _average_forward(
     slope_1 = d_1 / (MEMBERS * error)
     slope_2 = d_2 / (MEMBERS * error)
     distance = tl.sqrt(pair_squared + norm_epsilon)
-    both = (is_member[:, None] & is_member[None, :])[None, :, :]
     upper = (m[:, None] < m[None, :])[None, :, :]
-    total -= coefficient * tl.sum(tl.sum(tl.where(both & upper, distance, 0.0), axis=2), axis=1)
-    # A member paired with itself has a zero difference, so it adds nothing to its own slope.
+    total -= coefficient * tl.sum(
+        tl.sum(tl.where((is_member[:, None] & is_member[None, :])[None, :, :] & upper, distance, 0.0), axis=2),
+        axis=1,
+    )
+    # Pairs of two different members. A member paired with itself is left out of the slopes: its difference is 0
+    # in exact arithmetic, but the compiled kernel may work a member's vector out twice with rounding that differs in
+    # the last bit, and such a difference divided by the tiny length it gives is not small.
+    both = (is_member[:, None] & is_member[None, :] & (m[:, None] != m[None, :]))[None, :, :]
     slope_0 -= coefficient * tl.sum(tl.where(both, pair_0 / distance, 0.0), axis=2)
     slope_1 -= coefficient * tl.sum(tl.where(both, pair_1 / distance, 0.0), axis=2)
     slope_2 -= coefficient * tl.sum(tl.where(both, pair_2 / distance, 0.0), axis=2)
+    if SQUARED:
+        # From the slopes with respect to the vector (share a / spread, share b / spread, w s), where share is the
+        # difference of the two eigenvalues divided by s, to those with respect to (a, b, t): through the unit
+        # direction (a, b) / spread, through share and s to the two eigenvalues, and from those to t and the spread.
+        share = (larger - smaller) / s
+        slope_m = (slope_0 * a + slope_1 * b) / spread
+        slope_s = steepness_weight * slope_2 - slope_m * share / s
+        # The slopes of s with respect to the larger and the smaller eigenvalue.
+        s_larger = (1.0 + (smaller + 2.0 * floor_squared * eigenvalue_sum) / root) / (2.0 * s)
+        s_smaller = (1.0 + (larger + 2.0 * floor_squared * eigenvalue_sum) / root) / (2.0 * s)
+        slope_larger = slope_s * s_larger + slope_m / s
+        slope_smaller = slope_s * s_smaller - slope_m / s
+        slope_larger = tl.where(rises, 0.5 * slope_larger, 0.0)
+        slope_smaller = tl.where(both_rise, 0.5 * slope_smaller, 0.0)
+        slope_spread = slope_larger - slope_smaller
+        cube = spread * spread * spread
+        slope_a = share * (slope_0 * (b * b + norm_epsilon) - slope_1 * a * b) / cube + slope_spread * a / spread
+        slope_b = share * (slope_1 * (a * a + norm_epsilon) - slope_0 * a * b) / cube + slope_spread * b / spread
+        slope_0 = slope_a
+        slope_1 = slope_b
+        slope_2 = slope_larger + slope_smaller
 
     tl.store(score + p64 * n_groups + group, total, mask=in_points)
     out = ((p64[:, None] * n_groups + group) * MEMBERS + m[None, :]) * COMPONENTS
@@ -472,12 +529,13 @@ def _average_slope(
     fold_slope,  # [point, 2 FOLDS, group, member]: slope with respect to the turned averages; unused without them
     n_points,
     n_groups,
-    constants,  # [5], see _constants
+    constants,  # [6], see _constants
     MEMBERS: tl.constexpr,
     MEMBERS_P2: tl.constexpr,
     BLOCK_P: tl.constexpr,
     FOLDS: tl.constexpr,
     COMPONENTS: tl.constexpr,
+    SQUARED: tl.constexpr,
 ):
     p = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)
     group = tl.program_id(1)
@@ -497,7 +555,11 @@ def _average_slope(
     member_mask = in_points[:, None] & is_member[None, :]
     g_0 = g[:, None] * tl.load(slope + where, mask=member_mask, other=0.0)
     g_1 = g[:, None] * tl.load(slope + where + 1, mask=member_mask, other=0.0)
-    g_2 = g[:, None] * tl.load(slope + where + 2, mask=member_mask, other=0.0) * tl.load(constants + 2)
+    # The squared fit keeps the slope with respect to the total steepness itself, the weight already applied.
+    if SQUARED:
+        g_2 = g[:, None] * tl.load(slope + where + 2, mask=member_mask, other=0.0)
+    else:
+        g_2 = g[:, None] * tl.load(slope + where + 2, mask=member_mask, other=0.0) * tl.load(constants + 2)
     _, _, _, weights_0, weights_1, weights_2 = _entry_weights(east_x, east_y, north_x, north_y, north_z)
     entries = (
         weights_0.to(dtype)[:, :, None] * g_0[:, None, :]
@@ -662,7 +724,7 @@ def _fit_backward(
     difference_index,  # [point, NEIGHBOURS], -1 for empty slots
     geometry,  # [point, _GEOMETRY], float64
     typical_length,  # [1], float64
-    constants,  # [5], see _constants
+    constants,  # [6], see _constants
     grad_x,  # [point, field], zero on entry; the kernel adds into it
     n_points,
     n_fields,
@@ -672,6 +734,7 @@ def _fit_backward(
     FOLDS: tl.constexpr,
     ORDER_0: tl.constexpr,
     ORDER_1: tl.constexpr,
+    SQUARED: tl.constexpr,
 ):
     p = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)
     f = tl.program_id(1) * BLOCK_F + tl.arange(0, BLOCK_F)
@@ -777,7 +840,8 @@ def _fit_backward(
         m_e = k00.to(dtype)[:, None] * slope_east + k01.to(dtype)[:, None] * slope_north
         m_n = k01.to(dtype)[:, None] * slope_east + k11.to(dtype)[:, None] * slope_north
 
-    # Each difference |x_q - x_p| passes its slope to the neighbour's value and, with the opposite sign, to this one.
+    # Each difference passes its slope to the neighbour's value and, with the opposite sign, to this one: that of
+    # |x_q - x_p| scale is sign(x_q - x_p) scale, that of (x_q - x_p)^2 scale^2 is 2 (x_q - x_p) scale^2.
     own = tl.zeros_like(x_p)
     for n in tl.static_range(NEIGHBOURS):
         q = tl.load(difference_index + p64 * NEIGHBOURS + n, mask=in_points, other=-1)
@@ -800,7 +864,10 @@ def _fit_backward(
         neighbour_mask = valid[:, None] & in_fields[None, :]
         x_q = tl.load(x + q64[:, None] * n_fields + f[None, :], mask=neighbour_mask, other=0.0)
         weight = d0.to(dtype)[:, None] * h_0 + d1.to(dtype)[:, None] * h_1 + d2.to(dtype)[:, None] * h_2
-        passed = weight * scale.to(dtype)[:, None] * _sign(x_q - x_p)
+        if SQUARED:
+            passed = weight * (2.0 * scale * scale).to(dtype)[:, None] * (x_q - x_p)
+        else:
+            passed = weight * scale.to(dtype)[:, None] * _sign(x_q - x_p)
         if FOLDS > 0:
             passed += step_east.to(dtype)[:, None] * m_e + step_north.to(dtype)[:, None] * m_n
         own -= passed
@@ -815,14 +882,15 @@ def _field_block(n_fields: int) -> int:
 def _constants(loss, alpha: float, members: int, reference: torch.Tensor) -> torch.Tensor:
     """Numbers the kernels take from a tensor.
 
-    They are the weight of the member pairs, the small term inside each length, the weight of the total steepness
-    and the scales of the two n-fold parts (0 for parts that are left out). Scalar arguments reach the kernels in
-    float32, so these come in a tensor in the precision of ``reference``.
+    They are the weight of the member pairs, the small term inside each length, the weight of the total steepness,
+    the scales of the two n-fold parts (0 for parts that are left out) and the small term under the root of the
+    determinant for the squared fit. Scalar arguments reach the kernels in float32, so these come in a tensor in the
+    precision of ``reference``.
     """
     coefficient = alpha / (members * (members - 1)) + (1.0 - alpha) / members**2
     scales = [*loss.fold_scales, 0.0, 0.0][:2]
     return torch.tensor(
-        [coefficient, NORM_EPSILON, loss.steepness_weight, *scales],
+        [coefficient, NORM_EPSILON, loss.steepness_weight, *scales, ROOT_FLOOR],
         device=reference.device,
         dtype=reference.dtype,
     )
@@ -882,6 +950,7 @@ def orientation_forward(
         NEIGHBOURS=loss.difference_index.shape[1],
         BLOCK_P=_BLOCK_POINTS,
         BLOCK_F=block_f,
+        SQUARED=loss.squared,
         **settings,
     )
 
@@ -902,6 +971,7 @@ def orientation_forward(
         MEMBERS_P2=_members_padded(members + 1),
         BLOCK_P=_BLOCK_POINTS,
         COMPONENTS=3 + parts,
+        SQUARED=loss.squared,
         **settings,
     )
     score = einops.rearrange(score, "g (b t v) -> b t v g", b=batch, t=times, v=variables)
@@ -938,6 +1008,7 @@ def orientation_backward(loss, pred: torch.Tensor, grad: torch.Tensor, slope: to
         BLOCK_P=_BLOCK_POINTS,
         FOLDS=settings["FOLDS"],
         COMPONENTS=3 + parts,
+        SQUARED=loss.squared,
     )
     grad_local = torch.empty(n_points, 3, n_groups, members, device=pred.device, dtype=dtype)
     grad_folds = _fold_buffer(n_points, parts, n_groups, members, reference=pred)
@@ -976,6 +1047,7 @@ def orientation_backward(loss, pred: torch.Tensor, grad: torch.Tensor, slope: to
         NEIGHBOURS=loss.difference_index.shape[1],
         BLOCK_P=_BLOCK_POINTS,
         BLOCK_F=block_f,
+        SQUARED=loss.squared,
         **settings,
     )
     return einops.rearrange(grad_x, "g (b t v) e -> b t e g v", b=batch, t=times, v=variables)

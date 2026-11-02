@@ -26,6 +26,10 @@ DEFAULT_DIFFERENCE_EDGES = {"_target_": "anemoi.graphs.edges.KNNEdges", "num_nea
 DEFAULT_POOLING_EDGES = {"_target_": "anemoi.graphs.edges.KNNEdges", "num_nearest_neighbours": 128}
 # The averaging weights fall to zero this much beyond the farthest point a grid point averages over.
 POOLING_REACH = 1.05
+# With the squared fit, the small term under the root of the determinant, relative to the total steepness. It keeps
+# the slope finite for perfectly straight edges, whose averaged matrix has determinant 0, and limits how much larger
+# it gets there than elsewhere. Such an edge gets about 1 % more steepness and 2 % less direction strength.
+ROOT_FLOOR = 1e-2
 
 
 def neighbour_lists(
@@ -75,6 +79,7 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
     1. The absolute differences to its difference neighbours, divided by their distances, give the steepness of
        the field towards each neighbour. A least-squares fit turns them into a symmetric 2 x 2 matrix J in the
        local east and north directions, whose value along a unit direction h, h^T J h, is the steepness that way.
+       With ``steepness_fit: squared`` the fit takes the squares of these steepnesses instead, see below.
     2. J is averaged over the point's pooling neighbours, with weights that fall smoothly to zero just beyond the
        farthest of them. Averaging over several wavelengths of the structure removes where exactly its crests
        sit, and keeps how steep it is and which way it runs. The average is taken of J written in three
@@ -85,6 +90,17 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
        fastest, and their length is the steepness times how strongly the edges share that direction: 0 when no
        direction is preferred. The third component is the total steepness, whatever its direction, so that too
        many or too sharp edges cost something even where they cancel out in the first two.
+
+    The steepness of absolute differences changes with the direction h like |cos|, which the three numbers of J
+    cannot follow exactly. With few neighbour directions, a straight edge then gets a direction strength that
+    depends on how it lies relative to the grid. ``steepness_fit: squared`` fits the squared steepnesses, whose
+    profile cos^2 the three numbers follow exactly, and after step 2 replaces the averaged J by its matrix square
+    root, so that the vector still grows in proportion to the size of the field. For a field that changes linearly,
+    the direction strength is then exactly 1 and the total steepness is the size of the gradient, whatever the
+    direction. A fitted Q need not have eigenvalues of at least 0, so those below 0 are set to 0 first. The square
+    root of a symmetric 2 x 2 matrix Q with eigenvalues of at least 0 is (Q + sqrt(det Q) I) / s,
+    s = sqrt(trace Q + 2 sqrt(det Q)), so the vector becomes ((Q_ee - Q_nn) / s, 2 Q_en / s, w s); a small term under
+    the inner root, ``ROOT_FLOOR`` times the trace, keeps its slope finite for perfectly straight edges.
 
     J holds only the part of the steepness that repeats every half turn, one preferred direction. Edges in several
     directions at once cancel in it: those of square blocks (repeating every quarter turn) and those of triangles
@@ -138,6 +154,7 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         pooling_edges: Mapping[str, Any] | None = None,
         fair: bool = True,
         steepness_weight: float = 1.0,
+        steepness_fit: Literal["absolute", "squared"] = "absolute",
         fold_weights: Mapping[int, float] | None = None,
         chunk_variables: int | None = None,
         backend: Literal["torch", "triton"] = "torch",
@@ -164,6 +181,9 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         steepness_weight : float
             Weight of the total steepness J_ee + J_nn in the scored vector, next to the two direction components.
             0 scores the direction components alone.
+        steepness_fit : {"absolute", "squared"}
+            "absolute" fits J to the absolute steepnesses; "squared" fits it to their squares and scores the
+            matrix square root of the averaged J, see the class description.
         fold_weights : Mapping[int, float], optional
             Weight of the part of the steepness that repeats n times per turn, for each even order n of at least 4,
             such as ``{4: 1.0, 6: 1.0}`` for square blocks and for triangles and hexagons. Orders with weight 0 are
@@ -184,6 +204,9 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         if backend not in ("torch", "triton"):
             msg = f"backend must be 'torch' or 'triton', got {backend!r}."
             raise ValueError(msg)
+        if steepness_fit not in ("absolute", "squared"):
+            msg = f"steepness_fit must be 'absolute' or 'squared', got {steepness_fit!r}."
+            raise ValueError(msg)
         fold_weights = dict(fold_weights or {})
         for order, weight in fold_weights.items():
             if order < 4 or order % 2 or weight < 0:
@@ -197,6 +220,7 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         super().__init__(graph=None, no_autocast=no_autocast, ignore_nans=ignore_nans)
         self.fair = fair
         self.steepness_weight = steepness_weight
+        self.squared = steepness_fit == "squared"
         self.fold_weights = [float(fold_weights[order]) for order in self.fold_orders]
         self.chunk_variables = chunk_variables
         self.backend = backend
@@ -322,10 +346,16 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         length = torch.where(valid, (step_east**2 + step_north**2).sqrt(), 1.0)
         design = self._design()
         scale = torch.where(valid, self.typical_length / length, 0.0)
+        # The squared fit takes the squared differences, so the factor per neighbour is squared as well.
+        if self.squared:
+            scale = scale**2
         fit = torch.linalg.solve(design.mT @ design, design.mT) * scale[:, None, :]  # [point, 3, neighbour]
 
         # J in three dimensions from (J_ee, J_nn, J_en), as the six distinct entries of a symmetric 3 x 3 matrix,
         # and the weights that read the scored vector (J_ee - J_nn, 2 J_en, w (J_ee + J_nn)) back from those entries.
+        # With the squared fit they read (J_ee - J_nn, 2 J_en, J_ee + J_nn), from which ``square_root`` makes the
+        # scored vector.
+        trace_weight = 1.0 if self.squared else self.steepness_weight
         first = torch.tensor([0, 1, 2, 0, 0, 1], device=device)
         second = torch.tensor([0, 1, 2, 1, 2, 2], device=device)
         count = torch.tensor([1.0, 1.0, 1.0, 2.0, 2.0, 2.0], dtype=geometry.dtype, device=device)
@@ -335,7 +365,7 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
             [
                 count * (e_a * e_b - n_a * n_b),
                 count * (e_a * n_b + n_a * e_b),
-                self.steepness_weight * count * (e_a * e_b + n_a * n_b),
+                trace_weight * count * (e_a * e_b + n_a * n_b),
             ],
             dim=1,
         )
@@ -361,6 +391,8 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
             "basis": basis.to(dtype),
             "vector_weights": vector_weights.to(dtype),
             "average": averaging(weights),
+            "squared": self.squared,
+            "steepness_weight": self.steepness_weight,
             "fold_orders": self.fold_orders,
             "fold_scales": self.fold_scales,
             "fold_turned": [],
@@ -394,9 +426,11 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
     def direction(values: torch.Tensor, tables: dict[str, torch.Tensor]) -> torch.Tensor:
         """Vectors ``[..., grid, component, variable]`` of fields ``[..., grid, variable]``, with plain operations.
 
-        The components are J_ee - J_nn, 2 J_en and the weighted total steepness, then (c, s) of each fitted order.
+        The components are J_ee - J_nn, 2 J_en and the weighted total steepness, then (c, s) of each fitted order;
+        with the squared fit, the first three are those of the square root of J.
         """
-        steepness = (values[..., tables["near"], :] - values[..., :, None, :]).abs()  # [..., grid, neighbour, v]
+        differences = values[..., tables["near"], :] - values[..., :, None, :]  # [..., grid, neighbour, v]
+        steepness = differences**2 if tables["squared"] else differences.abs()
         local = torch.einsum("pcn, ...pnv -> ...pcv", tables["fit"], steepness)
         full = torch.einsum("...pcv, pce -> ...pev", local[..., :3, :], tables["basis"])  # [..., grid, 6, v]
         # Grid first and everything else side by side, as the sparse product needs.
@@ -404,9 +438,10 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         averaged = torch.sparse.mm(tables["average"], columns.reshape(columns.shape[0], -1))
         averaged = averaged.reshape(columns.shape).movedim(0, -3)
         vector = torch.einsum("...pev, pke -> ...pkv", averaged, tables["vector_weights"])
+        if tables["squared"]:
+            vector = GraphOrientationScoreLoss.square_root(vector, tables["steepness_weight"])
         if not tables["fold_turned"]:
             return vector
-        differences = values[..., tables["near"], :] - values[..., :, None, :]  # [..., grid, neighbour, v]
         gradient = torch.einsum("pcn, ...pnv -> ...pcv", tables["gradient_fit"], differences)
         gradient = torch.complex(gradient[..., 0, :], gradient[..., 1, :])  # east + i north, [..., grid, v]
         # |g| with a tiny amount added under the root, and the unit direction g / |g|, so that both stay finite
@@ -429,6 +464,24 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
             s_averaged = average(turned_sin, c) + average(turned_cos, s)
             parts.append(scale * torch.stack([c_averaged, s_averaged], dim=-2))
         return torch.cat(parts, dim=-2)
+
+    @staticmethod
+    def square_root(vector: torch.Tensor, steepness_weight: float) -> torch.Tensor:
+        """Vector of the square root of Q from (Q_ee - Q_nn, 2 Q_en, Q_ee + Q_nn), all ``[..., grid, 3, v]``.
+
+        Q has the eigenvalues (trace +- spread) / 2, spread = |(Q_ee - Q_nn, 2 Q_en)|; those below 0 are set to 0,
+        which scales (Q_ee - Q_nn, 2 Q_en) by (larger - smaller) / spread of the eigenvalues kept. The vector of the
+        square root is then ((Q_ee - Q_nn) / s, 2 Q_en / s, w s) of that matrix, see the class description.
+        """
+        a, b, trace = vector.unbind(-2)
+        spread = (a**2 + b**2 + NORM_EPSILON).sqrt()
+        larger = ((trace + spread) / 2.0).clamp(min=0.0)
+        smaller = ((trace - spread) / 2.0).clamp(min=0.0)
+        both = larger + smaller
+        root = (larger * smaller + (ROOT_FLOOR * both) ** 2 + NORM_EPSILON).sqrt()
+        s = (both + 2.0 * root + NORM_EPSILON).sqrt()
+        strength = (larger - smaller) / (s * spread)
+        return torch.stack([strength * a, strength * b, steepness_weight * s], dim=-2)
 
     def variable_chunks(self, n_variables: int) -> list[slice]:
         size = self.chunk_variables or n_variables
