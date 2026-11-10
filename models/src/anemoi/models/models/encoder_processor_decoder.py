@@ -290,6 +290,11 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 in_channels_src=in_channels_src,
                 in_channels_dst=self.input_dim_latent,
                 edge_dim=next(iter(edge_dims.values())),
+                **self._node_coords(
+                    encoder_config.mapper,
+                    src_node_coords=self.encoder2datasets[encoder_name],
+                    dst_node_coords=[self.dataset2hidden[d] for d in self.encoder2datasets[encoder_name]],
+                ),
             )
 
     def _build_encoding_graphproviders(
@@ -345,6 +350,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             processor_config,
             _recursive_=False,  # Avoids instantiation of layer_kernels here
             edge_dim=processor_edge_dim,
+            **self._node_coords(processor_config, node_coords=self.hidden_names),
         )
 
         assert (
@@ -405,6 +411,11 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 in_channels_dst=decoder_in_channels_dst[0],
                 out_channels_dst=decoder_output_channels_dst[0],
                 edge_dim=decoder_edge_dims[0],
+                **self._node_coords(
+                    decoder_config.mapper,
+                    src_node_coords=[self.dataset2hidden[d] for d in decoder_config.target_datasets],
+                    dst_node_coords=decoder_config.target_datasets,
+                ),
             )
 
     def _build_networks(self, model_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict) -> None:
@@ -418,6 +429,30 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         self._build_decoding_graphproviders(model_config.decoders, static_graph, dynamic_graph_config)
         self._build_decoding_networks(model_config.decoders)
+
+    def _node_coords(self, component_config: DotDict, **node_names: list[str]) -> dict[str, Tensor]:
+        """Node coordinates for neighbourhood attention and rotary embeddings of a model component.
+
+        Each keyword maps to the graph nodes whose coordinates the component gets under that name.
+        Several names (datasets sharing an encoder or decoder) must be the same nodes.
+        """
+        uses_positions = (
+            component_config.get("attention_implementation") == "neighbourhood"
+            or component_config.get("rotary_embeddings") is not None
+        )
+        if not uses_positions:
+            return {}
+        node_coords = {}
+        for keyword, names in node_names.items():
+            coords = self.graph_geometry.coordinates(names[0])
+            for name in names[1:]:
+                other = self.graph_geometry.coordinates(name)
+                if other.shape != coords.shape or not torch.equal(other, coords):
+                    raise ValueError(
+                        f"Nodes {list(names)} share a model component that uses node positions, so they must be the same nodes."
+                    )
+            node_coords[keyword] = coords
+        return node_coords
 
     def _assemble_input(
         self,
