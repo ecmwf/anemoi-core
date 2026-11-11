@@ -26,6 +26,11 @@ Analysis loss: during training the batch pre-processors include a
 :class:`StructuredObsDropout`. This method keeps the normalised targets from just before the
 dropout and the cells it removed, then scores the analysis decode at each assimilated
 time on the withheld cells only (``training.latent_da.analysis_loss_weight``; 0 disables it).
+The assimilated times are the input window plus the DA cycles (``multistep_input + da_cycles``).
+``training.latent_da.analysis_times`` selects where the analysis is decoded each step:
+``all`` (every assimilated time, averaged), ``random`` (one time drawn uniformly among those
+with withheld cells: the same loss in expectation at a fraction of the decode cost) or
+``last`` (the final assimilated time only).
 The loss is averaged over the forecast steps, as in the data-space DA methods.
 
 ``training.corrector`` must be unset: the model's satellite decoder heads replace it.
@@ -63,6 +68,27 @@ class LatentDATraining(SingleTraining):
     @property
     def analysis_loss_weight(self) -> float:
         return float(self._latent_training_config.get("analysis_loss_weight", 0.0))
+
+    @property
+    def analysis_times(self) -> str:
+        mode = str(self._latent_training_config.get("analysis_times", "all"))
+        if mode not in {"all", "random", "last"}:
+            msg = f"training.latent_da.analysis_times must be 'all', 'random' or 'last', got '{mode}'."
+            raise ValueError(msg)
+        return mode
+
+    def _select_analysis_times(self, assimilated: list[int]) -> set[int]:
+        """Assimilated batch times whose analysis is decoded and scored this step."""
+        names = list(getattr(self, "_withheld", {}))
+        candidates = [t for t in assimilated if any(self._analysis_target(n, t) is not None for n in names)]
+        if not candidates:
+            return set()
+        mode = self.analysis_times
+        if mode == "all":
+            return set(candidates)
+        if mode == "last":
+            return {assimilated[-1]} & set(candidates)
+        return {candidates[int(torch.randint(len(candidates), (1,)))]}
 
     @property
     def _latent_model(self) -> AnemoiLatentDAModel:
@@ -190,6 +216,7 @@ class LatentDATraining(SingleTraining):
         input_times = list(self.task.get_batch_input_indices())
         task_steps = self.task.steps("validation" if validation_mode else "training")
         n_forecast = max(1, sum(1 for s in task_steps if not s.get("is_da", False)))
+        analysis_at = self._analysis_times_this_step(input_times, task_steps) if use_analysis else set()
 
         # Spin-up over the input window: assimilate each input time in turn.
         z = model.init_state(first.shape[0], first.shape[2])
@@ -198,7 +225,7 @@ class LatentDATraining(SingleTraining):
             if k > 0:
                 z = model.step(z, x_t, **kw)
             z = model.assimilate(z, x_t, **kw)
-            if use_analysis:
+            if t in analysis_at:
                 analysis_losses.append(self._analysis_loss(model, z, x_t, t, kw))
 
         for task_kwargs in task_steps:
@@ -220,22 +247,35 @@ class LatentDATraining(SingleTraining):
                 y_preds.append(y_pred)
             if is_da:
                 z = model.assimilate(z, x_t, **kw)
-                if use_analysis:
+                if t in analysis_at:
                     analysis_losses.append(self._analysis_loss(model, z, x_t, t, kw))
 
-        loss = loss / n_forecast
-        analysis_losses = [a for a in analysis_losses if a is not None]
-        if analysis_losses:
-            analysis = torch.stack([a.reshape(()) for a in analysis_losses]).mean()
-            loss = loss + self.analysis_loss_weight * analysis
-            self.log(
-                "train_latent_analysis_loss",
-                analysis.detach(),
-                on_epoch=True,
-                on_step=True,
-                prog_bar=False,
-                logger=self.logger_enabled,
-                batch_size=first.shape[0],
-                sync_dist=True,
-            )
+        loss = loss / n_forecast + self._reduce_analysis_losses(analysis_losses, batch_size=first.shape[0])
         return TrainingStepOutput(loss=loss, metrics=metrics, predictions=y_preds)
+
+    def _analysis_times_this_step(self, input_times: list[int], task_steps: tuple[dict, ...]) -> set[int]:
+        """Batch times whose analysis is scored: chosen among the input window and the DA cycles."""
+        da_times = [
+            self.task.get_batch_output_indices(rollout_step=s["rollout_step"])[0]
+            for s in task_steps
+            if s.get("is_da", False)
+        ]
+        return self._select_analysis_times(input_times + da_times)
+
+    def _reduce_analysis_losses(self, losses: list[torch.Tensor | None], batch_size: int) -> torch.Tensor | float:
+        """Weighted mean of the analysis losses (0 when there are none); logs the unweighted mean."""
+        losses = [a for a in losses if a is not None]
+        if not losses:
+            return 0.0
+        analysis = torch.stack([a.reshape(()) for a in losses]).mean()
+        self.log(
+            "train_latent_analysis_loss",
+            analysis.detach(),
+            on_epoch=True,
+            on_step=True,
+            prog_bar=False,
+            logger=self.logger_enabled,
+            batch_size=batch_size,
+            sync_dist=True,
+        )
+        return self.analysis_loss_weight * analysis
