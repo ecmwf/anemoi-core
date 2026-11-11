@@ -319,6 +319,17 @@ class CategoricalEmbeddingSchema(BaseModel):
         return self
 
 
+class InputGroupsSchema(BaseModel):
+    embed_dim: PositiveInt = 256
+    "Width of every group embedding and of the fused (summed, 1/sqrt(n_groups)-scaled) output."
+    hidden_dim: Optional[PositiveInt] = None
+    "Hidden width of each group MLP; defaults to embed_dim."
+    checkpoint: bool = True
+    "Recompute the group MLPs in backward instead of storing their activations."
+    groups: dict[str, list[str]] = Field(min_length=1)
+    "Group name -> glob patterns over model-input variable names. Groups must not overlap."
+
+
 class BaseModelSchema(PydanticBaseModel):
     num_channels: NonNegativeInt = Field(example=512)
     "Feature tensor size in the hidden space."
@@ -375,6 +386,8 @@ class BaseModelSchema(PydanticBaseModel):
     "How many times torch.compile will recompile a function for a given input shape."
     categorical_embeddings: Optional[dict[str, dict[str, CategoricalEmbeddingSchema]]] = None
     "Learned embeddings for integer-coded inputs, keyed by dataset then variable. Variables need the `none` normaliser."
+    input_groups: Optional[dict[str, InputGroupsSchema]] = None
+    "Per-dataset pointwise group embeddings of the encoder input (e.g. one per observing system)."
 
 
 class NoOpNoiseInjectorSchema(BaseModel):

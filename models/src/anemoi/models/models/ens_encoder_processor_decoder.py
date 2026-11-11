@@ -43,6 +43,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
     # parent: the input width comes from ``super()._calculate_input_dim`` and
     # ``_assemble_input`` embeds the categorical columns, so opt back in explicitly.
     supports_categorical_embeddings: bool = True
+    supports_input_groups: bool = True
 
     def __init__(
         self,
@@ -108,15 +109,11 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         if grid_shard_sizes is not None:
             node_attributes_data = shard_tensor(node_attributes_data, 0, grid_shard_sizes, model_comm_group)
 
-        # After the residual, which reads the raw columns: swap raw categorical codes for embeddings.
-        # getattr: models pickled before categorical embeddings existed lack the attribute.
-        if dataset_name in getattr(self, "categorical_embeddings", {}):
-            x = self._embed_categorical_inputs(x, dataset_name)
-
+        # After the residual, which reads the raw columns: categorical and grouped embeddings.
         # add data positional info (lat/lon)
         x_data_latent = torch.cat(
             (
-                einops.rearrange(x, "batch time ensemble grid vars -> (batch ensemble grid) (time vars)"),
+                self._flatten_encoder_input(x, dataset_name),
                 node_attributes_data,
                 torch.ones(batch_ens_size * x.shape[3], device=x.device).unsqueeze(-1) * fcstep,
             ),

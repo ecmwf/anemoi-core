@@ -13,6 +13,7 @@ Building a full ``AnemoiModelEncProcDec`` is heavy, so these call the unbound
 ``_assemble_input`` against a stub carrying only the attributes it touches.
 """
 
+import functools
 from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -38,12 +39,20 @@ _BATCH, _TIME, _ENSEMBLE, _GRID, _VARS = 2, 3, 1, 5, 4
 _STEP_OUTPUT = 2
 
 
+def _with_flatten(stub: SimpleNamespace) -> SimpleNamespace:
+    """Bind the real encoder-input flattening (no categorical or grouped embeddings on the stub)."""
+    stub._flatten_encoder_input = functools.partial(BaseGraphModel._flatten_encoder_input, stub)
+    return stub
+
+
 def _make_stub() -> SimpleNamespace:
     """A stand-in exposing only what ``_assemble_input`` reads."""
-    return SimpleNamespace(
-        residual={"data": SkipConnection()},
-        node_attributes=lambda _name, batch_size: torch.zeros(batch_size * _ENSEMBLE * _GRID, 2),
-        n_step_output=_STEP_OUTPUT,
+    return _with_flatten(
+        SimpleNamespace(
+            residual={"data": SkipConnection()},
+            node_attributes=lambda _name, batch_size: torch.zeros(batch_size * _ENSEMBLE * _GRID, 2),
+            n_step_output=_STEP_OUTPUT,
+        )
     )
 
 
@@ -257,11 +266,13 @@ def test_subclass_may_opt_back_in_explicitly() -> None:
 
 def _make_ens_stub() -> SimpleNamespace:
     """A stand-in exposing only what the ensemble ``_assemble_input`` reads."""
-    return SimpleNamespace(
-        residual={"data": SkipConnection()},
-        node_attributes=lambda _name, batch_size: torch.zeros(batch_size * _GRID, 2),
-        n_step_output=_STEP_OUTPUT,
-        condition_on_residual=False,
+    return _with_flatten(
+        SimpleNamespace(
+            residual={"data": SkipConnection()},
+            node_attributes=lambda _name, batch_size: torch.zeros(batch_size * _GRID, 2),
+            n_step_output=_STEP_OUTPUT,
+            condition_on_residual=False,
+        )
     )
 
 

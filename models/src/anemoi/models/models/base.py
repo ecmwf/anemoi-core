@@ -31,6 +31,7 @@ from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.layers.bounding import build_boundings
 from anemoi.models.layers.categorical import build_categorical_embeddings
 from anemoi.models.layers.graph import NamedNodesAttributes
+from anemoi.models.layers.grouped_embedding import build_grouped_input_embedding
 from anemoi.models.utils.config import broadcast_config_keys
 from anemoi.utils.config import DotDict
 
@@ -49,6 +50,10 @@ class BaseGraphModel(nn.Module):
     # with their embeddings. Models that build the encoder input differently must not
     # silently feed raw codes, so they refuse the key instead.
     supports_categorical_embeddings: bool = False
+
+    # Whether ``_assemble_input`` replaces ``model.input_groups`` columns with the fused
+    # per-group embedding (see :meth:`_flatten_encoder_input`).
+    supports_input_groups: bool = False
 
     def __init__(
         self,
@@ -94,6 +99,7 @@ class BaseGraphModel(nn.Module):
         self.node_attributes = NamedNodesAttributes(trainable_parameters, self._build_named_node_attributes_graph())
 
         self._build_categorical_embeddings(model_config.model.get("categorical_embeddings"), data_indices)
+        self._build_input_groups(model_config.model.get("input_groups"), data_indices)
         self._calculate_shapes_and_indices(data_indices)
         self._assert_matching_indices(data_indices)
         self._assert_hidden_nodes_name(self._graph_name_hidden)
@@ -152,6 +158,14 @@ class BaseGraphModel(nn.Module):
     def _calculate_input_dim(self, dataset_name: str) -> int:
         # Each embedded categorical variable swaps its one raw-code channel for embedding_dim channels.
         num_channels = self.num_input_channels[dataset_name] + self._categorical_extra_channels.get(dataset_name, 0)
+        # Grouped columns leave the per-time-step block and enter once, as the fused embedding.
+        groups = getattr(self, "input_group_embeddings", {})
+        if dataset_name in groups:
+            embedding = groups[dataset_name]
+            num_channels -= embedding.num_grouped_columns
+            return (
+                self.n_step_input * num_channels + embedding.embed_dim + self.node_attributes.attr_ndims[dataset_name]
+            )
         return self.n_step_input * num_channels + self.node_attributes.attr_ndims[dataset_name]
 
     def _build_categorical_embeddings(self, config: DictConfig | None, data_indices: dict) -> None:
@@ -212,6 +226,81 @@ class BaseGraphModel(nn.Module):
         for i, embedding in enumerate(embeddings[dataset_name].values()):
             parts.append(embedding(x[..., categorical_idx[i]]).to(dtype=x.dtype))
         return torch.cat(parts, dim=-1)
+
+    def _encoder_input_columns(self, dataset_name: str) -> dict[str, list[int]]:
+        """Columns of each model-input variable in the encoder input after categorical embedding."""
+        name_to_index = self.data_indices[dataset_name].model.input.name_to_index
+        embeddings = self.categorical_embeddings[dataset_name] if dataset_name in self.categorical_embeddings else {}
+        if not embeddings:
+            return {name: [idx] for name, idx in name_to_index.items()}
+        continuous_idx = getattr(self, f"_continuous_idx_{dataset_name}").tolist()
+        index_to_name = {idx: name for name, idx in name_to_index.items()}
+        columns = {index_to_name[idx]: [pos] for pos, idx in enumerate(continuous_idx)}
+        start = len(continuous_idx)
+        for name, embedding in embeddings.items():
+            columns[name] = list(range(start, start + embedding.embedding_dim))
+            start += embedding.embedding_dim
+        return columns
+
+    def _build_input_groups(self, config: DictConfig | None, data_indices: dict) -> None:
+        """Build per-dataset :class:`GroupedInputEmbedding` modules for ``model.input_groups``.
+
+        Config: ``{dataset: {embed_dim, hidden_dim (optional), groups: {name: [glob patterns]}}}``.
+        Must run after :meth:`_build_categorical_embeddings` (it reads the post-embedding layout).
+        """
+        self.input_group_embeddings = nn.ModuleDict()
+        if not config:
+            return
+        if not self.supports_input_groups:
+            msg = f"model.input_groups is not supported by {type(self).__name__}."
+            raise NotImplementedError(msg)
+        for dataset_name, dataset_config in config.items():
+            if dataset_name not in data_indices:
+                msg = f"model.input_groups: unknown dataset '{dataset_name}', expected one of {list(data_indices)}."
+                raise ValueError(msg)
+            if not dataset_config:
+                continue
+            name_to_index = data_indices[dataset_name].model.input.name_to_index
+            variables = sorted(name_to_index, key=name_to_index.get)
+            categorical = (
+                set(self.categorical_embeddings[dataset_name]) if dataset_name in self.categorical_embeddings else set()
+            )
+            embedding = build_grouped_input_embedding(
+                dataset_config,
+                variables=variables,
+                variable_columns=self._encoder_input_columns(dataset_name),
+                continuous_variables=set(variables) - categorical,
+                n_step_input=self.n_step_input,
+            )
+            num_columns = len(name_to_index) + self._categorical_extra_channels.get(dataset_name, 0)
+            ungrouped = sorted(set(range(num_columns)) - set(embedding.grouped_columns.tolist()))
+            self.register_buffer(
+                f"_ungrouped_idx_{dataset_name}", torch.tensor(ungrouped, dtype=torch.long), persistent=False
+            )
+            self.input_group_embeddings[dataset_name] = embedding
+
+    def _flatten_encoder_input(self, x: Tensor, dataset_name: str) -> Tensor:
+        """Turn ``x`` (batch, time, ensemble, grid, vars) into encoder features ``(batch*ensemble*grid, features)``.
+
+        Applies the categorical embeddings, then, when ``model.input_groups`` covers the
+        dataset, replaces the grouped columns by their fused embedding. Node attributes
+        and model-specific extras are appended by the caller.
+        """
+        # getattr: models pickled before these features existed lack the attributes.
+        if dataset_name in getattr(self, "categorical_embeddings", {}):
+            x = self._embed_categorical_inputs(x, dataset_name)
+        groups = getattr(self, "input_group_embeddings", {})
+        if dataset_name not in groups:
+            return einops.rearrange(x, "batch time ensemble grid vars -> (batch ensemble grid) (time vars)")
+        fused = groups[dataset_name](x)
+        ungrouped = x.index_select(-1, getattr(self, f"_ungrouped_idx_{dataset_name}"))
+        return torch.cat(
+            (
+                einops.rearrange(ungrouped, "batch time ensemble grid vars -> (batch ensemble grid) (time vars)"),
+                einops.rearrange(fused, "batch ensemble grid dim -> (batch ensemble grid) dim").to(dtype=x.dtype),
+            ),
+            dim=-1,
+        )
 
     def _calculate_input_dim_latent(self) -> int:
         """Calculate the latent input dimension."""
