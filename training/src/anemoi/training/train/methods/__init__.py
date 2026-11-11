@@ -10,6 +10,7 @@
 from .da_ensemble import DAEnsembleTraining
 from .da_single import DASingleTraining
 from .ensemble import EnsembleTraining
+from .latent_da import LatentDATraining
 from .single import SingleTraining
 from .transport import TransportTraining
 
@@ -17,6 +18,7 @@ __all__ = [
     "DAEnsembleTraining",
     "DASingleTraining",
     "EnsembleTraining",
+    "LatentDATraining",
     "SingleTraining",
     "TransportTraining",
 ]

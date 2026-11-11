@@ -1,0 +1,241 @@
+# (C) Copyright 2026- Anemoi contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation
+# nor does it submit to any jurisdiction.
+
+"""Deterministic training of the latent DA cycle (:class:`~anemoi.models.models.latent_da.AnemoiLatentDAModel`).
+
+Pairs with :class:`anemoi.training.tasks.da_forecaster.DAForecaster`, which supplies the
+time layout: the input window, then ``da_cycles`` assimilation times, then the forecast
+rollout. Per sample::
+
+    z = init_state()
+    for t in input window:      z = step(z, x(t)) [except first];  z = assimilate(z, x(t))   -> analysis loss
+    for each DA cycle time t:   z = step(z, x(t));  decode -> background loss (da_loss_weight)
+                                z = assimilate(z, x(t))                                       -> analysis loss
+    for each forecast time t:   z = step(z, x(t));  decode -> forecast loss (weight 1)
+
+``x(t)`` is the batch at time ``t``; ``step`` reads only its forcings and ``decode`` only each
+head's declared destination features, so observations reach ``z`` only via ``assimilate``.
+
+Analysis loss: during training the batch pre-processors include a
+:class:`StructuredObsDropout`. This method keeps the normalised targets from just before the
+dropout and the cells it removed, then scores the analysis decode at each assimilated
+time on the withheld cells only (``training.latent_da.analysis_loss_weight``; 0 disables it).
+The loss is averaged over the forecast steps, as in the data-space DA methods.
+
+``training.corrector`` must be unset: the model's satellite decoder heads replace it.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+import torch
+
+from anemoi.models.preprocessing.structured_dropout import StructuredObsDropout
+from anemoi.training.train.methods.single import SingleTraining
+from anemoi.training.train.step_output import TrainingStepOutput
+from anemoi.training.utils.index_space import IndexSpace
+
+if TYPE_CHECKING:
+    from anemoi.models.models.latent_da import AnemoiLatentDAModel
+
+LOGGER = logging.getLogger(__name__)
+
+
+class LatentDATraining(SingleTraining):
+    """Latent DA cycling with analysis, background and forecast losses."""
+
+    # No __init__: Lightning's save_hyperparameters walks __init__ frames (see DATrainingMixin).
+
+    # ------------------------------------------------------------------ config
+
+    @property
+    def _latent_training_config(self) -> dict:
+        return self.config.training.get("latent_da") or {}
+
+    @property
+    def analysis_loss_weight(self) -> float:
+        return float(self._latent_training_config.get("analysis_loss_weight", 0.0))
+
+    @property
+    def _latent_model(self) -> AnemoiLatentDAModel:
+        model = self.model.model
+        for name in ("init_state", "assimilate", "step", "decode"):
+            if not hasattr(model, name):
+                msg = f"LatentDATraining needs an AnemoiLatentDAModel; {type(model).__name__} lacks '{name}'."
+                raise TypeError(msg)
+        corrector = getattr(self.config.training, "corrector", None)
+        if corrector is not None and getattr(corrector, "instrument_groups", None):
+            msg = "LatentDATraining: training.corrector must be unset (satellite decoder heads replace it)."
+            raise ValueError(msg)
+        return model
+
+    def _loss_target_idx(self, dataset_name: str, device: torch.device) -> torch.Tensor:
+        """DATA_FULL columns of the data-output variables (model outputs + ``target`` variables)."""
+        cache = self.__dict__.setdefault("_latent_loss_target_idx", {})
+        idx = cache.get(dataset_name)
+        if idx is None or idx.device != device:
+            positions = self.data_indices[dataset_name].data_output_positions_in_data_full
+            idx = torch.as_tensor(positions, dtype=torch.long, device=device)
+            cache[dataset_name] = idx
+        return idx
+
+    # ------------------------------------------------------------------ batch
+
+    def _normalize_batch(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Run the pre-processors, keeping the pre-dropout targets and the dropout mask (training only).
+
+        Stores ``self._withheld[name] = (clean, dropped)`` for the first ``multi_step`` times
+        in DATA_OUTPUT columns: ``clean`` is the normalised value before dropout (NaN where no
+        observation exists), ``dropped`` marks the cells the dropout removed.
+        """
+        withheld = {}
+        for dataset_name in batch:
+            x = batch[dataset_name]
+            clean = None
+            for processor in self.model.pre_processors[dataset_name].processors.values():
+                is_dropout = isinstance(processor, StructuredObsDropout)
+                if is_dropout and self.training and self.analysis_loss_weight > 0:
+                    n_times = min(processor.multi_step, x.shape[1])
+                    idx = self._loss_target_idx(dataset_name, x.device)
+                    clean = x[:, :n_times].index_select(-1, idx).clone()
+                x = processor(x, in_place=True, inverse=False)
+                if clean is not None and is_dropout:
+                    after = x[:, : clean.shape[1]].index_select(-1, idx)
+                    withheld[dataset_name] = (clean, torch.isnan(after) & ~torch.isnan(clean))
+            batch[dataset_name] = x
+        self._withheld = withheld
+        return batch
+
+    def _analysis_target(self, dataset_name: str, t: int) -> torch.Tensor | None:
+        """DATA_OUTPUT target at batch time ``t`` with only the withheld cells kept, or None."""
+        entry = getattr(self, "_withheld", {}).get(dataset_name)
+        if entry is None:
+            return None
+        clean, dropped = entry
+        if t >= clean.shape[1]:
+            return None
+        mask = dropped[:, t : t + 1]
+        if not bool(mask.any()):
+            return None
+        return torch.where(mask, clean[:, t : t + 1], torch.full_like(clean[:, t : t + 1], float("nan")))
+
+    # ------------------------------------------------------------------ step
+
+    def _x_at(self, batch: dict[str, torch.Tensor], t: int) -> dict[str, torch.Tensor]:
+        return {
+            name: b[:, t : t + 1].index_select(-1, self.data_indices[name].data.input.full.to(b.device))
+            for name, b in batch.items()
+        }
+
+    def _score(
+        self,
+        y_pred: dict[str, torch.Tensor],
+        y_target: dict[str, torch.Tensor],
+        rollout_step: int,
+        validation_mode: bool,
+    ) -> tuple[torch.Tensor | None, dict]:
+        loss, metrics, _ = self.compute_loss_metrics(
+            y_pred,
+            y_target,
+            rollout_step=rollout_step,
+            validation_mode=validation_mode,
+            pred_layout=IndexSpace.MODEL_OUTPUT,
+            target_layout=IndexSpace.DATA_OUTPUT,
+        )
+        return loss, metrics
+
+    def _analysis_loss(
+        self,
+        model: AnemoiLatentDAModel,
+        z: torch.Tensor,
+        x_t: dict[str, torch.Tensor],
+        t: int,
+        kw: dict,
+    ) -> torch.Tensor | None:
+        targets = {name: self._analysis_target(name, t) for name in x_t}
+        if all(v is None for v in targets.values()):
+            return None
+        y_pred = model.decode(z, x_t, **kw)
+        loss = None
+        for name, target in targets.items():
+            if target is None:
+                continue
+            loss_ds, _ = self._score({name: y_pred[name]}, {name: target}, rollout_step=0, validation_mode=False)
+            if loss_ds is not None:
+                loss = loss_ds if loss is None else loss + loss_ds
+        return loss
+
+    def _step(
+        self,
+        batch: dict[str, torch.Tensor],
+        validation_mode: bool = False,
+    ) -> TrainingStepOutput:
+        model = self._latent_model
+        kw = {"model_comm_group": self.model_comm_group, "grid_shard_sizes": self.grid_shard_sizes}
+        first = next(iter(batch.values()))
+        loss = torch.zeros(1, dtype=first.dtype, device=self.device, requires_grad=False)
+        metrics: dict = {}
+        y_preds = []
+        analysis_losses = []
+        use_analysis = not validation_mode and self.analysis_loss_weight > 0
+
+        input_times = list(self.task.get_batch_input_indices())
+        task_steps = self.task.steps("validation" if validation_mode else "training")
+        n_forecast = max(1, sum(1 for s in task_steps if not s.get("is_da", False)))
+
+        # Spin-up over the input window: assimilate each input time in turn.
+        z = model.init_state(first.shape[0], first.shape[2])
+        for k, t in enumerate(input_times):
+            x_t = self._x_at(batch, t)
+            if k > 0:
+                z = model.step(z, x_t, **kw)
+            z = model.assimilate(z, x_t, **kw)
+            if use_analysis:
+                analysis_losses.append(self._analysis_loss(model, z, x_t, t, kw))
+
+        for task_kwargs in task_steps:
+            is_da = task_kwargs.get("is_da", False)
+            rollout_step = task_kwargs["rollout_step"]
+            (t,) = self.task.get_batch_output_indices(rollout_step=rollout_step)
+            x_t = self._x_at(batch, t)
+            z = model.step(z, x_t, **kw)
+            weight = self.task.da_loss_weight if is_da else 1.0
+            if weight > 0 or validation_mode:
+                # Training discards predictions, so a zero-weight background is never decoded.
+                y_pred = model.decode(z, x_t, **kw)
+                y = self.task.get_targets(batch, rollout_step=rollout_step)
+                y_target = {name: v.index_select(-1, self._loss_target_idx(name, v.device)) for name, v in y.items()}
+                loss_next, metrics_next = self._score(y_pred, y_target, rollout_step, validation_mode)
+                if loss_next is not None and weight > 0:
+                    loss = loss + weight * loss_next
+                metrics.update(metrics_next)
+                y_preds.append(y_pred)
+            if is_da:
+                z = model.assimilate(z, x_t, **kw)
+                if use_analysis:
+                    analysis_losses.append(self._analysis_loss(model, z, x_t, t, kw))
+
+        loss = loss / n_forecast
+        analysis_losses = [a for a in analysis_losses if a is not None]
+        if analysis_losses:
+            analysis = torch.stack([a.reshape(()) for a in analysis_losses]).mean()
+            loss = loss + self.analysis_loss_weight * analysis
+            self.log(
+                "train_latent_analysis_loss",
+                analysis.detach(),
+                on_epoch=True,
+                on_step=True,
+                prog_bar=False,
+                logger=self.logger_enabled,
+                batch_size=first.shape[0],
+                sync_dist=True,
+            )
+        return TrainingStepOutput(loss=loss, metrics=metrics, predictions=y_preds)
