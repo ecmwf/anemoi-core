@@ -109,6 +109,11 @@ class CkptMigration(Migration[CkptType, CkptType, MigrationVersions]):
         return cls(name, metadata, signature, migrate, migrate_setup)
 
     @property
+    def migration_state_key(self) -> str:
+        """Key to use for the migration state."""
+        return self.name
+
+    @property
     def migrate_setup(self) -> Callable[[MigrationContext], None] | None:
         """Setup function to execute before loading the checkpoint.
 
