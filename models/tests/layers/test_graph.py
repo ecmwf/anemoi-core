@@ -169,3 +169,15 @@ def test_static_graph_geometry_keeps_its_dtype_when_the_model_is_cast() -> None:
     model.to(torch.float64)
 
     assert model.geometry.coordinates("hidden").dtype == torch.float32
+
+
+def test_node_parameters_register_static_context_without_changing_trainable_width() -> None:
+    graph = HeteroData()
+    graph["data"].x = torch.rand(5, 2)
+    context = torch.rand(5, 6)
+    graph["data"].static_context = context
+
+    node_parameters = NodeTrainableParameters({"data": 3}, graph)
+
+    torch.testing.assert_close(node_parameters.static_context_data, context)
+    assert node_parameters.num_trainable_parameters["data"] == 3
