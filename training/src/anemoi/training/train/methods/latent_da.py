@@ -31,6 +31,9 @@ The assimilated times are the input window plus the DA cycles (``multistep_input
 ``all`` (every assimilated time, averaged), ``random`` (one time drawn uniformly among those
 with withheld cells: the same loss in expectation at a fraction of the decode cost) or
 ``last`` (the final assimilated time only).
+``training.latent_da.analysis_skip_cold_start`` (default true) drops the first input time from
+the candidates: its analysis is the learned ``init_state`` plus one local update, with no
+background, so withheld cells away from observations are unconstrained there and only add noise.
 The loss is averaged over the forecast steps, as in the data-space DA methods.
 
 ``training.corrector`` must be unset: the model's satellite decoder heads replace it.
@@ -76,6 +79,10 @@ class LatentDATraining(SingleTraining):
             msg = f"training.latent_da.analysis_times must be 'all', 'random' or 'last', got '{mode}'."
             raise ValueError(msg)
         return mode
+
+    @property
+    def analysis_skip_cold_start(self) -> bool:
+        return bool(self._latent_training_config.get("analysis_skip_cold_start", True))
 
     def _select_analysis_times(self, assimilated: list[int]) -> set[int]:
         """Assimilated batch times whose analysis is decoded and scored this step."""
@@ -254,12 +261,17 @@ class LatentDATraining(SingleTraining):
         return TrainingStepOutput(loss=loss, metrics=metrics, predictions=y_preds)
 
     def _analysis_times_this_step(self, input_times: list[int], task_steps: tuple[dict, ...]) -> set[int]:
-        """Batch times whose analysis is scored: chosen among the input window and the DA cycles."""
+        """Batch times whose analysis is scored: chosen among the input window and the DA cycles.
+
+        The cold-start time (first input time) is left out when ``analysis_skip_cold_start``.
+        """
         da_times = [
             self.task.get_batch_output_indices(rollout_step=s["rollout_step"])[0]
             for s in task_steps
             if s.get("is_da", False)
         ]
+        if self.analysis_skip_cold_start:
+            input_times = input_times[1:]
         return self._select_analysis_times(input_times + da_times)
 
     def _reduce_analysis_losses(self, losses: list[torch.Tensor | None], batch_size: int) -> torch.Tensor | float:

@@ -65,3 +65,22 @@ def test_random_picks_one_time_uniformly_among_candidates() -> None:
 
 def test_no_withheld_cells_anywhere() -> None:
     assert _select(_stub("random", empty_times=tuple(range(_TIMES)))) == set()
+
+
+def _stub_with_task(mode: str, skip_cold_start: bool) -> SimpleNamespace:
+    """Input window at batch times (0, 1), DA cycles at 2, 3, then a forecast step at 4."""
+    stub = _stub(mode)
+    stub.analysis_skip_cold_start = skip_cold_start
+    stub.task = SimpleNamespace(get_batch_output_indices=lambda rollout_step: (rollout_step + 1,))
+    stub._select_analysis_times = functools.partial(LatentDATraining._select_analysis_times, stub)
+    return stub
+
+
+def test_cold_start_time_is_skipped() -> None:
+    steps = ({"rollout_step": 1, "is_da": True}, {"rollout_step": 2, "is_da": True}, {"rollout_step": 3})
+    pick = LatentDATraining._analysis_times_this_step
+    assert pick(_stub_with_task("all", skip_cold_start=True), [0, 1], steps) == {1, 2, 3}
+    assert pick(_stub_with_task("all", skip_cold_start=False), [0, 1], steps) == {0, 1, 2, 3}
+    torch.manual_seed(0)
+    stub = _stub_with_task("random", skip_cold_start=True)
+    assert set().union(*(pick(stub, [0, 1], steps) for _ in range(300))) == {1, 2, 3}
