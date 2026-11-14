@@ -16,6 +16,7 @@ hook; their order is pinned here.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -81,6 +82,72 @@ def test_chunking_fix_runs_first_and_edge_perm_sees_its_result(monkeypatch: pyte
 
 def test_none_checkpoint_is_returned_untouched() -> None:
     assert apply_checkpoint_corrections(None, _Outer()) is None
+
+
+def _loader_checkpoint(*, workers: int, sampler_state: object = None) -> dict[str, Any]:
+    if sampler_state is None:
+        sampler_state = {"batches_yielded": 800}
+    return {
+        "loops": {
+            "fit_loop": {
+                "state_dict": {
+                    "combined_loader": {
+                        "0": {
+                            "_snapshot": {
+                                "_last_yielded_worker_id": workers - 1,
+                                "_main_snapshot": {
+                                    "_num_workers": workers,
+                                    "_index_sampler_state": sampler_state,
+                                },
+                                "_worker_snapshots": {
+                                    f"worker_{worker}": {"worker_id": worker} for worker in range(workers)
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def test_stateful_loader_workers_increase_preserves_sampler_progress(caplog: pytest.LogCaptureFixture) -> None:
+    checkpoint = _loader_checkpoint(workers=1)
+    config = OmegaConf.create({"dataloader": {"num_workers": {"training": 11}}})
+
+    with caplog.at_level(logging.WARNING):
+        corrected = apply_checkpoint_corrections(checkpoint, None, config)
+
+    snapshot = corrected["loops"]["fit_loop"]["state_dict"]["combined_loader"]["0"]["_snapshot"]
+    assert snapshot["_main_snapshot"]["_num_workers"] == 11
+    assert snapshot["_main_snapshot"]["_index_sampler_state"] == {"batches_yielded": 800}
+    assert snapshot["_worker_snapshots"] == {"worker_0": {"worker_id": 0}}
+    assert any("worker topology from 1 to 11" in record.getMessage() for record in caplog.records)
+
+
+def test_stateful_loader_workers_decrease_drops_only_removed_worker_snapshots() -> None:
+    checkpoint = _loader_checkpoint(workers=3)
+    config = OmegaConf.create({"dataloader": {"num_workers": {"training": 2}}})
+
+    corrected = apply_checkpoint_corrections(checkpoint, None, config)
+
+    snapshot = corrected["loops"]["fit_loop"]["state_dict"]["combined_loader"]["0"]["_snapshot"]
+    assert snapshot["_main_snapshot"]["_num_workers"] == 2
+    assert list(snapshot["_worker_snapshots"]) == ["worker_0", "worker_1"]
+    assert snapshot["_last_yielded_worker_id"] == 0
+
+
+def test_iterable_loader_worker_topology_remains_strict() -> None:
+    checkpoint = _loader_checkpoint(workers=1)
+    checkpoint["loops"]["fit_loop"]["state_dict"]["combined_loader"]["0"]["_snapshot"]["_main_snapshot"][
+        "_index_sampler_state"
+    ] = None
+    config = OmegaConf.create({"dataloader": {"num_workers": {"training": 11}}})
+
+    corrected = apply_checkpoint_corrections(checkpoint, None, config)
+
+    snapshot = corrected["loops"]["fit_loop"]["state_dict"]["combined_loader"]["0"]["_snapshot"]
+    assert snapshot["_main_snapshot"]["_num_workers"] == 1
 
 
 # --- the order of the shared steps inside the concrete loaders ---
