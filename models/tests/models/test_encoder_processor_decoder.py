@@ -7,6 +7,8 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -305,3 +307,36 @@ def test_sequential_projects_each_source_through_its_node_embedder(legacy_module
         for value, name in enumerate(["dataset_a", "dataset_b"], start=1):
             expected = node_embedder[name](torch.full((1, 4), float(value)))
             torch.testing.assert_close(model.latent_aggregator.latents[name], expected)
+
+
+def test_union_decoder_projects_to_each_dataset_output_order() -> None:
+    model = object.__new__(AnemoiModelEncProcDec)
+    nn.Module.__init__(model)
+    model.n_step_output = {"dataset_a": 2, "dataset_b": 2}
+    model.is_dataset_static = {"dataset_a": True, "dataset_b": True}
+    model.decoder2datasets = {"shared": ["dataset_a", "dataset_b"]}
+    model.dataset2decoder = {"dataset_a": "shared", "dataset_b": "shared"}
+    model.decoder_fusing_strategy = {"shared": "union"}
+    model.data_indices = {
+        "dataset_a": SimpleNamespace(
+            model=SimpleNamespace(output=SimpleNamespace(ordered_names=["a", "shared"])),
+        ),
+        "dataset_b": SimpleNamespace(
+            model=SimpleNamespace(output=SimpleNamespace(ordered_names=["shared", "b"])),
+        ),
+    }
+
+    model._build_decoder_output_routing()
+
+    assert model.decoder_output_names == {"shared": ["a", "shared", "b"]}
+    assert model.decoder_output_indices == {"dataset_a": [0, 1], "dataset_b": [1, 2]}
+
+    union_output = torch.tensor([[10.0, 11.0, 12.0, 20.0, 21.0, 22.0]])
+    torch.testing.assert_close(
+        model._select_decoder_output(union_output, "dataset_a"),
+        torch.tensor([[10.0, 11.0, 20.0, 21.0]]),
+    )
+    torch.testing.assert_close(
+        model._select_decoder_output(union_output, "dataset_b"),
+        torch.tensor([[11.0, 12.0, 21.0, 22.0]]),
+    )
