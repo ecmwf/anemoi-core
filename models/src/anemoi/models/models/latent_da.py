@@ -72,6 +72,11 @@ class ForcingProjector(nn.Module):
         return einops.rearrange(out, "batch hidden dim -> (batch hidden) dim")
 
 
+def _clear_residual_base_cache(module: nn.Module, _incompatible_keys) -> None:
+    """load_state_dict post-hook (module level so models stay picklable)."""
+    module.__dict__.pop("_residual_base_cache", None)
+
+
 class DecoderHead(nn.Module):
     """One hidden->data mapper predicting a subset of the output variables."""
 
@@ -105,6 +110,8 @@ class AnemoiLatentDAModel(AnemoiModelEncProcDec):
                                    # mismatch the compiled forward); prefer the mappers' own
                                    # gradient_checkpointing in model.encoder / model.decoder.
         update_mlp_ratio: 2        # hidden width of the update MLP, in units of num_channels
+        update_processor: null     # optional processor config (e.g. 2-layer GraphTransformerProcessor) run
+                                   # inside U on the hidden->hidden graph; null keeps U pointwise
         heads:
           <dataset>:
             <head>:
@@ -148,6 +155,14 @@ class AnemoiLatentDAModel(AnemoiModelEncProcDec):
         if unknown:
             msg = f"model.latent_da.checkpoint: unknown calls {sorted(unknown)}; use decode, assimilate, step."
             raise ValueError(msg)
+        # The cached residual base depends on residual buffers (e.g. climatology): drop it on load.
+        self.register_load_state_dict_post_hook(_clear_residual_base_cache)
+
+    def __getstate__(self) -> dict:
+        # The residual-base cache is runtime-only device state: never pickle it into checkpoints.
+        state = self.__dict__.copy()
+        state.pop("_residual_base_cache", None)
+        return state
 
     # ------------------------------------------------------------------ build
 
@@ -211,10 +226,34 @@ class AnemoiLatentDAModel(AnemoiModelEncProcDec):
         # Cold start: a learned field from the hidden-node attributes.
         self.init_state_proj = nn.Linear(self.input_dim_latent, latent_dim)
         # Residual update z_a = LN(z_b + G([LN(z_b), e])), last layer zero-init so U starts as identity.
+        # Optional spatial update: G = MLP(LN(P(Linear([LN(z_b), e])))) with P a shallow processor on
+        # the hidden->hidden graph, so increments spread to hidden nodes the encoder footprint misses.
         ratio = int(self._latent_config.get("update_mlp_ratio", 2))
         self.update_norm = nn.LayerNorm(latent_dim)
+        update_in_dim = 2 * latent_dim
+        update_processor_config = self._latent_config.get("update_processor")
+        if update_processor_config:
+            if not self._graph_data[(hidden, "to", hidden)]:  # empty store: no hidden->hidden edges
+                msg = "model.latent_da.update_processor needs hidden->hidden edges in the graph."
+                raise ValueError(msg)
+            self.update_graph_provider = create_graph_provider(
+                graph=self._graph_data[(hidden, "to", hidden)],
+                edge_attributes=update_processor_config.get("sub_graph_edge_attributes"),
+                src_size=num_hidden,
+                dst_size=num_hidden,
+                trainable_size=update_processor_config.get("trainable_size", 0),
+            )
+            self.update_in = nn.Linear(2 * latent_dim, latent_dim)
+            self.update_processor = instantiate(
+                update_processor_config,
+                _recursive_=False,
+                num_channels=latent_dim,
+                edge_dim=self.update_graph_provider.edge_dim,
+            )
+            self.update_spread_norm = nn.LayerNorm(latent_dim)
+            update_in_dim = latent_dim
         self.update_mlp = nn.Sequential(
-            nn.Linear(2 * latent_dim, ratio * latent_dim),
+            nn.Linear(update_in_dim, ratio * latent_dim),
             nn.GELU(),
             nn.Linear(ratio * latent_dim, latent_dim),
         )
@@ -274,6 +313,15 @@ class AnemoiLatentDAModel(AnemoiModelEncProcDec):
                 len(dst_columns),
                 hidden_dim,
             )
+        # When the heads partition the outputs exactly, a full decode concatenates the head
+        # outputs and applies this inverse permutation (one gather) instead of filling a NaN
+        # buffer column block by column block. None falls back to the NaN buffer.
+        concat = [c for name in heads for c in heads[name].output_columns.tolist()]
+        inverse = None
+        if sorted(concat) == list(range(len(out_vars))):
+            inverse = torch.empty(len(concat), dtype=torch.long)
+            inverse[torch.tensor(concat, dtype=torch.long)] = torch.arange(len(concat))
+        self.register_buffer(f"_head_inverse_perm_{dataset_name}", inverse, persistent=False)
         return heads
 
     # ------------------------------------------------------------------ helpers
@@ -364,8 +412,31 @@ class AnemoiLatentDAModel(AnemoiModelEncProcDec):
 
     def _assimilate(self, z_b: Tensor, x: dict[str, Tensor], model_comm_group=None, grid_shard_sizes=None) -> Tensor:
         e = self.encode(x, model_comm_group=model_comm_group, grid_shard_sizes=grid_shard_sizes)
-        delta = self.update_mlp(torch.cat((self.update_norm(z_b), e.to(z_b.dtype)), dim=-1))
+        u = torch.cat((self.update_norm(z_b), e.to(z_b.dtype)), dim=-1)
+        # getattr: models pickled before update_processor existed have no such attribute.
+        if getattr(self, "update_processor", None) is not None:
+            u = self._spread_update(self.update_in(u), x, model_comm_group, grid_shard_sizes)
+        delta = self.update_mlp(u)
         return self._normalise_and_noise(self.analysis_norm, z_b + delta)
+
+    def _spread_update(self, h: Tensor, x: dict[str, Tensor], model_comm_group=None, grid_shard_sizes=None) -> Tensor:
+        """Shallow hidden->hidden processor on the fused update features, then LayerNorm."""
+        self._check_not_sharded(model_comm_group, grid_shard_sizes)
+        batch_size, ensemble_size = self._batch_ensemble(x)
+        bse = batch_size * ensemble_size
+        edge_attr, edge_index, edge_shard_sizes = self.update_graph_provider.get_edges(
+            batch_size=bse,
+            model_comm_group=model_comm_group,
+        )
+        h = self.update_processor(
+            x=h,
+            batch_size=bse,
+            shard_info=GraphShardInfo(nodes=self._hidden_shard_sizes(bse, model_comm_group)[1], edges=edge_shard_sizes),
+            edge_attr=edge_attr,
+            edge_index=edge_index,
+            model_comm_group=model_comm_group,
+        )
+        return self.update_spread_norm(h)
 
     def step(
         self,
@@ -436,13 +507,17 @@ class AnemoiLatentDAModel(AnemoiModelEncProcDec):
                 batch_size=bse,
                 model_comm_group=model_comm_group,
             )
-            x_out = torch.full(
-                (x_cat.shape[0], self.num_output_channels[dataset_name]),
-                float("nan"),
-                dtype=x_ds.dtype,
-                device=x_ds.device,
-            )
             selected = None if heads is None else set(heads.get(dataset_name, []))
+            inverse = getattr(self, f"_head_inverse_perm_{dataset_name}", None)
+            concat = selected is None and inverse is not None
+            head_outputs = []
+            if not concat:
+                x_out = torch.full(
+                    (x_cat.shape[0], self.num_output_channels[dataset_name]),
+                    float("nan"),
+                    dtype=x_ds.dtype,
+                    device=x_ds.device,
+                )
             for name, head in self.heads[dataset_name].items():
                 if selected is not None and name not in selected:
                     continue
@@ -459,18 +534,46 @@ class AnemoiLatentDAModel(AnemoiModelEncProcDec):
                     edge_index,
                     model_comm_group,
                 )
-                x_out[:, head.output_columns] = y.to(x_out.dtype)
-            # Residual base from an all-zero input: climatology / zero per residual group.
-            x_skip = self.residual[dataset_name](
+                if concat:
+                    head_outputs.append(y.to(x_ds.dtype))
+                else:
+                    x_out[:, head.output_columns] = y.to(x_out.dtype)
+            if concat:
+                x_out = torch.cat(head_outputs, dim=-1).index_select(-1, inverse)
+            x_skip = self._residual_base(dataset_name, x_ds, model_comm_group)
+            out[dataset_name] = self._assemble_output(
+                x_out, x_skip, batch_size, ensemble_size, x_ds.dtype, dataset_name
+            )
+        return out
+
+    def _residual_base(
+        self, dataset_name: str, x_ds: Tensor, model_comm_group: Optional[ProcessGroup] = None
+    ) -> Tensor:
+        """Residual base from an all-zero input (climatology / zero per residual group).
+
+        It depends only on the input's shape, so it is cached per shape, dtype and device when
+        the residual has no trainable parameters; the cache is cleared on ``load_state_dict``.
+        """
+        residual = self.residual[dataset_name]
+
+        def compute() -> Tensor:
+            return residual(
                 torch.zeros_like(x_ds),
                 grid_shard_sizes=None,
                 model_comm_group=model_comm_group,
                 n_step_output=self.n_step_output,
             )
-            out[dataset_name] = self._assemble_output(
-                x_out, x_skip, batch_size, ensemble_size, x_ds.dtype, dataset_name
-            )
-        return out
+
+        if any(p.requires_grad for p in residual.parameters()):
+            return compute()
+        cache = self.__dict__.setdefault("_residual_base_cache", {})
+        key = (dataset_name, tuple(x_ds.shape), x_ds.dtype, x_ds.device)
+        base = cache.get(key)
+        if base is None:
+            with torch.no_grad():
+                base = compute()
+            cache[key] = base
+        return base
 
     @staticmethod
     def _run_head(

@@ -53,7 +53,13 @@ def _heads(**overrides) -> dict:
     return {"data": heads}
 
 
-def _build(heads: dict | None = None, noise_std: float = 0.0, ckpt: list | None = None) -> AnemoiLatentDAModel:
+def _build(
+    heads: dict | None = None,
+    noise_std: float = 0.0,
+    ckpt: list | None = None,
+    update_processor: dict | None = None,
+    graph: HeteroData | None = None,
+) -> AnemoiLatentDAModel:
     block = {
         "trainable_size": 0,
         "sub_graph_edge_attributes": ["edge_length"],
@@ -78,6 +84,7 @@ def _build(heads: dict | None = None, noise_std: float = 0.0, ckpt: list | None 
             "noise_std": noise_std,
             "checkpoint": ckpt if ckpt is not None else [],
             "heads": heads if heads is not None else _heads(),
+            "update_processor": update_processor,
         },
     }
     return AnemoiLatentDAModel(
@@ -86,7 +93,7 @@ def _build(heads: dict | None = None, noise_std: float = 0.0, ckpt: list | None 
         statistics={"data": None},
         n_step_input=2,
         n_step_output=1,
-        graph_data=_graph(),
+        graph_data=graph if graph is not None else _graph(),
     )
 
 
@@ -184,3 +191,98 @@ def test_checkpointing_matches_plain() -> None:
 def test_unknown_checkpoint_call() -> None:
     with pytest.raises(ValueError, match="unknown calls"):
         _build(ckpt=["encoder"])
+
+
+def test_full_decode_matches_per_head_assembly() -> None:
+    """The concatenate-and-permute fast path equals filling the output head by head."""
+    model = _build().eval()
+    z = model.init_state(2)
+    x = _x()
+    fast = model.decode(z, x)["data"]
+    # Naming every head goes through the per-head (NaN buffer) path.
+    slow = model.decode(z, x, heads={"data": list(model.heads["data"])})["data"]
+    torch.testing.assert_close(fast, slow)
+    assert torch.isfinite(fast).all()
+
+
+def test_residual_base_is_cached_and_cleared_on_load() -> None:
+    import pickle
+
+    model = _build().eval()
+    x = _x()
+    y1 = model.decode(model.init_state(2), x)["data"]
+    assert len(model._residual_base_cache) == 1
+    y2 = model.decode(model.init_state(2), x)["data"]
+    torch.testing.assert_close(y1, y2)
+    assert "_residual_base_cache" not in pickle.loads(pickle.dumps(model)).__dict__
+    model.load_state_dict(model.state_dict())
+    assert "_residual_base_cache" not in model.__dict__
+
+
+def _update_processor() -> dict:
+    return {
+        "_target_": "anemoi.models.layers.processor.GraphTransformerProcessor",
+        "num_layers": 1,
+        "num_chunks": 1,
+        "num_heads": 2,
+        "mlp_hidden_ratio": 1.0,
+        "trainable_size": 0,
+        "sub_graph_edge_attributes": ["edge_length"],
+        "cpu_offload": False,
+        "gradient_checkpointing": False,
+        "layer_kernels": {},
+        "graph_attention_backend": "pyg",
+    }
+
+
+def _ring_graph() -> HeteroData:
+    """Toy graph whose hidden->hidden edges connect each hidden node to its ring neighbours."""
+    graph = _graph()
+    src = torch.tensor([0, 1, 2, 1, 2, 0, 0, 1, 2])
+    dst = torch.tensor([1, 2, 0, 0, 1, 2, 0, 1, 2])
+    order = torch.argsort(dst, stable=True)
+    graph["hidden", "to", "hidden"].edge_index = torch.stack([src[order], dst[order]])
+    graph["hidden", "to", "hidden"].edge_length = torch.rand(src.numel(), 1)
+    return graph
+
+
+def test_default_update_has_no_processor() -> None:
+    """Without update_processor the update is the pointwise MLP and the state_dict is unchanged."""
+    model = _build()
+    assert getattr(model, "update_processor", None) is None
+    assert not any(k.startswith(("update_in", "update_processor", "update_spread_norm")) for k in model.state_dict())
+    assert model.update_mlp[0].in_features == 2 * _C
+
+
+def test_update_processor_starts_as_identity_and_trains() -> None:
+    model = _build(update_processor=_update_processor(), graph=_ring_graph())
+    z_b = model.init_state(2)
+    torch.testing.assert_close(model.assimilate(z_b, _x()), model.analysis_norm(z_b))
+    torch.nn.init.normal_(model.update_mlp[-1].weight, std=0.1)
+    model.decode(model.assimilate(model.init_state(2), _x()), _x())["data"].sum().backward()
+    for name in ("update_in", "update_processor", "update_spread_norm", "update_mlp", "encoder"):
+        grads = [p.grad for p in getattr(model, name).parameters() if p.requires_grad]
+        assert any(g is not None and g.abs().sum() > 0 for g in grads), name
+
+
+def test_update_processor_spreads_increments() -> None:
+    """With the processor, encoder features at one hidden node change the analysis at its neighbours."""
+    torch.manual_seed(2)
+    model = _build(update_processor=_update_processor(), graph=_ring_graph()).eval()
+    torch.nn.init.normal_(model.update_mlp[-1].weight, std=0.1)
+    z_b = model.init_state(1)
+    e = torch.randn(_HIDDEN, _C)
+    e2 = e.clone()
+    e2[0] += 5.0  # perturb hidden node 0 only
+    outs = []
+    for enc in (e, e2):
+        model.encode = lambda *_a, enc=enc, **_k: enc
+        outs.append(model.assimilate(z_b, _x(1)))
+    assert not torch.allclose(outs[0][1:], outs[1][1:])
+
+
+def test_update_processor_needs_hidden_edges() -> None:
+    graph = _graph()
+    del graph["hidden", "to", "hidden"]
+    with pytest.raises(ValueError, match="hidden->hidden"):
+        _build(update_processor=_update_processor(), graph=graph)
