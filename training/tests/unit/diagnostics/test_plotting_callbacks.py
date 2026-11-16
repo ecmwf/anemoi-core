@@ -577,6 +577,8 @@ def test_plot_loss_temporal_downscaler():
         ),
         patch("anemoi.training.diagnostics.evaluation.plotting.loss.plot_loss", return_value=MagicMock()),
     ):
+        # The losses are evaluated on the training thread and handed to the plot thread.
+        plot_kwargs = callback._plot_kwargs_from_batch(pl_module, outputs.predictions, batch)
         callback._plot(
             trainer,
             pl_module,
@@ -585,6 +587,7 @@ def test_plot_loss_temporal_downscaler():
             batch,
             batch_idx=0,
             epoch=0,
+            **plot_kwargs,
         )
         # Non-forecaster forces output_times=1, so only one rollout step -> one figure
         assert mock_output_figure.call_count == 1
@@ -635,6 +638,8 @@ def test_plot_loss_single_step_transport():
         ),
         patch("anemoi.training.diagnostics.evaluation.plotting.loss.plot_loss", return_value=MagicMock()),
     ):
+        # The losses are evaluated on the training thread and handed to the plot thread.
+        plot_kwargs = callback._plot_kwargs_from_batch(pl_module, outputs.predictions, batch)
         callback._plot(
             trainer,
             pl_module,
@@ -643,6 +648,7 @@ def test_plot_loss_single_step_transport():
             batch,
             batch_idx=0,
             epoch=0,
+            **plot_kwargs,
         )
         # One-step transport models have output_times=1, so one figure.
         assert mock_output_figure.call_count == 1
@@ -695,6 +701,8 @@ def test_plot_loss_forecaster():
         ),
         patch("anemoi.training.diagnostics.evaluation.plotting.loss.plot_loss", return_value=MagicMock()),
     ):
+        # The losses are evaluated on the training thread and handed to the plot thread.
+        plot_kwargs = callback._plot_kwargs_from_batch(pl_module, outputs.predictions, batch)
         callback._plot(
             trainer,
             pl_module,
@@ -703,6 +711,7 @@ def test_plot_loss_forecaster():
             batch,
             batch_idx=0,
             epoch=0,
+            **plot_kwargs,
         )
         # Forecaster keeps output_times, so one figure per rollout step
         assert mock_output_figure.call_count == output_times

@@ -404,6 +404,20 @@ class BasePerBatchPlotCallback(BasePlotCallback):
         del pl_module, output
         return {}
 
+    def _plot_kwargs_from_batch(
+        self,
+        pl_module: pl.LightningModule,
+        predictions: list[dict[str, torch.Tensor]],
+        batch: dict[str, torch.Tensor],
+    ) -> dict[str, Any]:
+        """Extra plot keyword arguments computed on the training thread from the gathered batch.
+
+        Called after :meth:`_adjust_predictions`. Like that hook, it is the place for anything that
+        calls a ``torch.compile``'d module (e.g. a compiled loss), which must not run on the plot thread.
+        """
+        del pl_module, predictions, batch
+        return {}
+
     def _prepare_batch(
         self,
         pl_module: pl.LightningModule,
@@ -476,7 +490,10 @@ class BasePerBatchPlotCallback(BasePlotCallback):
                         )
                 self.post_processors[dataset_name] = self.post_processors[dataset_name].cpu()
 
-            plot_kwargs = self._plot_kwargs_from_output(pl_module, output)
+            plot_kwargs = {
+                **self._plot_kwargs_from_output(pl_module, output),
+                **self._plot_kwargs_from_batch(pl_module, gathered_predictions, batch),
+            }
             output = TrainingStepOutput(
                 loss=output.loss,
                 metrics=output.metrics,
@@ -688,25 +705,25 @@ class LossCurvePlot(BasePerBatchPlotCallback):
         self.plot_fn = plot_fn if plot_fn is not None else type(self).default_plot_fn
         validate_plot_fn(self.plot_fn, LossPlotFn, "LossCurvePlot")
 
-    def _plot(
+    def _plot_kwargs_from_batch(
         self,
-        trainer: pl.Trainer,
         pl_module: pl.LightningModule,
-        dataset_names: list[str],
-        outputs: TrainingStepOutput,
+        predictions: list[dict[str, torch.Tensor]],
         batch: dict[str, torch.Tensor],
-        batch_idx: int,
-        epoch: int,
-    ) -> None:
-        logger = trainer.logger
-        _ = batch_idx
+    ) -> dict[str, Any]:
+        """Evaluate the per-variable losses on the training thread.
 
-        if self.latlons is None:
-            self.latlons = {}
+        The loss may hold ``torch.compile``'d leaves (e.g. ``GraphEdgeCRPSLoss``); evaluated on the
+        asynchronous plot thread, their tracing patches ``nn.Module.__call__`` process-wide and breaks the
+        concurrent training forward ("Detected that you are using FX to symbolically trace a
+        dynamo-optimized function"). Only the resulting arrays go to the plot thread.
+        """
+        # Only rank 0 plots, so skip the loss evaluation elsewhere.
+        if rank_zero_only.rank != 0:
+            return {}
 
-        for dataset_name in dataset_names:
-            loss_inputs = extract_loss_inputs(pl_module, dataset_name, self.parameter_groups)
-
+        losses: dict[tuple[int, str], np.ndarray] = {}
+        for dataset_name in self.dataset_names:
             if not isinstance(self.loss[dataset_name], BaseLoss):
                 LOGGER.warning(
                     "Loss function must be a subclass of BaseLoss, or provide `squash`.",
@@ -718,24 +735,49 @@ class LossCurvePlot(BasePerBatchPlotCallback):
                 # No-op for non-DA tasks, where ``is_da`` is absent/False.
                 if task_kwargs.get("is_da", False):
                     continue
-                y_hat = outputs.predictions[i][dataset_name]
+                y_hat = predictions[i][dataset_name]
                 y_true = pl_module.task.get_targets(
                     batch={dataset_name: batch[dataset_name]},
                     data_indices=pl_module.data_indices,
                     **task_kwargs,
                 )[dataset_name]
-                loss = reduce_to_last_dim(
-                    self.loss[dataset_name](
+                with torch.no_grad():
+                    loss = self.loss[dataset_name](
                         y_hat,
                         y_true,
                         pred_layout=IndexSpace.MODEL_OUTPUT,
                         target_layout=IndexSpace.DATA_FULL,
                         squash=False,
                     )
-                    .detach()
-                    .cpu()
-                    .numpy(),
-                )
+                losses[i, dataset_name] = reduce_to_last_dim(loss.detach().cpu().numpy())
+        return {"losses": losses}
+
+    def _plot(
+        self,
+        trainer: pl.Trainer,
+        pl_module: pl.LightningModule,
+        dataset_names: list[str],
+        outputs: TrainingStepOutput,
+        batch: dict[str, torch.Tensor],
+        batch_idx: int,
+        epoch: int,
+        losses: dict[tuple[int, str], np.ndarray],
+    ) -> None:
+        logger = trainer.logger
+        del outputs, batch, batch_idx
+
+        if self.latlons is None:
+            self.latlons = {}
+
+        for dataset_name in dataset_names:
+            loss_inputs = extract_loss_inputs(pl_module, dataset_name, self.parameter_groups)
+
+            for i, task_kwargs in enumerate(pl_module.task.steps("validation")):
+                # Skip DA-assimilation cycles; plot only forecast steps.
+                # No-op for non-DA tasks, where ``is_da`` is absent/False.
+                if task_kwargs.get("is_da", False):
+                    continue
+                loss = losses[i, dataset_name]
 
                 metric_name = pl_module.task.get_metric_name(**task_kwargs)
                 fig = self.plot_fn(
