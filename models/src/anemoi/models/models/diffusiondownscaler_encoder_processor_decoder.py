@@ -1161,7 +1161,17 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
             grid_size,
             self.num_output_channels["out_hres"],  # Use dataset-specific output channels
         )
+        # Several GPUs per model: the inputs arrive here already sharded, so a draw of the shard's shape would give
+        # every rank the same noise pattern on its own shard (identical seeds). Draw the full grid on every rank and
+        # keep this rank's shard with the slice that cut the inputs: the draw is then the one-GPU draw.
+        out_sizes = None if grid_shard_sizes is None else grid_shard_sizes.get("out_hres")
+        sharded = model_comm_group is not None and model_comm_group.size() > 1 and out_sizes is not None
+        if sharded:
+            shape = (*shape[:3], int(sum(out_sizes)), shape[4])
         y_init = torch.randn(shape, device=x_in_lres_upsampled.device, dtype=sigmas.dtype) * sigmas[0]
+        if sharded:
+            y_init = shard_tensor(y_init, -2, out_sizes, model_comm_group)
+            assert y_init.shape[-2] == grid_size, f"noise shard {tuple(y_init.shape)} != input shard grid {grid_size}"
 
         LOGGER.debug("sigmas: %s", sigmas)
 
@@ -1181,6 +1191,10 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
             raise ValueError(f"Unknown sampler: {actual_sampler}")
 
         sampler_cls = diffusion_samplers.DIFFUSION_SAMPLERS[actual_sampler]
+        if sharded and float(diffusion_sampler_config.get("S_churn", 0.0)) > 0.0:
+            # the churn noise is drawn with randn_like on each rank's shard: the same defect as above, not fixed yet
+            msg = "S_churn > 0 with several GPUs per model: churn noise would repeat on every grid shard"
+            raise NotImplementedError(msg)
         sampler_instance = sampler_cls(dtype=sigmas.dtype, **diffusion_sampler_config)
 
         # Wrap inputs as dicts for sampler
