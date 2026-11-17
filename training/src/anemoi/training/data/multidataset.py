@@ -22,6 +22,7 @@ from torch.utils.data import IterableDataset
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_range
 from anemoi.models.distributed.balanced_partition import get_partition_range
 from anemoi.models.distributed.shapes import ShardSizes
+from anemoi.training.data.crop_read import CropBandReader
 from anemoi.training.data.dataset import create_dataset
 from anemoi.training.data.usable_indices import get_usable_indices
 from anemoi.training.utils.seeding import get_base_seed
@@ -41,6 +42,7 @@ class MultiDataset(IterableDataset):
         timestep: str = "6h",
         shuffle: bool = True,
         label: str = "multi",
+        crop_band: dict | None = None,
     ) -> None:
         """Initialize multi-dataset with synchronized datasets.
 
@@ -64,6 +66,9 @@ class MultiDataset(IterableDataset):
         self.label = label
         self.shuffle = shuffle
         self.timestep = timestep
+        # crop loader read (training.crop.loader_read): draw the cap centre here, read only its latitude band
+        self.crop_band_reader: CropBandReader | None = None
+        self.crop_rng: np.random.Generator | None = None
         self.dataset_names = list(data_readers.keys())
         self.grid_indices = grid_indices
 
@@ -75,6 +80,24 @@ class MultiDataset(IterableDataset):
                 raise ValueError(msg)
 
             self.datasets[name] = create_dataset(data_reader)
+
+        if crop_band is not None:
+            # {"dataset_grids": {name: grid}, "radius_km", "halo_km", "centre_spacing_km", "margin_km"}
+            cb = dict(crop_band)
+            dataset_grids = dict(cb.pop("dataset_grids"))
+            grid_latitudes = {}
+            for name, grid in dataset_grids.items():
+                lat = np.asarray(self.datasets[name].data.latitudes)
+                if grid in grid_latitudes and not np.array_equal(grid_latitudes[grid], lat):
+                    raise ValueError(f"crop loader_read: datasets mapped to grid '{grid}' have different latitudes")
+                grid_latitudes[grid] = lat
+            self.crop_band_reader = CropBandReader(grid_latitudes, dataset_grids, **cb)
+            LOGGER.info(
+                "MultiDataset %s: crop loader_read on, %d centres, band half-width %.1f deg",
+                label,
+                self.crop_band_reader.num_centres,
+                self.crop_band_reader.half_width_deg,
+            )
 
         # relative_date_indices are computed in terms of data frequency
         # data_relative_date_indices are in terms of the specific dataset
@@ -362,6 +385,9 @@ class MultiDataset(IterableDataset):
         torch.manual_seed(base_seed)
         random.seed(base_seed)
         self.rng = np.random.default_rng(seed=base_seed)
+        if self.crop_band_reader is not None:
+            # own stream per (seed, global rank, worker): replicas and workers must draw different centres
+            self.crop_rng = np.random.default_rng([int(base_seed), int(self.global_rank), int(worker_id), 1000003])
         sanity_rnd = self.rng.random(1)
         LOGGER.info(
             ("Worker %d (%s, pid %d, base_seed %d, sanity rnd %f)"),
@@ -381,11 +407,30 @@ class MultiDataset(IterableDataset):
             timeincrement = 1
         time_indices = slice(start, end, timeincrement)
 
+        if self.crop_band_reader is not None:
+            return self._get_crop_band_sample(time_indices, index)
+
         x = {}
         for name, dataset in self.datasets.items():
             start, end = get_partition_range(self.shard_sizes[name], self.reader_group_rank)
             x[name] = dataset.get_sample(time_indices, slice(start, end))
 
+        return x
+
+    def _get_crop_band_sample(self, time_indices: slice, index: int) -> dict[str, torch.Tensor]:
+        """One sample read on the latitude band of a freshly drawn crop centre (see data/crop_read.py)."""
+        if self.reader_group_size != 1:
+            raise NotImplementedError("crop loader_read needs one GPU per model (reader group size 1)")
+        reader = self.crop_band_reader
+        if self.crop_rng is None and reader.fixed_centres is None:
+            raise RuntimeError("crop loader_read: per_worker_init has not run")
+        centre = reader.centre_for(index, self.crop_rng)
+        bands = reader.bands(centre)
+        x = {"crop_centre": torch.tensor(centre, dtype=torch.int64)}
+        for name, dataset in self.datasets.items():
+            lo, hi = bands[reader.dataset_grids[name]]
+            x[name] = dataset.get_sample(time_indices, slice(lo, hi))
+            x[f"crop_band_{name}"] = torch.tensor([lo, hi], dtype=torch.int64)
         return x
 
     def __iter__(self) -> dict[str, torch.Tensor]:

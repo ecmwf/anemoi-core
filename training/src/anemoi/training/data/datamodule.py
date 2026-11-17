@@ -188,7 +188,31 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
             shuffle=shuffle,
             grid_indices=self.grid_indices,
             label=label,
+            crop_band=self._crop_band_config(label),
         )
+
+    def _crop_band_config(self, label: str) -> dict | None:
+        """``training.crop`` with ``loader_read`` true -> MultiDataset ``crop_band`` (None otherwise)."""
+        from anemoi.models.layers.crop import CropConfig
+
+        cfg = CropConfig.from_any(self.config.training.get("crop", None))
+        if not (cfg.enabled and cfg.loader_read):
+            return None
+        if label == "training":
+            fixed = 0
+        elif label == "validation" and cfg.validation_caps > 0:
+            fixed = cfg.validation_caps
+            cfg = cfg.for_validation()
+        else:
+            return None
+        return {
+            "fixed_caps": fixed,
+            "dataset_grids": dict(cfg.loader_grids),
+            "radius_km": cfg.radius_km,
+            "halo_km": cfg.halo_km,
+            "centre_spacing_km": cfg.centre_spacing_km,
+            "margin_km": cfg.loader_margin_km,
+        }
 
     def _get_dataloader(self, ds: MultiDataset, stage: str) -> DataLoader:
         """Create DataLoader for multi-dataset."""
