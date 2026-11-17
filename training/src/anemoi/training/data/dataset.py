@@ -37,13 +37,19 @@ class BaseAnemoiReader:
         select: list[str] | None = None,
         fake_forecasts: dict | None = None,
         fake_hindcasts: dict | None = None,
+        reorder: list[str] | None = None,
     ):
-        """Initialize Anemoi data reader."""
+        """Initialize Anemoi data reader.
+
+        ``reorder`` is passed to ``open_dataset`` to fix the variable order of the dataset.
+        """
         ds_kwargs = {}
         if drop is not None:
             ds_kwargs["drop"] = drop
         if select is not None:
             ds_kwargs["select"] = select
+        if reorder is not None:
+            ds_kwargs["reorder"] = list(reorder)
 
         if fake_forecasts is not None:
             # anemoi-datasets applies subsetting in keyword order internally.
