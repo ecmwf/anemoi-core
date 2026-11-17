@@ -63,3 +63,8 @@ The run was split into segments of a few hours. A segment that resumes from step
 The paper run trained on an internal development branch. This branch keeps only what that run executes. It was
 checked against the run's code on CPU, on a toy grid with crops and the noise mixture: the two codes give bitwise
 equal weights at initialisation, bitwise equal losses over 4 AdamW steps, and bitwise equal final weights.
+
+It was also checked on one GH200, resumed from the paper run's checkpoint at step 62,000 for 20 steps with the same seed:
+the two codes give bitwise equal losses and crop centres at every step, and bitwise equal weights, AdamW moments and EMA
+copies at the end. A repeat of the old code gave the same bits, so the noise floor of that test is zero. The checkpoint
+loads strictly into this branch (540 tensors, no missing or unexpected keys).
