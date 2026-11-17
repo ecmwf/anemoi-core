@@ -20,6 +20,7 @@ from pydantic import Discriminator
 from pydantic import Field
 from pydantic import NonNegativeFloat
 from pydantic import NonNegativeInt
+from pydantic import PositiveFloat
 from pydantic import PositiveInt
 from pydantic import field_validator
 from pydantic import model_validator
@@ -50,6 +51,35 @@ class SWA(BaseModel):
     "Enable stochastic weight averaging."
     lr: NonNegativeFloat = Field(example=1.0e-4)
     "Learning rate for SWA."
+
+
+class EMA(BaseModel):
+    """Exponential moving average of the model weights.
+
+    When enabled, one shadow copy of the model weights is kept per half-life and updated at every
+    optimiser step. Each saved inference checkpoint then gets one EMA sibling per half-life, named
+    `inference-ema<halflife>-<lightning name>`, so evaluation can compare the smoothed weights
+    against the raw ones. Disabled by default, and a no-op when disabled.
+    """
+
+    enabled: bool = False
+    "Enable the exponential moving average of the model weights."
+    halflife_steps: list[PositiveInt] = Field(default_factory=lambda: [2000, 10000])
+    "Half-lives in optimiser steps; one shadow copy of the weights is kept per entry."
+    warmup: bool = True
+    "Ramp the half-life up as min(H, warmup_ratio * step) so the average is not anchored to a stale initial copy."
+    warmup_ratio: PositiveFloat = 0.2
+    "Fraction of the optimiser steps taken so far that the effective half-life may reach back to during warmup."
+    device: Literal["cuda", "cpu"] = "cuda"
+    "Where the shadow copies live. 'cpu' saves GPU memory and costs a transfer per update."
+    update_every: PositiveInt = 1
+    "Update the shadow copies every k optimiser steps; the decay is raised to k so the half-life is unchanged."
+    log_every: NonNegativeInt = 1000
+    "Log the RMS relative distance between the EMA and the raw weights every k optimiser steps; 0 disables."
+    export_keep_every: NonNegativeInt = 0
+    "Keep EMA inference exports only at steps that are multiples of k, plus the newest; 0 keeps every export."
+    skip_raw_export: bool = False
+    "Do not write the raw-weights inference export at each save (the EMA exports and the training checkpoint remain)."
 
 
 class Rollout(BaseModel):
@@ -431,6 +461,8 @@ class BaseTrainingSchema(BaseModel):
     "Strategy to use."
     swa: SWA = Field(default_factory=SWA)
     "Config for stochastic weight averaging."
+    ema: EMA = Field(default_factory=EMA)
+    "Config for the exponential moving average of the model weights."
     training_loss: DatasetDict[LossSchemas]
     "Training loss configuration."
     loss_gradient_scaling: bool = False
