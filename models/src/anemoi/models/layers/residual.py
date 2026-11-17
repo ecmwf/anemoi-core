@@ -10,7 +10,6 @@
 
 from abc import ABC
 from abc import abstractmethod
-from typing import Optional
 
 import einops
 import torch
@@ -41,7 +40,6 @@ class BaseResidualConnection(nn.Module, ABC):
 
         Should be overridden by subclasses.
         """
-        pass
 
     @staticmethod
     def _expand_time(x: torch.Tensor, n_step_output: int | None) -> torch.Tensor:
@@ -114,8 +112,21 @@ class InterpolationConnection(BaseResidualConnection):
 
         self.projector = SparseProjector(autocast=autocast)
 
-    def forward(self, x: torch.Tensor, grid_shard_sizes=None, model_comm_group=None) -> torch.Tensor:
-        """Apply interpolation from source to target resolution."""
+    def forward(
+        self,
+        x: torch.Tensor,
+        grid_shard_sizes=None,
+        model_comm_group=None,
+        *,
+        projection_matrix: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Apply interpolation from source to target resolution.
+
+        ``projection_matrix`` (crop training): a sub-block of the projection (rows: the kept target points,
+        columns: the kept source points) used instead of the full one; unsharded grids only.
+        """
+        if projection_matrix is not None and grid_shard_sizes is not None:
+            raise NotImplementedError("a crop's interpolation runs on an unsharded grid only")
         batch_size = x.shape[0]
         x = x[:, self.step, ...]  # pick timestep
 
@@ -127,7 +138,10 @@ class InterpolationConnection(BaseResidualConnection):
             x = all_to_all_transpose(x, -1, channel_shard_sizes, -2, grid_shard_sizes, model_comm_group)
 
         # Apply single interpolation projection
-        x = self.projector(x, self.provider.get_edges(device=x.device))
+        if projection_matrix is None:
+            x = self.projector(x, self.provider.get_edges(device=x.device))
+        else:
+            x = self.projector(x, projection_matrix.to(x.device))
 
         output_grid_shard_sizes = get_shard_sizes(x, -2, model_comm_group)
         if grid_shard_sizes is not None:  # channel sharding -> grid sharding
@@ -201,13 +215,13 @@ class TruncatedConnection(BaseResidualConnection):
 
     def __init__(
         self,
-        graph: Optional[HeteroData] = None,
-        data_nodes: Optional[str] = None,
-        truncation_nodes: Optional[str] = None,
-        edge_weight_attribute: Optional[str] = None,
-        src_node_weight_attribute: Optional[str] = None,
-        truncation_up_file_path: Optional[str] = None,
-        truncation_down_file_path: Optional[str] = None,
+        graph: HeteroData | None = None,
+        data_nodes: str | None = None,
+        truncation_nodes: str | None = None,
+        edge_weight_attribute: str | None = None,
+        src_node_weight_attribute: str | None = None,
+        truncation_up_file_path: str | None = None,
+        truncation_down_file_path: str | None = None,
         autocast: bool = False,
         row_normalize: bool = False,
     ) -> None:

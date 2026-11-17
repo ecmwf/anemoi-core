@@ -104,10 +104,19 @@ class NamedNodesAttributes(nn.Module):
         """Register a trainable tensor."""
         self.trainable_tensors[name] = TrainableTensor(self.num_nodes[name], num_trainable_params)
 
-    def forward(self, name: str, batch_size: int) -> Tensor:
+    def forward(self, name: str, batch_size: int, index: Tensor | None = None) -> Tensor:
         """Returns the node attributes to be passed trough the graph neural network.
 
         It includes both the coordinates and the trainable parameters.
+
+        ``index`` (crop training): node ids to keep, selected before the batch repeat. Only for node
+        sets without trainable parameters. None leaves the computation unchanged.
         """
         latlons = getattr(self, f"latlons_{name}")
+        if index is not None:
+            if self.trainable_tensors[name].trainable is not None:
+                raise NotImplementedError(
+                    f"node set '{name}' has trainable node parameters: crops need trainable size 0"
+                )
+            latlons = latlons[index]
         return self.trainable_tensors[name](latlons, batch_size)

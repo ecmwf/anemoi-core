@@ -9,10 +9,10 @@
 
 
 import logging
+from collections.abc import Callable
 from collections.abc import Mapping
-from typing import Callable
+from typing import TYPE_CHECKING
 from typing import Optional
-from typing import Union
 
 import einops
 import torch
@@ -31,6 +31,9 @@ from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.models.diffusion_encoder_processor_decoder import AnemoiDiffusionModelEncProcDec
 from anemoi.models.samplers import diffusion_samplers
 from anemoi.utils.config import DotDict
+
+if TYPE_CHECKING:
+    from anemoi.models.layers.crop import Crop
 
 LOGGER = logging.getLogger(__name__)
 
@@ -147,7 +150,7 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         """Reorder and select channels from input tensor to match output tensor structure."""
         common_channels = set(input_name_to_index.keys()) & set(output_name_to_index.keys())
         channel_mapping = []
-        for channel_name in output_name_to_index.keys():
+        for channel_name in output_name_to_index:
             if channel_name in common_channels:
                 channel_mapping.append(input_name_to_index[channel_name])
         return torch.tensor(channel_mapping, dtype=torch.long)
@@ -189,7 +192,7 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         pre_processors_state: Callable,
         pre_processors_tendencies: Callable,
         target_dataset: str = "out_hres",
-        input_post_processor: Optional[Callable] = None,
+        input_post_processor: Callable | None = None,
         skip_imputation: bool = False,
     ) -> torch.Tensor:
         """Compute the residual target for training.
@@ -301,7 +304,7 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         self,
         x: torch.Tensor,
         grid_shard_sizes: ShardSizes = None,
-        model_comm_group: Optional[ProcessGroup] = None,
+        model_comm_group: ProcessGroup | None = None,
     ) -> torch.Tensor:
         """Upsample low-resolution inputs onto the high-resolution grid for eval tooling.
 
@@ -344,6 +347,77 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
             model_comm_group=model_comm_group,
         )
         return x_interp[:, 0, None, :, :]
+
+    # ------------------------------------------------------------------ crop training
+
+    def _check_crop_supported(
+        self,
+        dataset_name: str = "out_hres",
+        model_comm_group: ProcessGroup | None = None,
+        grid_shard_sizes: DatasetShardSizes | None = None,
+    ) -> None:
+        """Refuse a crop where the crop path would not be the model's function on the cap."""
+        if model_comm_group is not None and model_comm_group.size() > 1:
+            raise NotImplementedError(
+                "crop training runs one GPU per model only (model_comm_group None or of size 1); "
+                "set system.hardware.num_gpus_per_model: 1 or disable training.crop"
+            )
+        if grid_shard_sizes is not None and any(v is not None for v in grid_shard_sizes.values()):
+            raise NotImplementedError("crop training needs unsharded grids (grid_shard_sizes all None)")
+        if type(self).forward is not AnemoiD2ModelEncProcDec.forward:
+            raise NotImplementedError(
+                f"crop training is implemented for AnemoiD2ModelEncProcDec only, not {type(self).__name__}"
+            )
+        providers = {
+            "encoder": self.encoder_graph_provider[dataset_name],
+            "processor": self.processor_graph_provider,
+            "decoder": self.decoder_graph_provider[dataset_name],
+        }
+        for which, provider in providers.items():
+            if getattr(provider.trainable, "trainable", None) is not None:
+                raise NotImplementedError(f"crop training needs trainable_size 0 on the {which} edges")
+        attrs = self.node_attributes[dataset_name]
+        for nodes in (self._graph_name_data, self._graph_name_hidden):
+            if attrs.trainable_tensors[nodes].trainable is not None:
+                raise NotImplementedError(f"crop training needs trainable_size 0 on the '{nodes}' nodes")
+
+    def build_crop_sampler(
+        self,
+        cfg,
+        node_weights: torch.Tensor,
+        dataset_name: str = "out_hres",
+        device: torch.device | str = "cpu",
+    ):
+        """A random-cap crop sampler on this model's graph (anemoi.models.layers.crop).
+
+        Edges are taken from the graph providers' buffers (sorted by destination, attributes as the model
+        uses them), the interpolation from the ``in_lres`` residual's projection. Nothing is registered on
+        the model.
+        """
+        from anemoi.models.layers.crop import CropSampler
+
+        self._check_crop_supported(dataset_name)
+        providers = {
+            "encoder": self.encoder_graph_provider[dataset_name],
+            "processor": self.processor_graph_provider,
+            "decoder": self.decoder_graph_provider[dataset_name],
+        }
+        edges = {}
+        for which, provider in providers.items():
+            provider._ensure_sorted_by_dst()
+            edges[which] = (provider.edge_index_base, provider.edge_attr)
+        sampler = CropSampler(
+            self._graph_data,
+            self.residual["in_lres"].provider.projection_matrix,
+            cfg,
+            data_name=self._graph_name_data,
+            hidden_name=self._graph_name_hidden,
+            dataset=dataset_name,
+            edges=edges,
+            node_weights=node_weights,
+            device=device,
+        )
+        return sampler
 
     def _build_networks(self, model_config: DotDict) -> None:
         """Builds the model components with optional dataset filtering for encoder/decoder."""
@@ -433,8 +507,8 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
 
         Overrides parent to properly handle dictionary of per-dataset residual configs.
         """
-        import torch.nn as nn
         from hydra.utils import instantiate
+        from torch import nn
 
         if isinstance(residual_config, Mapping) and "_target_" not in residual_config:
             # Per-dataset configs provided
@@ -479,8 +553,10 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         x: dict[str, torch.Tensor],
         y_noised: dict[str, torch.Tensor],
         sigma: dict[str, torch.Tensor],
-        model_comm_group: Optional[ProcessGroup] = None,
+        model_comm_group: ProcessGroup | None = None,
         grid_shard_sizes: DatasetShardSizes | None = None,
+        *,
+        crop: Optional["Crop"] = None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
         """Forward pass for downscaling with two separate inputs.
@@ -497,6 +573,10 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
             Process group for distributed training
         grid_shard_sizes : DatasetShardSizes | None
             Per-dataset grid shard sizes for distributed processing
+        crop : Crop, optional
+            Crop training (anemoi.models.layers.crop): the inputs are already cropped by the caller
+            (in_hres, y_noised and the upsampled in_lres on crop.idx_hres); the crop's relabelled edges and
+            the node attributes of its nodes are used. None (default) runs the full grid, unchanged.
         **kwargs
             Additional arguments
 
@@ -524,6 +604,8 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
             grid_shard_sizes=grid_shard_sizes,
         )
         self._assert_valid_sharding(batch_size, ensemble_size, in_out_sharded, model_comm_group)
+        if crop is not None:
+            self._check_crop_supported(dataset_name, model_comm_group, grid_shard_sizes)
 
         # Embed sigma into noise conditioning space (matching parent's _build_conditioning_kwargs pattern)
         # sigma_tensor may be 4D (batch, 1, 1, 1) or 5D (batch, time, ens, grid, 1)
@@ -535,9 +617,13 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         noise_cond = noise_cond_base[:, None, None, None, :].expand(batch_size, 1, ensemble_size, 1, cond_dim)
 
         # Prepare noise conditioning
-        c_data, c_hidden, _, _, _ = self._generate_noise_conditioning(
-            noise_cond, dataset_name=dataset_name, edge_conditioning=False
-        )
+        if crop is None:
+            c_data, c_hidden, _, _, _ = self._generate_noise_conditioning(
+                noise_cond, dataset_name=dataset_name, edge_conditioning=False
+            )
+        else:  # the same rows, repeated over the crop's node counts
+            c_data = self._make_noise_emb(noise_cond, repeat=crop.num_hres)
+            c_hidden = self._make_noise_emb(noise_cond, repeat=crop.num_hidden)
         c_data_shard_sizes = get_shard_sizes(c_data, 0, model_comm_group=model_comm_group)
         c_hidden_shard_sizes = get_shard_sizes(c_hidden, 0, model_comm_group=model_comm_group)
 
@@ -550,16 +636,25 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
 
         # Assemble input with two separate inputs
         x_data_latent, x_skip, shard_sizes_data = self._assemble_input(
-            x_in_lres, x_in_hres, y_noised_tensor, bse, grid_shard_sizes, model_comm_group, dataset_name
+            x_in_lres, x_in_hres, y_noised_tensor, bse, grid_shard_sizes, model_comm_group, dataset_name, crop=crop
         )
 
-        x_hidden_latent = self.node_attributes[dataset_name](self._graph_name_hidden, batch_size=batch_size)
+        if crop is None:
+            x_hidden_latent = self.node_attributes[dataset_name](self._graph_name_hidden, batch_size=batch_size)
+            encoder_graph_provider = self.encoder_graph_provider[dataset_name]
+            processor_graph_provider = self.processor_graph_provider
+            decoder_graph_provider = self.decoder_graph_provider[dataset_name]
+        else:
+            x_hidden_latent = self.node_attributes[dataset_name](
+                self._graph_name_hidden, batch_size=batch_size, index=crop.idx_hidden
+            )
+            encoder_graph_provider = crop.graph_provider("encoder")
+            processor_graph_provider = crop.graph_provider("processor")
+            decoder_graph_provider = crop.graph_provider("decoder")
         shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group=model_comm_group)
         x_hidden_latent = shard_tensor(x_hidden_latent, 0, shard_sizes_hidden, model_comm_group)
 
-        encoder_edge_attr, encoder_edge_index, enc_edge_shard_sizes = self.encoder_graph_provider[
-            dataset_name
-        ].get_edges(
+        encoder_edge_attr, encoder_edge_index, enc_edge_shard_sizes = encoder_graph_provider.get_edges(
             batch_size=bse,
             model_comm_group=model_comm_group,
         )
@@ -582,7 +677,7 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         )
 
         # Processor
-        processor_edge_attr, processor_edge_index, proc_edge_shard_sizes = self.processor_graph_provider.get_edges(
+        processor_edge_attr, processor_edge_index, proc_edge_shard_sizes = processor_graph_provider.get_edges(
             batch_size=bse,
             model_comm_group=model_comm_group,
         )
@@ -602,9 +697,7 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
             x_latent_proc = x_latent_proc + x_latent
 
         # Decoder
-        decoder_edge_attr, decoder_edge_index, dec_edge_shard_sizes = self.decoder_graph_provider[
-            dataset_name
-        ].get_edges(
+        decoder_edge_attr, decoder_edge_index, dec_edge_shard_sizes = decoder_graph_provider.get_edges(
             batch_size=bse,
             model_comm_group=model_comm_group,
         )
@@ -637,8 +730,10 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         x: dict[str, torch.Tensor],
         y_noised: dict[str, torch.Tensor],
         sigma: dict[str, torch.Tensor],
-        model_comm_group: Optional[ProcessGroup] = None,
+        model_comm_group: ProcessGroup | None = None,
         grid_shard_sizes: DatasetShardSizes | None = None,
+        *,
+        crop: Optional["Crop"] = None,
     ) -> dict[str, torch.Tensor]:
         """Forward pass with pre-conditioning for downscaling.
 
@@ -654,6 +749,8 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
             Process group for distributed training
         grid_shard_sizes : DatasetShardSizes | None
             Per-dataset grid shard sizes for distributed processing
+        crop : Crop, optional
+            Crop training: inputs already cropped, see ``forward``. None (default) runs the full grid.
 
         Returns
         -------
@@ -664,18 +761,20 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         c_skip, c_out, c_in, c_noise = self._get_preconditioning(sigma, self.sigma_data)
 
         # Apply preconditioning to noised input
-        y_noised_precond = {key: c_in[key] * y_noised[key] for key in y_noised.keys()}
+        y_noised_precond = {key: c_in[key] * y_noised[key] for key in y_noised}
 
-        # Forward pass
+        # Forward pass (crop is passed only when set: subclasses that override forward do not take it)
+        crop_kwargs = {} if crop is None else {"crop": crop}
         pred = self(
             x,
             y_noised_precond,
             c_noise,
             model_comm_group=model_comm_group,
             grid_shard_sizes=grid_shard_sizes,
+            **crop_kwargs,
         )
 
-        D_x = {key: c_skip[key] * y_noised[key] + c_out[key] * pred[key] for key in y_noised.keys()}
+        D_x = {key: c_skip[key] * y_noised[key] + c_out[key] * pred[key] for key in y_noised}
 
         return D_x
 
@@ -707,7 +806,8 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         grid_shard_sizes: DatasetShardSizes | None = None,
         model_comm_group=None,
         dataset_name="out_hres",
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor], ShardSizes]:
+        crop: Optional["Crop"] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, ShardSizes]:
         """Assemble inputs for downscaling: concatenate in_lres (upsampled) + in_hres.
 
         Parameters
@@ -726,6 +826,8 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
             Communication group
         dataset_name : str
             Name of the output dataset (default "out_hres")
+        crop : Crop, optional
+            Crop training: the node attributes of the crop's output-grid points (inputs already cropped)
 
         Returns
         -------
@@ -735,7 +837,12 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         assert dataset_name is not None, "dataset_name must be provided."
 
         # Get node attributes for the data nodes
-        node_attributes_data = self.node_attributes[dataset_name](self._graph_name_data, batch_size=bse)
+        if crop is None:
+            node_attributes_data = self.node_attributes[dataset_name](self._graph_name_data, batch_size=bse)
+        else:
+            node_attributes_data = self.node_attributes[dataset_name](
+                self._graph_name_data, batch_size=bse, index=crop.idx_hres
+            )
         grid_shard_sizes_data = grid_shard_sizes[dataset_name] if grid_shard_sizes is not None else None
 
         # Compute skip connection (for residual prediction)
@@ -780,7 +887,7 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         batch: dict[str, torch.Tensor],
         pre_processors: dict[str, nn.Module],
         n_step_input: int,
-        model_comm_group: Optional[ProcessGroup] = None,
+        model_comm_group: ProcessGroup | None = None,
         **kwargs,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], DatasetShardSizes | None]:
         """Prepare batch before sampling (prediction/inference mode).
@@ -860,12 +967,12 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         pre_processors: dict[str, nn.Module],
         post_processors: dict[str, nn.Module],
         n_step_input: int,
-        model_comm_group: Optional[ProcessGroup] = None,
+        model_comm_group: ProcessGroup | None = None,
         gather_out: bool = True,
-        noise_scheduler_params: Optional[dict] = None,
-        sampler_params: Optional[dict] = None,
-        pre_processors_tendencies: Optional[nn.Module] = None,
-        post_processors_tendencies: Optional[nn.Module] = None,
+        noise_scheduler_params: dict | None = None,
+        sampler_params: dict | None = None,
+        pre_processors_tendencies: nn.Module | None = None,
+        post_processors_tendencies: nn.Module | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Prediction step for flow/diffusion models - performs sampling.
@@ -990,10 +1097,10 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         self,
         x_in_lres_upsampled: torch.Tensor,
         x_in_hres: torch.Tensor,
-        model_comm_group: Optional[ProcessGroup] = None,
+        model_comm_group: ProcessGroup | None = None,
         grid_shard_sizes: DatasetShardSizes | None = None,
-        noise_scheduler_params: Optional[dict] = None,
-        sampler_params: Optional[dict] = None,
+        noise_scheduler_params: dict | None = None,
+        sampler_params: dict | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Sample from the diffusion model.
@@ -1100,7 +1207,7 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         post_processors_tendencies: Callable,
         target_dataset: str = "out_hres",
         source_dataset: str = "in_lres",
-        output_pre_processor: Optional[Callable] = None,
+        output_pre_processor: Callable | None = None,
         skip_imputation: bool = False,
     ) -> torch.Tensor:
         """Reconstruct the full output state from the model output.
@@ -1196,11 +1303,11 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         self,
         out: torch.Tensor,
         post_processors: nn.Module,
-        before_sampling_data: Union[torch.Tensor, tuple[torch.Tensor, ...]],
-        model_comm_group: Optional[ProcessGroup] = None,
+        before_sampling_data: torch.Tensor | tuple[torch.Tensor, ...],
+        model_comm_group: ProcessGroup | None = None,
         grid_shard_sizes: DatasetShardSizes | None = None,
         gather_out: bool = True,
-        post_processors_tendencies: Optional[nn.Module] = None,
+        post_processors_tendencies: nn.Module | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Process sampled tendency to get state prediction.
