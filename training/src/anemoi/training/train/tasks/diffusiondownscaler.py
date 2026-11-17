@@ -119,6 +119,22 @@ class GraphDiffusionDownscaler(BaseGraphModule):
         self.rho = config.model.model.diffusion.rho
         self.lognormal_mean = config.model.model.diffusion.log_normal_mean
         self.lognormal_std = config.model.model.diffusion.log_normal_std
+        # Optional second log-normal component: with probability ``weight`` a sample's ln(sigma) is drawn from
+        # N(mean, std) of model.model.diffusion.log_normal_mixture instead of the main one. Absent: unchanged.
+        mixture = getattr(config.model.model.diffusion, "log_normal_mixture", None)
+        if mixture is not None and float(getattr(mixture, "weight", 0.0)) > 0.0:
+            self.lognormal_mixture = (float(mixture.weight), float(mixture.mean), float(mixture.std))
+            if not 0.0 < self.lognormal_mixture[0] < 1.0:
+                raise ValueError("log_normal_mixture.weight must be in (0, 1)")
+            LOGGER.info(
+                "Training noise: mixture %.2f x LogNormal(%.3f, %.3f) + %.2f x LogNormal(%.3f, %.3f)",
+                1.0 - self.lognormal_mixture[0],
+                self.lognormal_mean,
+                self.lognormal_std,
+                *self.lognormal_mixture,
+            )
+        else:
+            self.lognormal_mixture = None
         self.training_approach = getattr(config.training, "training_approach", "probabilistic_low_noise")
 
         # Residual pairs: read from the model (single source of truth)
@@ -367,6 +383,11 @@ class GraphDiffusionDownscaler(BaseGraphModule):
                 size=base_shape,
                 device=device,
             )
+            if self.lognormal_mixture is not None:
+                weight, mix_mean, mix_std = self.lognormal_mixture
+                log_sigma_mix = torch.normal(mean=mix_mean, std=mix_std, size=base_shape, device=device)
+                use_mix = torch.rand(base_shape, device=device) < weight
+                log_sigma = torch.where(use_mix, log_sigma_mix, log_sigma)
             sigma_base = torch.exp(log_sigma)
         elif self.training_approach == "deterministic":
             sigma_base = torch.full(base_shape, fill_value=500000.0, device=device)

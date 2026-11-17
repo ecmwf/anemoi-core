@@ -67,6 +67,7 @@ def test_get_noise_level_dict():
     ds.rho = 7.0
     ds.lognormal_mean = -1.2
     ds.lognormal_std = 1.2
+    ds.lognormal_mixture = None
     ds.training_approach = "probabilistic_low_noise"
     ds._residual_pairs = {"out_hres": "in_lres"}
 
