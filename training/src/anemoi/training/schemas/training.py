@@ -528,11 +528,50 @@ class AutoencoderSchema(ForecasterSchema):
     "Training objective."
 
 
+class CropSchema(BaseModel):
+    """Crop training of the diffusion downscaler (anemoi.models.layers.crop): each training step runs on a
+    random spherical cap of the grid grown by a halo; inference runs the full grid. Disabled by default.
+    """
+
+    enabled: bool = Field(default=False)
+    "Train on crops. One GPU per model only, trainable edge/node sizes 0."
+    seed: int | None = Field(default=None)
+    "Base seed of the model-side centre draw; None = the run's base seed. Unused with loader_read."
+    radius_km: PositiveFloat = Field(default=1800.0)
+    "Radius of the inner cap (the loss is taken there)."
+    halo_km: NonNegativeFloat = Field(default=800.0)
+    "Halo around the inner cap (zero loss weight); exact inside when larger than the receptive field."
+    centre_spacing_km: PositiveFloat = Field(default=25.0)
+    "Spacing of the Fibonacci lattice of cap centres."
+    centre_margin_km: NonNegativeFloat = Field(default=0.0)
+    "Regional grids: centres up to this distance outside the data domain."
+    capacity_probes: PositiveInt = Field(default=256)
+    "Crops measured at start-up to fix the padded node and edge counts (one compiled shape)."
+    capacity_margin: NonNegativeFloat = Field(default=0.02)
+    "Fixed capacities = max over the probes x (1 + margin)."
+    pad_multiple: PositiveInt = Field(default=8)
+    "Padded sizes are multiples of this."
+    loader_read: bool = Field(default=False)
+    "Global grids: the dataloader draws the centre and reads only its latitude band."
+    loader_margin_km: NonNegativeFloat = Field(default=300.0)
+    "Band half-width beyond radius + halo, for the encoder and decoder sources at the cap edge."
+    loader_grids: dict[str, str] = Field(
+        default_factory=lambda: {"in_lres": "lres", "in_hres": "hres", "out_hres": "hres"},
+    )
+    "Grid of each dataset (datasets on one grid share a band)."
+    validation_caps: NonNegativeInt = Field(default=0)
+    "loader_read only: validate on this many fixed caps (sample i -> cap i mod K); 0 = the full grid."
+    validation_radius_km: PositiveFloat | None = Field(default=None)
+    "Inner radius of the validation caps; None = radius_km."
+
+
 class DownscalingSchema(ForecasterSchema):
     model_task: Literal["anemoi.training.train.tasks.GraphDownscaler"] = Field(..., alias="model_task")
     "Training objective."
     multistep_input: PositiveInt = Field(example=1)
     "Number of input steps for the model. E.g. 1 = single step scheme, X(t) used to predict Y(t)."
+    crop: CropSchema = Field(default_factory=CropSchema)
+    "Crop training (diffusion downscaler)."
 
 
 class InterpolationMultiSchema(BaseTrainingSchema):

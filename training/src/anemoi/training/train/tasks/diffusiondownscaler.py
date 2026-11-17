@@ -16,6 +16,10 @@ from typing import TYPE_CHECKING
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from anemoi.models.layers.crop import CropConfig
+from anemoi.training.data.crop_read import band_local_index
+from anemoi.training.utils.enums import TensorDim
+
 from .base import BaseGraphModule
 
 if TYPE_CHECKING:
@@ -24,9 +28,27 @@ if TYPE_CHECKING:
     from torch_geometric.data import HeteroData
 
     from anemoi.models.data_indices.collection import IndexCollection
+    from anemoi.models.layers.crop import Crop
+    from anemoi.models.layers.crop import CropSampler
     from anemoi.training.schemas.base_schema import BaseSchema
 
 LOGGER = logging.getLogger(__name__)
+
+# Name of the loss scaler holding the full-grid node (area) weights; a crop replaces it by Crop.loss_weight.
+CROP_NODE_WEIGHTS_SCALER = "node_weights"
+
+_MASK63 = (1 << 63) - 1
+
+
+def crop_draw_seed(base_seed: int, rank: int, draw: int) -> int:
+    """Seed of the crop draw number ``draw`` on global rank ``rank``.
+
+    The rank stream is ``base_seed + 1000003 * rank`` (DDP replicas draw different crops); the draw number
+    is mixed in with a 64-bit odd multiplier so that streams of different ranks do not overlap for any
+    realistic number of steps. Pure function of its arguments: a resumed run draws the same crops.
+    """
+    stream = int(base_seed) + 1000003 * int(rank)
+    return (stream * 0x9E3779B97F4A7C15 + int(draw) * 0xBF58476D1CE4E5B9 + 1) & _MASK63
 
 
 def _resolve_direct_prediction_indices(
@@ -168,6 +190,16 @@ class GraphDiffusionDownscaler(BaseGraphModule):
                 )
                 LOGGER.info("Registered direct_prediction buffers for %s: %d vars", target_ds, len(dp_model_idx))
 
+        # Crop training (training.crop, disabled by default): each training step runs on a random spherical
+        # cap of the grid (anemoi.models.layers.crop). The samplers are built at the first cropped step (after
+        # the loss scalers exist) and kept in plain attributes: never buffers, never in the checkpoint.
+        self.crop_config = CropConfig.from_any(getattr(config.training, "crop", None))
+        self._crop_samplers: dict[str, CropSampler] = {}
+        self._crop_base_seed: int | None = None
+        self._crop_draws: int | None = None
+        self._crop_accum = int(getattr(config.training, "accum_grad_batches", 1) or 1)
+        self._metric_crop: Crop | None = None
+
     def _validate_residual_processors(self) -> None:
         """Validate and cache residual/tendency processors for each residual pair.
 
@@ -198,18 +230,178 @@ class GraphDiffusionDownscaler(BaseGraphModule):
         x: dict[str, torch.Tensor],
         y_noised: dict[str, torch.Tensor],
         sigma: dict[str, torch.Tensor],
+        crop: Crop | None = None,
     ) -> dict[str, torch.Tensor]:
         """Forward pass for training.
 
         Follows the forecaster pattern: all inputs/outputs are dicts keyed by dataset name.
+        ``crop``: the inputs are already cut to the crop (crop training).
         """
+        crop_kwargs = {} if crop is None else {"crop": crop}
         return self.model.model.fwd_with_preconditioning(
             x,
             y_noised,
             sigma,
             model_comm_group=self.model_comm_group,
             grid_shard_sizes=self.grid_shard_sizes,
+            **crop_kwargs,
         )
+
+    # ------------------------------------------------------------------ crop training
+
+    def _crop_sampler(self, device: torch.device, target_ds: str, validation: bool) -> CropSampler:
+        """The crop sampler, built once on ``device``; validation caps use their own radius when set."""
+        cfg = self.crop_config
+        key = "validation" if validation and cfg.validation_radius_km is not None else "training"
+        if key not in self._crop_samplers:
+            if key == "validation":
+                cfg = cfg.for_validation()
+            if self.model_comm_group is not None and self.model_comm_group.size() > 1:
+                raise NotImplementedError("training.crop needs one GPU per model (num_gpus_per_model 1)")
+            scaler = self.loss[target_ds].scaler
+            if CROP_NODE_WEIGHTS_SCALER not in scaler:
+                msg = f"training.crop needs the '{CROP_NODE_WEIGHTS_SCALER}' scaler in the {target_ds} training loss"
+                raise ValueError(msg)
+            node_weights = scaler.tensors[CROP_NODE_WEIGHTS_SCALER][1]
+            sampler = self.model.model.build_crop_sampler(
+                cfg,
+                node_weights=node_weights,
+                dataset_name=target_ds,
+                device=device,
+            )
+            LOGGER.info(
+                "training.crop (%s, radius %.0f km): %d centres, capacities %s",
+                key,
+                cfg.radius_km,
+                sampler.centres.shape[0],
+                sampler.capacities,
+            )
+            self._crop_samplers[key] = sampler
+        return self._crop_samplers[key]
+
+    def _next_crop(
+        self,
+        device: torch.device,
+        target_ds: str,
+        centre: int | None = None,
+        validation: bool = False,
+    ) -> Crop:
+        """The crop of this micro-batch, cut on ``device`` from the full graph.
+
+        ``centre`` (loader_read): the centre index the dataloader drew. Otherwise draw d of this rank is
+        drawn with a CPU generator seeded by ``crop_draw_seed(seed, global_rank, d)``, d = global_step x
+        accum_grad_batches at the first cropped step of this process, +1 per micro-batch, with seed the crop
+        config's seed or the run's base seed: a run resumed at step s draws the same crops from s on.
+        """
+        sampler = self._crop_sampler(device, target_ds, validation)
+        if self._crop_base_seed is None:
+            if self.crop_config.seed is not None:
+                self._crop_base_seed = int(self.crop_config.seed)
+            else:
+                from anemoi.training.utils.seeding import get_base_seed
+
+                self._crop_base_seed = int(get_base_seed())
+        if self._crop_draws is None:
+            self._crop_draws = int(self.global_step) * self._crop_accum
+        if centre is not None:
+            if not 0 <= int(centre) < sampler.centres.shape[0]:
+                raise RuntimeError(f"crop loader_read: centre {centre} outside the {sampler.centres.shape[0]} centres")
+            crop = sampler.cut(int(centre))
+        else:
+            generator = torch.Generator(device="cpu")
+            generator.manual_seed(crop_draw_seed(self._crop_base_seed, int(self.global_rank), self._crop_draws))
+            crop = sampler.sample(generator)
+        self._crop_draws += 1
+        if self.global_step % 1000 == 0 and self._crop_draws % self._crop_accum == 0:
+            LOGGER.info(
+                "training.crop: %s; fallbacks %d of %d draws",
+                crop.counts,
+                sampler.stats["fallback"],
+                sampler.stats["draws"],
+            )
+        return crop
+
+    @staticmethod
+    def _crop_scaler_tensors(scaler, crop: Crop, ndim: int) -> dict:
+        """The grid scalers of a ScaleTensor restricted to a crop: index-selected on ``crop.idx_hres``, the node
+        weights replaced by ``crop.loss_weight`` (0 in the halo; unbiased for the full-grid weights).
+        """
+        out = {}
+        for name, (dims, tensor) in scaler.resolve(ndim).tensors.items():
+            if TensorDim.GRID not in dims:
+                continue
+            grid_pos = list(dims).index(TensorDim.GRID)
+            if name == CROP_NODE_WEIGHTS_SCALER:
+                tensor = crop.loss_weight.to(device=tensor.device, dtype=tensor.dtype)
+                if tensor.ndim != len(dims):
+                    shape = [1] * len(dims)
+                    shape[grid_pos] = -1
+                    tensor = tensor.reshape(shape)
+            elif tensor.shape[grid_pos] > 1:
+                tensor = tensor.index_select(grid_pos, crop.idx_hres.to(tensor.device))
+            out[name] = (dims, tensor)
+        return out
+
+    def _crop_loss_weights(
+        self,
+        target_ds: str,
+        crop: Crop,
+        noise_weights: dict[str, torch.Tensor],
+    ) -> tuple[dict[str, torch.Tensor], list[str]]:
+        """Loss weights of a crop and the scalers they replace.
+
+        Every grid scaler of the loss is folded, cropped, into the per-element ``weights``; those scalers are
+        then excluded from the loss's own scaling (``without_scalers``). The others (variable, ...) apply as usual.
+        """
+        from anemoi.training.losses.scaler_tensor import ScaleTensor
+
+        ndim = noise_weights[target_ds].ndim
+        grid_scalers = self._crop_scaler_tensors(self.loss[target_ds].scaler, crop, ndim)
+        if CROP_NODE_WEIGHTS_SCALER not in grid_scalers:
+            raise ValueError(f"no '{CROP_NODE_WEIGHTS_SCALER}' scaler on the grid")
+        grid_weight = ScaleTensor(**grid_scalers).get_scaler(ndim)
+        weights = {name: w * grid_weight.to(w.device) for name, w in noise_weights.items()}
+        return weights, list(grid_scalers)
+
+    def _compute_metrics(
+        self,
+        y_pred: torch.Tensor,
+        y: torch.Tensor,
+        grid_shard_slice: slice | None = None,
+        dataset_name: str | None = None,
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
+        """Validation metrics; on a cropped validation step the metrics' grid scalers are cropped too."""
+        crop = self._metric_crop
+        if crop is None:
+            return super()._compute_metrics(
+                y_pred,
+                y,
+                grid_shard_slice=grid_shard_slice,
+                dataset_name=dataset_name,
+                **kwargs,
+            )
+        from anemoi.training.losses.scaler_tensor import ScaleTensor
+
+        swapped = []
+        try:
+            for metric in self.metrics[dataset_name].values():
+                scaler = getattr(metric, "scaler", None)
+                if isinstance(scaler, torch.nn.Module) and len(scaler):
+                    tensors = dict(scaler.resolve(y_pred.ndim).tensors)
+                    tensors.update(self._crop_scaler_tensors(scaler, crop, y_pred.ndim))
+                    swapped.append((metric, scaler))
+                    metric.scaler = ScaleTensor(**tensors)
+            return super()._compute_metrics(
+                y_pred,
+                y,
+                grid_shard_slice=grid_shard_slice,
+                dataset_name=dataset_name,
+                **kwargs,
+            )
+        finally:
+            for metric, scaler in swapped:
+                metric.scaler = scaler
 
     def _compute_loss(
         self,
@@ -218,20 +410,24 @@ class GraphDiffusionDownscaler(BaseGraphModule):
         dataset_name: str,
         weights: dict[str, torch.Tensor] | None = None,
         grid_shard_slice: slice | None = None,
+        without_scalers: list[str] | None = None,
         **_kwargs,
     ) -> torch.Tensor:
         """Compute the diffusion loss with noise weighting.
 
-        Signature aligned with BaseDiffusionForecaster._compute_loss.
+        Signature aligned with BaseDiffusionForecaster._compute_loss. ``without_scalers`` (crop training):
+        scalers already folded into ``weights``.
         """
         assert weights is not None, f"{self.__class__.__name__} requires weights for diffusion loss computation."
 
+        extra = {} if without_scalers is None else {"without_scalers": without_scalers}
         return self.loss[dataset_name](
             y_pred,
             y,
             weights=weights[dataset_name],
             grid_shard_slice=grid_shard_slice,
             group=self.model_comm_group,
+            **extra,
         )
 
     def _step(
@@ -257,11 +453,37 @@ class GraphDiffusionDownscaler(BaseGraphModule):
         target_ds = self.model.model._decoder_datasets[0]  # e.g. "out_hres"
         source_ds = self._residual_pairs.get(target_ds)  # e.g. "in_lres", or None
 
+        # Crop training: every training micro-batch runs on a crop; validation only when the dataloader read a
+        # fixed validation cap (loader_read with validation_caps > 0). The grids are cut here (grid dim -2).
+        crop = None
+        interp_kwargs = {}
+        loader_crop = self.crop_config.enabled and "crop_centre" in batch
+        if loader_crop:
+            centres = batch["crop_centre"].reshape(-1)
+            if centres.numel() != 1:
+                raise NotImplementedError("crop loader_read needs batch size 1 per GPU")
+            crop = self._next_crop(y.device, target_ds, centre=int(centres[0]), validation=validation_mode)
+            # the tensors hold only the latitude band [lo, hi) of each grid: map the crop's global ids into it
+            band = {
+                k: [int(v) for v in batch[f"crop_band_{k}"].reshape(-1)[:2]] for k in ("in_lres", "in_hres", "out_hres")
+            }
+            x_in_lres = x_in_lres[..., band_local_index(crop.idx_lres, *band["in_lres"], "in_lres"), :]
+            x_in_hres = x_in_hres[..., band_local_index(crop.idx_hres, *band["in_hres"], "in_hres"), :]
+            y = y[..., band_local_index(crop.idx_hres, *band["out_hres"], "out_hres"), :]
+        elif self.crop_config.enabled and not validation_mode:
+            crop = self._next_crop(y.device, target_ds)
+            x_in_lres = x_in_lres[..., crop.idx_lres, :]
+            x_in_hres = x_in_hres[..., crop.idx_hres, :]
+            y = y[..., crop.idx_hres, :]
+        if crop is not None:
+            interp_kwargs["projection_matrix"] = crop.interp
+
         # Interpolate source dataset to target resolution
         x_in_lres_upsampled = self.model.model.residual["in_lres"](
             x_in_lres,
             grid_shard_sizes=self.grid_shard_sizes.get("in_lres", None),
             model_comm_group=self.model_comm_group,
+            **interp_kwargs,
         )[
             :,
             :,
@@ -308,17 +530,28 @@ class GraphDiffusionDownscaler(BaseGraphModule):
         y_noised = self._noise_target(target_dict, sigma)
 
         # Forward pass with preconditioning
-        y_pred = self(x_dict, y_noised, sigma)  # dict: {target_ds: (bs, time, ens, latlon, nvar)}
+        y_pred = self(x_dict, y_noised, sigma, crop=crop)  # dict: {target_ds: (bs, time, ens, latlon, nvar)}
 
-        # Compute loss and metrics
-        loss, metrics_next, y_pred_out = checkpoint(
-            self.compute_loss_metrics,
-            y_pred,
-            target_dict,
-            validation_mode=validation_mode,
-            weights=noise_weights,
-            use_reentrant=False,
-        )
+        # Compute loss and metrics (a crop folds its grid weights into `weights`, see _crop_loss_weights)
+        loss_kwargs = {"weights": noise_weights}
+        if crop is not None:
+            loss_kwargs["weights"], loss_kwargs["without_scalers"] = self._crop_loss_weights(
+                target_ds,
+                crop,
+                noise_weights,
+            )
+        self._metric_crop = crop if validation_mode else None  # read by _compute_metrics
+        try:
+            loss, metrics_next, y_pred_out = checkpoint(
+                self.compute_loss_metrics,
+                y_pred,
+                target_dict,
+                validation_mode=validation_mode,
+                use_reentrant=False,
+                **loss_kwargs,
+            )
+        finally:
+            self._metric_crop = None
 
         # Reconstruct full prediction (denorm + add interpolated source)
         if source_ds is not None:
