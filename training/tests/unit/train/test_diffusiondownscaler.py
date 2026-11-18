@@ -176,7 +176,9 @@ def _make_dp_model():
         "out_hres": _make_index_collection({"10u": 0, "10v": 1, "tp": 2}),
     }
     model._residual_pairs = {"out_hres": "in_lres"}
-    model._matching_channel_indices_out_hres = torch.tensor([0, 1, 2])
+    # x_interp carries only the residual channels (10u, 10v): the task selects them with the matching
+    # indices before compute_residuals / add_interp_to_state, and tp is direct-predicted
+    model._matching_channel_indices_out_hres = torch.tensor([0, 1])
     model._matching_indices_keys = [("out_hres", "in_lres", "_matching_channel_indices_out_hres")]
     # dp buffers: tp (model idx 2) is direct-predicted
     model._direct_prediction_indices_out_hres = torch.tensor([2], dtype=torch.long)
@@ -190,7 +192,7 @@ def test_compute_residuals_with_dp():
 
     target = model.compute_residuals(
         y=torch.tensor([[[[[150.0, 200.0, 5.0]]]]]),
-        x_interp=torch.tensor([[[[[100.0, 150.0, 3.0]]]]]),
+        x_interp=torch.tensor([[[[[100.0, 150.0]]]]]),
         pre_processors_state=_IdentityProcessor(),
         pre_processors_tendencies=_ScaleBy2Processor(),
     )
@@ -214,7 +216,7 @@ def test_compute_residuals_excludes_forcing_and_uses_data_indices_for_dp():
 
     target = model.compute_residuals(
         y=torch.tensor([[[[[150.0, 999.0, 5.0, 252.0]]]]]),
-        x_interp=torch.tensor([[[[[100.0, 4.0, 250.0]]]]]),
+        x_interp=torch.tensor([[[[[100.0, 250.0]]]]]),
         pre_processors_state=_IdentityProcessor(),
         pre_processors_tendencies=_ScaleBy2Processor(),
     )
@@ -229,7 +231,7 @@ def test_add_interp_with_dp():
     identity = _IdentityProcessor()
 
     result = model.add_interp_to_state(
-        state_inp=torch.tensor([[[[[100.0, 150.0, 3.0]]]]]),
+        state_inp=torch.tensor([[[[[100.0, 150.0]]]]]),
         model_output=torch.tensor([[[[[50.0, 50.0, 5.0]]]]]),
         post_processors_state={"in_lres": identity, "out_hres": identity},
         post_processors_tendencies=None,
@@ -246,7 +248,7 @@ def test_add_interp_with_dp_and_tendencies():
     scale2 = _ScaleBy2Processor()
 
     result = model.add_interp_to_state(
-        state_inp=torch.tensor([[[[[100.0, 150.0, 3.0]]]]]),
+        state_inp=torch.tensor([[[[[100.0, 150.0]]]]]),
         model_output=torch.tensor([[[[[50.0, 50.0, 5.0]]]]]),
         post_processors_state={"in_lres": identity, "out_hres": identity},
         post_processors_tendencies={"out_hres": scale2},
@@ -299,7 +301,7 @@ def test_apply_interpolate_to_high_res_output_shape():
     batch, grid_lres, grid_hres, n_vars = 2, 16, 64, 3
 
     # Mock residual callable: takes (batch, time, ensemble, grid, vars) → same shape with grid_hres
-    def _fake_residual(x_5d, grid_shard_shapes=None, model_comm_group=None):
+    def _fake_residual(x_5d, grid_shard_sizes=None, model_comm_group=None):
         b, t, ens, _, v = x_5d.shape
         return torch.zeros(b, t, ens, grid_hres, v)
 
