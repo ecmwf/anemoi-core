@@ -1198,10 +1198,6 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
             raise ValueError(f"Unknown sampler: {actual_sampler}")
 
         sampler_cls = diffusion_samplers.DIFFUSION_SAMPLERS[actual_sampler]
-        if sharded and float(diffusion_sampler_config.get("S_churn", 0.0)) > 0.0:
-            # the churn noise is drawn with randn_like on each rank's shard: the same defect as above, not fixed yet
-            msg = "S_churn > 0 with several GPUs per model: churn noise would repeat on every grid shard"
-            raise NotImplementedError(msg)
         sampler_instance = sampler_cls(dtype=sigmas.dtype, **diffusion_sampler_config)
 
         # Wrap inputs as dicts for sampler

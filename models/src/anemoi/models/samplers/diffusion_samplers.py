@@ -18,6 +18,37 @@ from torch.distributed.distributed_c10d import ProcessGroup
 
 from anemoi.models.distributed.shapes import DatasetShardSizes
 
+
+def _expand_sigma(sigma: torch.Tensor, y: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """A scalar sigma as a (batch, time, ensemble, 1, 1) tensor per dataset of ``y`` (as EDMHeunSampler builds it)."""
+    y0 = next(iter(y.values()))
+    batch_size, time_size, ensemble_size = y0.shape[0], y0.shape[1], y0.shape[2]
+    expanded = sigma.view(1, 1, 1, 1, 1).expand(batch_size, time_size, ensemble_size, 1, 1).to(y0.dtype)
+    return {key: expanded for key in y}
+
+
+def grid_noise_like(
+    y: torch.Tensor,
+    shard_sizes: Optional[list[int]] = None,
+    model_comm_group: Optional[ProcessGroup] = None,
+) -> torch.Tensor:
+    """Standard normal noise of the shape of ``y`` that does not depend on how the grid is sharded.
+
+    With several GPUs per model ``y`` holds this rank's shard of the grid (dim -2). A ``randn_like`` of the
+    shard would give every rank the same pattern (the ranks share their seed). Here the full grid is drawn on
+    every rank, which keeps the ranks' generators in step, and this rank's shard is cut from it: the draw is
+    the one-GPU draw. Without sharding it is ``torch.randn_like(y)``.
+    """
+    if shard_sizes is None or model_comm_group is None or model_comm_group.size() <= 1:
+        return torch.randn_like(y)
+    from anemoi.models.distributed.graph import shard_tensor
+
+    full = torch.randn((*y.shape[:-2], int(sum(shard_sizes)), y.shape[-1]), device=y.device, dtype=y.dtype)
+    out = shard_tensor(full, -2, list(shard_sizes), model_comm_group)
+    if out.shape != y.shape:
+        raise RuntimeError(f"noise shard {tuple(out.shape)} != state shard {tuple(y.shape)}")
+    return out
+
 DenoisingFunction = Callable[
     [
         dict[str, torch.Tensor],
@@ -403,7 +434,8 @@ class EDMHeunSampler(DiffusionSampler):
                 sigma_effective = sigma_i + gamma * sigma_i
 
                 for dataset_name in y:
-                    epsilon = torch.randn_like(y[dataset_name]) * S_noise
+                    sizes = None if grid_shard_sizes is None else grid_shard_sizes.get(dataset_name)
+                    epsilon = grid_noise_like(y[dataset_name], sizes, model_comm_group) * S_noise
                     y[dataset_name] = y[dataset_name] + torch.sqrt(sigma_effective**2 - sigma_i**2) * epsilon
             else:
                 sigma_effective = sigma_i
@@ -477,7 +509,7 @@ class DPMpp2MSampler(DiffusionSampler):
         grid_shard_sizes: DatasetShardSizes | None = None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
-        dtype = dtype if dtype is not None else kwargs.get("dtype", self.dtype)
+        dtype = kwargs.get("dtype", self.dtype)
 
         # DPM++ sampler converts to provided dtype
         for dataset_name in y:
