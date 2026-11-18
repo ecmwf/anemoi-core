@@ -85,7 +85,10 @@ def test_inner_cap_is_exact_and_halo_is_not(model):
 
 
 def test_no_halo_is_not_exact(model):
-    s = _sampler(model, halo_km=0.0)
+    cfg = dict(radius_km=300.0, halo_km=0.0, centre_spacing_km=40.0, capacity_probes=64)
+    with pytest.raises(ValueError, match="NOT exact"):  # the start-up guard refuses it
+        model.build_crop_sampler(cfg, node_weights=_area(model._graph_data))
+    s = model.build_crop_sampler(cfg, node_weights=_area(model._graph_data), check_exactness=False)
     x, y, sigma = make_inputs(model, batch=1)
     full = _forward(model, x, y, sigma)
     crop = s.cut(len(s.centres) // 2)

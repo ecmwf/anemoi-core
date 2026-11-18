@@ -459,6 +459,109 @@ class CropSampler:
         LOGGER.info("crop: fixed capacities %s (max over %d probes)", caps, len(rows))
         return caps
 
+    def dependency_check(self, c: int, num_processor_layers: int, extra_layers: int = 0) -> dict[str, Any]:
+        """Whether the crop at centre ``c`` is exact on its inner cap for a network of this depth.
+
+        Walks the dependency cone of the inner points backwards: the decoder sources of the inner points, then
+        one hop of processor in-edges per processor layer, then the encoder sources of every hidden node in the
+        cone, then the interpolation columns of every output-grid point the cone reads. The crop is exact when
+        every node of the cone keeps ALL its in-edges (an attention sum over a node with a cut in-edge differs
+        from the full graph's). This is a statement about the graph only, independent of the weights: a proof of
+        exactness for the edge-local model, not a numerical spot check.
+
+        Returns ``ok``; ``failed``, the first stage that cut the cone ("decoder", "processor layer k", "encoder",
+        "interpolation") or None; ``max_layers``, the deepest processor this crop would still be exact for
+        (searched up to ``num_processor_layers + extra_layers``; -1 when even the decoder is cut); ``reach_km``,
+        the largest great-circle distance from the centre of any node the cone reads, minus the inner radius.
+        """
+        m = self._masks(c)
+        centre = self.centres[c]
+        inner, hidden, hres, lres = m["inner"], m["hidden"], m["hres"], m["lres"]
+        limit = num_processor_layers + max(0, int(extra_layers))
+        out: dict[str, Any] = {"ok": False, "failed": None, "max_layers": -1, "reach_km": float("nan")}
+
+        def enc_interp_cut(need_hidden: Tensor) -> tuple[str | None, Tensor]:
+            into = need_hidden[self.enc_ei[1]]
+            if bool((into & ~hres[self.enc_ei[0]]).any()):
+                return "encoder", inner
+            need_hres = inner.clone()
+            need_hres[self.enc_ei[0, into]] = True
+            if bool((need_hres[self.i_rows] & ~lres[self.i_cols]).any()):
+                return "interpolation", need_hres
+            return None, need_hres
+
+        def reach(need_hidden: Tensor, need_hres: Tensor) -> float:
+            r = 0.0
+            for xyz, need in ((self.xyz_hidden, need_hidden), (self.xyz_data, need_hres)):
+                if bool(need.any()):
+                    r = max(r, math.acos(float((xyz[need] @ centre).min().clamp(-1.0, 1.0))) * EARTH_RADIUS_KM)
+            return r - float(self.r_in[c])
+
+        into_inner = inner[self.dec_ei[1]]
+        if bool((into_inner & ~hidden[self.dec_ei[0]]).any()):
+            out["failed"] = "decoder"
+            return out
+        need_hidden = torch.zeros_like(hidden)
+        need_hidden[self.dec_ei[0, into_inner]] = True
+        for depth in range(limit + 1):
+            stage, need_hres = enc_interp_cut(need_hidden)
+            if stage is not None:  # the cone only grows with depth: deeper is cut too
+                if depth <= num_processor_layers:
+                    out["failed"] = stage
+                break
+            out["max_layers"] = depth
+            if depth == num_processor_layers:
+                out["reach_km"] = reach(need_hidden, need_hres)
+            if depth == limit:
+                break
+            into = need_hidden[self.proc_ei[1]]  # one more processor layer reads the in-neighbours of the cone
+            if bool((into & ~hidden[self.proc_ei[0]]).any()):
+                if depth < num_processor_layers:
+                    out["failed"] = f"processor layer {num_processor_layers - depth}"
+                break
+            need_hidden[self.proc_ei[0, into]] = True
+        out["ok"] = out["max_layers"] >= num_processor_layers
+        return out
+
+    def check_exactness(
+        self,
+        num_processor_layers: int,
+        centres: list[int] | None = None,
+        extra_layers: int = 32,
+    ) -> dict[str, Any]:
+        """``dependency_check`` on ``centres`` (default: ``capacity_probes`` centres strided over the lattice).
+
+        Raises if any of them is not exact. Returns the number of crops checked, the worst ``reach_km`` and
+        ``spare_layers``: how many processor layers could be added before the first checked crop stops being
+        exact (searched up to ``extra_layers``), the margin of the halo in units the network understands.
+        """
+        if centres is None:
+            n_c = self.centres.shape[0]
+            stride = max(1, n_c // max(1, self.cfg.capacity_probes))
+            centres = list(range(0, n_c, stride))
+        worst_reach, spare = 0.0, extra_layers
+        for c in centres:
+            r = self.dependency_check(int(c), num_processor_layers, extra_layers=extra_layers)
+            if not r["ok"]:
+                raise ValueError(
+                    f"crop: the crop at centre {c} is NOT exact for a {num_processor_layers}-layer processor "
+                    f"(dependency cone cut at the {r['failed']} stage): halo_km {self.cfg.halo_km} is smaller than "
+                    "the network's receptive field; raise training.crop.halo_km"
+                )
+            worst_reach = max(worst_reach, r["reach_km"])
+            spare = min(spare, r["max_layers"] - num_processor_layers)
+        summary = {"centres": len(centres), "reach_km": worst_reach, "spare_layers": spare}
+        LOGGER.info(
+            "crop: exact on all %d checked crops for %d processor layers (halo %.0f km); the cone reaches %.0f km "
+            "beyond the inner radius; %d more layers would still be exact",
+            summary["centres"],
+            num_processor_layers,
+            self.cfg.halo_km,
+            worst_reach,
+            spare,
+        )
+        return summary
+
     def draw_centre(self, generator: torch.Generator) -> int:
         return int(torch.randint(self.centres.shape[0], (1,), generator=generator).item())
 

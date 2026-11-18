@@ -387,8 +387,12 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
         node_weights: torch.Tensor,
         dataset_name: str = "out_hres",
         device: torch.device | str = "cpu",
+        check_exactness: bool = True,
     ):
         """A random-cap crop sampler on this model's graph (anemoi.models.layers.crop).
+
+        ``check_exactness`` (default on): prove on the capacity probe crops that the inner cap is exact for this
+        model's processor depth (``CropSampler.check_exactness``) and raise otherwise. Only tests turn it off.
 
         Edges are taken from the graph providers' buffers (sorted by destination, attributes as the model
         uses them), the interpolation from the ``in_lres`` residual's projection. Nothing is registered on
@@ -417,6 +421,9 @@ class AnemoiD2ModelEncProcDec(AnemoiDiffusionModelEncProcDec):
             node_weights=node_weights,
             device=device,
         )
+        # refuse a halo smaller than the network's receptive field (the inner cap would be silently inexact)
+        if check_exactness:
+            sampler.exactness = sampler.check_exactness(int(self.processor.num_layers))
         return sampler
 
     def _build_networks(self, model_config: DotDict) -> None:
