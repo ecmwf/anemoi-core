@@ -56,9 +56,9 @@ class _Sampler:
 
 def _stub(global_step: int = 0, rank: int = 0, accum: int = 1, seed: int | None = 7, **cfg):
     task = SimpleNamespace(
-        crop_config=CropConfig(enabled=True, seed=seed, **cfg),
+        crop_config=CropConfig(enabled=True, **cfg),
         _crop_samplers={"training": _Sampler(), "validation": _Sampler()},
-        _crop_base_seed=None,
+        _crop_base_seed=seed,  # resolved base seed; None = read ANEMOI_BASE_SEED at the first draw
         _crop_draws=None,
         _crop_accum=accum,
         global_step=global_step,
@@ -264,7 +264,7 @@ def _task_with_tiny_model(tmp_path, crop_cfg: CropConfig):
     loss.add_scaler(TensorDim.VARIABLE, torch.tensor([1.0, 2.0]), name="general_variable")
     task.loss = torch.nn.ModuleDict({"out_hres": loss})
     task.crop_config = crop_cfg
-    task._crop_samplers, task._crop_base_seed, task._crop_draws, task._crop_accum = {}, None, None, 1
+    task._crop_samplers, task._crop_base_seed, task._crop_draws, task._crop_accum = {}, 1, None, 1
     task._metric_crop = None
     gen = torch.Generator().manual_seed(3)
     batch = {
@@ -282,7 +282,7 @@ def _run_step(task, batch, validation_mode=False):
     return loss, pred
 
 
-CAP = dict(halo_km=4 * 74.0, centre_spacing_km=40.0, capacity_probes=32, seed=1)
+CAP = dict(halo_km=4 * 74.0, centre_spacing_km=40.0, capacity_probes=32)
 
 
 def test_a_cap_covering_the_grid_gives_the_full_step(tmp_path):

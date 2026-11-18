@@ -535,8 +535,6 @@ class CropSchema(BaseModel):
 
     enabled: bool = Field(default=False)
     "Train on crops. One GPU per model only, trainable edge/node sizes 0."
-    seed: int | None = Field(default=None)
-    "Base seed of the model-side centre draw; None = the run's base seed. Unused with loader_read."
     radius_km: PositiveFloat = Field(default=1800.0)
     "Radius of the inner cap (the loss is taken there)."
     halo_km: NonNegativeFloat = Field(default=800.0)

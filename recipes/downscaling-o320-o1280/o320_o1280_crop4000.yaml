@@ -1009,7 +1009,6 @@ training:
     tendencies: true
   crop: # anemoi.models.layers.crop: each training step runs on a random 4000 km cap (+ 800 km halo)
     enabled: true
-    seed: 756 # unused with loader_read (the dataloader draws the centre from ANEMOI_BASE_SEED)
     radius_km: 4000.0
     halo_km: 800.0
     centre_spacing_km: 25.0

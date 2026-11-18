@@ -74,7 +74,6 @@ class CropConfig:
     """Configuration of crop training (``training.crop``); disabled by default."""
 
     enabled: bool = False
-    seed: int | None = None  # base seed of the centre draw; None = the run's base seed (get_base_seed)
     radius_km: float = 1800.0  # inner cap (loss) radius
     halo_km: float = 800.0  # cap grown by this (zero loss weight)
     centre_spacing_km: float = 25.0  # spacing of the Fibonacci centre lattice

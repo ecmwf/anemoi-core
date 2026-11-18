@@ -290,17 +290,14 @@ class GraphDiffusionDownscaler(BaseGraphModule):
 
         ``centre`` (loader_read): the centre index the dataloader drew. Otherwise draw d of this rank is
         drawn with a CPU generator seeded by ``crop_draw_seed(seed, global_rank, d)``, d = global_step x
-        accum_grad_batches at the first cropped step of this process, +1 per micro-batch, with seed the crop
-        config's seed or the run's base seed: a run resumed at step s draws the same crops from s on.
+        accum_grad_batches at the first cropped step of this process, +1 per micro-batch, with seed the run's base
+        seed (ANEMOI_BASE_SEED): a run resumed at step s with the same seed draws the same crops from s on.
         """
         sampler = self._crop_sampler(device, target_ds, validation)
         if self._crop_base_seed is None:
-            if self.crop_config.seed is not None:
-                self._crop_base_seed = int(self.crop_config.seed)
-            else:
-                from anemoi.training.utils.seeding import get_base_seed
+            from anemoi.training.utils.seeding import get_base_seed
 
-                self._crop_base_seed = int(get_base_seed())
+            self._crop_base_seed = int(get_base_seed())
         if self._crop_draws is None:
             self._crop_draws = int(self.global_step) * self._crop_accum
         if centre is not None:
