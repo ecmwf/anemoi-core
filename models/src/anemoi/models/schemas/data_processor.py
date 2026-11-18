@@ -1,4 +1,4 @@
-# (C) Copyright 2025 Anemoi contributors.
+# (C) Copyright 2025-2026 Anemoi contributors.
 #
 # This software is licensed under the terms of the Apache Licence Version 2.0
 # which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
@@ -135,7 +135,6 @@ class NormalizedReluPostprocessorSchema(RootModel[dict[Any, Any]]):
     def validate_entries(cls, values: dict[Union[int, float, str], Union[str, list[str]]]) -> dict[Any, Any]:
 
         for k, v in values.items():
-
             if k == "normalizer":
                 if not isinstance(v, str):  #
                     msg = f'"normalizer" must map to a string, got {v}'

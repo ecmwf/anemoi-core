@@ -1,4 +1,4 @@
-# (C) Copyright 2024 Anemoi contributors.
+# (C) Copyright 2024-2026 Anemoi contributors.
 #
 # This software is licensed under the terms of the Apache Licence Version 2.0
 # which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
@@ -44,7 +44,7 @@ def non_default_input_imputer():
         "maximum": np.array([11.0, 10.0, 10.0, 10.0, 10.0, 2.0]),
     }
     name_to_index = {"x": 0, "y": 1, "z": 2, "q": 3, "other": 4, "prog": 5}
-    data_indices = IndexCollection(config=config, name_to_index=name_to_index)
+    data_indices = IndexCollection(data_config=config.data, name_to_index=name_to_index)
     return InputImputer(config=config.data.imputer, data_indices=data_indices, statistics=statistics)
 
 
@@ -67,46 +67,46 @@ def default_input_imputer():
         "maximum": np.array([11.0, 10.0, 10.0, 10.0, 10.0, 2.0]),
     }
     name_to_index = {"x": 0, "y": 1, "z": 2, "q": 3, "other": 4, "prog": 5}
-    data_indices = IndexCollection(config=config, name_to_index=name_to_index)
+    data_indices = IndexCollection(data_config=config.data, name_to_index=name_to_index)
     return InputImputer(config=config.data.imputer, statistics=statistics, data_indices=data_indices)
 
 
 @pytest.fixture()
-def non_default_input_data():
+def non_default_input_data(device):
     # one sample, two time steps, two grid points, 6 variables
-    base = torch.Tensor(
+    base = torch.tensor(
         [
             [
                 [[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, np.nan, 1.0]],
                 [[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, 1.0, 8.0, 9.0, np.nan, 1.0]],
             ]
         ]
-    )
-    expected = torch.Tensor(
+    ).to(device)
+    expected = torch.tensor(
         [
             [
                 [[1.0, 2.0, 3.0, 1.0, 5.0, 1.0], [6.0, 2.0, 8.0, 9.0, 3.0, 1.0]],
                 [[1.0, 2.0, 3.0, 1.0, 5.0, 1.0], [6.0, 1.0, 8.0, 9.0, 3.0, 1.0]],
             ]
         ]
-    )
-    restored = torch.Tensor(
+    ).to(device)
+    restored = torch.tensor(
         [
             [
                 [[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, 3.0, 1.0]],
                 [[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, 3.0, 1.0]],
             ]
         ]
-    )
+    ).to(device)
     return base, expected, restored
 
 
 @pytest.fixture()
-def default_input_data():
+def default_input_data(device):
     # one sample, one time step, two grid points, 6 variables
-    base = torch.Tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, np.nan, 1.0]]]])
-    expected = torch.Tensor([[[[1.0, 2.0, 3.0, 1.0, 5.0, 1.0], [6.0, 1.0, 8.0, 9.0, 1.0, 1.0]]]])
-    restored = torch.Tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, 1.0, 1.0]]]])
+    base = torch.tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, np.nan, 1.0]]]]).to(device)
+    expected = torch.tensor([[[[1.0, 2.0, 3.0, 1.0, 5.0, 1.0], [6.0, 1.0, 8.0, 9.0, 1.0, 1.0]]]]).to(device)
+    restored = torch.tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, 1.0, 1.0]]]]).to(device)
     return base, expected, restored
 
 
@@ -123,7 +123,7 @@ def non_default_constant_imputer():
         },
     )
     name_to_index = {"x": 0, "y": 1, "z": 2, "q": 3, "other": 4, "prog": 5}
-    data_indices = IndexCollection(config=config, name_to_index=name_to_index)
+    data_indices = IndexCollection(data_config=config.data, name_to_index=name_to_index)
     return ConstantImputer(config=config.data.imputer, statistics=None, data_indices=data_indices)
 
 
@@ -140,25 +140,25 @@ def default_constant_imputer():
         },
     )
     name_to_index = {"x": 0, "y": 1, "z": 2, "q": 3, "other": 4, "prog": 5}
-    data_indices = IndexCollection(config=config, name_to_index=name_to_index)
+    data_indices = IndexCollection(data_config=config.data, name_to_index=name_to_index)
     return ConstantImputer(config=config.data.imputer, statistics=None, data_indices=data_indices)
 
 
 @pytest.fixture()
-def default_constant_data():
+def default_constant_data(device):
     # one sample, one time step, two grid points, 6 variables
-    base = torch.Tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, np.nan, 1.0]]]])
-    expected = torch.Tensor([[[[1.0, 2.0, 3.0, 22.7, 5.0, 1.0], [6.0, 22.7, 8.0, 9.0, 22.7, 1.0]]]])
-    restored = torch.Tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, 22.7, 1.0]]]])
+    base = torch.tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, np.nan, 1.0]]]]).to(device)
+    expected = torch.tensor([[[[1.0, 2.0, 3.0, 22.7, 5.0, 1.0], [6.0, 22.7, 8.0, 9.0, 22.7, 1.0]]]]).to(device)
+    restored = torch.tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, 22.7, 1.0]]]]).to(device)
     return base, expected, restored
 
 
 @pytest.fixture()
-def non_default_constant_data():
+def non_default_constant_data(device):
     # one sample, one time step, two grid points, 6 variables
-    base = torch.Tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, np.nan, 1.0]]]])
-    expected = torch.Tensor([[[[1.0, 2.0, 3.0, 10.0, 5.0, 1.0], [6.0, 3.0, 8.0, 9.0, 3.0, 1.0]]]])
-    restored = torch.Tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, 3.0, 1.0]]]])
+    base = torch.tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, np.nan, 1.0]]]]).to(device)
+    expected = torch.tensor([[[[1.0, 2.0, 3.0, 10.0, 5.0, 1.0], [6.0, 3.0, 8.0, 9.0, 3.0, 1.0]]]]).to(device)
+    restored = torch.tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, 3.0, 1.0]]]]).to(device)
     return base, expected, restored
 
 
@@ -175,16 +175,16 @@ def copy_imputer():
         },
     )
     name_to_index = {"x": 0, "y": 1, "z": 2, "q": 3, "other": 4, "prog": 5}
-    data_indices = IndexCollection(config=config, name_to_index=name_to_index)
+    data_indices = IndexCollection(data_config=config.data, name_to_index=name_to_index)
     return CopyImputer(config=config.data.imputer, statistics=None, data_indices=data_indices)
 
 
 @pytest.fixture()
-def copy_data():
+def copy_data(device):
     # one sample, one time step, two grid points, 6 variables
-    base = torch.Tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, np.nan, 1.0]]]])
-    expected = torch.Tensor([[[[1.0, 2.0, 3.0, 1.0, 5.0, 1.0], [6.0, 6.0, 8.0, 9.0, 6.0, 1.0]]]])
-    restored = torch.Tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, 6.0, 1.0]]]])
+    base = torch.tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, np.nan, 1.0]]]]).to(device)
+    expected = torch.tensor([[[[1.0, 2.0, 3.0, 1.0, 5.0, 1.0], [6.0, 6.0, 8.0, 9.0, 6.0, 1.0]]]]).to(device)
+    restored = torch.tensor([[[[1.0, 2.0, 3.0, np.nan, 5.0, 1.0], [6.0, np.nan, 8.0, 9.0, 6.0, 1.0]]]]).to(device)
     return base, expected, restored
 
 
@@ -195,6 +195,32 @@ fixture_combinations = (
     ("non_default_input_imputer", "non_default_input_data"),
     ("copy_imputer", "copy_data"),
 )
+
+
+def test_imputer_masks_are_runtime_state(non_default_constant_imputer, non_default_constant_data) -> None:
+    """Current-batch masks must not be module buffers or checkpoint state."""
+    imputer = non_default_constant_imputer
+    x, _, _ = non_default_constant_data
+
+    assert imputer.nan_locations is None
+    assert imputer.loss_mask_training is None
+    assert "nan_locations" not in dict(imputer.named_buffers())
+    assert "loss_mask_training" not in dict(imputer.named_buffers())
+
+    imputer.transform(x, in_place=False)
+
+    assert isinstance(imputer.nan_locations, torch.Tensor)
+    assert isinstance(imputer.loss_mask_training, torch.Tensor)
+    assert "nan_locations" not in dict(imputer.named_buffers())
+    assert "loss_mask_training" not in dict(imputer.named_buffers())
+
+
+def test_inverse_transform_requires_current_input(non_default_constant_imputer, non_default_constant_data) -> None:
+    """Inverse imputation needs a mask generated by the corresponding input."""
+    _, expected, _ = non_default_constant_data
+
+    with pytest.raises(RuntimeError, match="before the corresponding input"):
+        non_default_constant_imputer.inverse_transform(expected, in_place=False)
 
 
 @pytest.mark.parametrize(
@@ -259,12 +285,46 @@ def test_transform_with_nan_inference(imputer_fixture, data_fixture, request):
         expected_small_in,
         equal_nan=True,
     ), "Transform (in inference) does not handle NaNs correctly."
+    assert imputer.loss_mask_training is None
     # inverse transform on inference data
     imputer.transform(x_small_in, in_place=False)
     restored = imputer.inverse_transform(expected_small_out, in_place=False)
-    assert torch.allclose(
-        restored, x_small_out, equal_nan=True
-    ), "Inverse transform does not restore NaNs correctly in inference."
+    assert torch.allclose(restored, x_small_out, equal_nan=True), (
+        "Inverse transform does not restore NaNs correctly in inference."
+    )
+
+
+def test_transform_with_subset_data_index_is_noop(non_default_input_imputer, non_default_input_data) -> None:
+    """Subset transforms should be a no-op when skip_imputation is provided."""
+    x, _, _ = non_default_input_data
+    imputer = non_default_input_imputer
+
+    imputer.transform(x, in_place=False)
+    saved_mask = imputer.nan_locations.clone()
+
+    prog_index = imputer.data_indices.data.input.prognostic
+    x_subset = x[..., prog_index]
+    transformed = imputer.transform(x_subset, in_place=False, data_index=prog_index, skip_imputation=True)
+
+    assert torch.allclose(transformed, x_subset, equal_nan=True), (
+        "Subset transform should not modify the input when data_index is provided."
+    )
+    assert torch.equal(imputer.nan_locations, saved_mask), "Subset transform should not update the saved NaN mask."
+
+
+def test_inverse_transform_skip_imputation_is_noop(non_default_input_imputer, non_default_input_data) -> None:
+    """Inverse transform should be a no-op when skip_imputation is set."""
+    x, expected, _ = non_default_input_data
+    imputer = non_default_input_imputer
+
+    imputer.transform(x, in_place=False)
+    data_index = imputer.data_indices.data.input.prognostic
+    expected_prog = expected[..., data_index]
+
+    restored = imputer.inverse_transform(expected_prog, in_place=False, skip_imputation=True, data_index=data_index)
+    assert torch.allclose(restored, expected_prog, equal_nan=True), (
+        "Inverse transform should not modify the input when skip_imputation is set."
+    )
 
 
 @pytest.mark.parametrize(
@@ -291,9 +351,9 @@ def test_inverse_transform(imputer_fixture, data_fixture, request):
     transformed = imputer.transform(x, in_place=False)
     assert torch.allclose(transformed, expected, equal_nan=True), "Transform does not handle NaNs correctly."
     restored = imputer.inverse_transform(transformed, in_place=False)
-    assert torch.allclose(
-        restored, expected_restored, equal_nan=True
-    ), "Inverse transform does not restore NaNs correctly."
+    assert torch.allclose(restored, expected_restored, equal_nan=True), (
+        "Inverse transform does not restore NaNs correctly."
+    )
 
 
 @pytest.mark.parametrize(
@@ -317,12 +377,15 @@ def test_mask_saving(imputer_fixture, data_fixture, request):
 def test_loss_nan_mask(imputer_fixture, data_fixture, request):
     """Check that the imputer correctly transforms a tensor with NaNs."""
     x, _, _ = request.getfixturevalue(data_fixture)
-    expected = torch.tensor([[[1.0, 1.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]]])  # only prognostic and diagnostic variables
+    expected = torch.tensor(
+        [[[1.0, 1.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]]],
+        device=x.device,
+    )  # only prognostic and diagnostic variables
     imputer = request.getfixturevalue(imputer_fixture)
     imputer.transform(x)
-    assert torch.allclose(
-        imputer.loss_mask_training, expected
-    ), "Transform does not calculate NaN-mask for loss function scaling correctly."
+    assert torch.allclose(imputer.loss_mask_training, expected), (
+        "Transform does not calculate NaN-mask for loss function scaling correctly."
+    )
 
 
 @pytest.mark.parametrize(
@@ -341,9 +404,9 @@ def test_reuse_imputer(imputer_fixture, data_fixture, request):
     x2 = x**2.0
     _ = imputer.transform(x2, in_place=False)
     transformed2 = imputer.transform(x, in_place=False)
-    assert torch.allclose(
-        transformed2, expected, equal_nan=True
-    ), "Imputer does not reuse mask correctly on subsequent runs."
+    assert torch.allclose(transformed2, expected, equal_nan=True), (
+        "Imputer does not reuse mask correctly on subsequent runs."
+    )
 
 
 @pytest.mark.parametrize(
@@ -360,9 +423,9 @@ def test_changing_nan_locations(imputer_fixture, data_fixture, request):
     transformed = imputer.transform(x, in_place=False)
     assert torch.allclose(transformed, expected, equal_nan=True), "Transform does not handle NaNs correctly."
     restored = imputer.inverse_transform(transformed, in_place=False)
-    assert torch.allclose(
-        restored, expected_restored, equal_nan=True
-    ), "Inverse transform does not restore NaNs correctly."
+    assert torch.allclose(restored, expected_restored, equal_nan=True), (
+        "Inverse transform does not restore NaNs correctly."
+    )
     assert torch.equal(imputer.nan_locations, expected_mask), "Mask not saved correctly after first run."
 
     # change nan locations by rolling the tensor
@@ -372,11 +435,11 @@ def test_changing_nan_locations(imputer_fixture, data_fixture, request):
     # reduce time dimension
     expected_mask = torch.isnan(x)[:, 0][..., imputer.data_indices.data.input.full]
     imputer.transform(x, in_place=False)
-    assert torch.allclose(
-        imputer.transform(x, in_place=False), expected, equal_nan=True
-    ), "Transform does not handle changed NaNs correctly."
+    assert torch.allclose(imputer.transform(x, in_place=False), expected, equal_nan=True), (
+        "Transform does not handle changed NaNs correctly."
+    )
     restored = imputer.inverse_transform(imputer.transform(x, in_place=False), in_place=False)
-    assert torch.allclose(
-        restored, expected_restored, equal_nan=True
-    ), "Inverse transform does not restore changed NaNs correctly."
+    assert torch.allclose(restored, expected_restored, equal_nan=True), (
+        "Inverse transform does not restore changed NaNs correctly."
+    )
     assert torch.equal(imputer.nan_locations, expected_mask), "Mask not saved correctly after changing nan locations."

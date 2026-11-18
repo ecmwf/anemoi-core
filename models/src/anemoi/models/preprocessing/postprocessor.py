@@ -1,4 +1,4 @@
-# (C) Copyright 2024 Anemoi contributors.
+# (C) Copyright 2024-2026 Anemoi contributors.
 #
 # This software is licensed under the terms of the Apache Licence Version 2.0
 # which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
@@ -76,7 +76,6 @@ class Postprocessor(BasePreprocessor):
 
         # Create indices for postprocessing
         for name in self.data_indices.data.output.name_to_index:
-
             method = self.methods.get(name, self.default)
             if method == "none":
                 LOGGER.debug(f"Postprocessor: skipping {name} as no postprocessing method is specified")

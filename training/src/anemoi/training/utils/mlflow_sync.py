@@ -1,4 +1,4 @@
-# (C) Copyright 2024 Anemoi contributors.
+# (C) Copyright 2024-2026 Anemoi contributors.
 #
 # This software is licensed under the terms of the Apache Licence Version 2.0
 # which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 
+import getpass
 import logging
 import os
 import shutil
@@ -19,21 +20,25 @@ from urllib.parse import urlparse
 
 import mlflow.entities
 
-from anemoi.training.diagnostics.mlflow import MAX_PARAMS_LENGTH
+from anemoi.training.diagnostics.mlflow.utils import check_params_length
 from anemoi.training.diagnostics.mlflow.utils import clean_config_params
+from anemoi.training.diagnostics.mlflow.utils import get_max_params_length
+from anemoi.training.diagnostics.mlflow.utils import rewrite_lineage
+from anemoi.training.diagnostics.mlflow.utils import update_run_id
 
 
 def export_log_output_file_path() -> tempfile._TemporaryFileWrapper:
     # to set up the file where to send the output logs
     if not os.getenv("TMPDIR") and not os.getenv("SCRATCH"):
         error_msg = "Please set one of those variables TMPDIR:{} or SCRATCH:{} to proceed.".format(
-            os.environ["SCRATCH"],
-            os.environ["TMPDIR"],
+            os.getenv("TMPDIR", "not set"),
+            os.getenv("SCRATCH", "not set"),
         )
         raise ValueError(error_msg)
 
     tmpdir = os.environ["TMPDIR"] if os.getenv("TMPDIR") else os.environ["SCRATCH"]
-    user = os.environ["USER"]
+    # Not os.environ["USER"]: a container often has no USER.
+    user = getpass.getuser()
     Path(tmpdir).mkdir(parents=True, exist_ok=True)
     temp = tempfile.NamedTemporaryFile(dir=tmpdir, prefix=f"{user}_")  # noqa: SIM115
     os.environ["MLFLOW_EXPORT_IMPORT_LOG_OUTPUT_FILE"] = temp.name
@@ -63,6 +68,7 @@ from mlflow.utils.validation import MAX_PARAMS_TAGS_PER_BATCH  # noqa: E402
 try:
     import mlflow_export_import.common.utils as mlflow_utils
     from mlflow_export_import.client.client_utils import create_http_client
+    from mlflow_export_import.common import utils
     from mlflow_export_import.run.export_run import _get_metrics_with_steps
     from mlflow_export_import.run.export_run import _inputs_to_dict
     from mlflow_export_import.run.import_run import _import_inputs
@@ -70,7 +76,10 @@ try:
     from mlflow_export_import.run.run_data_importer import _log_metrics
 
 except ImportError:
-    msg = "The 'mlflow-export-import' package is not installed. Please install it from https://github.com/mlflow/mlflow-export-import"
+    msg = (
+        "The 'mlflow-export-import' package is not installed."
+        "Please install it from https://github.com/mlflow/mlflow-export-import"
+    )
     raise ImportError(msg) from None
 
 LOGGER = logging.getLogger(__name__)
@@ -83,10 +92,21 @@ def _log_tags(
     run_id: str,
     batch_size: int,
     src_user_id: str,
+    extra_tags: dict,
 ) -> None:
     def get_data(run_dct: dict, *args) -> list:
         del args  # unused
         tags = run_dct["tags"]
+        for tag in extra_tags:
+            if tag in tags:
+                LOGGER.warning(
+                    "Tag %s already exists in the run tags with value %s. "
+                    "It will be overwritten with the new value %s.",
+                    tag,
+                    tags[tag],
+                    extra_tags[tag],
+                )
+        tags.update(extra_tags)
         tags = list(starmap(RunTag, tags.items()))
         user_id = _get_user()
         tags.append(RunTag(MLFLOW_USER, user_id))
@@ -105,15 +125,9 @@ def _log_tags(
 
 def _log_params(client: mlflow.MlflowClient, run_dct: dict[str, Any], run_id: str, batch_size: int) -> None:
     def get_data(run_dct: dict[str, Any], args: Any = None) -> list[mlflow.entities.Param]:  # noqa: ARG001
+        # the params length is checked on the source run in MlFlowSync.sync
         cleaned_run_dct = clean_config_params(run_dct["params"])
         LOGGER.info("Logging %s parameters", len(cleaned_run_dct))
-        if len(cleaned_run_dct) > MAX_PARAMS_LENGTH:
-            msg = (
-                f"Too many params: {len(cleaned_run_dct)} > {MAX_PARAMS_LENGTH}",
-                "Please revisit the fields being logged and add redundant or irrelevant "
-                "ones to the clean_config_params function.",
-            )
-            raise ValueError(msg)
         return [mlflow.entities.Param(k, v) for k, v in cleaned_run_dct.items()]
 
     def log_data(run_id: str, params: dict[str, Any]) -> None:
@@ -122,7 +136,13 @@ def _log_params(client: mlflow.MlflowClient, run_dct: dict[str, Any], run_id: st
     _log_data(run_dct, run_id, batch_size, get_data, log_data)
 
 
-def import_run_data(mlflow_client: mlflow.MlflowClient, run_dct: dict, run_id: str, src_user_id: str) -> None:
+def import_run_data(
+    mlflow_client: mlflow.MlflowClient,
+    run_dct: dict,
+    run_id: str,
+    src_user_id: str,
+    extra_tags: dict,
+) -> None:
 
     _log_params(mlflow_client, run_dct, run_id, MAX_PARAMS_TAGS_PER_BATCH)
     _log_metrics(mlflow_client, run_dct, run_id, MAX_METRICS_PER_BATCH)
@@ -132,6 +152,7 @@ def import_run_data(mlflow_client: mlflow.MlflowClient, run_dct: dict, run_id: s
         run_id,
         MAX_PARAMS_TAGS_PER_BATCH,
         src_user_id,
+        extra_tags,
     )
 
 
@@ -146,6 +167,8 @@ class MlFlowSync:
         experiment_name: str = "anemoi_debug",
         export_deleted_runs: bool = False,
         log_level: str = "INFO",
+        log_model: bool = False,
+        extra_tags: dict | None = None,
     ) -> None:
         self.source_tracking_uri = source_tracking_uri
         self.dest_tracking_uri = dest_tracking_uri
@@ -153,38 +176,30 @@ class MlFlowSync:
         self.experiment_name = experiment_name
         self.export_deleted_runs = export_deleted_runs
         self.log_level = log_level
+        self.log_model = log_model
+        self.extra_tags = extra_tags if extra_tags is not None else {}
 
         LOGGER.setLevel(self.log_level)
 
     @staticmethod
     def update_run_id(params: dict, key: str, new_run_id: str, src_run_id: str, run_type: str) -> dict:
-        params[f"config.training.{key}"] = new_run_id
-        params[f"config.training.{run_type}_{key}"] = src_run_id
+        return update_run_id(params, key, new_run_id=new_run_id, src_run_id=src_run_id, run_type=run_type)
 
-        if key == "run_id":
-            params[f"metadata.{run_type}_{key}"] = src_run_id
-            params[f"metadata.{key}"] = new_run_id
-        return params
-
-    def update_parent_run_info(self, tags: dict, tag_key: str, tag_dest: str, dst_run_id: str, run_type: str) -> dict:
+    def _find_dst_run_id(self, src_run_id: str, run_type: str) -> str | None:
+        """Destination run id of an already synced run (parent or fork source), or None."""
         mlflow.set_tracking_uri(self.dest_tracking_uri)
 
         # Check if there is already a parent run in the destination tracking uri
         runs = mlflow.search_runs(
             experiment_ids=mlflow.get_experiment_by_name(self.experiment_name).experiment_id,
-            filter_string=f"params.metadata.{run_type}_run_id = '{tags[tag_key]}'",
+            filter_string=f"params.metadata.{run_type}_run_id = '{src_run_id}'",
         )
 
-        if not runs.empty:
-            if (runs.shape[0] > 1) and ("tags.resumedRun" in runs.columns):
-                new_parent_run_id = runs[runs["tags.resumedRun"] != "True"].run_id.iloc[0]
-            else:
-                new_parent_run_id = runs.iloc[0].run_id  # read the parent run online run_id
-        else:
-            new_parent_run_id = dst_run_id
-        tags[tag_dest] = tags[tag_key]  # keep offline parent run_id
-        tags[tag_key] = new_parent_run_id  # update new online parent run_id
-        return tags
+        if runs.empty:
+            return None
+        if (runs.shape[0] > 1) and ("tags.resumedRun" in runs.columns):
+            return runs[runs["tags.resumedRun"] != "True"].run_id.iloc[0]
+        return runs.iloc[0].run_id  # read the parent run online run_id
 
     def check_run_is_logged(self, status: str = "FINISHED", server2server: bool = False) -> bool:
         """Blocks sync if top-level parent run or single runs are unavailable."""
@@ -255,68 +270,25 @@ class MlFlowSync:
         src_run_id: str,
         run_type: str = "offline",
     ) -> (dict, dict):
+        return rewrite_lineage(
+            params,
+            tags,
+            dst_run_id=dst_run_id,
+            src_run_id=src_run_id,
+            resolve=lambda related_run_id: self._find_dst_run_id(related_run_id, run_type),
+            run_type=run_type,
+        )
 
-        if (params["config.training.fork_run_id"] == "None") and (params["metadata.run_id"] == src_run_id):
-            params = self.update_run_id(
-                params,
-                "run_id",
-                new_run_id=dst_run_id,
-                src_run_id=src_run_id,
-                run_type=run_type,
-            )
+    @staticmethod
+    def check_params_length(params: dict[str, Any]) -> None:
+        """Check the source run params against the run's own `max_params_length`.
 
-        elif "forkedRun" in tags:
-            try:
-                tags = self.update_parent_run_info(
-                    tags=tags,
-                    tag_key="forkedRunId",
-                    tag_dest=f"{run_type}.forkedRunId",
-                    dst_run_id=dst_run_id,
-                    run_type=run_type,
-                )
-                params = self.update_run_id(
-                    params,
-                    "fork_run_id",
-                    new_run_id=tags["forkedRunId"],
-                    src_run_id=tags[f"{run_type}.forkedRunId"],
-                    run_type=run_type,
-                )
-                params = self.update_run_id(
-                    params,
-                    "run_id",
-                    new_run_id=dst_run_id,
-                    src_run_id=src_run_id,
-                    run_type=run_type,
-                )
-
-            except AttributeError:
-                LOGGER.warning("No forked run parent found")
-
-        elif "resumedRun" in tags:
-            try:
-                tags = self.update_parent_run_info(
-                    tags=tags,
-                    tag_key="mlflow.parentRunId",
-                    tag_dest=f"mlflow.{run_type}.parentRunId",
-                    dst_run_id=dst_run_id,
-                    run_type=run_type,
-                )
-                params = self.update_run_id(
-                    params,
-                    "run_id",
-                    new_run_id=tags["mlflow.parentRunId"],
-                    src_run_id=tags[f"mlflow.{run_type}.parentRunId"],
-                    run_type=run_type,
-                )
-
-                # in the offline case that's the local folder name for the resumed run
-                # in the server2server case that's the source server run_id of the resumed run
-                params[f"config.training.{run_type}_self_run_id"] = src_run_id
-
-            except AttributeError:
-                LOGGER.warning("No parent run found")
-
-        return params, tags
+        Done on the source params, before the run ids are rewritten, so that the
+        params added by the sync do not count towards the limit, and before the
+        destination run is created, so that no empty run is left on failure.
+        """
+        num_params = len(clean_config_params(dict(params)))
+        check_params_length(num_params, get_max_params_length(params))
 
     def sync(
         self,
@@ -356,6 +328,8 @@ class MlFlowSync:
         run_info = mlflow_utils.strip_underscores(run.info)
         src_user_id = run_info["user_id"]
 
+        self.check_params_length(run.data.params)
+
         exp_id = self._get_dst_experiment_id(dest_mlflow_client=dest_mlflow_client)
         dst_run = dest_mlflow_client.create_run(exp_id)
         dst_run_id = dst_run.info.run_id
@@ -388,8 +362,32 @@ class MlFlowSync:
             "params": params,
             "metrics": _get_metrics_with_steps(src_mlflow_client, run),
             "tags": tags,
-            "inputs": _inputs_to_dict(run.inputs),
+            "inputs": {
+                "dataset_inputs": _inputs_to_dict(run.inputs),
+            },
         }
+
+        src_run_dct["inputs"]["model_inputs"] = [utils.strip_underscores(model) for model in run.inputs.model_inputs]
+
+        if self.log_model:
+            from mlflow_export_import.logged_model.import_logged_model import import_logged_model
+
+            for model in src_run_dct["inputs"]["model_inputs"]:
+                model_path = (
+                    run.data.params["config.diagnostics.log.mlflow.save_dir"]
+                    + "/"
+                    + run.info.run_id
+                    + "/"
+                    + model["model_id"]
+                )
+                import_logged_model(
+                    input_dir=model_path,
+                    experiment_name="test",
+                    run_id=run.info_run_id,
+                    mlflow_client=src_mlflow_client,
+                    model_type="input",
+                    step=model["step"],
+                )
 
         try:
             LOGGER.info("Starting to export run data")
@@ -399,6 +397,7 @@ class MlFlowSync:
                 src_run_dct,
                 dst_run_id,
                 src_user_id,
+                self.extra_tags,
             )
             _import_inputs(http_client, src_run_dct, dst_run_id)
 
@@ -412,7 +411,9 @@ class MlFlowSync:
 
             traceback.print_exc()
             LOGGER.exception(
-                "Importing run %s of experiment %s failed",
+                "Importing run %s of experiment %s failed."
+                "Make sure you're using the latest version of mlflow_export_import"
+                "Please install it from https://github.com/mlflow/mlflow-export-import",
                 dst_run_id,
                 self.experiment_name,
             )

@@ -1,4 +1,4 @@
-# (C) Copyright 2024 Anemoi contributors.
+# (C) Copyright 2024-2026 Anemoi contributors.
 #
 # This software is licensed under the terms of the Apache Licence Version 2.0
 # which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
@@ -50,15 +50,15 @@ class LatLonNodes(BaseNodeBuilder):
         self.latitudes = latitudes if isinstance(latitudes, torch.Tensor) else torch.tensor(latitudes)
         self.longitudes = longitudes if isinstance(longitudes, torch.Tensor) else torch.tensor(longitudes)
 
-        assert len(self.latitudes) == len(
-            self.longitudes
-        ), f"Lenght of latitudes and longitudes must match but {len(self.latitudes)}!={len(self.longitudes)}."
-        assert self.latitudes.ndim == 1 or (
-            self.latitudes.ndim == 2 and self.latitudes.shape[1] == 1
-        ), "latitudes must have shape (N, ) or (N, 1)."
-        assert self.longitudes.ndim == 1 or (
-            self.longitudes.ndim == 2 and self.longitudes.shape[1] == 1
-        ), "longitudes must have shape (N, ) or (N, 1)."
+        assert len(self.latitudes) == len(self.longitudes), (
+            f"Lenght of latitudes and longitudes must match but {len(self.latitudes)}!={len(self.longitudes)}."
+        )
+        assert self.latitudes.ndim == 1 or (self.latitudes.ndim == 2 and self.latitudes.shape[1] == 1), (
+            "latitudes must have shape (N, ) or (N, 1)."
+        )
+        assert self.longitudes.ndim == 1 or (self.longitudes.ndim == 2 and self.longitudes.shape[1] == 1), (
+            "longitudes must have shape (N, ) or (N, 1)."
+        )
 
     def get_coordinates(self) -> torch.Tensor:
         """Get the coordinates of the nodes.

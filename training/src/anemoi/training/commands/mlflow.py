@@ -1,4 +1,4 @@
-# (C) Copyright 2024 Anemoi contributors.
+# (C) Copyright 2024-2026 Anemoi contributors.
 #
 # This software is licensed under the terms of the Apache Licence Version 2.0
 # which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
@@ -12,11 +12,97 @@ import argparse
 import getpass
 import json
 import logging
+from datetime import UTC
 from pathlib import Path
 
 from anemoi.training.commands import Command
 
 LOGGER = logging.getLogger(__name__)
+
+
+def prepare_mlflow_run_id(
+    config: dict,
+    owner: str = getpass.getuser(),
+    run_name: str | None = None,
+) -> tuple[str, str]:
+    """Prepare MLflow run metadata.
+
+    Parameters
+    ----------
+    config : dict
+        Training configuration.
+    owner : str
+        Owner of the training run.
+    run_name : str or None
+        MLflow run name.
+
+    Returns
+    -------
+    run_id : str
+        The MLflow run ID.
+    experiment_id : str
+        The MLflow experiment ID.
+    """
+    import mlflow
+
+    from anemoi.training.checkpoint.sources.run import run_identity_from_config
+    from anemoi.training.diagnostics.mlflow.logger import AnemoiMLflowLogger
+    from anemoi.utils.mlflow.client import AnemoiMlflowClient
+
+    # Create MLflow client and get experiment
+    client = AnemoiMlflowClient(config.diagnostics.log.mlflow.tracking_uri, authentication=True)
+    experiment = client.get_experiment_by_name(config.diagnostics.log.mlflow.experiment_name)
+    experiment_id = (
+        experiment.experiment_id
+        if experiment is not None
+        else client.create_experiment(config.diagnostics.log.mlflow.experiment_name)
+    )
+
+    # An existing run to attach to is expressed as a resume RunIdSource under
+    # training.checkpoint.source (a fork mints a fresh run, so it falls through to
+    # creating one below). The source class decides what the block means
+    # (``run_identity_from_config`` resolves it through ``source_class_from_config``),
+    # so a subclass of RunIdSource attaches like its parent; matching the end of the
+    # ``_target_`` string here is how this command and the trainer drifted apart.
+    existing_run_id = run_identity_from_config(config)[0]
+
+    if existing_run_id is not None:  # Existing run_id
+        LOGGER.info("Existing run_id: %s", existing_run_id)
+        try:
+            client.get_run(existing_run_id)
+        except ValueError as e:
+            msg = "Invalid run_id provided."
+            raise ValueError(msg) from e
+        # Return the run being attached to, not None: the caller unpacks two values
+        # and writes them to the metadata file the launch script reads. Returning
+        # None raised ``TypeError: cannot unpack non-sequence NoneType object`` and
+        # left that file unwritten.
+        return existing_run_id, experiment_id
+
+    # Create a new run attached to the experiment
+    run_name = run_name if run_name is not None else config.diagnostics.log.mlflow.run_name
+    run = client.create_run(experiment_id, run_name=run_name)
+    run_id = run.info.run_id
+    LOGGER.info("Creating new run_id: %s", run_id)
+
+    # Log metadata to MLflow server
+    mlflow.set_tracking_uri(config.diagnostics.log.mlflow.tracking_uri)
+    client.set_tag(run_id, "mlflow.user", owner)
+    client.set_tag(run_id, "dry_run", True)
+    client.set_tag(run_id, "mlflow.source.name", "anemoi-training mlflow prepare")
+
+    info = client.anemoi_auth.user_info()
+    client.set_tag(run_id, "prepare.user", info.name)
+    client.set_tag(run_id, "prepare.username", info.username)
+    AnemoiMLflowLogger.log_hyperparams_in_mlflow(
+        client,
+        run_id,
+        config,
+        expand_keys=config.diagnostics.log.mlflow.expand_hyperparams,
+        clean_params=False,
+    )
+
+    return run_id, experiment_id
 
 
 class MlFlow(Command):
@@ -111,6 +197,24 @@ class MlFlow(Command):
             "-v",
             action="store_true",
         )
+        sync.add_argument(
+            "--incremental",
+            action="store_true",
+            help=(
+                "Update the same server run on every call, sending only what is new. Safe to run while the "
+                "training is still running. The source must be an offline store. A run must be synced either "
+                "with or without --incremental, not both."
+            ),
+        )
+        sync.add_argument(
+            "--status",
+            choices=["FINISHED", "FAILED", "KILLED"],
+            default=None,
+            help=(
+                "With --incremental: the final status of the server run. By default the server run takes the "
+                "offline status once the offline run has ended, and stays RUNNING until then."
+            ),
+        )
 
         help_msg = "Create an MLflow run_id given a training configuration."
         prepare = subparsers.add_parser(
@@ -140,17 +244,11 @@ class MlFlow(Command):
             type=Path,
             help="Output file path.",
         )
-        prepare.add_argument(
-            "--verbose",
-            "-v",
-            action="store_true",
-        )
 
     @staticmethod
     def run(args: argparse.Namespace) -> None:  # noqa: C901
         if args.subcommand == "login":
             from datetime import datetime
-            from datetime import timezone
 
             from anemoi.utils.mlflow.auth import TokenAuth
 
@@ -161,8 +259,8 @@ class MlFlow(Command):
                     return
                 LOGGER.info("Known servers:")
                 for url, refresh_expires in servers:
-                    expires = datetime.fromtimestamp(refresh_expires, tz=timezone.utc)
-                    if expires < datetime.now(tz=timezone.utc):
+                    expires = datetime.fromtimestamp(refresh_expires, tz=UTC)
+                    if expires < datetime.now(tz=UTC):
                         LOGGER.info(" - %s (expired, login required)", url)
                         continue
                     LOGGER.info(" - %s (expires: %s UTC)", url, expires.strftime("%Y-%m-%d %H:%M:%S"))
@@ -184,8 +282,23 @@ class MlFlow(Command):
             return
 
         if args.subcommand == "sync":
-            from anemoi.training.utils.mlflow_sync import MlFlowSync
+            from urllib.parse import urlparse
+
             from anemoi.utils.mlflow.utils import health_check
+
+            if args.incremental:
+                source = urlparse(args.source)
+                if source.scheme and source.netloc:
+                    msg = "--incremental needs an offline store as source, not a tracking server"
+                    raise ValueError(msg)
+                if args.export_deleted_runs:
+                    msg = "--export-deleted-runs cannot be used with --incremental"
+                    raise ValueError(msg)
+            elif args.status:
+                msg = "--status can only be used with --incremental"
+                raise ValueError(msg)
+
+            extra_tags = {}
 
             if args.authentication:
                 from anemoi.utils.mlflow.auth import TokenAuth
@@ -194,9 +307,29 @@ class MlFlow(Command):
                 auth.login()
                 auth.authenticate()
 
+                info = auth.user_info()
+                extra_tags["sync.user"] = info.name
+                extra_tags["sync.username"] = info.username
+
             health_check(args.destination)
 
             log_level = "DEBUG" if args.verbose else "INFO"
+
+            if args.incremental:
+                from anemoi.training.utils.mlflow_incremental_sync import LOGGER as SYNC_LOGGER
+                from anemoi.training.utils.mlflow_incremental_sync import MlFlowIncrementalSync
+
+                SYNC_LOGGER.setLevel(log_level)
+                MlFlowIncrementalSync(
+                    args.source,
+                    args.destination,
+                    args.experiment_name,
+                    authentication=args.authentication,
+                    extra_tags=extra_tags,
+                ).sync(args.run_id, status=args.status)
+                return
+
+            from anemoi.training.utils.mlflow_sync import MlFlowSync
 
             MlFlowSync(
                 args.source,
@@ -205,58 +338,22 @@ class MlFlow(Command):
                 args.experiment_name,
                 args.export_deleted_runs,
                 log_level,
+                extra_tags=extra_tags,
             ).sync()
             return
 
         if args.subcommand == "prepare":
-            import mlflow
             from hydra import compose
             from hydra import initialize
-
-            from anemoi.training.diagnostics.mlflow.logger import AnemoiMLflowLogger
-            from anemoi.utils.mlflow.client import AnemoiMlflowClient
 
             # Load configuration and resolve schema
             with initialize(version_base=None, config_path="./"):
                 config = compose(config_name=args.config_name)
 
-            # Create MLflow client and get experiment
-            client = AnemoiMlflowClient(config.diagnostics.log.mlflow.tracking_uri, authentication=True)
-            experiment = client.get_experiment_by_name(config.diagnostics.log.mlflow.experiment_name)
-            experiment_id = (
-                experiment.experiment_id
-                if experiment is not None
-                else client.create_experiment(config.diagnostics.log.mlflow.experiment_name)
-            )
-
-            # Parse configuration
-            if config.training.run_id is not None:  # Existing run_id
-                LOGGER.info("Existing run_id: %s", config.training.run_id)
-                try:
-                    client.get_run(config.training.run_id)
-                except ValueError as e:
-                    msg = "Invalid run_id provided."
-                    raise ValueError(msg) from e
-                return
-
-            # Create a new run attached to the experiment
-            run_name = args.run_name if args.run_name is not None else config.diagnostics.log.mlflow.run_name
-            run = client.create_run(experiment_id, run_name=run_name)
-            run_id = run.info.run_id
-            LOGGER.info("Creating new run_id: %s", run_id)
-
-            # Log metadata to MLflow server
-            mlflow.set_tracking_uri(config.diagnostics.log.mlflow.tracking_uri)
-            client.set_tag(run_id, "mlflow.user", args.owner)
-            client.set_tag(run_id, "dry_run", True)
-            client.set_tag(run_id, "mlflow.source.name", "anemoi-training mlflow prepare")
-            AnemoiMLflowLogger.log_hyperparams_in_mlflow(
-                client,
-                run_id,
-                config,
-                expand_keys=config.diagnostics.log.mlflow.expand_hyperparams,
-                log_hyperparams=True,
-                clean_params=False,
+            run_id, experiment_id = prepare_mlflow_run_id(
+                config=config,
+                owner=args.owner,
+                run_name=args.run_name,
             )
 
             # Dump run ID in output file
@@ -267,9 +364,9 @@ class MlFlow(Command):
                 "experiment_name": config.diagnostics.log.mlflow.experiment_name,
                 "tracking_uri": config.diagnostics.log.mlflow.tracking_uri,
             }
+
             with Path.open(args.output, "w") as fp:
                 json.dump(mlflow_metadata, fp)
-
             return
         return
 

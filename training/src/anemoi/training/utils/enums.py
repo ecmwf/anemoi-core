@@ -8,10 +8,16 @@
 # nor does it submit to any jurisdiction.
 
 from enum import IntEnum
+from typing import Literal
 
 
 class TensorDim(IntEnum):
     BATCH_SIZE = 0
-    ENSEMBLE_DIM = 1
-    GRID = 2
-    VARIABLE = 3
+    TIME = 1
+    ENSEMBLE_DIM = 2
+    GRID = 3
+    VARIABLE = 4
+
+
+# Dimension names allowed in the norm_over setting of an energy score.
+EnergyScoreDimension = Literal["time", "grid", "variables"]
