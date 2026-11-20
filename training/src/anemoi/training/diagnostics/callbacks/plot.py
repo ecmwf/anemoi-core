@@ -458,20 +458,19 @@ class BasePerBatchPlotCallback(BasePlotCallback):
         **kwargs,
     ) -> None:
         if batch_idx % self.every_n_batches == 0:
-
             batch = self._prepare_batch(pl_module, batch)
-            # gather tensors if necessary
+            # Lightning hands us the batch returned by `on_after_batch_transfer`, so it sits on the
+            # projected grid like the predictions do — `grid_shard_sizes`, not the reader `shard_sizes`.
             batch = {
-                dataset_name: pl_module.allgather_batch(dataset_tensor, dataset_name)
+                dataset_name: pl_module.allgather_batch(dataset_tensor, pl_module.grid_shard_sizes[dataset_name])
                 for dataset_name, dataset_tensor in batch.items()
             }
             preds = output.predictions
             if not isinstance(preds, list):
-
                 raise TypeError(preds)
             gathered_predictions = [
                 {
-                    dataset_name: pl_module.allgather_batch(dataset_pred, dataset_name)
+                    dataset_name: pl_module.allgather_batch(dataset_pred, pl_module.grid_shard_sizes[dataset_name])
                     for dataset_name, dataset_pred in pred.items()
                 }
                 for pred in preds
@@ -481,12 +480,12 @@ class BasePerBatchPlotCallback(BasePlotCallback):
             # have been moved to the cpu (and then the denormalising would fail as the 'input_tensor' would be on CUDA
             # but internal ones would be on the cpu), The lines below allow to address this problem
             self.post_processors = copy.deepcopy(pl_module.model.post_processors)
-            for dataset_name in self.post_processors:
+            for dataset_name in batch:
                 for post_processor in self.post_processors[dataset_name].processors.values():
                     if isinstance(getattr(post_processor, "nan_locations", None), torch.Tensor):
                         post_processor.nan_locations = pl_module.allgather_batch(
                             post_processor.nan_locations,
-                            dataset_name,
+                            pl_module.grid_shard_sizes[dataset_name],
                         )
                 self.post_processors[dataset_name] = self.post_processors[dataset_name].cpu()
 
@@ -499,10 +498,11 @@ class BasePerBatchPlotCallback(BasePlotCallback):
                 metrics=output.metrics,
                 predictions=gathered_predictions,
             )
+            # A batch may hold only some datasets (e.g. one domain with MultiDomainLoadingPolicy).
             self.plot(
                 trainer,
                 pl_module,
-                self.dataset_names,
+                [dataset_name for dataset_name in self.dataset_names if dataset_name in batch],
                 output,
                 batch,
                 batch_idx,
@@ -546,7 +546,6 @@ class BasePerEpochPlotCallback(BasePlotCallback):
         **kwargs,
     ) -> None:
         if trainer.current_epoch % self.every_n_epochs == 0:
-
             self.plot(
                 trainer,
                 pl_module,
@@ -829,6 +828,8 @@ class LossCurvePlot(BasePerBatchPlotCallback):
 
         # gather nan-mask weight shards, don't gather if constant in grid dimension (broadcastable)
         for dataset in self.loss:
+            if dataset not in batch:
+                continue
             for leaf_loss in self.loss[dataset].iter_leaf_losses():
                 scaler = getattr(leaf_loss, "scaler", None)
                 if scaler is not None and "nan_mask_weights" in scaler:
@@ -838,7 +839,7 @@ class LossCurvePlot(BasePerBatchPlotCallback):
                         # with the gathered mask through the ScaleTensor API.
                         scaler.update_scaler(
                             "nan_mask_weights",
-                            pl_module.allgather_batch(nan_mask_weights, dataset),
+                            pl_module.allgather_batch(nan_mask_weights, pl_module.grid_shard_sizes[dataset]),
                         )
 
         return pl_module.plot_adapter.prepare_loss_batch(batch)
@@ -957,7 +958,7 @@ class BasePlotAdditionalMetrics(BasePerBatchPlotCallback):
         if auxiliary_output is None:
             return None
         return {
-            dataset_name: pl_module.allgather_batch(dataset_tensor, dataset_name)
+            dataset_name: pl_module.allgather_batch(dataset_tensor, pl_module.grid_shard_sizes[dataset_name])
             for dataset_name, dataset_tensor in auxiliary_output.items()
         }
 

@@ -11,7 +11,7 @@ import pytest
 from pydantic import TypeAdapter
 from pydantic import ValidationError
 
-from anemoi.models.schemas.models import Bounding
+from anemoi.models.schemas.bounding import BoundingSchema as Bounding
 
 _CFG = {
     "_target_": "anemoi.models.layers.bounding.HydrostaticGeopotential",

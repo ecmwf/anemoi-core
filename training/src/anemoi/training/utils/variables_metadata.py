@@ -9,6 +9,7 @@
 
 
 import logging
+from collections.abc import Mapping
 from functools import lru_cache
 
 from omegaconf import DictConfig
@@ -18,6 +19,45 @@ from anemoi.transform.variables import Variable
 
 LOG = logging.getLogger(__name__)
 GROUP_SPEC = str | list[str] | bool
+
+
+def check_datasets_variables_order(datasets_name_to_index: dict[str, dict[str, int]]) -> None:
+    """Check that all datasets have the same variables in the same order."""
+    orders = {
+        name: sorted(name_to_index, key=name_to_index.__getitem__)
+        for name, name_to_index in datasets_name_to_index.items()
+    }
+    (reference_name, reference), *others = orders.items()
+    for dataset_name, order in others:
+        if order != reference:
+            msg = (
+                f"Datasets '{reference_name}' and '{dataset_name}' must have the same variables in the same order, "
+                f"got {reference} and {order}."
+            )
+            raise ValueError(msg)
+
+
+def check_datasets_variables_compatibility(
+    datasets_variables: dict[str, dict[str, Variable]],
+    **options: object,
+) -> None:
+    """Check common variables for compatibility across datasets."""
+    dataset_names = list(datasets_variables)
+    for index, dataset_name in enumerate(dataset_names):
+        for other_name in dataset_names[index + 1 :]:
+            common_variables = datasets_variables[dataset_name].keys() & datasets_variables[other_name].keys()
+            try:
+                Variable.check_compatibility(
+                    {name: datasets_variables[dataset_name][name] for name in common_variables},
+                    {name: datasets_variables[other_name][name] for name in common_variables},
+                    **options,
+                )
+            except ValueError as error:
+                msg = (
+                    f"Variable compatibility check failed for dataset '{dataset_name}' "
+                    f"and dataset '{other_name}': {error}"
+                )
+                raise ValueError(msg) from error
 
 
 def extract_variables_metadata_from_checkpoint(
@@ -46,9 +86,12 @@ def _target_variables_to_ignore(
     unions the checkpoint's targets with the current collection's own ``target`` list.
     """
     ignore: dict[str, list[str]] = {}
-    for dataset_name, names in (ckpt_target_variables or {}).items():
+    # Anything but a mapping (e.g. an attribute a checkpoint never set) carries no target variables.
+    ckpt_target_variables = ckpt_target_variables if isinstance(ckpt_target_variables, Mapping) else {}
+    data_indices = data_indices if isinstance(data_indices, Mapping) else {}
+    for dataset_name, names in ckpt_target_variables.items():
         ignore[dataset_name] = list(names or [])
-    for dataset_name, indices in (data_indices or {}).items():
+    for dataset_name, indices in data_indices.items():
         current = list(getattr(indices, "target", None) or [])
         if current:
             ignore[dataset_name] = sorted(set(ignore.get(dataset_name, [])) | set(current))
@@ -59,6 +102,8 @@ def check_variables_metadata_compatibility(
     ckpt_variables_metadata: dict[str, dict] | None,
     dataset_metadata: dict[str, dict],
     ignore_variables: dict[str, list[str]] | list[str] | None = None,
+    *,
+    allow_subset: bool = False,
     **options: object,
 ) -> None:
     """Check unit compatibility between checkpoint and dataset variables_metadata.
@@ -75,6 +120,15 @@ def check_variables_metadata_compatibility(
     dataset_metadata : dict[str, dict]
         Per-dataset metadata from the current datamodule. Each entry is expected to have
         a ``"variables_metadata"`` key.
+    ignore_variables : dict[str, list[str]] | list[str] | None, optional
+        Loss-only (``target``) variables, per dataset or global, that are skipped when they
+        are present on one side only.
+    allow_subset : bool, optional
+        When True, tolerate the current data being a subset of the checkpoint's variables
+        (fine-tuning into a model with FEWER variables, issue #838): variables present only
+        in the checkpoint are dropped before the check, since there is no counterpart in the
+        current data to compare against. Unit compatibility is still enforced for every
+        shared variable. Default False keeps the strict equal-variable-set check.
     **options : object
         Additional keyword arguments forwarded to ``Variable.check_compatibility``
         (e.g. ``ignore_units``, ``ignore_processing_period``).
@@ -101,8 +155,7 @@ def check_variables_metadata_compatibility(
 
         if ds_var_meta is None:
             LOG.warning(
-                "Dataset '%s' does not contain variables_metadata. "
-                "Skipping unit compatibility check for this dataset.",
+                "Dataset '%s' does not contain variables_metadata. Skipping unit compatibility check for this dataset.",
                 dataset_name,
             )
             continue
@@ -118,16 +171,28 @@ def check_variables_metadata_compatibility(
         skip = {name for name in skip if (name in ckpt_var_meta) != (name in ds_var_meta)}
         if skip:
             LOG.info(
-                "Dataset '%s': ignoring loss-only (target) variables in the variables_metadata "
-                "compatibility check: %s",
+                "Dataset '%s': ignoring loss-only (target) variables in the variables_metadata compatibility check: %s",
                 dataset_name,
                 sorted(skip),
             )
 
-        ckpt_vars = {
-            name: Variable.from_dict(name, data) for name, data in ckpt_var_meta.items() if name not in skip
-        }
+        ckpt_vars = {name: Variable.from_dict(name, data) for name, data in ckpt_var_meta.items() if name not in skip}
         ds_vars = {name: Variable.from_dict(name, data) for name, data in ds_var_meta.items() if name not in skip}
+
+        if allow_subset:
+            # Fine-tuning into FEWER variables (issue #838): only the shared variables can be
+            # unit-checked. Variables present only in the checkpoint have no counterpart in the
+            # current data, so drop them here instead of failing the equal-set check.
+            ckpt_only = [name for name in ckpt_vars if name not in ds_vars]
+            if ckpt_only:
+                LOG.warning(
+                    "Skipping unit compatibility for %d checkpoint-only variable(s) absent from "
+                    "dataset '%s' (allow_variable_subset): %s",
+                    len(ckpt_only),
+                    dataset_name,
+                    sorted(ckpt_only),
+                )
+                ckpt_vars = {name: var for name, var in ckpt_vars.items() if name in ds_vars}
 
         try:
             Variable.check_compatibility(ckpt_vars, ds_vars, **options)
@@ -167,14 +232,12 @@ def check_loss_variable_units_compatibility(
         return
 
     for pred_var, target_var in zip(predicted_variables, target_variables, strict=True):
-
         if pred_var == target_var:
             continue
 
         if pred_var not in variables_metadata:
             LOG.warning(
-                "Predicted variable '%s' not found in variables_metadata. "
-                "Skipping unit check for pair ('%s', '%s').",
+                "Predicted variable '%s' not found in variables_metadata. Skipping unit check for pair ('%s', '%s').",
                 pred_var,
                 pred_var,
                 target_var,

@@ -474,28 +474,24 @@ def test_builder_injects_decoder_forcing_names(sp_statistics: dict) -> None:
 
     from anemoi.models.layers.bounding import _build_dataset_boundings
 
-    model_config = SimpleNamespace(
-        model=SimpleNamespace(
-            bounding=[
-                {"_target_": "anemoi.models.layers.bounding.ReluBounding", "variables": ["q_500"]},
-                {
-                    "_target_": "anemoi.models.layers.bounding.HydrostaticGeopotential",
-                    "levels": LEVELS,
-                    "normalizer": NORMALIZER_SP,
-                    "sp_anchor": "sp",
-                    "orography": "z",
-                    "orography_normalizer": "max",
-                },
-            ]
-        )
-    )
+    bounding_cfgs = [
+        {"_target_": "anemoi.models.layers.bounding.ReluBounding", "variables": ["q_500"]},
+        {
+            "_target_": "anemoi.models.layers.bounding.HydrostaticGeopotential",
+            "levels": LEVELS,
+            "normalizer": NORMALIZER_SP,
+            "sp_anchor": "sp",
+            "orography": "z",
+            "orography_normalizer": "max",
+        },
+    ]
     # decoder_forcing holds data-input indices; channels follow sorted index order.
     df_idx = torch.tensor(sorted(SP_NAME_TO_INDEX_STATS[n] for n in ("z", "lsm")), dtype=torch.int)
     data_indices = SimpleNamespace(
         model=SimpleNamespace(output=SimpleNamespace(name_to_index=SP_NAME_TO_INDEX)),
         data=SimpleNamespace(input=SimpleNamespace(name_to_index=SP_NAME_TO_INDEX_STATS, decoder_forcing=df_idx)),
     )
-    relu, hydro = _build_dataset_boundings(model_config, data_indices, sp_statistics)
+    relu, hydro = _build_dataset_boundings(bounding_cfgs, data_indices, sp_statistics)
     expected_order = sorted(("z", "lsm"), key=SP_NAME_TO_INDEX_STATS.get)
     assert hydro.orography_position == expected_order.index("z")
     assert not getattr(relu, "requires_decoder_forcing", False)

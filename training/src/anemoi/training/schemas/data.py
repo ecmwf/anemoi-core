@@ -13,7 +13,8 @@ from __future__ import annotations
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import Field
 
-from anemoi.models.schemas.data_processor import PreprocessorSchema  # noqa: TC002
+from anemoi.models.schemas.data_processor import PreprocessorSchema  # noqa: TC001
+from anemoi.models.schemas.spatial_processors import SpatialProcessorSchema  # noqa: TC001
 
 
 class DatasetDataSchema(PydanticBaseModel):
@@ -45,6 +46,11 @@ class DatasetDataSchema(PydanticBaseModel):
     processors: dict[str, PreprocessorSchema]
     "Layers of model performing computation on latent space. \
         Processors including imputers and normalizers are applied in order of definition. (single dataset mode)"
+    spatial_processor: SpatialProcessorSchema | None = Field(default=None)
+    (
+        "Spatial preprocessor applied to this dataset before normalization "
+        "(e.g. CrossGridProjector for downscaling). May change the grid dimension."
+    )
 
 
 class DataSchema(PydanticBaseModel):

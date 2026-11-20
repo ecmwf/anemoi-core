@@ -13,14 +13,15 @@ import math
 from abc import ABC
 from abc import abstractmethod
 from typing import Any
-from typing import Iterable
 from typing import Optional
 
 import torch
 from hydra.utils import get_class
 from hydra.utils import instantiate
+from omegaconf import OmegaConf
 from torch import nn
 
+from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.data_indices.tensor import InputTensorIndex
 from anemoi.models.layers.activations import leaky_hardtanh
 
@@ -53,6 +54,11 @@ class BaseBounding(nn.Module, ABC):
             A dictionary mapping the variable names to their corresponding indices in the statistics dictionary
         """
         super().__init__()
+        for var in variables:
+            if var not in name_to_index:
+                raise KeyError(
+                    f"{self.__class__.__name__}: variable '{var}' is not present in the name_to_index mapping."
+                )
 
         self.name_to_index = name_to_index
         self.variables = variables
@@ -312,8 +318,8 @@ class LeakyFractionBounding(FractionBounding):
 
 
 def _build_dataset_boundings(
-    model_config: Any,
-    data_indices: Any,
+    bounding_cfgs: Any,
+    data_indices: IndexCollection,
     statistics: dict | None,
 ) -> nn.ModuleList:
     """Build the list of model-output bounding modules from configuration.
@@ -326,17 +332,16 @@ def _build_dataset_boundings(
 
     Parameters
     ----------
-    model_config : Any
-        Object with a ``model`` attribute containing an iterable ``bounding``
-        (e.g. a list of Hydra configs). If absent or empty, an empty
-        ``nn.ModuleList`` is returned.
-    data_indices : Any
+    bounding_cfgs : Any
+        Iterable of bounding configs for one dataset (e.g. a list of Hydra
+        configs). If ``None`` or empty, an empty ``nn.ModuleList`` is returned.
+    data_indices : IndexCollection
         Object providing the mappings:
         ``data_indices.model.output.name_to_index`` and
         ``data_indices.data.input.name_to_index``. These are forwarded to each
         instantiated bounding module as ``name_to_index`` and
         ``name_to_index_stats`` respectively.
-    statistics : dict | None
+    statistics : dict[str, dict] | None
         Optional dataset/model statistics passed to each bounding module. Use
         ``None`` if not required by the configured classes.
 
@@ -347,7 +352,7 @@ def _build_dataset_boundings(
         ``model_config.model.bounding``. May be empty.
     """
 
-    bounding_cfgs: Iterable[Any] = getattr(getattr(model_config, "model", object()), "bounding", []) or []
+    bounding_cfgs = bounding_cfgs or []
 
     def decoder_forcing_names() -> list[str]:
         # Decoder-forcing channels in the order the task slices them (sorted data-input index).
@@ -373,10 +378,39 @@ def _build_dataset_boundings(
     return nn.ModuleList(modules)
 
 
+def _restrict_bounding_to_dataset(cfg: Any, name_to_index: dict) -> Any | None:
+    """Restrict a shared bounding config to the variables present in one dataset.
+
+    Per-variable list arguments (those as long as ``variables``, e.g. ``min_val`` and
+    ``normalizer`` of :class:`NormalizedReluBounding`) are filtered alongside. Configs
+    without a ``variables`` entry are returned unchanged.
+
+    Returns
+    -------
+    Any | None
+        The (possibly filtered) config, or ``None`` when none of its variables is present.
+    """
+    variables = cfg.get("variables") if hasattr(cfg, "get") else None
+    if variables is None:
+        return cfg
+    variables = list(variables)
+    keep = [i for i, var in enumerate(variables) if var in name_to_index]
+    if len(keep) == len(variables):
+        return cfg
+    if not keep:
+        return None
+    restricted = OmegaConf.to_container(cfg, resolve=True) if OmegaConf.is_config(cfg) else dict(cfg)
+    for key, value in list(restricted.items()):
+        if isinstance(value, (list, tuple)) and len(value) == len(variables):
+            restricted[key] = [value[i] for i in keep]
+    return restricted
+
+
 def build_boundings(
-    model_config: Any,
-    data_indices: Any,
-    statistics: dict | None,
+    boundings_config: dict[str, list],
+    data_indices: dict[str, IndexCollection],
+    statistics: dict[str, dict] | None,
+    shared_config: list | None = None,
 ) -> nn.ModuleDict:
     """Build the model-output bounding modules from configuration.
 
@@ -386,32 +420,58 @@ def build_boundings(
 
     Parameters
     ----------
-    model_config : Any
-        Object with a ``model`` attribute containing an iterable ``bounding``
-        (e.g. a list of Hydra configs). If absent or empty, an empty
-        ``nn.ModuleDict`` is returned.
-    data_indices : Any
+    boundings_config : dict[str, list]
+        Dictionary containing iterables ``bounding`` (e.g. a list of Hydra configs).
+        If absent or empty, an empty ``nn.ModuleDict`` is returned.
+    data_indices : dict[str, IndexCollection]
         Dictionary mapping dataset names to data indices objects. Each
         data indices object must provide the mappings:
         ``data_indices.model.output.name_to_index`` and
         ``data_indices.data.input.name_to_index``. These are forwarded to each
         instantiated bounding module as ``name_to_index`` and
         ``name_to_index_stats`` respectively.
-    statistics : dict | None
+    statistics : dict[str, dict] | None
         Dictionary mapping dataset names to optional dataset/model statistics
         passed to each bounding module. Use ``None`` if not required by the
         configured classes.
+    shared_config : list, optional
+        One bounding list applied to every dataset, used instead of ``boundings_config``.
+        Each dataset gets the entries restricted to the variables it has (entries with none
+        of their variables are dropped); a variable present in no dataset raises.
 
     Returns
     -------
     torch.nn.ModuleDict
         Bounding modules per dataset name, each an ``nn.ModuleList`` in config order.
+
+    Raises
+    ------
+    KeyError
+        If a variable of ``shared_config`` is present in no dataset.
     """
-    bounding_modules = nn.ModuleDict()
-    for dataset_name, dataset_indices in data_indices.items():
-        bounding_modules[dataset_name] = _build_dataset_boundings(
-            model_config, dataset_indices, statistics[dataset_name]
+    if shared_config is not None:
+        boundings_config = {}
+        found: set[str] = set()
+        for dataset_name, dataset_indices in data_indices.items():
+            name_to_index = dataset_indices.model.output.name_to_index
+            restricted = [_restrict_bounding_to_dataset(cfg, name_to_index) for cfg in shared_config]
+            boundings_config[dataset_name] = [cfg for cfg in restricted if cfg is not None]
+            found.update(name_to_index)
+        absent = sorted(
+            {var for cfg in shared_config if hasattr(cfg, "get") for var in (cfg.get("variables") or [])} - found
         )
+        if absent:
+            msg = f"Bounding variables {absent} are not model outputs of any dataset {list(data_indices)}."
+            raise KeyError(msg)
+
+    bounding_modules = nn.ModuleDict()
+    for dataset_name in data_indices.keys():
+        bounding_modules[dataset_name] = _build_dataset_boundings(
+            boundings_config.get(dataset_name, []),
+            data_indices=data_indices[dataset_name],
+            statistics=statistics[dataset_name],
+        )
+
     return bounding_modules
 
 

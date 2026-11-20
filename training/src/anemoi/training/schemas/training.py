@@ -28,7 +28,8 @@ from pydantic import model_validator
 
 from anemoi.models.schemas.processor import GNNProcessorSchema
 from anemoi.models.schemas.processor import GraphTransformerProcessorSchema
-from anemoi.training.schemas.schema_utils import DatasetDict
+from anemoi.models.schemas.schema_utils import DatasetDict
+from anemoi.training.utils.enums import EnergyScoreDimension
 from anemoi.utils.schemas import BaseModel
 from anemoi.utils.schemas.errors import allowed_values
 
@@ -409,7 +410,7 @@ class GraphEnergyScoreLossSchema(GraphScoreLossSchema):
 class EnergyScoreLossSchema(EnsembleScoreLossSchema):
     target_: Literal["anemoi.training.losses.EnergyScoreLoss"] = Field(..., alias="_target_")
     fair: bool = True
-    norm_over: Literal["spatial", "variables", "spatial_and_variables"] = "spatial"
+    norm_over: list[EnergyScoreDimension] = Field(default=["grid"], min_length=1)
 
 
 class GraphVariogramScoreLossSchema(GraphScoreLossSchema):
@@ -619,9 +620,9 @@ class SpectralProjectionConfigSchema(BaseModel):
 class SpectralLossSchema(BaseLossSchema):
     """Spectral loss class."""
 
-    transform: Literal["fft2d", "dct2d", "reduced_sht", "octahedral_sht"] = Field(..., example="fft2d")
+    transform: Literal["fft2d", "dct2d", "regular_sht", "reduced_sht", "octahedral_sht"] = Field(..., example="fft2d")
     """Type of spectral transform to use."""
-    subgrid: tuple[int, int | None] | str | None = None
+    subgrid: tuple[int, int | None] | Literal["output_mask"] | None = None
     """Optional slice or string to select a subgrid before the transform."""
     projection_config: SpectralProjectionConfigSchema | None = None
     """Optional sparse projection applied to the data before the spectral transform."""
@@ -630,7 +631,7 @@ class SpectralLossSchema(BaseLossSchema):
 
     @model_validator(mode="after")
     def check_subgrid_transform(self) -> Self:
-        if self.subgrid is not None and self.transform in ("reduced_sht", "octahedral_sht"):
+        if self.subgrid is not None and self.transform in ("regular_sht", "reduced_sht", "octahedral_sht"):
             msg = (
                 f"subgrid is not supported for the '{self.transform}' transform: "
                 "spherical harmonic transforms require the full grid"
@@ -921,6 +922,14 @@ class ImplementedStrategiesUsingBaseDDPStrategySchema(StrEnum):
     ddp = "anemoi.training.distributed.strategy.DDPGroupStrategy"
 
 
+class SingleDeviceStrategySchema(BaseModel):
+    target_: Literal["anemoi.training.distributed.single.SingleDeviceStrategy"] = Field(..., alias="_target_")
+    "Hydra target for the single device strategy."
+    device: str = "auto"
+    "Device to use for training."
+    model_config = ConfigDict(extra="ignore")
+
+
 class BaseDDPStrategySchema(BaseModel):
     """Strategy configuration."""
 
@@ -933,6 +942,12 @@ class BaseDDPStrategySchema(BaseModel):
     "Use synchronization local to the group when creating process groups."
     broadcast_buffers: bool = Field(default=False, example=False)
     "Broadcast model buffers at the start of each iteration. Defaults to False."
+    static_graph: bool = Field(default=False, example=False)
+    """Tell DDP that the same parameters are trained in every step. Can be faster for large models, but must be
+    false when training.accum_grad_batches > 1."""
+    find_unused_parameters: bool = Field(default=True, example=True)
+    """Let DDP check every step for parameters that receive no gradient. Together with static_graph: false,
+    DDP sums the gradients in the same groups in every step, so a resumed run continues bitwise identically."""
 
 
 class DDPEnsGroupStrategyStrategySchema(BaseDDPStrategySchema):
@@ -942,7 +957,7 @@ class DDPEnsGroupStrategyStrategySchema(BaseDDPStrategySchema):
     "Number of GPUs per ensemble."
 
 
-StrategySchemas = BaseDDPStrategySchema | DDPEnsGroupStrategyStrategySchema
+StrategySchemas = BaseDDPStrategySchema | DDPEnsGroupStrategyStrategySchema | SingleDeviceStrategySchema
 
 # Maps group names to group specifications. Additionally accepts the reserved key
 # `ignore_variables_metadata: bool`, which makes `ExtractVariableGroupAndLevel` ignore the
@@ -970,25 +985,45 @@ class LossGradientScalingSchema(BaseModel):
     "Upper bound on the weight of the weakest variable relative to the strongest one. Null for no bound."
 
 
+class CheckpointPipelineSchema(BaseModel):
+    """Declarative checkpoint pipeline consumed by ``build_checkpoint_pipeline``.
+
+    Each block is a Hydra ``_target_`` config: at most one acquisition ``source`` and
+    one ``loading`` strategy, plus an ordered list of ``modifiers`` applied after
+    loading. A ``None`` field configures no checkpoint pipeline (a fresh run).
+    """
+
+    source: GenericSchema | None = Field(default=None)
+    "Acquisition source stage (LocalSource / RunIdSource / S3Source / HTTPSource)."
+    loading: GenericSchema | None = Field(default=None)
+    "Loading strategy stage (WeightsOnlyLoader / TransferLearningLoader / WarmStartLoader / ColdStartLoader)."
+    modifiers: list[GenericSchema] | None = Field(default=None)
+    "Ordered model-modifier stages applied after loading (e.g. FreezingModifierStage)."
+
+
 class BaseTrainingSchema(BaseModel):
     """Training configuration."""
 
-    run_id: str | None = Field(example=None)
-    "Run ID: used to resume a run from a checkpoint, either last.ckpt or specified in system.input.warm_start."
-    fork_run_id: str | None = Field(example=None)
-    "Run ID to fork from, either last.ckpt or specified in system.input.warm_start."
-    load_weights_only: bool = Field(example=False)
-    "Load only the weights from the checkpoint, not the optimiser state."
-    transfer_learning: bool = Field(example=False)
-    "Flag to activate transfer learning mode when loading a checkpoint."
+    seed: NonNegativeInt | None = Field(default=None, example=None)
+    """Base seed of all random number generators. If null, a run continuing from a checkpoint takes the
+    checkpoint's seed and a new run draws one. A seed that differs from the checkpoint's changes the rest of the
+    interrupted epoch."""
     check_variables_compatibility: CheckVariablesCompatibilitySchema = Field(
         default_factory=CheckVariablesCompatibilitySchema,
     )
     "Options forwarded to ``Variable.check_compatibility`` when checking checkpoint vs. current dataset (fine-tuning)."
+    allow_variable_subset: bool = Field(default=False)
+    "Allow fine-tuning into a model with FEWER variables (issue #838). When True, a checkpoint"
+    " whose variable set is a superset of the current dataset's is accepted instead of raising,"
+    " provided the shared variables keep the same relative order; the variable-dependent layers"
+    " are re-initialised for the reduced set. Default False keeps the strict variable-order check."
     update_ds_stats_on_ckpt_load: UpdateDsStatsOnCkptLoadSchema = Field(default_factory=UpdateDsStatsOnCkptLoadSchema)
     "Rebuild pre/post-processing statistics from the current dataset when loading a checkpoint."
-    submodules_to_freeze: list[str] = Field(example=["processor"])
-    "List of submodules to freeze during transfer learning."
+    checkpoint: CheckpointPipelineSchema | None = Field(default=None)
+    "Checkpoint pipeline configuration consumed by build_checkpoint_pipeline: an"
+    " acquisition source under `source`, a loading strategy under `loading`, and/or an"
+    " ordered list of model `modifiers`, each a Hydra `_target_` block. None configures"
+    " no checkpoint pipeline (a fresh run)."
     deterministic: bool = Field(default=False)
     "This flag sets torch.backends.cudnn.deterministic. It may reduce nondeterminism, but does not guarantee exact"
     " reproducibility."
@@ -1033,6 +1068,14 @@ class BaseTrainingSchema(BaseModel):
     def coerce_loss_gradient_scaling(cls, v: Any) -> Any:
         """Accept the legacy bool form of `loss_gradient_scaling`."""
         return {"enabled": v} if isinstance(v, bool) else v
+
+    @model_validator(mode="after")
+    def check_static_graph_without_accumulation(self) -> Self:
+        """DDP's static graph does not support accumulating gradients over several batches."""
+        if self.accum_grad_batches > 1 and getattr(self.strategy, "static_graph", False):
+            error_msg = "training.strategy.static_graph must be false when training.accum_grad_batches > 1."
+            raise ValueError(error_msg)
+        return self
 
 
 class SingleTrainingMethodSchema(BaseModel):
@@ -1090,6 +1133,24 @@ class CorrectorSchema(BaseModel):
     "Embedding width for corrector variables in model.categorical_embeddings. None uses each variable's embedding_dim."
     categorical_unknown_prob: float | None = Field(default=None, ge=0.0, lt=1.0)
     "Training-only UNKNOWN replacement probability for those variables. None uses each variable's unknown_prob."
+
+    @model_validator(mode="before")
+    @classmethod
+    def fill_processor_num_channels(cls, data: Any) -> Any:
+        """The corrector processor runs at ``hidden_dim`` channels, which the corrector passes at instantiation.
+
+        The model processor schemas require ``num_channels``, so fill it from ``hidden_dim`` when unset.
+        """
+        if not hasattr(data, "get"):
+            return data
+        processor = data.get("processor")
+        if processor is None or not hasattr(processor, "get") or processor.get("num_channels") is not None:
+            return data
+        data = dict(data)
+        processor = dict(processor)
+        processor["num_channels"] = data.get("hidden_dim", cls.model_fields["hidden_dim"].default)
+        data["processor"] = processor
+        return data
 
     @model_validator(mode="after")
     def check_processor(self) -> Self:

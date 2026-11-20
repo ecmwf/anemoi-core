@@ -9,6 +9,7 @@
 
 from .da_forecaster import DAForecaster
 from .forecaster import Forecaster
+from .forecaster import OffsetForecaster
 from .temporal_downscaler import TemporalDownscaler
 from .timeless import Autoencoder
 
@@ -16,5 +17,6 @@ __all__ = [
     "Autoencoder",
     "DAForecaster",
     "Forecaster",
+    "OffsetForecaster",
     "TemporalDownscaler",
 ]

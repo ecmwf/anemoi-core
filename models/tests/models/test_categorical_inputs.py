@@ -17,14 +17,12 @@ from omegaconf import OmegaConf
 from torch import nn
 from torch_geometric.data import HeteroData
 
-import anemoi.models.models.autoencoder  # noqa: F401
 import anemoi.models.models.ens_encoder_processor_decoder  # noqa: F401
 import anemoi.models.models.hierarchical  # noqa: F401
 import anemoi.models.models.transport_encoder_processor_decoder  # noqa: F401
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.categorical import CategoricalEmbedding
 from anemoi.models.layers.categorical import check_categorical_preprocessing
-from anemoi.models.models.autoencoder import AnemoiModelAutoEncoder
 from anemoi.models.models.encoder_processor_decoder import AnemoiModelEncProcDec
 from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
 from anemoi.models.models.hierarchical import AnemoiModelEncProcDecHierarchical
@@ -60,6 +58,7 @@ def _graph() -> HeteroData:
 
 def _config(categorical: dict | None = None) -> OmegaConf:
     block = {
+        "num_channels": 8,
         "trainable_size": 0,
         "sub_graph_edge_attributes": ["edge_length"],
         "num_chunks": 1,
@@ -71,17 +70,31 @@ def _config(categorical: dict | None = None) -> OmegaConf:
     }
     model = {
         "num_channels": 8,
-        "trainable_parameters": {"data": 0, "hidden": 0, "data2hidden": 0, "hidden2data": 0, "hidden2hidden": 0},
+        "node_trainable_parameters": {"data": 0, "hidden": 0},
         "model": {"hidden_nodes_name": "hidden", "latent_skip": True},
-        "encoder": {"_target_": "anemoi.models.layers.mapper.GNNForwardMapper", **block},
+        "encoders": {
+            "0": {
+                "source_datasets": ["data"],
+                "dataset_fusing_strategy": "not_supported",
+                "mapper": {"_target_": "anemoi.models.layers.mapper.GNNForwardMapper", **block},
+            },
+        },
+        "latent_aggregator": {"_target_": "anemoi.models.layers.aggregator.SumAggregator"},
         "processor": {"_target_": "anemoi.models.layers.processor.GNNProcessor", "num_layers": 1, **block},
-        "decoder": {"_target_": "anemoi.models.layers.mapper.GNNBackwardMapper", **block},
+        "decoders": {
+            "0": {
+                "target_datasets": ["data"],
+                "target_node_features": ["encoded_data"],
+                "mapper": {"_target_": "anemoi.models.layers.mapper.GNNBackwardMapper", **block},
+            },
+        },
         "residual": {"_target_": "anemoi.models.layers.residual.SkipConnection", "step": -1},
         "bounding": [],
     }
     if categorical is not None:
         model["categorical_embeddings"] = categorical
-    return OmegaConf.create({"model": model})
+    # The model receives the ``model`` section of the run config.
+    return OmegaConf.create(model)
 
 
 def _build(categorical: dict | None = None) -> AnemoiModelEncProcDec:
@@ -99,7 +112,7 @@ _SPEC = {"data": {"rt": {"codes": _CODES, "embedding_dim": 4, "unknown_prob": 0.
 
 
 def _encoder_in_features(model: AnemoiModelEncProcDec) -> int:
-    return next(m for m in model.encoder["data"].emb_nodes_src.modules() if isinstance(m, nn.Linear)).in_features
+    return next(m for m in model.encoder["0"].emb_nodes_src.modules() if isinstance(m, nn.Linear)).in_features
 
 
 def _input(rt_codes: list[float]) -> torch.Tensor:
@@ -176,14 +189,14 @@ def test_unsupported_models_refuse_the_key() -> None:
     assert AnemoiModelEncProcDec.supports_categorical_embeddings
     assert AnemoiModelEncProcDecHierarchical.supports_categorical_embeddings
     assert AnemoiEnsModelEncProcDec.supports_categorical_embeddings
-    for cls in (AnemoiModelAutoEncoder, AnemoiTransportModelEncProcDec):
+    for cls in (AnemoiTransportModelEncProcDec,):
         assert not cls.supports_categorical_embeddings, cls.__name__
 
 
 def _build_ens(categorical: dict | None = None) -> AnemoiEnsModelEncProcDec:
     config = _config(categorical)
-    config.model.condition_on_residual = False
-    config.model.noise_injector = {
+    config.condition_on_residual = False
+    config.noise_injector = {
         "_target_": "anemoi.models.layers.ensemble.NoiseConditioning",
         "noise_std": 1,
         "noise_channels_dim": 4,

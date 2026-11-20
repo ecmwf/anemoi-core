@@ -177,6 +177,12 @@ def _build_wrapped_loss(
     return wrapper
 
 
+def _check_subgrid_resolved(loss_config: dict) -> None:
+    if isinstance(loss_config.get("subgrid"), str):
+        msg = f"'subgrid' must be resolved to a tuple before instantiation, got {loss_config['subgrid']!r}"
+        raise TypeError(msg)
+
+
 # Future import breaks other type hints TODO Harrison Cook
 def get_loss_function(
     config: DictConfig,
@@ -225,6 +231,7 @@ def get_loss_function(
         If scaler is not found in valid scalers
     """
     loss_config = OmegaConf.to_container(config, resolve=True)
+    _check_subgrid_resolved(loss_config)
     has_scalers_config = "scalers" in loss_config
     scalers_to_include = loss_config.pop("scalers", [])
     target_cls = get_class(loss_config["_target_"])
@@ -344,7 +351,7 @@ def _apply_scalers(
         if key not in scalers or []:
             error_msg = f"Scaler {key!r} not found in valid scalers: {list(scalers.keys())}"
             raise ValueError(error_msg)
-        if key in ["stdev_tendency", "var_tendency"]:
+        if key in ["stdev_tendency", "var_tendency"] and data_indices is not None:
             # Tendency scalers are laid out like data.output; log each prognostic by name.
             prognostic_idx = set(data_indices.model.output.prognostic.tolist())
             prognostic_names = {
@@ -355,7 +362,7 @@ def _apply_scalers(
                 var_key = index_to_name[raw_idx]
                 if var_key in prognostic_names:
                     scaling = scalers[key][1][position]
-                    LOGGER.info("Parameter %s is being scaled by statistic_tendencies by %.2f", var_key, scaling)
+                    LOGGER.info("Parameter %s is being scaled by statistic_tendencies by %.4g", var_key, scaling)
         loss_function.add_scaler(*scalers[key], name=key)
 
 

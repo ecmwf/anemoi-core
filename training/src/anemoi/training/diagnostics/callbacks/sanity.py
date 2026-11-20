@@ -45,6 +45,9 @@ class CheckVariableOrder(pl.callbacks.Callback):
         they may differ from the data without affecting the model tensors.
         """
         ckpt_targets = ckpt_targets if isinstance(ckpt_targets, dict) else {}
+        # Opt-in fine-tuning into FEWER variables (issue #838): tolerate the current data
+        # being a strict subset of the checkpoint's variables, matching the trainer-side check.
+        allow_subset = bool(trainer.datamodule.config.training.get("allow_variable_subset", False))
         for dataset_name, data_indices in trainer.datamodule.data_indices.items():
             # Only compare if dataset exists in model (handles transfer learning scenarios)
             if dataset_name in model_name_to_index and dataset_name in data_name_to_index:
@@ -52,6 +55,7 @@ class CheckVariableOrder(pl.callbacks.Callback):
                 data_indices.compare_variables(
                     model_name_to_index[dataset_name],
                     data_name_to_index[dataset_name],
+                    allow_subset=allow_subset,
                     **extra,
                 )
             else:
@@ -82,18 +86,25 @@ class CheckVariableOrder(pl.callbacks.Callback):
 
     @staticmethod
     def _check_variable_units(trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
-        """Check unit compatibility between checkpoint and current dataset.
+        """Check variable compatibility required by the configured training run.
 
         Raises
         ------
         ValueError
-            If variables have incompatible units between checkpoint and dataset.
+            If variables have incompatible metadata.
         """
         ckpt_variables_metadata = getattr(pl_module, "_ckpt_variables_metadata", None)
         compat_cfg = trainer.datamodule.config.training.get("check_variables_compatibility", {})
         compat_options = (
             OmegaConf.to_container(compat_cfg, resolve=True) if OmegaConf.is_config(compat_cfg) else (compat_cfg or {})
         )
+
+        trainer.datamodule.loading_policy.check_dataset_compatibility(
+            trainer.datamodule.ds_train,
+            **compat_options,
+        )
+
+        allow_subset = bool(trainer.datamodule.config.training.get("allow_variable_subset", False))
         check_variables_metadata_compatibility(
             ckpt_variables_metadata,
             trainer.datamodule.metadata,
@@ -101,6 +112,7 @@ class CheckVariableOrder(pl.callbacks.Callback):
                 getattr(pl_module, "_ckpt_target_variables", None),
                 getattr(pl_module, "data_indices", None),
             ),
+            allow_subset=allow_subset,
             **compat_options,
         )
 

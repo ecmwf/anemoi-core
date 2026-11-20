@@ -211,9 +211,9 @@ class Processors(nn.Module):
             if any(getattr(processor, "allows_output_nans", False) for processor in self.processors.values()):
                 return
             # Forward transformation checks:
-            assert not torch.isnan(
-                x
-            ).any(), f"NaNs ({torch.isnan(x).sum()}) found in processed tensor after {self.__class__.__name__}."
+            assert not torch.isnan(x).any(), (
+                f"NaNs ({torch.isnan(x).sum()}) found in processed tensor after {self.__class__.__name__}."
+            )
 
 
 class StepwiseProcessors(nn.Module):

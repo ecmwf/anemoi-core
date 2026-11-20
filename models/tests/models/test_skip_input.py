@@ -23,10 +23,8 @@ import torch
 # Imported for their side effect: __subclasses__() only sees classes whose defining
 # module has been imported, and test_forward_overrides_must_opt_out_of_skip_input
 # walks the live tree.
-import anemoi.models.models.autoencoder  # noqa: F401
 import anemoi.models.models.ens_encoder_processor_decoder  # noqa: F401
 import anemoi.models.models.hierarchical  # noqa: F401
-import anemoi.models.models.hierarchical_autoencoder  # noqa: F401
 import anemoi.models.models.transport_encoder_processor_decoder  # noqa: F401
 from anemoi.models.layers.residual import ClimatologySkipConnection
 from anemoi.models.layers.residual import SkipConnection
@@ -212,8 +210,7 @@ def test_forward_overrides_do_not_advertise_skip_input() -> None:
         and cls.__name__ not in _VERIFIED_SKIP_INPUT_OVERRIDES
     ]
     assert not offenders, (
-        f"{offenders} override forward without threading skip_input to _assemble_input, "
-        f"yet advertise support for it."
+        f"{offenders} override forward without threading skip_input to _assemble_input, yet advertise support for it."
     )
 
 
