@@ -318,6 +318,10 @@ class StructuredObsDropoutSchema(BaseModel):
     "Maximum number of whole groups dropped per sample."
     dropout_prob: float = Field(1.0, ge=0.0)
     "Global multiplier on every group probability (scheduled by DropoutScheduler)."
+    per_step_masks: bool = False
+    "Draw cell and block masks independently per dropped timestep (stream outages stay shared)."
+    clean_sample_prob: float = Field(0.0, ge=0.0, le=1.0)
+    "Per-sample probability of dropping nothing (fully observed inputs); not scaled by dropout_prob."
     coordinate_variables: Union[dict[str, str], None] = None
     "Override names of the sin/cos latitude/longitude input columns used for block dropout."
 

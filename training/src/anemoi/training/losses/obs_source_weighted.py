@@ -20,6 +20,8 @@ from typing import ClassVar
 import torch
 import torch.distributed as dist
 
+from anemoi.training.losses.base import BaseLoss
+from anemoi.training.losses.base import BaseLossWrapper
 from anemoi.training.losses.base import LossFactoryContextKey
 from anemoi.training.losses.base import Squash_mode
 from anemoi.training.losses.mse import MSELoss
@@ -391,3 +393,122 @@ class ObsSourceWeightedMSELoss(MSELoss):
         out = out * factor
         out = self.scale(out, scaler_indices, without_scalers=without_scalers, grid_shard_slice=grid_shard_slice)
         return self.reduce(out, squash, group=group if is_sharded else None, squash_mode=squash_mode)
+
+
+class ObsSourceWeightedLoss(BaseLossWrapper):
+    """Observation-source weighting of the upper-air targets for any inner loss (e.g. the ensemble CRPS).
+
+    The source of each weighted target element (AMV / aircraft / radiosonde) and its weight come from the
+    same classification as :class:`ObsSourceWeightedMSELoss` (report-type code where present, else the
+    target pattern; ``preserve_variable_share`` renormalises each variable's weights to mean 1 over its
+    valid elements). The weights reach the inner loss in two ways:
+
+    - elements of zero weight (e.g. ``amv: 0``) are set to NaN in the target, so every inner loss treats
+      them as unobserved: they are not scored, and the multiscale wrappers fill them like other missing
+      cells before smoothing. This also applies to losses that cannot weight elements (edge CRPS).
+    - the other weights go to the inner loss as ``element_weights`` in the MODEL_OUTPUT layout (filtered
+      by each ``LossVariableMapper`` like the prediction). :class:`~anemoi.training.losses.kcrps.CRPS`
+      multiplies its point-wise score by them (in a multiscale band: the weight of the scored cell);
+      losses that ignore the argument use only the masking.
+
+    The wrapper must sit outside the variable mappers, since the report type is a loss-only ``target``
+    variable that they drop; the loss factory builds it that way (``loss_fn`` holds the inner loss).
+
+    Example (training loss):
+
+    .. code-block:: yaml
+
+        _target_: anemoi.training.losses.ObsSourceWeightedLoss
+        variables: [u, v]
+        weights: {amv: 0.0, aircraft: 1.0, sonde: 2.0}
+        reportype_variable: sonde_reportype
+        preserve_variable_share: true
+        loss_fn:
+          _target_: anemoi.training.losses.CombinedLoss
+          ...
+    """
+
+    name: str = "obs_source_weighted"
+    factory_context_keys: ClassVar = frozenset({LossFactoryContextKey.DATA_INDICES, LossFactoryContextKey.NORMALIZER})
+
+    def __init__(
+        self,
+        loss_fn: BaseLoss,
+        *,
+        data_indices: IndexCollection,
+        variables: list[str] | tuple[str, ...] = ("u", "v"),
+        weights: dict[str, float] | None = None,
+        reportype_variable: str | None = None,
+        reportype_codes: dict[str, list[float]] | None = None,
+        preserve_variable_share: bool = True,
+        normalizer: object | None = None,
+    ) -> None:
+        super().__init__(loss_fn)
+        self.classifier = ObsSourceWeightedMSELoss(
+            data_indices=data_indices,
+            variables=variables,
+            weights=weights,
+            reportype_variable=reportype_variable,
+            reportype_codes=reportype_codes,
+            preserve_variable_share=preserve_variable_share,
+            ignore_nans=True,
+            normalizer=normalizer,
+        )
+
+    @property
+    def last_source_fractions(self) -> dict[str, float] | None:
+        return self.classifier.last_source_fractions
+
+    def forward(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        squash: bool = True,
+        *,
+        grid_shard_slice: slice | None = None,
+        group: ProcessGroup | None = None,
+        target_layout: IndexSpace | str | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Mask zero-weight sources in the target and pass the other weights to the inner loss.
+
+        Parameters
+        ----------
+        pred : torch.Tensor
+            Prediction ``(bs, time, ens, grid, n_model_outputs)``.
+        target : torch.Tensor
+            Target ``(bs, time, 1, grid, n)`` in DATA_FULL or DATA_OUTPUT layout.
+        squash, grid_shard_slice, group, target_layout, kwargs
+            Passed to the inner loss.
+
+        Returns
+        -------
+        torch.Tensor
+            The inner loss.
+        """
+        classifier = self.classifier
+        layout = classifier._resolve_layout(target, target_layout)
+        is_sharded = grid_shard_slice is not None
+        with torch.no_grad():
+            weights = classifier.element_weights(target, group=group if is_sharded else None, layout=layout)
+            columns = classifier._pos(layout, "target")[classifier.weighted_pos]
+            values = target.index_select(-1, columns)
+            drop = (weights == 0) & torch.isfinite(values)
+            if drop.any():
+                target = target.index_copy(-1, columns, values.masked_fill(drop, torch.nan))
+            element_weights = torch.ones(
+                (*target.shape[:-1], classifier._output_width),
+                dtype=pred.dtype,
+                device=pred.device,
+            )
+            element_weights = element_weights.index_copy(-1, classifier.weighted_pos, weights.to(pred.dtype))
+        return self.loss(
+            pred,
+            target,
+            squash=squash,
+            grid_shard_slice=grid_shard_slice,
+            group=group,
+            target_layout=target_layout if target_layout is not None else layout,
+            element_weights=element_weights,
+            **kwargs,
+        )

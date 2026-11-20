@@ -14,9 +14,12 @@ import torch
 from omegaconf import DictConfig
 
 from anemoi.models.data_indices.collection import IndexCollection
+from anemoi.training.losses import CRPS
 from anemoi.training.losses import MSELoss
+from anemoi.training.losses import ObsSourceWeightedLoss
 from anemoi.training.losses import ObsSourceWeightedMSELoss
 from anemoi.training.losses import get_loss_function
+from anemoi.training.losses.variable_mapper import LossVariableMapper
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.index_space import IndexSpace
 
@@ -264,3 +267,136 @@ def test_reportype_target_in_data_output_layout() -> None:
     torch.testing.assert_close(got, expected)
     masks = loss.source_masks(data_output, "data_output")
     assert masks["sonde"][0, 0, 0, :, loss.weighted_names.index("u_850")].tolist() == [True, True, False, False]
+
+
+# ---- ObsSourceWeightedLoss: the same source weighting around any inner loss (ensemble CRPS)
+
+
+def _crps_wrapper(di: IndexCollection, **kwargs) -> ObsSourceWeightedLoss:
+    """Built by the factory: wrapper outermost, the CRPS inside its variable mapper."""
+    config = DictConfig(
+        {
+            "_target_": "anemoi.training.losses.ObsSourceWeightedLoss",
+            "reportype_variable": "sonde_reportype",
+            **kwargs,
+            "loss_fn": {
+                "_target_": "anemoi.training.losses.CRPS",
+                "scalers": ["node_weights"],
+                "ignore_nans": True,
+                "alpha": 1.0,
+            },
+        },
+    )
+    scalers = {"node_weights": ((TensorDim.GRID.value,), torch.full((GRID,), 1.0 / GRID))}
+    return get_loss_function(config, scalers=scalers, data_indices=di, normalizer=_raw_normalizer())
+
+
+def _ens_pred(di: IndexCollection, offset: float = 1.0, members: int = 3) -> torch.Tensor:
+    """Identical members: the CRPS is then |pred - target| at every element."""
+    return torch.full((1, 1, members, GRID, len(di.model.output.full)), offset)
+
+
+def test_wrapper_built_outside_the_variable_mapper() -> None:
+    loss = _crps_wrapper(_rpt_indices())
+    assert isinstance(loss, ObsSourceWeightedLoss)
+    assert isinstance(loss.loss, LossVariableMapper)
+    assert [type(leaf).__name__ for leaf in loss.iter_leaf_losses()] == ["CRPS"]
+
+
+@pytest.mark.parametrize("layout", ["data_full", "data_output"])
+def test_wrapper_matches_source_weighted_mse_for_identical_members(layout: str) -> None:
+    """With identical members the CRPS is the absolute error, so the wrapper must apply the MSE loss's weights."""
+    di = _rpt_indices()
+    weights = {"amv": 0.0, "aircraft": 1.0, "sonde": 2.0}
+    wrapper = _crps_wrapper(di, weights=weights, preserve_variable_share=True)
+    reference = ObsSourceWeightedMSELoss(
+        data_indices=di,
+        reportype_variable="sonde_reportype",
+        weights=weights,
+        preserve_variable_share=True,
+        normalizer=_raw_normalizer(),
+    )
+    full = _rpt_target(di, [3.0, 3.0, 1.5, NAN])  # sonde, sonde, AMV, aircraft pattern
+    target = full if layout == "data_full" else full[..., di.data.output.full]
+    got = wrapper(_ens_pred(di), target, squash=False, pred_layout="model_output", target_layout=layout)
+    # |pred - target| = 1 on every valid element, so each variable's loss is the mean of its element weights
+    w = reference.element_weights(target, layout=layout)[0, 0, 0]  # (GRID, n_weighted)
+    pos = di.model.output.name_to_index
+    for name in ("u_850", "v_850"):
+        col = reference.weighted_names.index(name)
+        assert got[pos[name]].item() == pytest.approx(w[:, col].sum().item() / GRID)
+    # weights 2, 2, 0, 1 (sonde, sonde, AMV, aircraft), renormalised to mean 1 over the 4 valid cells (/1.25)
+    assert w[:, reference.weighted_names.index("u_850")].tolist() == pytest.approx([1.6, 1.6, 0.0, 0.8])
+    # unweighted variables are a plain CRPS (= MAE here): z_850 / t_850 observed in cells 0 / 0 and 3
+    assert got[pos["z_850"]].item() == pytest.approx(1 / GRID)
+    assert got[pos["t_850"]].item() == pytest.approx(2 / GRID)
+
+
+def test_wrapper_masks_zero_weight_sources_in_the_target() -> None:
+    """AMV targets (weight 0) reach the inner loss as NaN; element_weights are filtered like the prediction."""
+    di = _rpt_indices()
+    wrapper = _crps_wrapper(di, weights={"amv": 0.0}, preserve_variable_share=False)
+    mapper = wrapper.loss
+    seen = {}
+
+    def spy(_module: torch.nn.Module, args: tuple, kwargs: dict) -> None:
+        seen["target"], seen["weights"] = args[1].clone(), kwargs["element_weights"].clone()
+
+    handle = mapper.loss.register_forward_pre_hook(spy, with_kwargs=True)
+    wrapper(_ens_pred(di), _rpt_target(di, [3.0, 3.0, 1.5, NAN]), pred_layout="model_output", target_layout="data_full")
+    handle.remove()
+    col = list(mapper.predicted_variables).index("u_850")
+    u = seen["target"][0, 0, 0, :, col]
+    assert torch.isfinite(u[[0, 1, 3]]).all()
+    assert torch.isnan(u[2])  # the AMV cell
+    assert seen["weights"].shape == seen["target"].shape
+    assert seen["weights"][0, 0, 0, :, col].tolist() == [1.0, 1.0, 0.0, 1.0]
+
+
+def test_crps_element_weights_scale_the_pointwise_score() -> None:
+    loss = CRPS(alpha=1.0, ignore_nans=True)
+    loss.add_scaler(TensorDim.GRID, torch.full((GRID,), 1.0 / GRID), name="node_weights")
+    pred = torch.randn(1, 1, 3, GRID, 2)
+    target = torch.randn(1, 1, 1, GRID, 2)
+    weights = torch.rand(1, 1, 1, GRID, 2)
+    plain = loss(pred, target, squash=False)
+    weighted = loss(pred, target, squash=False, element_weights=weights)
+    unit = loss(pred, target, squash=False, element_weights=torch.ones_like(weights))
+    torch.testing.assert_close(unit, plain)
+    pointwise = loss._kernel_crps(pred.permute(0, 1, 4, 3, 2), target.permute(0, 1, 4, 3, 2))  # (1, 1, v, grid)
+    expected = (pointwise.permute(0, 1, 3, 2)[0, 0] * weights[0, 0, 0]).sum(0) / GRID
+    torch.testing.assert_close(weighted, expected)
+
+
+def test_wrapper_around_combined_loss() -> None:
+    """The ensemble config wraps a CombinedLoss, which has no scaler of its own."""
+    di = _rpt_indices()
+    config = DictConfig(
+        {
+            "_target_": "anemoi.training.losses.ObsSourceWeightedLoss",
+            "reportype_variable": "sonde_reportype",
+            "weights": {"amv": 0.0, "aircraft": 1.0, "sonde": 2.0},
+            "loss_fn": {
+                "_target_": "anemoi.training.losses.CombinedLoss",
+                "scalers": ["node_weights"],
+                "ignore_nans": True,
+                "losses": [
+                    {"_target_": "anemoi.training.losses.CRPS", "ignore_nans": True, "alpha": 1.0},
+                    {"_target_": "anemoi.training.losses.MSELoss", "ignore_nans": True},
+                ],
+                "loss_weights": [1.0, 0.5],
+            },
+        },
+    )
+    scalers = {"node_weights": ((TensorDim.GRID.value,), torch.full((GRID,), 1.0 / GRID))}
+    loss = get_loss_function(config, scalers=scalers, data_indices=di, normalizer=_raw_normalizer())
+    assert not hasattr(loss, "scaler")
+    assert loss.has_scaler_for_dim(TensorDim.GRID)
+    full = _rpt_target(di, [3.0, 3.0, 1.5, NAN])
+    value = loss(_ens_pred(di), full, pred_layout="model_output", target_layout="data_full")
+    assert torch.isfinite(value)
+    data_output = full[..., di.data.output.full]
+    torch.testing.assert_close(
+        loss(_ens_pred(di), data_output, pred_layout="model_output", target_layout="data_output"),
+        value,
+    )

@@ -36,10 +36,18 @@ class StructuredObsDropout(BasePreprocessor):
 
     Unlike :class:`~anemoi.models.preprocessing.spatial_dropout.RandomSpatialDropout`, which
     draws an independent mask per (time, cell, variable), every mask here is shared across all
-    variables of a *group* (one observing system, e.g. radiosondes or microwave sounders) and
-    across all of the first ``multi_step`` timesteps. A withheld observation is therefore not
-    recoverable from another level, channel or DA time at the same cell, which forces the model
+    variables of a *group* (one observing system, e.g. radiosondes or microwave sounders) and, by
+    default, across all of the first ``multi_step`` timesteps. A withheld observation is therefore
+    not recoverable from another level, channel or DA time at the same cell, which forces the model
     to spread information horizontally and across observing systems.
+
+    ``per_step_masks: true`` draws the cell and block masks independently for each of the first
+    ``multi_step`` timesteps instead, so the gaps move between input and DA times as real swath gaps
+    do. Stream drops (outages) stay shared across those timesteps.
+
+    ``clean_sample_prob`` is the per-sample probability that nothing is dropped at all, so the model
+    also trains on fully observed inputs and DA states, as seen in validation and inference. It is
+    not scaled by ``dropout_prob``.
 
     Each group combines three independent mask modes (union):
 
@@ -64,8 +72,9 @@ class StructuredObsDropout(BasePreprocessor):
     validation and inference.
 
     Random draws use the global torch RNG on each rank. Under grid sharding
-    (``num_gpus_per_model > 1``) each rank of a model group draws its own stream and block
-    patterns for its grid shard; cell masks are unaffected.
+    (``num_gpus_per_model > 1``) each rank of a model group draws its own stream, block and
+    clean-sample patterns for its grid shard; cell masks are unaffected. With the defaults
+    (``per_step_masks: false``, ``clean_sample_prob: 0``) the draws are identical to earlier versions.
 
     Configuration example:
     ```yaml
@@ -104,6 +113,8 @@ class StructuredObsDropout(BasePreprocessor):
             "max_streams_dropped",
             "groups",
             "coordinate_variables",
+            "per_step_masks",
+            "clean_sample_prob",
         ]
         config = config or {}
         default = config.get("default", "none")
@@ -141,6 +152,11 @@ class StructuredObsDropout(BasePreprocessor):
             msg = f"dropout_prob is a non-negative multiplier, got {self.dropout_prob}"
             raise ValueError(msg)
         self.multi_step = int(config.get("multi_step", 2))
+        self.per_step_masks = bool(config.get("per_step_masks", False))
+        self.clean_sample_prob = float(config.get("clean_sample_prob", 0.0))
+        if not 0.0 <= self.clean_sample_prob <= 1.0:
+            msg = f"clean_sample_prob must be in [0, 1], got {self.clean_sample_prob}"
+            raise ValueError(msg)
         max_streams = config.get("max_streams_dropped", None)
         self.max_streams_dropped = None if max_streams is None else int(max_streams)
 
@@ -279,6 +295,9 @@ class StructuredObsDropout(BasePreprocessor):
     def transform(self, x: torch.Tensor, in_place: bool = True, **kwargs) -> torch.Tensor:
         """Apply structured dropout to the first ``multi_step`` timesteps.
 
+        Cell and block masks are shared across those timesteps, or drawn per timestep with
+        ``per_step_masks``. Samples drawn with ``clean_sample_prob`` are left untouched.
+
         Parameters
         ----------
         x : torch.Tensor
@@ -300,21 +319,29 @@ class StructuredObsDropout(BasePreprocessor):
 
         batch_size, grid = x.shape[0], x.shape[-2]
         n_input = min(self.multi_step, x.shape[1])
+        # One mask shared by all dropped timesteps, or one per timestep.
+        n_mask = n_input if self.per_step_masks else 1
         stream = self._stream_mask(batch_size, x.device)
+        clean = None
+        if self.clean_sample_prob > 0:
+            clean = torch.rand(batch_size, device=x.device) < self.clean_sample_prob
         xyz = self._unit_vectors(x) if self._coord_idx is not None else None
 
         for g in range(len(self.group_names)):
-            mask = stream[:, g : g + 1].expand(batch_size, grid)
+            mask = stream[:, g : g + 1, None].expand(batch_size, n_mask, grid)
             cell_prob = min(self._cell_prob[g] * self.dropout_prob, 1.0)
             if cell_prob > 0:
-                mask = mask | (torch.rand(batch_size, grid, device=x.device) < cell_prob)
+                mask = mask | (torch.rand(batch_size, n_mask, grid, device=x.device) < cell_prob)
             if self._n_blocks[g] > 0 and self.dropout_prob > 0:
-                mask = mask | self._block_mask(xyz, self._n_blocks[g], self._block_radius_km[g])
+                blocks = [self._block_mask(xyz, self._n_blocks[g], self._block_radius_km[g]) for _ in range(n_mask)]
+                mask = mask | torch.stack(blocks, dim=1)
+            if clean is not None:
+                mask = mask & ~clean[:, None, None]
             if not mask.any():
                 continue
             idx = self._group_indices(g)
-            # (batch, grid) -> broadcast over time, any middle dims and the group's variables.
-            mask = mask.view(batch_size, *([1] * (x.ndim - 3)), grid, 1)
+            # (batch, n_mask, grid) -> broadcast over time (n_mask == 1), any middle dims and the variables.
+            mask = mask.view(batch_size, n_mask, *([1] * (x.ndim - 4)), grid, 1)
             sub = x[:, :n_input, ..., idx]
             x[:, :n_input, ..., idx] = sub.masked_fill(mask, torch.nan)
 

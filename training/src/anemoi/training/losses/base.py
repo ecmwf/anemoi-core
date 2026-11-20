@@ -336,7 +336,12 @@ class BaseLossWrapper(BaseLoss):
         self.loss = loss
         # Share the inner loss's scaler so that scaler additions/updates
         # applied to this wrapper are visible to the actual loss computation.
-        self.scaler = self.loss.scaler
+        # Composite losses (CombinedLoss) hold no scaler of their own; neither does a wrapper around one.
+        inner_scaler = getattr(self.loss, "scaler", None)
+        if inner_scaler is not None:
+            self.scaler = inner_scaler
+        else:
+            del self.scaler
         self.supports_sharding = getattr(self.loss, "supports_sharding", True)
 
     # -- scaler delegation --------------------------------------------------

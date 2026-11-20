@@ -30,6 +30,8 @@ METRIC_RANGE_DTYPE = dict[str, list[int]]
 
 NESTED_LOSSES = ["anemoi.training.losses.MultiscaleLossWrapper"]
 WRAPPED_LOSSES = ["anemoi.training.losses.aggregate.TimeAggregateLossWrapper"]
+# Wrappers that read loss-only target variables: kept outside the inner loss's variable mappers.
+TARGET_LAYOUT_WRAPPERS = ["anemoi.training.losses.ObsSourceWeightedLoss"]
 LOGGER = logging.getLogger(__name__)
 
 
@@ -255,6 +257,24 @@ def get_loss_function(
                 **kwargs,
                 **_graph_data_kwargs(target_cls, graph_data, data_node_name),
             ),
+        )
+
+    if target in TARGET_LAYOUT_WRAPPERS:
+        inner_loss = get_loss_function(
+            OmegaConf.create(loss_config.pop("loss_fn")),
+            scalers,
+            data_indices,
+            graph_data=graph_data,
+            data_node_name=data_node_name,
+            normalizer=normalizer,
+            **kwargs,
+        )
+        return instantiate(
+            loss_config,
+            loss_fn=inner_loss,
+            data_indices=data_indices,
+            normalizer=normalizer,
+            _recursive_=False,
         )
 
     if target in WRAPPED_LOSSES:

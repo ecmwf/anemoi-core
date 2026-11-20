@@ -168,3 +168,59 @@ def test_schema_accepts_example_config() -> None:
             "groups": {"radiosonde": {"variables": ["z_*"], "cell_prob": 0.3, "n_blocks": 2, "block_radius_km": 1500}},
         },
     )
+
+
+def test_per_step_masks_differ_across_time(data_indices) -> None:
+    torch.manual_seed(0)
+    dropout = _make(data_indices, _groups(radiosonde={"cell_prob": 0.4}), multi_step=3, per_step_masks=True)
+    out = dropout.transform(_batch(batch=8, time=5, grid=500), in_place=False)
+    nan = torch.isnan(out[..., SONDE])
+    assert (nan[:, :3] == nan[:, :3, ..., :1]).all()  # each step's mask is shared across the group's variables
+    steps = [nan[:, t, ..., 0] for t in range(3)]
+    assert not torch.equal(steps[0], steps[1])
+    assert not torch.equal(steps[1], steps[2])
+    for step in steps:
+        assert step.float().mean().item() == pytest.approx(0.4, abs=0.04)
+    assert not nan[:, 3:].any()  # target steps untouched
+    assert not torch.isnan(out[..., MWT + GPSRO + FORCING]).any()
+
+
+def test_per_step_masks_keep_stream_outage_and_blocks_per_step(data_indices) -> None:
+    torch.manual_seed(0)
+    groups = _groups(mw_temp={"stream_prob": 1.0}, gpsro={"n_blocks": 1, "block_radius_km": 2000.0})
+    dropout = _make(data_indices, groups, multi_step=3, per_step_masks=True)
+    out = dropout.transform(_batch(batch=4, time=4, grid=400), in_place=False)
+    assert torch.isnan(out[:, :3, ..., MWT]).all()  # an outage covers every dropped step
+    gpsro = torch.isnan(out[:, :3, 0, :, GPSRO[0]])
+    assert gpsro.any(dim=-1).all()  # one disc in every sample and step
+    assert not torch.equal(gpsro[:, 0], gpsro[:, 1])  # discs move between steps
+
+
+@pytest.mark.parametrize("per_step_masks", [False, True])
+def test_clean_sample_prob(data_indices, per_step_masks) -> None:
+    torch.manual_seed(0)
+    groups = _groups(radiosonde={"cell_prob": 1.0}, mw_temp={"stream_prob": 1.0})
+    dropout = _make(data_indices, groups, clean_sample_prob=0.5, per_step_masks=per_step_masks)
+    out = dropout.transform(_batch(batch=400, grid=20), in_place=False)
+    dropped = torch.isnan(out[:, :2]).flatten(1).any(dim=1)
+    clean = ~dropped
+    assert clean.float().mean().item() == pytest.approx(0.5, abs=0.08)
+    # dropped samples lose everything (cell_prob 1, stream_prob 1); clean samples lose nothing
+    assert torch.isnan(out[dropped][:, :2][..., SONDE + MWT]).all()
+    assert not torch.isnan(out[clean]).any()
+    dropout.clean_sample_prob = 1.0
+    assert not torch.isnan(dropout.transform(_batch(), in_place=False)).any()
+
+
+def test_clean_sample_prob_out_of_range_raises(data_indices) -> None:
+    with pytest.raises(ValueError, match="clean_sample_prob"):
+        _make(data_indices, clean_sample_prob=1.5)
+
+
+def test_schema_accepts_per_step_and_clean_sample_options() -> None:
+    schema = StructuredObsDropoutSchema.model_validate(
+        {"multi_step": 3, "per_step_masks": True, "clean_sample_prob": 0.5, "groups": {"a": {"variables": ["t_*"]}}},
+    )
+    assert schema.per_step_masks and schema.clean_sample_prob == 0.5
+    with pytest.raises(ValueError, match="clean_sample_prob"):
+        StructuredObsDropoutSchema.model_validate({"clean_sample_prob": 2.0, "groups": {"a": {"variables": ["t_*"]}}})

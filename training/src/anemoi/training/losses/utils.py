@@ -126,3 +126,6 @@ def check_loss_tree_variable_units(
     # Recurse into composite losses (e.g. CombinedLoss.losses)
     for sub_loss in getattr(loss, "losses", []):
         check_loss_tree_variable_units(sub_loss, variables_metadata, **options)
+    # ... and into wrappers held outside the variable mappers (e.g. ObsSourceWeightedLoss)
+    if predicted_variables is None and isinstance(getattr(loss, "loss", None), BaseLossWrapper | CombinedLoss):
+        check_loss_tree_variable_units(loss.loss, variables_metadata, **options)

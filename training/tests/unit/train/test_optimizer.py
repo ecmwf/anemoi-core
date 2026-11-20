@@ -28,12 +28,14 @@ def mocked_module(mocker: MockerFixture) -> BaseTrainingModule:
     module.effective_lr = 0.001
     module.parameters.return_value = [torch.nn.Parameter(torch.randn(2, 2))]
 
-    # Default config: no scheduler
+    # Default config: no scheduler, no parameter groups
     module.config = mocker.MagicMock()
     module.config.training.optimization.lr_scheduler = None
+    module.config.training.optimization.param_groups = None
 
     # Bind real methods from the class so they work on this mock
     module.configure_optimizers = BaseTrainingModule.configure_optimizers.__get__(module)
+    module._optimizer_param_groups = BaseTrainingModule._optimizer_param_groups.__get__(module)
     module.log_optimizer = BaseTrainingModule.log_optimizer
     module.lr_scheduler_step = BaseTrainingModule.lr_scheduler_step.__get__(module)
     module.current_epoch = 0
@@ -74,6 +76,64 @@ def test_create_optimizer_from_config_ademamix(mocked_module: BaseTrainingModule
     assert param_group["lr"] == pytest.approx(mocked_module.effective_lr)
     assert param_group["weight_decay"] == pytest.approx(0.1)
     assert result.defaults["betas"] == (0.9, 0.95, 0.9999)
+
+
+def _named_parameters(mocked_module: BaseTrainingModule) -> dict[str, torch.nn.Parameter]:
+    named = {
+        "model.model.encoder.weight": torch.nn.Parameter(torch.randn(3, 2)),
+        "model.model.noise_injector.noise_mlp.mlp.0.weight": torch.nn.Parameter(torch.randn(4, 2)),
+        "model.model.processor.proc.0.layer_norm_mlp.scale.weight": torch.nn.Parameter(torch.randn(5, 4)),
+        "model.model.processor.proc.0.layer_norm_mlp.weight": torch.nn.Parameter(torch.randn(5)),
+        "model.model.frozen.weight": torch.nn.Parameter(torch.randn(2), requires_grad=False),
+    }
+    mocked_module.named_parameters.return_value = list(named.items())
+    return named
+
+
+def test_create_optimizer_with_param_groups(mocked_module: BaseTrainingModule) -> None:
+    """Matched parameters get the group options; the rest keep the optimizer config; frozen ones are left out."""
+    named = _named_parameters(mocked_module)
+    mocked_module.config.training.optimization.optimizer = OmegaConf.create(
+        {"_target_": "torch.optim.AdamW", "betas": [0.9, 0.95], "weight_decay": 0.1},
+    )
+    mocked_module.config.training.optimization.param_groups = OmegaConf.create(
+        [
+            {
+                "name": "noise",
+                "patterns": [r"\.noise_injector\.", r"\.(scale|bias)\.(weight|bias)$"],
+                "options": {"eps": 1e-12, "weight_decay": 0.0},
+            },
+        ],
+    )
+
+    result = mocked_module.configure_optimizers()
+
+    assert isinstance(result, torch.optim.AdamW)
+    default, noise = result.param_groups
+    assert {id(p) for p in default["params"]} == {
+        id(named["model.model.encoder.weight"]),
+        id(named["model.model.processor.proc.0.layer_norm_mlp.weight"]),
+    }
+    assert {id(p) for p in noise["params"]} == {
+        id(named["model.model.noise_injector.noise_mlp.mlp.0.weight"]),
+        id(named["model.model.processor.proc.0.layer_norm_mlp.scale.weight"]),
+    }
+    assert default["weight_decay"] == pytest.approx(0.1)
+    assert default["eps"] == pytest.approx(1e-8)
+    assert noise["weight_decay"] == 0.0
+    assert noise["eps"] == pytest.approx(1e-12)
+    assert default["lr"] == noise["lr"] == pytest.approx(mocked_module.effective_lr)
+    assert default["betas"] == noise["betas"] == (0.9, 0.95)
+
+
+def test_param_group_matching_nothing_raises(mocked_module: BaseTrainingModule) -> None:
+    _named_parameters(mocked_module)
+    mocked_module.config.training.optimization.optimizer = _ADAM_CFG
+    mocked_module.config.training.optimization.param_groups = OmegaConf.create(
+        [{"name": "typo", "patterns": [r"noise_injecter"], "options": {"eps": 1e-12}}],
+    )
+    with pytest.raises(ValueError, match="matches no trainable parameter"):
+        mocked_module.configure_optimizers()
 
 
 def test_create_optimizer_from_config_invalid(mocked_module: BaseTrainingModule) -> None:

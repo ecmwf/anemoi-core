@@ -297,9 +297,10 @@ class LossVariableMapper(BaseLossWrapper):
 
     @staticmethod
     def _filter_reference(loss_kwargs: dict[str, Any], pred_indices: list[int]) -> dict[str, Any]:
-        """Filter a residual-base ``reference`` with the prediction indices.
+        """Filter a residual-base ``reference`` and ``element_weights`` with the prediction indices.
 
-        The reference (SpectralIncrementSmoothnessLoss) is in the prediction's layout, so it must be
+        Both are in the prediction's (MODEL_OUTPUT) layout: the reference of
+        SpectralIncrementSmoothnessLoss, and the per-element weights of ObsSourceWeightedLoss. They are
         filtered like the prediction to stay channel-aligned. Other kwargs pass through unchanged.
 
         Parameters
@@ -314,9 +315,10 @@ class LossVariableMapper(BaseLossWrapper):
         dict[str, Any]
             The keyword arguments, with ``reference`` filtered if it is a tensor.
         """
-        reference = loss_kwargs.get("reference")
-        if isinstance(reference, torch.Tensor):
-            loss_kwargs["reference"] = reference[..., pred_indices].contiguous()
+        for key in ("reference", "element_weights"):
+            value = loss_kwargs.get(key)
+            if isinstance(value, torch.Tensor):
+                loss_kwargs[key] = value[..., pred_indices].contiguous()
         return loss_kwargs
 
     def forward(
