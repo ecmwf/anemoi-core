@@ -75,7 +75,6 @@ class NeighbourSmoothingScale:
 
 
 class MultiscaleLossWrapper(BaseLossWrapper):
-
     name: str = "MultiscaleLossWrapper"
     needs_graph_data: bool = True
     needs_data_node_name: bool = True
@@ -167,9 +166,9 @@ class MultiscaleLossWrapper(BaseLossWrapper):
             sparse_projector_backend,
         )
         self.num_scales = len(self.smoothers)
-        assert (
-            len(weights) == self.num_scales
-        ), f"Number of weights ({len(weights)}) must match number of scales ({self.num_scales})"
+        assert len(weights) == self.num_scales, (
+            f"Number of weights ({len(weights)}) must match number of scales ({self.num_scales})"
+        )
         self.weights = weights
         self.supports_sharding = True
         self.mloss = None
