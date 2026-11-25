@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from anemoi.training.schemas.training import BaseDDPStrategySchema
 from anemoi.training.schemas.training import BaseTrainingSchema
 from anemoi.training.schemas.training import CheckpointPipelineSchema
+from anemoi.training.schemas.training import CheckVariablesCompatibilitySchema
 from anemoi.training.schemas.training import CombinedLossSchema
 from anemoi.training.schemas.training import MultiscaleConfigDiskSchema
 from anemoi.training.schemas.training import MultiscaleConfigOnTheFlySchema
@@ -28,6 +29,18 @@ _TIME_AGG_CFG = {
         "scalers": ["node_weights"],
     },
 }
+
+
+def test_check_variables_compatibility_schema_allows_heterogeneous_variables() -> None:
+    schema = CheckVariablesCompatibilitySchema(allow_heterogeneous_variables=True)
+
+    assert schema.allow_heterogeneous_variables is True
+
+
+def test_check_variables_compatibility_schema_disallows_heterogeneous_variables_by_default() -> None:
+    schema = CheckVariablesCompatibilitySchema()
+
+    assert schema.allow_heterogeneous_variables is False
 
 
 def test_ddp_strategy_schema_accepts_local_synchronization() -> None:
