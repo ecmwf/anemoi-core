@@ -10,6 +10,7 @@
 from .base_scaler import TensorDim
 from .node_attributes import GraphNodeAttributeScaler
 from .node_attributes import ReweightedGraphNodeAttributeScaler
+from .obs_density import ObsDensityScaler
 from .scalers import create_scalers
 from .spectral import SpectralDimensionScaler
 from .time_step import LeadTimeDecayScaler
@@ -32,6 +33,7 @@ __all__ = [
     "LinearVariableLevelScaler",
     "NoTendencyScaler",
     "NoVariableLevelScaler",
+    "ObsDensityScaler",
     "PolynomialVariableLevelScaler",
     "ReluVariableLevelScaler",
     "ReweightedGraphNodeAttributeScaler",

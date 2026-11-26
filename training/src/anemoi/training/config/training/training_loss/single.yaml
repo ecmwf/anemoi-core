@@ -6,6 +6,7 @@ datasets:
     # '*' is a valid entry to use all `scalers` given, if a scaler is to be excluded
     # add `!scaler_name`, i.e. ['*', '!scaler_1'], and `scaler_1` will not be added.
     scalers: ['pressure_level', 'general_variable', 'node_weights', 'time_steps']
+    # An ObsDensityScaler (training/scalers) only takes effect when listed here, e.g. add 'obs_density'.
     ignore_nans: True
 
     # To remap predicted variables to different target variables (e.g. model output 'tp' vs.
