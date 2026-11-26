@@ -69,8 +69,19 @@ class StructuredObsDropout(BaseInputDropout):
     batch. A tabular view is processed one sample at a time, its rows as the cells, and always
     draws its own masks.
 
+    ``per_step_masks: true`` draws the cell and block masks independently for each of the first
+    ``multi_step`` time steps of a gridded view instead of sharing them, so the gaps move between
+    input times as real swath gaps do. Stream drops (outages) stay shared across those time steps.
+    It cannot be combined with ``shared_masks``, which shares the masks across times.
+
+    ``clean_sample_prob`` is the per-sample probability that nothing is dropped at all, so the model
+    also trains on fully observed inputs, as seen in validation and inference. It is not scaled by
+    ``dropout_prob``. With ``shared_masks`` a clean sample stays clean in every view of the batch.
+
     Random draws use the global torch RNG on each rank. Under grid sharding each rank of a model
-    group draws its own stream and block patterns for its grid shard; cell masks are unaffected.
+    group draws its own stream, block and clean-sample patterns for its grid shard; cell masks are
+    unaffected. With the defaults (``per_step_masks: false``, ``clean_sample_prob: 0``) the draws
+    are identical to earlier versions.
 
     Configuration example:
     ```yaml
@@ -101,6 +112,8 @@ class StructuredObsDropout(BaseInputDropout):
         "groups",
         "coordinate_variables",
         "shared_masks",
+        "per_step_masks",
+        "clean_sample_prob",
     )
 
     def __init__(
@@ -115,7 +128,7 @@ class StructuredObsDropout(BaseInputDropout):
         ----------
         config : DotDict
             ``groups``, and optional ``multi_step``, ``max_streams_dropped``, ``dropout_prob``,
-            ``coordinate_variables`` and ``shared_masks``.
+            ``coordinate_variables``, ``shared_masks``, ``per_step_masks`` and ``clean_sample_prob``.
         data_indices : IndexCollection
             Data indices of the dataset.
         statistics : dict
@@ -129,7 +142,15 @@ class StructuredObsDropout(BaseInputDropout):
             msg = f"dropout_prob is a non-negative multiplier, got {self.dropout_prob}"
             raise ValueError(msg)
         self.shared_masks = bool(config.get("shared_masks", False))
-        # Per-group (batch, grid) masks of the current training batch, when shared across views.
+        self.per_step_masks = bool(config.get("per_step_masks", False))
+        if self.shared_masks and self.per_step_masks:
+            msg = "StructuredObsDropout: shared_masks and per_step_masks cannot both be set."
+            raise ValueError(msg)
+        self.clean_sample_prob = float(config.get("clean_sample_prob", 0.0))
+        if not 0.0 <= self.clean_sample_prob <= 1.0:
+            msg = f"StructuredObsDropout: clean_sample_prob must be in [0, 1], got {self.clean_sample_prob}."
+            raise ValueError(msg)
+        # Per-group (batch, 1, grid) masks of the current training batch, when shared across views.
         self._batch_masks: Optional[list[Optional[torch.Tensor]]] = None
         max_streams = config.get("max_streams_dropped", None)
         self.max_streams_dropped = None if max_streams is None else int(max_streams)
@@ -296,12 +317,14 @@ class StructuredObsDropout(BaseInputDropout):
         view = self._as_gridded(x)
         batch_size, grid = view.shape[0], view.shape[-2]
         n_input = self._n_input(view)
+        # One mask shared by all dropped time steps, or one per time step.
+        n_mask = n_input if self.per_step_masks else 1
         share = self.shared_masks and x.ndim == GRIDDED_NDIM
         masks = self._batch_masks if share else None
-        if masks is None or any(m is not None and m.shape != (batch_size, grid) for m in masks):
+        if masks is None or any(m is not None and m.shape != (batch_size, n_mask, grid) for m in masks):
             # Shared masks are drawn for every group, so a later view finds the groups it carries.
             wanted = [share or bool(positions[name]) for name in self.group_names]
-            masks = self._draw_masks(view, name_to_index, wanted, batch_size, grid)
+            masks = self._draw_masks(view, name_to_index, wanted, batch_size, n_mask, grid)
             if share:
                 self._batch_masks = masks
 
@@ -310,8 +333,8 @@ class StructuredObsDropout(BaseInputDropout):
             if mask is None or not positions[group_name]:
                 continue
             idx = torch.tensor(positions[group_name], dtype=torch.long, device=x.device)
-            # (batch, grid) -> broadcast over time, members and the group's variables.
-            mask = mask.view(batch_size, 1, 1, grid, 1)
+            # (batch, n_mask, grid) -> broadcast over time (n_mask == 1), members and the group's variables.
+            mask = mask.view(batch_size, n_mask, 1, grid, 1)
             sub = view[:, :n_input, ..., idx]
             view[:, :n_input, ..., idx] = sub.masked_fill(mask, torch.nan)
 
@@ -323,11 +346,15 @@ class StructuredObsDropout(BaseInputDropout):
         name_to_index: dict[str, int],
         wanted: list[bool],
         batch_size: int,
+        n_mask: int,
         grid: int,
     ) -> list[Optional[torch.Tensor]]:
-        """Draw the ``(batch, grid)`` mask of each wanted group; None where nothing is dropped."""
+        """Draw the ``(batch, n_mask, grid)`` mask of each wanted group; None where nothing is dropped."""
         device = view.device
         stream = self._stream_mask(batch_size, device)
+        clean = None
+        if self.clean_sample_prob > 0:
+            clean = torch.rand(batch_size, device=device) < self.clean_sample_prob
         xyz = None
         if self.coordinate_variables is not None and all(
             name in name_to_index for name in self.coordinate_variables.values()
@@ -340,12 +367,15 @@ class StructuredObsDropout(BaseInputDropout):
             if not wanted[g]:
                 masks.append(None)
                 continue
-            mask = stream[:, g : g + 1].expand(batch_size, grid)
+            mask = stream[:, g : g + 1, None].expand(batch_size, n_mask, grid)
             cell_prob = min(self._cell_prob[g] * self.dropout_prob, 1.0)
             if cell_prob > 0:
-                mask = mask | (torch.rand(batch_size, grid, device=device) < cell_prob)
+                mask = mask | (torch.rand(batch_size, n_mask, grid, device=device) < cell_prob)
             if self._n_blocks[g] > 0 and xyz is not None:
-                mask = mask | self._block_mask(xyz, self._n_blocks[g], self._block_radius_km[g])
+                blocks = [self._block_mask(xyz, self._n_blocks[g], self._block_radius_km[g]) for _ in range(n_mask)]
+                mask = mask | torch.stack(blocks, dim=1)
+            if clean is not None:
+                mask = mask & ~clean[:, None, None]
             masks.append(mask if mask.any() else None)
         return masks
 

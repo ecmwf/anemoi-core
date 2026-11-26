@@ -322,6 +322,18 @@ class StructuredObsDropoutSchema(BaseModel):
     "Override names of the sin/cos latitude/longitude input columns used for block dropout."
     shared_masks: bool = False
     "Draw the masks once per training batch and reuse them for every gridded view of it (inputs and DA observations)."
+    per_step_masks: bool = False
+    "Draw cell and block masks independently per dropped time step (stream outages stay shared)."
+    clean_sample_prob: float = Field(0.0, ge=0.0, le=1.0)
+    "Per-sample probability of dropping nothing (fully observed inputs); not scaled by dropout_prob."
+
+    @model_validator(mode="after")
+    def check_mask_sharing(self) -> "StructuredObsDropoutSchema":
+        """Masks shared across views cannot also be drawn per time step."""
+        if self.shared_masks and self.per_step_masks:
+            msg = "shared_masks and per_step_masks cannot both be set."
+            raise ValueError(msg)
+        return self
 
 
 class PreprocessorTarget(str, Enum):

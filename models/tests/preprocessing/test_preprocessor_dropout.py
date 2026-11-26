@@ -258,6 +258,93 @@ def test_schemas_accept_example_configs() -> None:
     RandomSpatialDropoutSchema.model_validate({"dropout_prob": 0.15, "dropout_variables": ["z_500"]})
 
 
+def test_per_step_masks_differ_across_time(data_indices) -> None:
+    torch.manual_seed(0)
+    dropout = _structured(data_indices, _groups(radiosonde={"cell_prob": 0.4}), multi_step=3, per_step_masks=True)
+    out = _transform(dropout, _batch(batch=8, time=5, grid=500))
+    nan = torch.isnan(out[..., SONDE])
+    assert (nan[:, :3] == nan[:, :3, ..., :1]).all()  # each step's mask is shared across the group's variables
+    steps = [nan[:, t, ..., 0] for t in range(3)]
+    assert not torch.equal(steps[0], steps[1])
+    assert not torch.equal(steps[1], steps[2])
+    for step in steps:
+        assert step.float().mean().item() == pytest.approx(0.4, abs=0.04)
+    assert not nan[:, 3:].any()  # beyond multi_step: untouched
+    assert not torch.isnan(out[..., MWT + GPSRO + FORCING]).any()
+
+
+def test_per_step_masks_keep_stream_outage_and_move_blocks(data_indices) -> None:
+    torch.manual_seed(0)
+    groups = _groups(mw_temp={"stream_prob": 1.0}, gpsro={"n_blocks": 1, "block_radius_km": 2000.0})
+    dropout = _structured(data_indices, groups, multi_step=3, per_step_masks=True)
+    out = _transform(dropout, _batch(batch=4, time=4, grid=400))
+    assert torch.isnan(out[:, :3, ..., MWT]).all()  # an outage covers every dropped step
+    gpsro = torch.isnan(out[:, :3, 0, :, GPSRO[0]])
+    assert gpsro.any(dim=-1).all()  # one disc in every sample and step
+    assert not torch.equal(gpsro[:, 0], gpsro[:, 1])  # discs move between steps
+
+
+def test_per_step_masks_on_a_tabular_sample(data_indices) -> None:
+    torch.manual_seed(0)
+    dropout = _structured(data_indices, _groups(radiosonde={"cell_prob": 0.5}), per_step_masks=True)
+    out = _transform(dropout, torch.ones(2, 300, len(NAMES)))
+    nan = torch.isnan(out[..., SONDE])
+    assert (nan == nan[:1, :, :1]).all()  # one mask per sample, shared by members and variables
+    assert nan.float().mean().item() == pytest.approx(0.5, abs=0.1)
+
+
+@pytest.mark.parametrize("per_step_masks", [False, True])
+def test_clean_sample_prob(data_indices, per_step_masks) -> None:
+    torch.manual_seed(0)
+    groups = _groups(radiosonde={"cell_prob": 1.0}, mw_temp={"stream_prob": 1.0})
+    dropout = _structured(data_indices, groups, clean_sample_prob=0.5, per_step_masks=per_step_masks)
+    out = _transform(dropout, _batch(batch=400, grid=20))
+    dropped = torch.isnan(out[:, :2]).flatten(1).any(dim=1)
+    clean = ~dropped
+    assert clean.float().mean().item() == pytest.approx(0.5, abs=0.08)
+    # dropped samples lose everything (cell_prob 1, stream_prob 1); clean samples lose nothing
+    assert torch.isnan(out[dropped][:, :2][..., SONDE + MWT]).all()
+    assert not torch.isnan(out[clean]).any()
+    dropout.clean_sample_prob = 1.0
+    assert not torch.isnan(_transform(dropout, _batch())).any()
+
+
+def test_clean_samples_stay_clean_across_shared_views(data_indices) -> None:
+    torch.manual_seed(0)
+    groups = _groups(radiosonde={"cell_prob": 1.0})
+    dropout = _structured(data_indices, groups, clean_sample_prob=0.5, shared_masks=True)
+    inputs = _transform(dropout, _batch(batch=64, time=2))
+    observations = _transform(dropout, _batch(batch=64, time=1), skip_imputation=True, apply_dropout=True)
+    clean_in = ~torch.isnan(inputs).flatten(1).any(dim=1)
+    clean_obs = ~torch.isnan(observations).flatten(1).any(dim=1)
+    assert 0 < clean_in.sum() < 64
+    assert torch.equal(clean_in, clean_obs)
+
+
+@pytest.mark.parametrize(
+    ("config", "match"),
+    [
+        ({"clean_sample_prob": 1.5}, "clean_sample_prob"),
+        ({"shared_masks": True, "per_step_masks": True}, "per_step_masks"),
+    ],
+)
+def test_invalid_mask_options_raise(data_indices, config, match) -> None:
+    with pytest.raises(ValueError, match=match):
+        _structured(data_indices, **config)
+
+
+def test_schema_accepts_per_step_and_clean_sample_options() -> None:
+    groups = {"a": {"variables": ["t_*"]}}
+    schema = StructuredObsDropoutSchema.model_validate(
+        {"multi_step": 3, "per_step_masks": True, "clean_sample_prob": 0.5, "groups": groups},
+    )
+    assert schema.per_step_masks and schema.clean_sample_prob == 0.5
+    with pytest.raises(ValueError, match="clean_sample_prob"):
+        StructuredObsDropoutSchema.model_validate({"clean_sample_prob": 2.0, "groups": groups})
+    with pytest.raises(ValueError, match="per_step_masks"):
+        StructuredObsDropoutSchema.model_validate({"shared_masks": True, "per_step_masks": True, "groups": groups})
+
+
 # ── RandomSpatialDropout ───────────────────────────────────────────────
 
 
