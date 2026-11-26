@@ -84,6 +84,17 @@ class WeightAveragingSchema(GenericSchema):
     """
 
 
+class LossGradientScalingSchema(BaseModel):
+    """Per-variable rescaling of the loss gradient (arXiv:2306.06079, section 4.3.2)."""
+
+    enabled: bool = False
+    "Rescale the loss gradient so that every active output variable gets the same gradient norm."
+    power: NonNegativeFloat = 1.0
+    "Exponent of the inverse per-variable gradient norm: 1 equalises the norms, 0 leaves the gradient unchanged."
+    max_gain: float | None = Field(default=None, ge=1.0)
+    "Upper bound on the weight of the weakest variable relative to the strongest one. Null for no bound."
+
+
 class OptimizerParamGroupSchema(BaseModel):
     """Optimizer settings for the parameters whose names match ``patterns``."""
 
@@ -1047,8 +1058,8 @@ class BaseTrainingSchema(BaseModel):
     "Training loss configuration."
     weight_averaging: WeightAveragingSchema | None = Field(default=None)
     "Config for weight averaging (SWA or EMA). Set to null to disable."
-    loss_gradient_scaling: bool = False
-    "Dynamic rescaling of the loss gradient. Temporarily unavailable: must be false."
+    loss_gradient_scaling: LossGradientScalingSchema = Field(default_factory=LossGradientScalingSchema)
+    "Dynamic rescaling of the loss gradient per output variable. A bare bool sets ``enabled``."
     scalers: DatasetDict[dict[str, ScalerSchema]]
     "Scalers to use in the computation of the loss and validation scores."
     validation_metrics: DatasetDict[dict[str, LossSchemas] | None]
@@ -1065,6 +1076,12 @@ class BaseTrainingSchema(BaseModel):
     "List of metrics"
     ensemble_size_per_device: PositiveInt = 1
     "Number of ensemble members per device. Default is 1 for non-ensemble forecasting."
+
+    @field_validator("loss_gradient_scaling", mode="before")
+    @classmethod
+    def coerce_loss_gradient_scaling(cls, v: Any) -> Any:
+        """Accept the legacy bool form of ``loss_gradient_scaling``."""
+        return {"enabled": v} if isinstance(v, bool) else v
 
     @model_validator(mode="after")
     def check_static_graph_without_accumulation(self) -> Self:

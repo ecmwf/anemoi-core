@@ -37,7 +37,9 @@ from anemoi.training.checkpoint.loading.base import extract_checkpoint_variables
 from anemoi.training.checkpoint.loading.base import preserve_anemoi_metadata
 from anemoi.training.losses import get_loss_function
 from anemoi.training.losses.base import BaseLoss
+from anemoi.training.losses.base import _tabular_shard_group
 from anemoi.training.losses.loss import get_metric_ranges
+from anemoi.training.losses.scaler_tensor import LossScaler
 from anemoi.training.losses.scalers import create_scalers
 from anemoi.training.losses.utils import check_loss_tree_variable_units
 from anemoi.training.losses.utils import print_variable_scaling
@@ -366,11 +368,10 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 data_indices[dataset_name],
             )
 
-        # Loss gradient scaling (arXiv:2306.06079, section 4.3.2) has been removed for now, to be revisited.
-        # The config key stays so existing configs validate; asking for it fails loudly.
-        if config.training.loss_gradient_scaling:
-            msg = "training.loss_gradient_scaling is temporarily unavailable; set it to false."
-            raise NotImplementedError(msg)
+        # Loss gradient scaling (arXiv:2306.06079, section 4.3.2). Stateless, so it can be switched on or
+        # off when resuming from a checkpoint.
+        self.loss_gradient_scaler = LossScaler.from_config(config.training.loss_gradient_scaling)
+        LOGGER.info("Loss gradient scaling: %s", self.loss_gradient_scaler or "disabled")
 
         self.is_first_step = True
 
@@ -950,6 +951,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         """
         loss = self.loss[dataset_name]
         self._check_nan_targets(y, dataset_name, {"training_loss": loss})
+        y_pred = BaseTrainingModule._scale_loss_gradient(self, y_pred, grid_shard_slice)
         loss_kwargs = {
             "grid_shard_slice": grid_shard_slice,
             "group": self.model_comm_group,
@@ -970,6 +972,21 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             )
 
         return self._evaluate_loss(loss, y_pred, y, **loss_kwargs)
+
+    def _scale_loss_gradient(self, y_pred: Source, grid_shard_slice: slice | None) -> Source:
+        """Attach the loss gradient scaling to the prediction, when configured and training."""
+        scaler = getattr(self, "loss_gradient_scaler", None)
+        if not isinstance(scaler, LossScaler):
+            return y_pred
+        values = y_pred.values if y_pred.is_tabular else [y_pred.values]
+        if not any(sample.requires_grad for sample in values):
+            return y_pred
+        # Reduce the gradient norms over the model group only if the grid (rows) is still split across it.
+        if y_pred.is_tabular:
+            group = _tabular_shard_group(y_pred, self.model_comm_group)
+        else:
+            group = self.model_comm_group if grid_shard_slice is not None else None
+        return scaler(y_pred, group=group)
 
     def _compute_metrics(
         self,

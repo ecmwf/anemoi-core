@@ -612,3 +612,188 @@ class ScaleTensor(nn.Module):
     def __iter__(self):
         """Iterate over tensors."""
         return iter(self.tensors)
+
+
+LOSS_SCALE_REL_EPS = 1e-8
+"""Variables whose gradient norm is below this fraction of the largest variable norm are treated as inactive."""
+
+
+class LossScaleFunction(torch.autograd.Function):
+    """Identity in the forward pass; equalises the per-variable loss gradients in the backward pass.
+
+    Implements the loss-gradient rescaling of https://arxiv.org/pdf/2306.06079.pdf, section 4.3.2. The L2
+    norm of the gradient of each variable is taken over ``norm_dims`` (the ensemble and grid axes), separately
+    for every index of the other axes (batch and time), and the gradient of each variable is rescaled so that
+    all active variables end up with the same norm.
+
+    Variables whose gradient is (numerically) zero, e.g. outputs not seen by the loss or fully masked
+    observations, are left at zero and do not take part in the normalisation. The rescaling is positively
+    homogeneous of degree one, so it does not depend on the absolute scale of the loss.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        x: torch.Tensor,
+        power: float,
+        max_gain: float | None,
+        group: Any,
+        norm_dims: tuple[int, ...],
+        var_dim: int,
+    ) -> torch.Tensor:
+        """Return the input unchanged and store the backward options.
+
+        Parameters
+        ----------
+        ctx : torch.autograd.function.FunctionCtx
+            Autograd context.
+        x : torch.Tensor
+            Prediction tensor.
+        power : float
+            Exponent of the inverse gradient norm; 1 equalises the norms, 0 is the identity.
+        max_gain : float | None
+            Upper bound on the weight of the weakest variable relative to the strongest one.
+        group : ProcessGroup | None
+            Model-parallel group to all-reduce the norms over when ``norm_dims`` are sharded.
+        norm_dims : tuple[int, ...]
+            Axes the gradient norms are taken over (ensemble and grid).
+        var_dim : int
+            Variable axis.
+
+        Returns
+        -------
+        torch.Tensor
+            The input tensor (autograd returns it as a view with this function's backward attached).
+        """
+        ctx.power = power
+        ctx.max_gain = max_gain
+        ctx.group = group
+        ctx.norm_dims = norm_dims
+        ctx.var_dim = var_dim
+        return x.view_as(x)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: torch.autograd.function.FunctionCtx, grad: torch.Tensor) -> tuple:
+        """Rescale the incoming gradient per variable.
+
+        Parameters
+        ----------
+        ctx : torch.autograd.function.FunctionCtx
+            Autograd context.
+        grad : torch.Tensor
+            Gradient of the loss with respect to the prediction.
+
+        Returns
+        -------
+        tuple
+            Rescaled gradient, and None for the non-tensor arguments.
+        """
+        g = grad.float()
+        tiny = torch.finfo(g.dtype).tiny
+        var_dim = ctx.var_dim
+
+        sq_norm = g.square().sum(dim=ctx.norm_dims, keepdim=True)
+        if ctx.group is not None and torch.distributed.get_world_size(group=ctx.group) > 1:
+            torch.distributed.all_reduce(sq_norm, group=ctx.group)
+        norm = sq_norm.sqrt()
+
+        rel_norm = norm / norm.amax(dim=var_dim, keepdim=True).clamp_min(tiny)
+        active = rel_norm > LOSS_SCALE_REL_EPS
+        weight = torch.where(active, rel_norm.clamp_min(LOSS_SCALE_REL_EPS).pow(-ctx.power), 0.0)
+        if ctx.max_gain is not None:
+            weight = weight.clamp_max(ctx.max_gain)
+
+        n_active = active.sum(dim=var_dim, keepdim=True)
+        weight = n_active * weight / weight.sum(dim=var_dim, keepdim=True).clamp_min(tiny)
+
+        return (weight * g).to(grad.dtype), None, None, None, None, None
+
+
+class LossScaler(nn.Module):
+    """Rescales the loss gradient of a prediction so that every active output variable gets the same norm.
+
+    Applied to a prediction :class:`~anemoi.models.data.Source` before the loss (see
+    :class:`LossScaleFunction`). The norms are taken over the ensemble and grid axes: of each (batch, time)
+    row of a gridded source, and of each sample of a tabular one. The module holds no parameters or buffers,
+    so enabling or disabling it does not change the state dict.
+    """
+
+    def __init__(self, power: float = 1.0, max_gain: float | None = None) -> None:
+        """Initialise LossScaler.
+
+        Parameters
+        ----------
+        power : float, optional
+            Exponent of the inverse gradient norm; 1 equalises the norms, 0 is the identity. By default 1.0.
+        max_gain : float | None, optional
+            Upper bound on the weight of the weakest variable relative to the strongest one, by default None.
+        """
+        super().__init__()
+        self.power = power
+        self.max_gain = max_gain
+
+    def scale_tensor(self, x: torch.Tensor, layout: TensorLayout, group: Any = None) -> torch.Tensor:
+        """Apply the gradient rescaling to one tensor laid out as ``layout``.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Prediction tensor.
+        layout : TensorLayout
+            Its layout; the norms are taken over its ensemble (if any) and grid axes.
+        group : ProcessGroup | None, optional
+            Model-parallel group, passed only when the grid axis of ``x`` is sharded. By default None.
+
+        Returns
+        -------
+        torch.Tensor
+            The input, with rescaled gradients in the backward pass.
+        """
+        norm_dims = tuple(
+            layout.axis(name, ndim=x.ndim) for name in ("ensemble", "grid") if getattr(layout, name) is not None
+        )
+        var_dim = layout.axis("variables", ndim=x.ndim)
+        return LossScaleFunction.apply(x, self.power, self.max_gain, group, norm_dims, var_dim)
+
+    def forward(self, x: Any, group: Any = None) -> Any:
+        """Apply the gradient rescaling to a prediction source.
+
+        Parameters
+        ----------
+        x : Source
+            Prediction, gridded or tabular.
+        group : ProcessGroup | None, optional
+            Model-parallel group, passed only when the grid (rows) of ``x`` are split across it. By default None.
+
+        Returns
+        -------
+        Source
+            The prediction, with rescaled gradients in the backward pass.
+        """
+        if x.is_tabular:
+            return x.clone(values=[self.scale_tensor(sample, x.layout, group) for sample in x.values])
+        return x.clone(values=self.scale_tensor(x.values, x.layout, group))
+
+    @classmethod
+    def from_config(cls, config: object) -> "LossScaler | None":
+        """Build a LossScaler from ``training.loss_gradient_scaling``, or None if disabled.
+
+        Parameters
+        ----------
+        config : object
+            A bool (legacy form), or an object with ``enabled``, and optionally ``power`` and ``max_gain``.
+
+        Returns
+        -------
+        LossScaler | None
+            The scaler, or None if gradient scaling is disabled.
+        """
+        if config is None or isinstance(config, bool):
+            return cls() if config else None
+        if not getattr(config, "enabled", False):
+            return None
+        return cls(power=getattr(config, "power", 1.0), max_gain=getattr(config, "max_gain", None))
+
+    def extra_repr(self) -> str:
+        return f"power={self.power}, max_gain={self.max_gain}"
