@@ -350,3 +350,38 @@ def test_validation_last_step_only_loss_is_the_final_step() -> None:
     scored.clear()
     module._step(_batch(len(task.get_offsets())), validation_mode=False)
     assert [step for step, _ in scored] == [0, 1, 2, 3]  # training is unchanged
+
+
+def test_checkpointed_corrector_gives_the_same_loss_and_gradients() -> None:
+    """Training runs the corrector under activation checkpointing: identical values and gradients."""
+    from unittest import mock
+
+    from anemoi.training.train.methods import base
+
+    batch = _batch(_num_times(_da_task()))
+    results, calls = [], []
+
+    def spy(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(fn.__name__)
+        return real_checkpoint(fn, *args, **kwargs)
+
+    real_checkpoint = base.checkpoint
+    for checkpointed in (True, False):
+        torch.manual_seed(0)
+        module = _module(_da_task(da_loss_weight=1.0))
+        corrector = InstrumentCorrectors(
+            instrument_groups={"obs": {"corrector_variables": ["c"], "channels": ["a"]}},
+            all_corrector_names=["c"],
+            output_name_to_index=_indices().model.output.name_to_index,
+            hidden_dim=4,
+        )
+        module.corrector = torch.nn.ModuleDict({"data": corrector})
+        replacement = spy if checkpointed else (lambda fn, *args, **_kwargs: fn(*args))
+        with mock.patch.object(base, "checkpoint", replacement):
+            loss = module._step(batch).loss
+        results.append((loss, torch.autograd.grad(loss, list(corrector.parameters()))))
+    assert calls.count("run") == 4  # one checkpointed corrector call per scored step
+    (loss_ckpt, grads_ckpt), (loss_plain, grads_plain) = results
+    torch.testing.assert_close(loss_ckpt, loss_plain)
+    for g_ckpt, g_plain in zip(grads_ckpt, grads_plain, strict=True):
+        torch.testing.assert_close(g_ckpt, g_plain)

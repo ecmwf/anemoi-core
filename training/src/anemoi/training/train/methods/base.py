@@ -1409,11 +1409,33 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         -------
         Batch
             ``y_pred`` itself without correctors.
+
+        Notes
+        -----
+        While training, the correctors run under activation checkpointing: a processor corrector builds
+        edge-sized messages at every layer, and storing them for every step of the rollout dominates the
+        memory at long rollouts. They are recomputed in the backward pass instead. The checkpoint gets a
+        tensor on the batch's device, so it restores that device's RNG for the recompute (the random
+        ``categorical_unknown_prob`` masking then draws the same codes).
         """
         correctors = getattr(self, "corrector", None)
         if not correctors:
             return y_pred
-        return apply_correctors(correctors, y_pred, y, self.data_indices, model_comm_group=self.model_comm_group)
+
+        def run(_device_anchor: torch.Tensor, predictions: Batch, targets: Batch) -> Batch:
+            return apply_correctors(
+                correctors,
+                predictions,
+                targets,
+                self.data_indices,
+                model_comm_group=self.model_comm_group,
+            )
+
+        anchor = torch.empty(0, device=y_pred.device)
+        if not torch.is_grad_enabled():
+            # Nothing to recompute for (validation, plots): checkpointing would only add overhead.
+            return run(anchor, y_pred, y)
+        return checkpoint(run, anchor, y_pred, y, use_reentrant=False)
 
     def _forward_step(self, x: Batch, use_checkpoint: bool = False, **kwargs) -> Batch:
         """Run the model on one step, optionally activation-checkpointed (recomputed in backward).
