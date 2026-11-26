@@ -10,6 +10,7 @@
 
 import logging
 import operator
+from collections.abc import Iterable
 
 import yaml
 from omegaconf import OmegaConf
@@ -154,12 +155,37 @@ class IndexCollection:
     def representer(dumper, data):
         return dumper.represent_scalar(f"!{data.__class__.__name__}", repr(data))
 
+    @staticmethod
+    def _differ_only_by_loss_only_variables(
+        ckpt_name_to_index: dict[str, int],
+        data_name_to_index: dict[str, int],
+        ignore: set[str],
+    ) -> bool:
+        """Whether the variables differ only by loss-only (target) ones, the rest keeping their relative order."""
+        if not ignore:
+            return False
+        ckpt_kept = {k: v for k, v in ckpt_name_to_index.items() if k not in ignore}
+        data_kept = {k: v for k, v in data_name_to_index.items() if k not in ignore}
+        if set(ckpt_kept) != set(data_kept) or sorted(ckpt_kept, key=ckpt_kept.get) != sorted(
+            data_kept,
+            key=data_kept.get,
+        ):
+            return False
+        changed = sorted((set(ckpt_name_to_index) ^ set(data_name_to_index)) & ignore)
+        LOGGER.info(
+            "Variables differ from the checkpoint only by loss-only (target) variables %s; "
+            "the relative order of the remaining variables matches. Continuing.",
+            changed,
+        )
+        return True
+
     def compare_variables(
         self,
         ckpt_name_to_index: dict[str, int],
         data_name_to_index: dict[str, int],
         *,
         allow_subset: bool = False,
+        ignore_variables: Iterable[str] = (),
     ) -> None:
         """Compare the order of the variables in the model from checkpoint and the data.
 
@@ -182,6 +208,12 @@ class IndexCollection:
             shape-mismatched parameters — ``TransferLearningLoader``, or
             ``WeightsOnlyLoader`` / ``ColdStartLoader`` with ``skip_mismatched: true``. A
             plain weights load still treats the shape difference as an error.
+        ignore_variables : Iterable[str], optional
+            Loss-only (``target``-category) variables of the checkpoint, which are neither model
+            inputs nor outputs. They may be added or removed between checkpoint and data without
+            affecting the model tensors: when the variable sets differ only by such names and the
+            *relative* order of all remaining variables is unchanged, the check passes. The
+            ``target`` variables of this collection are always included.
 
         Raises
         ------
@@ -197,6 +229,11 @@ class IndexCollection:
         if ckpt_name_to_index == data_name_to_index:
             LOGGER.debug("The order of the variables in the model matches the order in the data.")
             LOGGER.debug("%s, %s", ckpt_name_to_index, data_name_to_index)
+            return
+
+        own_targets = getattr(self, "target", None)
+        ignore = set(ignore_variables) | set(own_targets if isinstance(own_targets, list | tuple) else [])
+        if IndexCollection._differ_only_by_loss_only_variables(ckpt_name_to_index, data_name_to_index, ignore):
             return
 
         keys1 = set(ckpt_name_to_index.keys())

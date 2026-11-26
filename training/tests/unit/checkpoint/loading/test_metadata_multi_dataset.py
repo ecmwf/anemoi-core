@@ -102,3 +102,25 @@ def test_multi_dataset_dict_entries_missing_name_to_index_skips() -> None:
     WeightsOnlyLoader().process(context)
 
     assert not hasattr(model, "_ckpt_model_name_to_index")
+
+
+def test_checkpoint_target_variables_are_restored() -> None:
+    """The checkpoint's loss-only (target) variables are kept for the variable-order check."""
+    from omegaconf import DictConfig
+
+    from anemoi.models.data_indices.collection import IndexCollection
+    from anemoi.training.checkpoint.loading.base import preserve_anemoi_metadata
+
+    with_targets = IndexCollection(DictConfig({"forcing": [], "diagnostic": [], "target": ["obs"]}), {"a": 0, "obs": 1})
+    model = _Model()
+    preserve_anemoi_metadata(
+        model,
+        {"hyper_parameters": {"data_indices": {"data": with_targets, "legacy": _fake_index_collection({"a": 0})}}},
+    )
+    assert model._ckpt_target_variables == {"data": ["obs"], "legacy": []}
+    # the data drops the checkpoint's target variable: tolerated when named
+    IndexCollection(DictConfig({"forcing": [], "diagnostic": []}), {"a": 0}).compare_variables(
+        model._ckpt_model_name_to_index["data"],
+        {"a": 0},
+        ignore_variables=model._ckpt_target_variables["data"],
+    )

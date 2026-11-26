@@ -304,6 +304,12 @@ def preserve_anemoi_metadata(model: nn.Module, checkpoint_data: dict[str, Any]) 
     if isinstance(data_indices, dict) and data_indices:
         try:
             model._ckpt_model_name_to_index = {name: ic.name_to_index for name, ic in data_indices.items()}
+            # Loss-only (target) variables of the checkpoint: they may be added or removed without
+            # touching the model tensors, so the variable-order check tolerates them.
+            model._ckpt_target_variables = {
+                name: list(target) if isinstance(target := getattr(ic, "target", None), list | tuple) else []
+                for name, ic in data_indices.items()
+            }
         except AttributeError:
             LOGGER.debug("Multi-dataset data_indices entries lack .name_to_index; skipping restoration")
             return

@@ -223,6 +223,8 @@ class AnemoiTrainer(ABC):
         # Opt-in: allow fine-tuning into a model with FEWER variables (the current data is a
         # strict subset of the checkpoint's variables, issue #838) instead of raising.
         allow_subset = bool(self.config.training.get("allow_variable_subset", False))
+        ckpt_targets = getattr(model, "_ckpt_target_variables", None)
+        ckpt_targets = ckpt_targets if isinstance(ckpt_targets, dict) else {}
 
         # Validate each dataset in current config against checkpoint
         for dataset_name, data_indices in self.data_indices.items():
@@ -232,6 +234,8 @@ class AnemoiTrainer(ABC):
                     ckpt_name_to_index[dataset_name],
                     data_indices.name_to_index,
                     allow_subset=allow_subset,
+                    # only when there are some: older index collections take no such argument
+                    **({"ignore_variables": ckpt_targets[dataset_name]} if ckpt_targets.get(dataset_name) else {}),
                 )
                 loaded_datasets.append(dataset_name)
             else:

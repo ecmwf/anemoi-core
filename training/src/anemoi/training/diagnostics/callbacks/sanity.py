@@ -31,8 +31,19 @@ class CheckVariableOrder(pl.callbacks.Callback):
             return model_name_to_index
         return trainer.datamodule.data_indices.name_to_index
 
-    def _compare_variables(self, trainer: pl.Trainer, model_name_to_index: dict, data_name_to_index: dict) -> None:  # type: ignore[misc]
-        """Compare variables between model and data indices."""
+    def _compare_variables(  # type: ignore[misc]
+        self,
+        trainer: pl.Trainer,
+        model_name_to_index: dict,
+        data_name_to_index: dict,
+        ckpt_targets: dict | None = None,
+    ) -> None:
+        """Compare variables between model and data indices.
+
+        ``ckpt_targets`` holds the checkpoint's loss-only (target) variables per dataset; they may
+        differ from the data without affecting the model tensors.
+        """
+        ckpt_targets = ckpt_targets if isinstance(ckpt_targets, dict) else {}
         # Opt-in fine-tuning into FEWER variables (issue #838): tolerate the current data
         # being a strict subset of the checkpoint's variables, matching the trainer-side check.
         allow_subset = bool(trainer.datamodule.config.training.get("allow_variable_subset", False))
@@ -43,6 +54,8 @@ class CheckVariableOrder(pl.callbacks.Callback):
                     model_name_to_index[dataset_name],
                     data_name_to_index[dataset_name],
                     allow_subset=allow_subset,
+                    # only when there are some: older index collections take no such argument
+                    **({"ignore_variables": ckpt_targets[dataset_name]} if ckpt_targets.get(dataset_name) else {}),
                 )
             else:
                 LOGGER.debug(
@@ -62,7 +75,12 @@ class CheckVariableOrder(pl.callbacks.Callback):
         """
         data_name_to_index = trainer.datamodule.ds_train.name_to_index
         self._model_name_to_index = self._get_model_name_to_index(trainer, pl_module)
-        self._compare_variables(trainer, self._model_name_to_index, data_name_to_index)
+        self._compare_variables(
+            trainer,
+            self._model_name_to_index,
+            data_name_to_index,
+            getattr(pl_module, "_ckpt_target_variables", None),
+        )
         self._check_variable_units(trainer, pl_module)
 
     @staticmethod
@@ -105,7 +123,12 @@ class CheckVariableOrder(pl.callbacks.Callback):
         """
         data_name_to_index = trainer.datamodule.ds_valid.name_to_index
         self._model_name_to_index = self._get_model_name_to_index(trainer, pl_module)
-        self._compare_variables(trainer, self._model_name_to_index, data_name_to_index)
+        self._compare_variables(
+            trainer,
+            self._model_name_to_index,
+            data_name_to_index,
+            getattr(pl_module, "_ckpt_target_variables", None),
+        )
 
     def on_test_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
         """Check the order of the variables in the model from checkpoint and the test data.
@@ -119,4 +142,9 @@ class CheckVariableOrder(pl.callbacks.Callback):
         """
         data_name_to_index = trainer.datamodule.ds_test.name_to_index
         self._model_name_to_index = self._get_model_name_to_index(trainer, pl_module)
-        self._compare_variables(trainer, self._model_name_to_index, data_name_to_index)
+        self._compare_variables(
+            trainer,
+            self._model_name_to_index,
+            data_name_to_index,
+            getattr(pl_module, "_ckpt_target_variables", None),
+        )
