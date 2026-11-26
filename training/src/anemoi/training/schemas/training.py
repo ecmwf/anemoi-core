@@ -84,6 +84,17 @@ class WeightAveragingSchema(GenericSchema):
     """
 
 
+class OptimizerParamGroupSchema(BaseModel):
+    """Optimizer settings for the parameters whose names match ``patterns``."""
+
+    name: str
+    "Group name, for the logs."
+    patterns: list[str] = Field(min_length=1)
+    "Regexes matched (re.search) against the parameter names; a parameter joins the first matching group."
+    options: dict[str, Any] = Field(default_factory=dict)
+    "Optimizer settings that override the optimizer config for this group, e.g. eps or weight_decay."
+
+
 class OptimizationSchema(BaseModel):
     """Optimizer and LR scheduler configuration."""
 
@@ -95,6 +106,9 @@ class OptimizationSchema(BaseModel):
     """Hydra instantiation config for the LR scheduler. If None, no scheduler is used."""
     pl_lr_scheduler: PLSchedulerSchema = Field(default_factory=PLSchedulerSchema)
     """PyTorch Lightning LRSchedulerConfig wrapper fields (interval, monitor, etc.)."""
+    param_groups: list[OptimizerParamGroupSchema] | None = None
+    """Optional optimizer parameter groups with their own settings; the unmatched parameters keep the optimizer
+    config. E.g. small eps and no weight decay for the ensemble noise path, whose gradients fall below Adam's eps."""
 
 
 class ExplicitTimes(BaseModel):

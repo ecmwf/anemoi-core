@@ -12,3 +12,12 @@ lr: 0.625e-4 # local_lr — scaled by hardware config at runtime
 # Set to null to use Lightning defaults (interval: epoch).
 pl_lr_scheduler:
   interval: step
+
+# Optional optimizer parameter groups: parameters whose names match a group's regex patterns get the
+# group's options on top of the optimizer config; the rest keep the optimizer config. E.g. a small eps
+# and no weight decay for the ensemble noise path, whose gradients fall below Adam's eps:
+# param_groups:
+#   - name: noise
+#     patterns: ['\.noise_injector\.', '\.(scale|bias)\.(weight|bias)$']
+#     options: {eps: 1.0e-12, weight_decay: 0.0}
+param_groups: null

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from abc import ABC
 from abc import abstractmethod
 from functools import cached_property
@@ -1636,8 +1637,14 @@ class BaseTrainingModule(pl.LightningModule, ABC):
     ) -> OptimizerLRScheduler:
         """Create optimizer and LR scheduler based on Hydra config."""
         optimization_config = self.config.training.optimization
-        params = filter(lambda p: p.requires_grad, self.parameters())
-        optimizer = instantiate(optimization_config.optimizer, params=params, lr=self.effective_lr)
+        param_groups = self._optimizer_param_groups(getattr(optimization_config, "param_groups", None))
+        if param_groups is None:
+            params = filter(lambda p: p.requires_grad, self.parameters())
+            optimizer = instantiate(optimization_config.optimizer, params=params, lr=self.effective_lr)
+        else:
+            # Group dicts hold tensors, which Hydra would wrap in DictConfig; pass them to the bound class instead.
+            optimizer_cls = instantiate(optimization_config.optimizer, _partial_=True, lr=self.effective_lr)
+            optimizer = optimizer_cls(param_groups)
         self.log_optimizer(optimizer)
 
         if not getattr(optimization_config, "lr_scheduler", None):
@@ -1645,6 +1652,57 @@ class BaseTrainingModule(pl.LightningModule, ABC):
 
         scheduler = instantiate(optimization_config.lr_scheduler, optimizer=optimizer)
         return [optimizer], [{"scheduler": scheduler, **optimization_config.pl_lr_scheduler}]  # type: ignore[return-value]
+
+    def _optimizer_param_groups(self, group_configs: Any) -> list[dict[str, Any]] | None:
+        """Split the trainable parameters into optimizer parameter groups.
+
+        Each entry of ``training.optimization.param_groups`` has a ``name``, a list of regex ``patterns`` matched
+        (``re.search``) against the parameter names, and ``options``: optimizer settings that override the
+        optimizer config for the matched parameters (e.g. ``eps``, ``weight_decay``). A parameter joins the first
+        group with a matching pattern; the rest form the default group, listed first. With no groups configured
+        this returns None and the optimizer receives the plain parameter list, as before.
+
+        Parameters
+        ----------
+        group_configs : Any
+            The ``param_groups`` config list, or None.
+
+        Returns
+        -------
+        list[dict[str, Any]] | None
+            Parameter-group dicts for the optimizer, or None when no groups are configured.
+        """
+        if not group_configs:
+            return None
+        groups = [dict(g) if isinstance(g, dict) else OmegaConf.to_container(g, resolve=True) for g in group_configs]
+        compiled = [[re.compile(p) for p in g["patterns"]] for g in groups]
+        members: list[list[torch.nn.Parameter]] = [[] for _ in groups]
+        default: list[torch.nn.Parameter] = []
+        for name, param in self.named_parameters():
+            if not param.requires_grad:
+                continue
+            index = next((i for i, pats in enumerate(compiled) if any(p.search(name) for p in pats)), None)
+            (default if index is None else members[index]).append(param)
+
+        param_groups: list[dict[str, Any]] = [{"params": default}]
+        for group, params in zip(groups, members, strict=True):
+            if not params:
+                msg = f"Optimizer parameter group {group['name']!r} matches no trainable parameter: {group['patterns']}"
+                raise ValueError(msg)
+            param_groups.append({"params": params, **group.get("options", {})})
+            LOGGER.info(
+                "Optimizer parameter group %r: %d tensors, %d parameters, options %s",
+                group["name"],
+                len(params),
+                sum(p.numel() for p in params),
+                group.get("options", {}),
+            )
+        LOGGER.info(
+            "Optimizer default parameter group: %d tensors, %d parameters",
+            len(default),
+            sum(p.numel() for p in default),
+        )
+        return param_groups
 
     @staticmethod
     def log_optimizer(optimizer: torch.optim.Optimizer) -> None:
