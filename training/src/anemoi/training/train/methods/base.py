@@ -85,6 +85,11 @@ LOGGER = logging.getLogger(__name__)
 
 
 # helpers for building the loss config
+def validation_metric_keys(metric: torch.nn.Module) -> list[str] | None:
+    """Metric keys a validation metric restricts its logging to (None: every metric range)."""
+    return getattr(getattr(metric, "loss", metric), "metric_keys", None)
+
+
 def resolve_subgrid_node(node: object, output_mask: object, dataset_name: str) -> None:
     """Recursively replace ``subgrid: output_mask`` placeholders with the mask tuple."""
     if is_mapping(node):
@@ -357,6 +362,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 data_node_name=data_node_name,
                 normalizer=self._dataset_normalizer(dataset_name),
             )
+            self._check_metric_keys(self.metrics[dataset_name], self.val_metric_ranges[dataset_name])
             self._initialise_updating_scalers(
                 scalers=dataset_scalers,
                 updating_scalers=dataset_updating_scalars,
@@ -973,6 +979,18 @@ class BaseTrainingModule(pl.LightningModule, ABC):
 
         return self._evaluate_loss(loss, y_pred, y, **loss_kwargs)
 
+    @staticmethod
+    def _check_metric_keys(metrics: torch.nn.ModuleDict, metric_ranges: dict) -> None:
+        """Fail at build time if a metric asks for metric keys that are never computed."""
+        for metric_name, metric in metrics.items():
+            missing = sorted(set(validation_metric_keys(metric) or []) - set(metric_ranges))
+            if missing:
+                msg = (
+                    f"Validation metric {metric_name!r}: metric_keys {missing} are not metric ranges. Use variable "
+                    f"names listed in training.metrics, or group keys such as {sorted(metric_ranges)[:5]}."
+                )
+                raise ValueError(msg)
+
     def _scale_loss_gradient(self, y_pred: Source, grid_shard_slice: slice | None) -> Source:
         """Attach the loss gradient scaling to the prediction, when configured and training."""
         scaler = getattr(self, "loss_gradient_scaler", None)
@@ -1467,7 +1485,10 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             if skip_metrics_across_time and metric.scores_across_time:
                 continue
 
+            metric_keys = validation_metric_keys(metric)
             for mkey, indices in val_metric_ranges.items():
+                if metric_keys is not None and mkey not in metric_keys:
+                    continue
                 metric_step_name = f"{metric_name}_metric/{dataset_name}/{mkey}{suffix}"
                 if metric.has_scaler_for_dim(TensorDim.VARIABLE):
                     exception_msg = (

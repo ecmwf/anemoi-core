@@ -22,6 +22,7 @@ from .loss import get_loss_function
 from .mae import MAELoss
 from .mse import MSELoss
 from .multiscale import MultiscaleLossWrapper
+from .nan_aware_mse import BandNaNAwareMSELoss
 from .nan_aware_mse import NaNAwareMSELoss
 from .obs_source_weighted import ObsSourceWeightedLoss
 from .obs_source_weighted import ObsSourceWeightedMSELoss
@@ -36,6 +37,7 @@ from .variable_mapper import LossVariableMapper
 
 __all__ = [
     "CRPS",
+    "BandNaNAwareMSELoss",
     "CombinedLoss",
     "EnergyScoreLoss",
     "FourierCorrelationLoss",

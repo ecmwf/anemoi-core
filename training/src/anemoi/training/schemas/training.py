@@ -584,6 +584,26 @@ class GraphLaplacianSmoothnessLossSchema(BaseLossSchema):
     "Target node group of the neighbour edges; defaults to the dataset's node group."
 
 
+class BandNaNAwareMSELossSchema(BaseLossSchema):
+    """Schema for BandNaNAwareMSELoss (validation metric restricted to a latitude band)."""
+
+    target_: Literal["anemoi.training.losses.BandNaNAwareMSELoss"] = Field(..., alias="_target_")
+    "Latitude-band NaN-aware MSE target."
+    lat_min: float = Field(ge=-90.0, le=90.0, example=-90.0)
+    "Southern band edge in degrees (inclusive)."
+    lat_max: float = Field(ge=-90.0, le=90.0, example=-20.0)
+    "Northern band edge in degrees (exclusive, except at 90)."
+    metric_keys: list[str] | None = Field(default=None, example=["z_500", "t_850", "u_250", "t_250"])
+    "Log only these metric keys (variables from training.metrics, or group keys such as pl_t). Default: all."
+
+    @model_validator(mode="after")
+    def check_band(self) -> Self:
+        if self.lat_min >= self.lat_max:
+            msg = f"lat_min={self.lat_min} must be below lat_max={self.lat_max}."
+            raise ValueError(msg)
+        return self
+
+
 class ObservationSourceSchema(BaseModel):
     """One observing system of ``ObsSourceWeightedMSELoss``."""
 
@@ -747,6 +767,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
     "anemoi.training.losses.HuberLoss": "huber",
     "anemoi.training.losses.ObsSourceWeightedMSELoss": "obs_source_weighted",
+    "anemoi.training.losses.BandNaNAwareMSELoss": "band_nan_aware_mse",
     "anemoi.training.losses.ObsSourceWeightedLoss": "obs_source_wrapper",
     "anemoi.training.losses.GraphLaplacianSmoothnessLoss": "graph_smoothness",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
@@ -776,6 +797,7 @@ class CombinedLossSchema(BaseLossSchema):
             Annotated[BaseLossSchema, Tag("base")]
             | Annotated[HuberLossSchema, Tag("huber")]
             | Annotated[ObsSourceWeightedMSELossSchema, Tag("obs_source_weighted")]
+            | Annotated[BandNaNAwareMSELossSchema, Tag("band_nan_aware_mse")]
             | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_smoothness")]
             | Annotated[CRPSSchema, Tag("crps")]
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
@@ -838,6 +860,7 @@ _LossSchemaUnion = (
     Annotated[BaseLossSchema, Tag("base")]
     | Annotated[HuberLossSchema, Tag("huber")]
     | Annotated[ObsSourceWeightedMSELossSchema, Tag("obs_source_weighted")]
+    | Annotated[BandNaNAwareMSELossSchema, Tag("band_nan_aware_mse")]
     | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_smoothness")]
     | Annotated[CombinedLossSchema, Tag("combined")]
     | Annotated[CRPSSchema, Tag("crps")]
