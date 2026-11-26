@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-import datetime
+import datetime as dt
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -189,7 +189,7 @@ class TestMultiDomain:
 def test_temporal_downscaler_offsets_are_loaded_from_one_domain(mocker: MockFixture) -> None:
     task = TemporalDownscaler(input_timestep="6h", output_timestep="2h")
     readers = {}
-    for name, frequency in (("data", datetime.timedelta(hours=1)), ("data_2", datetime.timedelta(hours=2))):
+    for name, frequency in (("data", dt.timedelta(hours=1)), ("data_2", dt.timedelta(hours=2))):
         reader = _mock_reader(mocker, [[0, 0]])
         reader.frequency = frequency
         reader.num_sequences = 1
