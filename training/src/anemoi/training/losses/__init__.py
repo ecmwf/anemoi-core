@@ -34,6 +34,7 @@ from .spectral import LogSpectralDistance
 from .spectral import PowerSpectrumLoss
 from .spectral import SpectralAMSELoss
 from .spectral import SpectralCRPSLoss
+from .target_identity import TargetIdentityLoss
 from .variable_mapper import LossVariableMapper
 
 __all__ = [
@@ -63,6 +64,7 @@ __all__ = [
     "SpectralAMSELoss",
     "SpectralCRPSLoss",
     "SpectralIncrementSmoothnessLoss",
+    "TargetIdentityLoss",
     "TimeAggregateLossWrapper",
     "get_loss_function",
 ]

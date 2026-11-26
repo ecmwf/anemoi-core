@@ -771,6 +771,36 @@ class SpectralLossSchema(BaseLossSchema):
         extra = "allow"
 
 
+class TargetIdentityPairSchema(BaseModel):
+    """One (target variable -> model variable) pair for TargetIdentityLoss."""
+
+    target: str
+    "Target-category variable holding the observation (physical units, normaliser none)."
+    model: str
+    "Model-output variable it observes."
+    weight: NonNegativeFloat = 1.0
+    "Weight of the pair, comparable to general_variable weights when sigma is not used."
+    sigma: float | None = Field(default=None, gt=0.0)
+    "Optional physical observation error; the residual is then expressed in sigma units."
+
+
+class TargetIdentityLossSchema(BaseLossSchema):
+    """Schema for TargetIdentityLoss."""
+
+    target_: Literal["anemoi.training.losses.TargetIdentityLoss"] = Field(..., alias="_target_")
+    "Identity observation loss target."
+    pairs: list[TargetIdentityPairSchema] = Field(min_length=1)
+    "Observed (target -> model variable) pairs."
+    reduction: Literal["sonde", "per_obs"] = "sonde"
+    "Grid reduction: zero-fill like the sonde MSE, or mean over valid observations."
+    huber_delta: float | None = Field(default=None, gt=0.0)
+    "Huber transition in residual units; null for a pure quadratic."
+    penalty_weight: NonNegativeFloat = 1.0
+    "Multiplier on the loss."
+    ignore_nans: bool = True
+    "NaN targets are always masked."
+
+
 class SpectralIncrementSmoothnessLossSchema(BaseLossSchema):
     """Schema for SpectralIncrementSmoothnessLoss."""
 
@@ -825,6 +855,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.ObsSourceWeightedMSELoss": "obs_source_weighted",
     "anemoi.training.losses.BandNaNAwareMSELoss": "band_nan_aware_mse",
     "anemoi.training.losses.SpectralIncrementSmoothnessLoss": "increment_smoothness",
+    "anemoi.training.losses.TargetIdentityLoss": "target_identity",
     "anemoi.training.losses.ObsSourceWeightedLoss": "obs_source_wrapper",
     "anemoi.training.losses.GraphLaplacianSmoothnessLoss": "graph_smoothness",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
@@ -856,6 +887,7 @@ class CombinedLossSchema(BaseLossSchema):
             | Annotated[ObsSourceWeightedMSELossSchema, Tag("obs_source_weighted")]
             | Annotated[BandNaNAwareMSELossSchema, Tag("band_nan_aware_mse")]
             | Annotated[SpectralIncrementSmoothnessLossSchema, Tag("increment_smoothness")]
+            | Annotated[TargetIdentityLossSchema, Tag("target_identity")]
             | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_smoothness")]
             | Annotated[CRPSSchema, Tag("crps")]
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
@@ -920,6 +952,7 @@ _LossSchemaUnion = (
     | Annotated[ObsSourceWeightedMSELossSchema, Tag("obs_source_weighted")]
     | Annotated[BandNaNAwareMSELossSchema, Tag("band_nan_aware_mse")]
     | Annotated[SpectralIncrementSmoothnessLossSchema, Tag("increment_smoothness")]
+    | Annotated[TargetIdentityLossSchema, Tag("target_identity")]
     | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_smoothness")]
     | Annotated[CombinedLossSchema, Tag("combined")]
     | Annotated[CRPSSchema, Tag("crps")]
