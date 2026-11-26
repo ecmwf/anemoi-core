@@ -16,6 +16,7 @@ import threading
 import traceback
 from abc import ABC
 from abc import abstractmethod
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -826,6 +827,34 @@ class BasePlotAdditionalMetrics(BasePerBatchPlotCallback):
         return input_latlons, output_latlons, x, y_true, y_pred, auxiliary
 
 
+def selected_step_labels(task: Any, steps: list[str] | None) -> set[str] | None:
+    """Plot-tag labels (``task.get_step_label``) of the validation steps listed in ``steps``.
+
+    A step is listed by its metric name without the leading underscore (``rstep7``, from
+    ``task.get_metric_name``) or by its plot label (``rstep07``). None selects every step.
+    """
+    if steps is None:
+        return None
+    wanted = {str(step).lstrip("_") for step in steps}
+    get_label = getattr(task, "get_step_label", None)
+    labels = set()
+    for step_kwargs in task.steps("validation"):
+        label = get_label(**step_kwargs) if get_label is not None else None
+        if task.get_metric_name(**step_kwargs).lstrip("_") in wanted or label in wanted:
+            labels.add(label)
+    return labels
+
+
+def _step_selected(task: Any, step_kwargs: dict, steps: list[str] | None) -> bool:
+    """Whether a validation step is among ``steps`` (all when None)."""
+    if steps is None:
+        return True
+    get_label = getattr(task, "get_step_label", None)
+    label = get_label(**step_kwargs) if get_label is not None else None
+    wanted = {str(step).lstrip("_") for step in steps}
+    return task.get_metric_name(**step_kwargs).lstrip("_") in wanted or label in wanted
+
+
 class LossCurvePlot(BasePerBatchPlotCallback):
     """Plot the per-variable validation loss.
 
@@ -860,6 +889,7 @@ class LossCurvePlot(BasePerBatchPlotCallback):
         dataset_names: list[str] | None = None,
         plot_fn: Any = None,
         plotting_settings: PlottingSettings | None = None,
+        steps: list[str] | None = None,
     ) -> None:
         """Initialise the LossCurvePlot callback.
 
@@ -875,12 +905,16 @@ class LossCurvePlot(BasePerBatchPlotCallback):
             Plug-in figure function; defaults to :func:`loss_plot_fn`.
         plotting_settings : PlottingSettings, optional
             Plotting configuration settings, by default None (uses defaults).
+        steps : list[str] | None, optional
+            Validation steps to plot, by metric name without the leading underscore (``rstep7``)
+            or plot label (``rstep07``). None plots every step.
         """
         super().__init__(
             every_n_batches=every_n_batches,
             dataset_names=dataset_names,
             plotting_settings=plotting_settings,
         )
+        self.steps = list(steps) if steps is not None else None
         self.parameter_groups = parameter_groups if parameter_groups is not None else {}
         self.dataset_names = dataset_names if dataset_names is not None else ["data"]
         self.plot_fn = plot_fn if plot_fn is not None else type(self).default_plot_fn
@@ -957,7 +991,12 @@ class LossCurvePlot(BasePerBatchPlotCallback):
 
     def _plotted_steps(self, pl_module: pl.LightningModule) -> list[tuple[int, dict]]:
         """The validation steps to plot, with their index in the predictions."""
-        return list(enumerate(pl_module.task.steps("validation")))
+        steps = getattr(self, "steps", None)
+        return [
+            (i, kw)
+            for i, kw in enumerate(pl_module.task.steps("validation"))
+            if _step_selected(pl_module.task, kw, steps)
+        ]
 
     def on_validation_batch_end(
         self,
@@ -1008,9 +1047,7 @@ class PlotLossCorrected(LossCurvePlot):
             return predictions
 
         adjusted = [dict(pred) for pred in predictions]
-        for i, task_kwargs in enumerate(pl_module.task.steps("validation")):
-            if task_kwargs.get("is_da", False):
-                continue
+        for i, task_kwargs in self._plotted_steps(pl_module):
             targets, _, _ = pl_module.task.get_targets(batch, data_indices=pl_module.data_indices, **task_kwargs)
             targets = pl_module.preprocess_targets(targets)
             # Gathered full-grid sources: no communication group. Plot-only: no autograd graph.
@@ -1046,6 +1083,7 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
         dataset_names: list[str] | None = None,
         focus_area: dict | None = None,
         plotting_settings: PlottingSettings | None = None,
+        steps: list[str] | None = None,
     ) -> None:
         """Initialise the BatchOutputPlot callback.
 
@@ -1075,6 +1113,9 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
             Focus area configuration, by default None.
         plotting_settings : PlottingSettings, optional
             Plotting configuration settings, by default None (uses defaults).
+        steps : list[str] | None, optional
+            Rollout steps to plot, by metric name without the leading underscore (``rstep7``) or
+            plot label (``rstep07``). None plots every step.
         """
         super().__init__(
             every_n_batches=every_n_batches,
@@ -1082,6 +1123,7 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
             focus_area=focus_area,
             plotting_settings=plotting_settings,
         )
+        self.steps = list(steps) if steps is not None else None
         validate_plot_fn(plot_fn, BatchOutputPlotFn, "BatchOutputPlot")
         self.plot_fn = plot_fn
         self.tag_infix = tag_infix
@@ -1099,6 +1141,21 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
     def _plot_fn_is_ensemble_aware(self) -> bool:
         """Whether ``plot_fn`` can consume an ensemble axis in ``y_pred``."""
         return getattr(_unwrap_plot_fn(self.plot_fn), "ensemble_aware", False)
+
+    def _step_tag_selected(self, pl_module: pl.LightningModule, tag: str) -> bool:
+        """Whether a plot tag (``{step label}_outNN``) belongs to one of the configured ``steps``."""
+        labels = selected_step_labels(pl_module.task, getattr(self, "steps", None))
+        return labels is None or tag.rsplit("_out", 1)[0] in labels
+
+    def _selected_plot_steps(self, pl_module: pl.LightningModule) -> list:
+        """The plot adapter's input/target pairs of the configured ``steps``."""
+        return [step for step in pl_module.plot_adapter.plot_steps() if self._step_tag_selected(pl_module, step.tag)]
+
+    def _selected_plot_samples(self, pl_module: pl.LightningModule, data: Any, output_tensor: Any) -> Iterator:
+        """The plot adapter's (x, y_true, y_pred, tag) samples of the configured ``steps``."""
+        for sample in pl_module.plot_adapter.iter_plot_samples(data, output_tensor):
+            if self._step_tag_selected(pl_module, sample[-1]):
+                yield sample
 
     def _get_process_members(self, pl_module: pl.LightningModule) -> int | list[int] | None:
         """Return the `members` argument passed to process()."""
@@ -1164,7 +1221,7 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
 
             if _is_sparse_dataset(batch, dataset_name):
                 # One figure per input/target pair the task plots, tagged like the gridded figures.
-                for plot_step in pl_module.plot_adapter.plot_steps():
+                for plot_step in self._selected_plot_steps(pl_module):
                     input_latlons, output_latlons, x, y_true, y_pred, auxiliary = self._sparse_sample(
                         pl_module,
                         dataset_name,
@@ -1241,7 +1298,7 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
                     )
                 }
 
-            for x, y_true, y_pred, tag_suffix in pl_module.plot_adapter.iter_plot_samples(data, output_tensor):
+            for x, y_true, y_pred, tag_suffix in self._selected_plot_samples(pl_module, data, output_tensor):
                 fig = self.plot_fn(
                     **spatial_inputs,
                     x=x,

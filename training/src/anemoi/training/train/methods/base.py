@@ -1357,6 +1357,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         step_metrics: list[dict[str, torch.Tensor]],
         predictions: list[dict[str, torch.Tensor]],
         step_weights: list[float] | None = None,
+        validation_mode: bool = False,
     ) -> TrainingStepOutput:
         """Average all losses over the training rollout; keep the per-step metrics of every unrolled step.
 
@@ -1368,12 +1369,15 @@ class BaseTrainingModule(pl.LightningModule, ABC):
 
         Each step's loss is weighted by ``step_weights`` (``task.step_loss_weight``, default 1) and
         the sum divided by ``task.num_loss_steps``; a step without a loss (``None``, weight 0) adds
-        nothing.
+        nothing. When the task scores only the last validation step (``validation_last_step_only``),
+        the validation loss is that step's loss, wherever it lies.
         """
         num_steps = self.task.num_steps
         # Validation may also unroll fewer steps than training (``exact_validation_rollout``);
         # then only the loss steps that were unrolled count.
         normaliser = max(self.task.num_loss_steps - max(num_steps - len(step_losses), 0), 1)
+        if validation_mode and getattr(self.task, "validation_loss_is_last_step", False):
+            num_steps, normaliser = len(step_losses), 1
         weights = [1.0] * len(step_losses) if step_weights is None else step_weights
         weighted = [
             weight * step_loss

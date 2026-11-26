@@ -14,6 +14,9 @@ rollout:
 # set validation rollout length if more rollout is required in validation than
 # training, or set to null to follow the training rollout.
 validation_rollout: null
+# score only the final validation step (validation loss and metrics); the earlier steps still
+# run to advance the state. Useful for long DA rollouts. Training is unchanged.
+validation_last_step_only: false
 
 # number of data-assimilation cycles run before the forecast rollout. In a cycle the
 # prediction is blended with the observations (observation where present, model

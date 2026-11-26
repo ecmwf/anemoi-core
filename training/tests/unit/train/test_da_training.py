@@ -331,3 +331,22 @@ def test_increment_losses_get_the_residual_base_of_each_step() -> None:
     plain = _module(_da_task())
     plain._step(_batch(_num_times(plain.task)))
     assert all("reference" not in call for call in plain.loss_calls)  # nothing asked, nothing passed
+
+
+def test_validation_last_step_only_loss_is_the_final_step() -> None:
+    """The final validation step lies beyond the training rollout; the validation loss is its loss alone."""
+    task = _da_task(da_loss_weight=1.0, validation_rollout=3, validation_last_step_only=True)
+    module = _module(task)
+    original = module.compute_loss_metrics
+    scored = []
+    module.compute_loss_metrics = lambda y_pred, y, **kw: (
+        scored.append((kw["rollout_step"], original(y_pred, y, **kw)[0])) or (scored[-1][1], {}, y_pred)
+    )
+    output = module._step(_batch(len(task.get_offsets())), validation_mode=True)
+    assert len(output.predictions) == 5  # 2 DA cycles + 3 forecast steps all run
+    assert [step for step, _ in scored] == [4]
+    torch.testing.assert_close(output.loss, scored[0][1])
+
+    scored.clear()
+    module._step(_batch(len(task.get_offsets())), validation_mode=False)
+    assert [step for step, _ in scored] == [0, 1, 2, 3]  # training is unchanged

@@ -143,7 +143,9 @@ class DAForecaster(Forecaster):
         """The training loss is averaged over the forecast steps only."""
         return self.num_steps - self.da_cycles
 
-    def step_loss_weight(self, is_da: bool = False, **_kwargs) -> float:
+    def step_loss_weight(self, is_da: bool = False, validation: bool = False, **kwargs) -> float:
+        if super().step_loss_weight(validation=validation, **kwargs) == 0.0:
+            return 0.0
         return self.da_loss_weight if is_da else 1.0
 
     def step_uses_checkpoint(self, rollout_step: int = 0, **_kwargs) -> bool:

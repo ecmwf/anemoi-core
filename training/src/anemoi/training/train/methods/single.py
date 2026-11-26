@@ -64,7 +64,7 @@ class SingleTraining(BaseTrainingModule):
                 **({} if skip_input is None else {"skip_input": skip_input}),
             )
 
-            weight = self.task.step_loss_weight(**task_kwargs)
+            weight = self.task.step_loss_weight(validation=validation_mode, **task_kwargs)
             # The prediction of the target datasets, which advances the input state: always the raw one.
             raw_y_preds = Batch({name: y_pred[name] for name in self.target_dataset_names if name in y_pred})
             if weight > 0:
@@ -117,4 +117,10 @@ class SingleTraining(BaseTrainingModule):
             y_preds.append(y_preds_next)
             step_weights.append(weight)
 
-        return self._combine_loss_and_metrics(step_losses, step_metrics, y_preds, step_weights)
+        return self._combine_loss_and_metrics(
+            step_losses,
+            step_metrics,
+            y_preds,
+            step_weights,
+            validation_mode=validation_mode,
+        )

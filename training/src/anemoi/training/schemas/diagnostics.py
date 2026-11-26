@@ -128,6 +128,8 @@ class LossCurvePlotSchema(PydanticBaseModel):
     "Batch frequency to plot at."
     plot_fn: LossPlotFnSchema | None = Field(default=None)
     "Hydra-instantiable plot function (use ``_partial_: true``). ``None`` uses the default."
+    steps: list[str] | None = Field(default=None, examples=[["rstep7"]])
+    "Validation steps to plot (metric name, e.g. ``rstep7``, or plot label ``rstep07``). ``None`` plots every step."
 
 
 class PlotLossCorrectedSchema(LossCurvePlotSchema):
@@ -228,6 +230,8 @@ class BatchOutputPlotSchema(PydanticBaseModel):
     "Batch frequency to plot at, by default None."
     focus_area: FocusAreaSchema | None = Field(default=None)
     "Region of interest to restrict plots to."
+    steps: list[str] | None = Field(default=None, examples=[["rstep7"]])
+    "Rollout steps to plot (metric name, e.g. ``rstep7``, or plot label ``rstep07``). ``None`` plots every step."
 
 
 class ReferenceZonalSchema(PydanticBaseModel):

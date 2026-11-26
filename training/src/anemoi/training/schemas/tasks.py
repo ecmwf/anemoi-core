@@ -49,6 +49,9 @@ class ForecasterSchema(BaseModel):
     exact_validation_rollout: bool = Field(default=False)
     "Unroll exactly ``validation_rollout`` steps in validation, also when the training rollout is longer. "
     "The val loss then averages over those steps only."
+    validation_last_step_only: bool = Field(default=False)
+    "Score only the final validation step: the validation loss and metrics come from that step alone "
+    "(the earlier steps still run to advance the state). Training is unchanged."
 
 
 class DAForecasterSchema(BaseModel):
@@ -69,6 +72,9 @@ class DAForecasterSchema(BaseModel):
     exact_validation_rollout: bool = Field(default=False)
     "Unroll exactly ``validation_rollout`` steps in validation, also when the training rollout is longer. "
     "The val loss then averages over those steps only."
+    validation_last_step_only: bool = Field(default=False)
+    "Score only the final validation step: the validation loss and metrics come from that step alone "
+    "(the earlier steps still run to advance the state). Training is unchanged."
     da_cycles: NonNegativeInt = Field(default=0)
     "Number of data-assimilation cycles run before the forecast rollout."
     da_loss_weight: NonNegativeFloat = Field(default=0.0)
@@ -98,6 +104,9 @@ class OffsetForecasterSchema(BaseModel):
     exact_validation_rollout: bool = Field(default=False)
     "Unroll exactly ``validation_rollout`` steps in validation, also when the training rollout is longer. "
     "The val loss then averages over those steps only."
+    validation_last_step_only: bool = Field(default=False)
+    "Score only the final validation step: the validation loss and metrics come from that step alone "
+    "(the earlier steps still run to advance the state). Training is unchanged."
 
 
 class AutoencoderTaskSchema(BaseModel):

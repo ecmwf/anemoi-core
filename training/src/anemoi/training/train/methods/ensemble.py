@@ -355,7 +355,7 @@ class EnsembleTraining(BaseTrainingModule):
                 **({} if skip_input is None else {"skip_input": skip_input}),
             )
 
-            weight = self.task.step_loss_weight(**task_step_kwargs)
+            weight = self.task.step_loss_weight(validation=validation_mode, **task_step_kwargs)
             if weight > 0:
                 # The correctors run on the members held locally, before the loss gathers them.
                 y_pred_loss = self._loss_prediction(y_pred, y)
@@ -408,4 +408,10 @@ class EnsembleTraining(BaseTrainingModule):
             y_preds.append(y_preds_next)
             step_weights.append(weight)
 
-        return self._combine_loss_and_metrics(step_losses, step_metrics, y_preds, step_weights)
+        return self._combine_loss_and_metrics(
+            step_losses,
+            step_metrics,
+            y_preds,
+            step_weights,
+            validation_mode=validation_mode,
+        )

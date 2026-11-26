@@ -87,9 +87,16 @@ class BaseTask(ABC):
     #: Whether ``build_skip_input`` can return a residual base, which the model must then honour.
     requires_skip_input: bool = False
 
-    def step_loss_weight(self, **_step_kwargs) -> float:
-        """Weight of a step's loss in the total loss. A step weighted 0 computes no loss nor metrics."""
+    def step_loss_weight(self, validation: bool = False, **_step_kwargs) -> float:  # noqa: ARG002
+        """Weight of a step's loss in the total loss. A step weighted 0 computes no loss nor metrics.
+
+        ``validation`` is set for the steps of a validation batch.
+        """
         return 1.0
+
+    #: Whether the validation loss is the loss of the one scored validation step (see
+    #: ``validation_last_step_only``), instead of the average over the training rollout.
+    validation_loss_is_last_step: bool = False
 
     def step_uses_checkpoint(self, **_step_kwargs) -> bool:
         """Whether a training step's model call is activation-checkpointed (recomputed in backward)."""

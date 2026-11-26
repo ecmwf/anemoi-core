@@ -272,3 +272,18 @@ def test_target_forcings_include_the_decoder_forcings() -> None:
     _, _, target_forcings = task.get_targets(batch, data_indices={"data": indices}, rollout_step=0)
     assert target_forcings["data"].variables == ["b", "f"]
     assert "b" not in task.get_inputs(batch, data_indices={"data": indices})["data"].variables
+
+
+def test_validation_last_step_only_scores_the_final_step() -> None:
+    task = _task(da_loss_weight=0.5, validation_rollout=3, validation_last_step_only=True)
+    validation = task.steps("validation")
+    weights = [task.step_loss_weight(validation=True, **step) for step in validation]
+    assert weights == [0.0] * (len(validation) - 1) + [1.0]
+    assert task.validation_loss_is_last_step
+    # training is unchanged
+    assert [task.step_loss_weight(**step) for step in task.steps("training")] == [
+        0.5 if step["is_da"] else 1.0 for step in task.steps("training")
+    ]
+    plain = Forecaster(2, 1, "6H", rollout={"start": 1, "maximum": 1}, validation_rollout=2)
+    assert not plain.validation_loss_is_last_step
+    assert [plain.step_loss_weight(validation=True, **step) for step in plain.steps("validation")] == [1.0, 1.0]

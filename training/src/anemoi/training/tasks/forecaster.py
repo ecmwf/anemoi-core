@@ -85,6 +85,7 @@ class BaseForecaster(BaseTask):
         rollout: dict | None = None,
         validation_rollout: int | None = None,
         exact_validation_rollout: bool = False,
+        validation_last_step_only: bool = False,
         **kwargs,
     ) -> None:
 
@@ -102,6 +103,8 @@ class BaseForecaster(BaseTask):
         self.validation_rollout = validation_rollout
         # Unroll exactly validation_rollout steps in validation, also when training unrolls more.
         self.exact_validation_rollout = exact_validation_rollout
+        # Score only the final validation step: the earlier steps still run to advance the state.
+        self.validation_last_step_only = validation_last_step_only
         self._advance_map = self._compute_advance_map()
         self._plot_adapter = ForecasterPlotAdapter(self)
 
@@ -114,6 +117,17 @@ class BaseForecaster(BaseTask):
             else:
                 max_rollout = max(max_rollout, self.validation_rollout)
         return tuple({"rollout_step": i} for i in range(max_rollout))
+
+    @property
+    def validation_loss_is_last_step(self) -> bool:
+        # getattr: a task unpickled from before the option existed has no attribute
+        return getattr(self, "validation_last_step_only", False)
+
+    def step_loss_weight(self, validation: bool = False, rollout_step: int = 0, **_kwargs) -> float:
+        """With ``validation_last_step_only`` only the final validation step is scored."""
+        if validation and self.validation_loss_is_last_step:
+            return 1.0 if rollout_step == self.steps("validation")[-1]["rollout_step"] else 0.0
+        return 1.0
 
     def get_metric_name(self, rollout_step: int = 0, **_kwargs) -> str:
         """Get the metric name for the current step."""

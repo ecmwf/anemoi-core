@@ -92,3 +92,17 @@ def test_without_corrector_it_is_the_loss_curve_plot() -> None:
     batch = _gridded(torch.ones(1, 4, 1, GRID, 4), list(NAME_TO_INDEX))
     adjusted = PlotLossCorrected(parameter_groups={})._adjust_predictions(_module(False), predictions, batch)
     assert adjusted is predictions
+
+
+def test_steps_select_the_plotted_steps() -> None:
+    from anemoi.training.diagnostics.callbacks.plot import selected_step_labels
+
+    module = _module()
+    module.task = DAForecaster(2, 1, "6H", rollout={"start": 1, "maximum": 1}, validation_rollout=3, da_cycles=1)
+    # by metric name (rstep2) or by plot label (rstep01); DA cycles stay out of PlotLossCorrected
+    plotted = PlotLossCorrected(parameter_groups={}, steps=["rstep2", "rstep01", "dacycle00"])._plotted_steps(module)
+    assert [i for i, _ in plotted] == [2, 3]
+    assert [i for i, _ in LossCurvePlot(parameter_groups={}, steps=["_dacycle0"])._plotted_steps(module)] == [0]
+    assert len(LossCurvePlot(parameter_groups={})._plotted_steps(module)) == 4
+    assert selected_step_labels(module.task, ["rstep2"]) == {"rstep02"}
+    assert selected_step_labels(module.task, None) is None
