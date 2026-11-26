@@ -437,6 +437,20 @@ class BasePerBatchPlotCallback(BasePlotCallback):
         del pl_module, output
         return {}
 
+    def _plot_kwargs_from_batch(
+        self,
+        pl_module: pl.LightningModule,
+        predictions: list[dict[str, Source]],
+        batch: Batch,
+    ) -> dict[str, Any]:
+        """Extra plot keyword arguments computed on the training thread from the gathered batch.
+
+        Called after :meth:`_adjust_predictions`. Like that hook, it is the place for anything that
+        calls a ``torch.compile``'d module (e.g. a compiled loss), which must not run on the plot thread.
+        """
+        del pl_module, predictions, batch
+        return {}
+
     def _adjust_predictions(
         self,
         pl_module: pl.LightningModule,
@@ -505,7 +519,10 @@ class BasePerBatchPlotCallback(BasePlotCallback):
                         )
                 self.post_processors[dataset_name] = self.post_processors[dataset_name].cpu()
 
-            plot_kwargs = self._plot_kwargs_from_output(pl_module, output)
+            plot_kwargs = {
+                **self._plot_kwargs_from_output(pl_module, output),
+                **self._plot_kwargs_from_batch(pl_module, gathered_predictions, batch),
+            }
             output = TrainingStepOutput(
                 loss=output.loss,
                 metrics=output.metrics,
@@ -929,46 +946,19 @@ class LossCurvePlot(BasePerBatchPlotCallback):
         batch: Batch,
         batch_idx: int,
         epoch: int,
+        losses: dict[tuple[int, str], np.ndarray] | None = None,
     ) -> None:
         logger = trainer.logger
         _ = batch_idx
-        data_indices = pl_module.data_indices
+        if losses is None:
+            # Not evaluated on the training thread (e.g. when called directly).
+            losses = self._evaluate_losses(pl_module, outputs.predictions, batch, dataset_names)
 
         for dataset_name in dataset_names:
-            if not isinstance(self.loss[dataset_name], BaseLoss):
-                LOGGER.warning("Loss function must be a subclass of BaseLoss, or provide `squash`.")
             loss_inputs = extract_loss_inputs(pl_module, dataset_name, self.parameter_groups)
 
             for i, task_kwargs in self._plotted_steps(pl_module):
-                y_hat = outputs.predictions[i][dataset_name]
-                # Pass the full target batch; index the per-dataset Source afterwards.
-                batch_obj = batch
-                y_true_batch, _, _ = pl_module.task.get_targets(batch_obj, data_indices, **task_kwargs)
-                y_true_batch = pl_module.preprocess_targets(y_true_batch)
-                y_true = y_true_batch[dataset_name]
-                # The residual base is not available here, so increment losses (needs_reference) get
-                # reference=None and contribute zero: the plot shows the data-fit terms only.
-                reference_kwargs = (
-                    {"reference": None}
-                    if any(
-                        getattr(leaf, "needs_reference", False) for leaf in self.loss[dataset_name].iter_leaf_losses()
-                    )
-                    else {}
-                )
-                loss = reduce_to_last_dim(
-                    self.loss[dataset_name](
-                        y_hat,
-                        y_true,
-                        pred_layout=IndexSpace.MODEL_OUTPUT,
-                        target_layout=IndexSpace.DATA_FULL,
-                        squash=False,
-                        **reference_kwargs,
-                    )
-                    .detach()
-                    .cpu()
-                    .numpy(),
-                )
-
+                loss = losses[i, dataset_name]
                 metric_name = pl_module.task.get_metric_name(**task_kwargs)
                 fig = self.plot_fn(
                     loss,
@@ -988,6 +978,60 @@ class LossCurvePlot(BasePerBatchPlotCallback):
                         f"{self.tag_prefix}_sample_{dataset_name}{metric_name}_rank{pl_module.local_rank:01d}"
                     ),
                 )
+
+    def _evaluate_losses(
+        self,
+        pl_module: pl.LightningModule,
+        predictions: list[dict[str, Source]],
+        batch: Batch,
+        dataset_names: list[str],
+    ) -> dict[tuple[int, str], np.ndarray]:
+        """The per-variable losses of the plotted steps, keyed by (step index, dataset name)."""
+        losses: dict[tuple[int, str], np.ndarray] = {}
+        for dataset_name in dataset_names:
+            if not isinstance(self.loss[dataset_name], BaseLoss):
+                LOGGER.warning("Loss function must be a subclass of BaseLoss, or provide `squash`.")
+            # The residual base is not available here, so increment losses (needs_reference) get
+            # reference=None and contribute zero: the plot shows the data-fit terms only.
+            reference_kwargs = (
+                {"reference": None}
+                if any(getattr(leaf, "needs_reference", False) for leaf in self.loss[dataset_name].iter_leaf_losses())
+                else {}
+            )
+            for i, task_kwargs in self._plotted_steps(pl_module):
+                # Pass the full target batch; index the per-dataset Source afterwards.
+                y_true_batch, _, _ = pl_module.task.get_targets(batch, pl_module.data_indices, **task_kwargs)
+                y_true = pl_module.preprocess_targets(y_true_batch)[dataset_name]
+                with torch.no_grad():
+                    loss = self.loss[dataset_name](
+                        predictions[i][dataset_name],
+                        y_true,
+                        pred_layout=IndexSpace.MODEL_OUTPUT,
+                        target_layout=IndexSpace.DATA_FULL,
+                        squash=False,
+                        **reference_kwargs,
+                    )
+                losses[i, dataset_name] = reduce_to_last_dim(loss.detach().cpu().numpy())
+        return losses
+
+    def _plot_kwargs_from_batch(
+        self,
+        pl_module: pl.LightningModule,
+        predictions: list[dict[str, Source]],
+        batch: Batch,
+    ) -> dict[str, Any]:
+        """Evaluate the per-variable losses on the training thread.
+
+        The loss may hold ``torch.compile``'d leaves (e.g. ``GraphEdgeCRPSLoss``); evaluated on the
+        asynchronous plot thread, their tracing patches ``nn.Module.__call__`` process-wide and breaks
+        the concurrent training forward ("Detected that you are using FX to symbolically trace a
+        dynamo-optimized function"). Only the resulting arrays go to the plot thread.
+        """
+        # Only rank 0 plots, so skip the loss evaluation elsewhere.
+        if rank_zero_only.rank != 0:
+            return {}
+        names = [name for name in self.dataset_names if name in batch]
+        return {"losses": self._evaluate_losses(pl_module, predictions, batch, names)}
 
     def _plotted_steps(self, pl_module: pl.LightningModule) -> list[tuple[int, dict]]:
         """The validation steps to plot, with their index in the predictions."""

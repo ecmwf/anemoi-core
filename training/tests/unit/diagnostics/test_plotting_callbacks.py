@@ -901,6 +901,15 @@ def test_plot_loss_forecaster():
         # Forecaster keeps output_times, so one figure per rollout step
         assert mock_output_figure.call_count == output_times
 
+        # The losses are evaluated on the training thread and handed to the plot thread, which then
+        # does not call the (possibly compiled) loss.
+        plot_kwargs = callback._plot_kwargs_from_batch(pl_module, outputs.predictions, batch)
+        assert sorted(plot_kwargs["losses"]) == [(i, "data") for i in range(output_times)]
+        calls = callback.loss["data"].call_count
+        callback._plot(trainer, pl_module, ["data"], outputs, batch, batch_idx=0, epoch=0, **plot_kwargs)
+        assert callback.loss["data"].call_count == calls
+        assert mock_output_figure.call_count == 2 * output_times
+
 
 # ---- PlotSpectrum ----
 
