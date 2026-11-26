@@ -92,6 +92,8 @@ def _compute_main_norm(
 # that budget to the panel extent at constant cell count.
 _CANVAS_POINTS_SCALE = 0.004
 _CANVAS_MIN = 25
+# Smallest canvas side for small sets (e.g. limited-area grids), which get about two points per cell.
+_CANVAS_MIN_SMALL = 10
 _CANVAS_MAX = 500
 
 
@@ -138,6 +140,10 @@ def _datashader_canvas(
     resolution (sizing from the surviving count can make panels of sparsely reported variables markedly
     coarser than well-reported ones in the same figure).
 
+    Sets too small for the ``_CANVAS_MIN`` square (typically limited-area grids, under 6250 points)
+    get a budget of about two points per cell instead, so a fixed minimum canvas does not average
+    many neighbouring points into each cell (sides at least ``_CANVAS_MIN_SMALL``).
+
     The budget is then reshaped to the panel extent so cells are square in plotted coordinates,
     rather than inheriting the domain aspect (2:1 for a global lon/lat map). Cell count is preserved
     by the reshape except where a clamp binds, in which case the aspect is kept and the count gives
@@ -157,7 +163,12 @@ def _datashader_canvas(
     tuple[int, int]
         ``(plot_width, plot_height)`` in cells.
     """
-    side = max(min(int(np.floor(n_points * _CANVAS_POINTS_SCALE)), _CANVAS_MAX), _CANVAS_MIN)
+    side = int(np.floor(n_points * _CANVAS_POINTS_SCALE))
+    min_side = _CANVAS_MIN
+    if side < _CANVAS_MIN:
+        min_side = _CANVAS_MIN_SMALL
+        side = max(round(float(np.sqrt(max(n_points / 2.0, 1.0)))), min_side)
+    side = min(side, _CANVAS_MAX)
 
     if x_range is None or y_range is None:
         return side, side
@@ -173,16 +184,32 @@ def _datashader_canvas(
 
     # Fit the bounds by scaling both axes together
     smallest = min(width, height)
-    if smallest < _CANVAS_MIN:
-        width, height = width * (_CANVAS_MIN / smallest), height * (_CANVAS_MIN / smallest)
+    if smallest < min_side:
+        width, height = width * (min_side / smallest), height * (min_side / smallest)
     largest = max(width, height)
     if largest > _CANVAS_MAX:
         width, height = width * (_CANVAS_MAX / largest), height * (_CANVAS_MAX / largest)
 
     return (
-        max(min(round(width), _CANVAS_MAX), _CANVAS_MIN),
-        max(min(round(height), _CANVAS_MAX), _CANVAS_MIN),
+        max(min(round(width), _CANVAS_MAX), min_side),
+        max(min(round(height), _CANVAS_MAX), min_side),
     )
+
+
+def _scatter_marker_size(fig: Figure, ax: plt.Axes, data: np.ndarray, max_sparse_scale: float = 3.0) -> float:
+    """Return a scatter marker area (points^2) that roughly tiles the axes.
+
+    The cell side is ``sqrt(axes area / n_points)``, so dense fields fill the panel at any grid size.
+    Sparse fields (mostly NaN, e.g. station observations) get markers up to ``max_sparse_scale`` cells
+    wide, scaled by ``sqrt(n_points / n_valid)``, so isolated points stay visible. Never below 1.
+    """
+    n_points = max(int(np.size(data)), 1)
+    n_valid = max(int(np.isfinite(data).sum()), 1)
+    bbox = ax.get_window_extent()
+    area_pt2 = (bbox.width * 72.0 / fig.dpi) * (bbox.height * 72.0 / fig.dpi)
+    cell = 1.25 * np.sqrt(area_pt2 / n_points)  # 1.25: round markers on a grid leave gaps at exactly 1 cell
+    side = cell * float(np.clip(np.sqrt(n_points / n_valid), 1.0, max_sparse_scale))
+    return max(float(side**2), 1.0)
 
 
 def _plot_empty_map(
@@ -238,7 +265,7 @@ def single_plot(
     title: str | None = None,
     datashader: bool = False,
     data_crs: object | None = None,
-    marker_size: float = 1,
+    marker_size: float | None = None,
 ) -> None:
     """Plot a single lat-lon map.
 
@@ -266,8 +293,9 @@ def single_plot(
         Cartopy CRS describing the coordinate system of lon/lat (always PlateCarree when
         using a non-equirectangular axes projection), by default None
     marker_size : float, optional
-        Scatter marker area in points squared, by default 1. Sparse observation panels
-        use a larger value so scattered points remain visible. Applies to the scatter branch
+        Scatter marker area in points squared. By default (None) it is sized from the axes area per
+        point, larger for mostly-missing fields so isolated observations stay visible (see
+        ``_scatter_marker_size``). Sparse observation panels pass a fixed value. Applies to the scatter branch
         only. When ``datashader`` is True the points are aggregated into a canvas and this is
         ignored; set ``datashader: false`` in the plot settings if per-marker rendering is wanted.
 
@@ -289,6 +317,8 @@ def single_plot(
     # Sized from the offered count, before the filter below, so that two panels differing only in
     # data availability are still binned identically. See _datashader_canvas.
     n_offered = int(data.size)
+    if marker_size is None and not datashader:
+        marker_size = _scatter_marker_size(fig, ax, data)
     finite = np.isfinite(data)
     if not finite.all():
         data = data[finite]
@@ -299,7 +329,15 @@ def single_plot(
         return
 
     if not datashader:
-        scatter_kwargs = {"c": data, "cmap": cmap, "s": marker_size, "alpha": 1.0, "norm": norm, "rasterized": False}
+        scatter_kwargs = {
+            "c": data,
+            "cmap": cmap,
+            "s": marker_size,
+            "alpha": 1.0,
+            "norm": norm,
+            "rasterized": False,
+            "linewidths": 0,
+        }
         if data_crs is not None:
             scatter_kwargs["transform"] = data_crs
         psc = ax.scatter(lon, lat, **scatter_kwargs)

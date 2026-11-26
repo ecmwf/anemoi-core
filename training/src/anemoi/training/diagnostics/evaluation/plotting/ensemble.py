@@ -40,7 +40,7 @@ def plot_ensemble_sample(
     cmap: Colormap | None = None,
     error_cmap: Colormap | None = None,
     data_crs: object | None = None,
-    marker_size: float = 1,
+    marker_size: float | None = None,
 ) -> None:
     """Use this when plotting ensembles.
 
@@ -77,8 +77,9 @@ def plot_ensemble_sample(
     data_crs : object, optional
         Cartopy CRS describing the coordinate system of lon/lat, by default None
     marker_size : float, optional
-        Scatter marker area in points squared, by default 1. Sparse observation panels
-        use a larger value so scattered points stay visible.
+        Scatter marker area in points squared. By default (None) it is sized from the axes area per
+        point (see :func:`single_plot`). Sparse observation panels use a fixed value so scattered
+        points stay visible.
 
     Returns
     -------
@@ -267,7 +268,7 @@ def plot_predicted_ensemble(
             cmap=cmap,
             error_cmap=error_cmap,
             data_crs=data_crs,
-            marker_size=2 if sparse else 1,
+            marker_size=2 if sparse else None,
         )
 
     return fig
