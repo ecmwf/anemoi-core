@@ -208,8 +208,15 @@ class CRPS(BaseLoss):
         group: ProcessGroup | None = None,
         squash_mode: Squash_mode = "sum",
         valid_counts: torch.Tensor | None = None,
+        element_weights: torch.Tensor | None = None,
         **_kwargs,
     ) -> torch.Tensor:
+        """Kernel CRPS, optionally multiplied point-wise by ``element_weights``.
+
+        ``element_weights`` (target-shaped, with an ensemble axis of size 1) is set by
+        :class:`~anemoi.training.losses.obs_source_weighted.ObsSourceWeightedLoss` to weight each
+        observation by its source.
+        """
         is_sharded = grid_shard_slice is not None
         ensemble_axis = layout.axis(TensorDim.ENSEMBLE_DIM, ndim=y_pred.ndim)
 
@@ -224,6 +231,8 @@ class CRPS(BaseLoss):
             crps = self._kernel_crps(y_pred.movedim(ensemble_axis, -1), y_target.movedim(ensemble_axis, -1))
 
         crps = crps.unsqueeze(ensemble_axis)
+        if element_weights is not None:
+            crps = crps * element_weights.to(crps.dtype)
         crps = self.scale(
             crps,
             scaler_indices,

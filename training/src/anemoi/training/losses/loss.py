@@ -30,6 +30,8 @@ METRIC_RANGE_DTYPE = dict[str, list[int]]
 
 NESTED_LOSSES = ["anemoi.training.losses.MultiscaleLossWrapper"]
 WRAPPED_LOSSES = ["anemoi.training.losses.aggregate.TimeAggregateLossWrapper"]
+# Wrappers that read loss-only target variables: kept outside the inner loss's variable mappers.
+TARGET_LAYOUT_WRAPPERS = ["anemoi.training.losses.ObsSourceWeightedLoss"]
 LOGGER = logging.getLogger(__name__)
 
 
@@ -161,7 +163,11 @@ def _build_wrapped_loss(
     data_node_name: str | None = None,
     normalizer: object | None = None,
 ) -> BaseLoss:
-    """Instantiate a WRAPPED_LOSSES target (e.g. TimeAggregateLossWrapper)."""
+    """Instantiate a WRAPPED_LOSSES (e.g. TimeAggregateLossWrapper) or TARGET_LAYOUT_WRAPPERS target.
+
+    A target-layout wrapper (e.g. ObsSourceWeightedLoss) stays outside the variable mappers of its
+    inner loss: it reads the full target and receives the data indices and the normaliser itself.
+    """
     inner_loss_config = loss_config.pop("loss_fn")
     inner_loss = get_loss_function(
         OmegaConf.create(inner_loss_config),
@@ -171,6 +177,14 @@ def _build_wrapped_loss(
         data_node_name=data_node_name,
         normalizer=normalizer,
     )
+    if loss_config.get("_target_") in TARGET_LAYOUT_WRAPPERS:
+        return instantiate(
+            loss_config,
+            loss_fn=inner_loss,
+            data_indices=data_indices,
+            normalizer=normalizer,
+            _recursive_=False,
+        )
     wrapper = _wrap_inside_variable_mapper(inner_loss, lambda inner: instantiate(loss_config, loss_fn=inner))
     # Apply any scalers specified on the wrapper itself (delegated to the inner loss).
     if scalers_to_include and scalers:
@@ -273,7 +287,7 @@ def get_loss_function(
             ),
         )
 
-    if target in WRAPPED_LOSSES:
+    if target in WRAPPED_LOSSES or target in TARGET_LAYOUT_WRAPPERS:
         return _build_wrapped_loss(
             loss_config,
             scalers_to_include,

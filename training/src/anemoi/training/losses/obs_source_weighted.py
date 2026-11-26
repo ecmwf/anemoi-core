@@ -23,6 +23,8 @@ from typing import Literal
 import torch
 import torch.distributed as dist
 
+from anemoi.training.losses.base import BaseLoss
+from anemoi.training.losses.base import BaseLossWrapper
 from anemoi.training.losses.base import LossFactoryContextKey
 from anemoi.training.losses.base import Squash_mode
 from anemoi.training.losses.base import _tabular_shard_group
@@ -596,5 +598,190 @@ class ObsSourceWeightedMSELoss(MSELoss):
             grid_shard_slice=grid_shard_slice,
             group=group,
             squash_mode=squash_mode,
+            **kwargs,
+        )
+
+
+class ObsSourceWeightedLoss(BaseLossWrapper):
+    """Observation-source weighting of the upper-air targets for any inner loss (e.g. the ensemble CRPS).
+
+    The source of each weighted target element and its weight come from the same classification as
+    :class:`ObsSourceWeightedMSELoss`, with the same arguments (``sources``, ``reportype_variable``,
+    ``preserve_variable_share``, ...). The weights reach the inner loss in two ways:
+
+    - elements of zero weight (e.g. ``amv: 0``) are set to NaN in the target, so every inner loss treats
+      them as unobserved: they are not scored, and the multiscale wrapper fills them like other missing
+      cells before smoothing. This also applies to losses that cannot weight elements.
+    - the other weights go to the inner loss as ``element_weights`` in the MODEL_OUTPUT index space, with
+      the variables on the target's variable axis (one tensor per sample for a tabular target). The
+      variable mappers filter them like the prediction. :class:`~anemoi.training.losses.kcrps.CRPS` and the
+      functional losses (MSE, MAE, ...) multiply their point-wise score by them (inside a multiscale
+      wrapper: the weight of the scored cell); losses that ignore the argument use only the masking.
+
+    Every inner (leaf) loss needs ``ignore_nans: true``. The wrapper sits outside the variable mappers, since a
+    ``reportype_variable`` is a loss-only ``target`` variable that they drop; the loss factory builds it
+    that way (``loss_fn`` holds the inner loss).
+
+    Example (training loss):
+
+    .. code-block:: yaml
+
+        _target_: anemoi.training.losses.ObsSourceWeightedLoss
+        variables: [u, v]
+        weights: {amv: 0.0, aircraft: 1.0, sonde: 2.0}
+        reportype_variable: sonde_reportype
+        preserve_variable_share: true
+        loss_fn:
+          _target_: anemoi.training.losses.CombinedLoss
+          ...
+    """
+
+    name: str = "obs_source_weighted"
+    factory_context_keys: ClassVar = frozenset({LossFactoryContextKey.DATA_INDICES, LossFactoryContextKey.NORMALIZER})
+
+    def __init__(
+        self,
+        loss_fn: BaseLoss,
+        *,
+        data_indices: IndexCollection,
+        variables: list[str] | tuple[str, ...] = ("u", "v"),
+        sources: dict[str, dict[str, Any]] | None = None,
+        weights: dict[str, float] | None = None,
+        reportype_variable: str | None = None,
+        reportype_codes: dict[str, list[float]] | None = None,
+        level_pattern: str = DEFAULT_LEVEL_PATTERN,
+        preserve_variable_share: bool = True,
+        normalizer: object | None = None,
+    ) -> None:
+        """Initialise the wrapper.
+
+        Parameters
+        ----------
+        loss_fn : BaseLoss
+            Inner loss, built by the loss factory.
+        data_indices : IndexCollection
+            Dataset index collection (injected by the loss factory).
+        variables, sources, weights, reportype_variable, reportype_codes, level_pattern, preserve_variable_share
+            Source classification and weights, as for :class:`ObsSourceWeightedMSELoss`.
+        normalizer : object, optional
+            Dataset input normaliser (injected); used to check that ``reportype_variable`` is raw.
+        """
+        super().__init__(loss_fn)
+        strict = sorted({type(leaf).__name__ for leaf in self.loss.iter_leaf_losses() if not leaf.ignore_nans})
+        if strict:
+            msg = (
+                f"{self.__class__.__name__} masks zero-weight targets with NaN: set ignore_nans on its inner "
+                f"losses {strict}."
+            )
+            raise ValueError(msg)
+        self.classifier = ObsSourceWeightedMSELoss(
+            data_indices=data_indices,
+            variables=variables,
+            sources=sources,
+            weights=weights,
+            reportype_variable=reportype_variable,
+            reportype_codes=reportype_codes,
+            level_pattern=level_pattern,
+            preserve_variable_share=preserve_variable_share,
+            ignore_nans=True,
+            normalizer=normalizer,
+        )
+
+    @property
+    def last_source_fractions(self) -> dict[str, float] | None:
+        return self.classifier.last_source_fractions
+
+    def _apply_weights(
+        self,
+        sample: torch.Tensor,
+        weights: torch.Tensor,
+        var_axis: int,
+        layout: IndexSpace,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Mask the zero-weight elements of one target tensor and expand its weights to the model outputs."""
+        classifier = self.classifier
+        columns = classifier._pos(layout, "target")[classifier.weighted_pos]
+        target = sample.movedim(var_axis, -1)
+        values = target.index_select(-1, columns)
+        drop = (weights == 0) & torch.isfinite(values)
+        if drop.any():
+            target = target.index_copy(-1, columns, values.masked_fill(drop, torch.nan))
+        element_weights = torch.ones((*target.shape[:-1], classifier._output_width), device=sample.device)
+        element_weights = element_weights.index_copy(-1, classifier.weighted_pos, weights.to(element_weights.dtype))
+        return target.movedim(-1, var_axis), element_weights.movedim(-1, var_axis)
+
+    def forward(
+        self,
+        pred: Source,
+        target: Source,
+        squash: bool = True,
+        *,
+        grid_shard_slice: slice | None = None,
+        group: ProcessGroup | None = None,
+        pred_layout: IndexSpace | str | None = None,
+        target_layout: IndexSpace | str | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Mask zero-weight sources in the target and pass the other weights to the inner loss.
+
+        Parameters
+        ----------
+        pred : Source
+            Prediction in MODEL_OUTPUT layout.
+        target : Source
+            Target in DATA_FULL or DATA_OUTPUT layout (inferred from the width when not given).
+        squash : bool, optional
+            Passed to the inner loss.
+        grid_shard_slice : slice, optional
+            Slice of the grid if the gridded data comes sharded, by default None.
+        group : ProcessGroup, optional
+            Distributed group to reduce over, by default None.
+        pred_layout, target_layout : IndexSpace | str | None
+            MODEL_OUTPUT, and DATA_FULL or DATA_OUTPUT.
+        **kwargs
+            Passed to the inner loss.
+
+        Returns
+        -------
+        torch.Tensor
+            The inner loss.
+        """
+        classifier = self.classifier
+        if pred.n_variables != classifier._output_width:
+            msg = f"{self.__class__.__name__} expects pred in MODEL_OUTPUT layout (width {classifier._output_width})."
+            raise ValueError(msg)
+        layout = classifier._resolve_layout(target.n_variables, target_layout)
+        if target.is_tabular:
+            weight_group = _tabular_shard_group(target, group)
+        else:
+            weight_group = group if grid_shard_slice is not None else None
+
+        with torch.no_grad():
+            weights = classifier._source_weights(target, layout, weight_group)
+            samples = target.values if target.is_tabular else [target.values]
+            parts = weights if target.is_tabular else [weights]
+            masked, element_weights = [], []
+            for sample, sample_weights in zip(samples, parts, strict=True):
+                var_axis = target.layout.axis("variables", ndim=sample.ndim)
+                sample, sample_element_weights = self._apply_weights(sample, sample_weights, var_axis, layout)
+                masked.append(sample)
+                element_weights.append(sample_element_weights.to(pred.dtype))
+
+        if target.is_tabular:
+            target = target.clone(values=masked)
+            per_sample = {**(kwargs.pop("per_sample_kwargs", None) or {}), "element_weights": element_weights}
+            kwargs["per_sample_kwargs"] = per_sample
+        else:
+            target = target.clone(values=masked[0])
+            kwargs["element_weights"] = element_weights[0]
+
+        return self.loss(
+            pred,
+            target,
+            squash=squash,
+            grid_shard_slice=grid_shard_slice,
+            group=group,
+            pred_layout=pred_layout if pred_layout is not None else IndexSpace.MODEL_OUTPUT,
+            target_layout=target_layout if target_layout is not None else layout,
             **kwargs,
         )

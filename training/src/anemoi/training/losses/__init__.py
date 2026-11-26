@@ -23,6 +23,7 @@ from .mae import MAELoss
 from .mse import MSELoss
 from .multiscale import MultiscaleLossWrapper
 from .nan_aware_mse import NaNAwareMSELoss
+from .obs_source_weighted import ObsSourceWeightedLoss
 from .obs_source_weighted import ObsSourceWeightedMSELoss
 from .rmse import RMSELoss
 from .spectral import FourierCorrelationLoss
@@ -52,6 +53,7 @@ __all__ = [
     "MSELoss",
     "MultiscaleLossWrapper",
     "NaNAwareMSELoss",
+    "ObsSourceWeightedLoss",
     "ObsSourceWeightedMSELoss",
     "PowerSpectrumLoss",
     "RMSELoss",

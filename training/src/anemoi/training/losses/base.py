@@ -450,7 +450,12 @@ class BaseLossWrapper(BaseLoss):
         self.loss = loss
         # Share the inner loss's scaler so that scaler additions/updates
         # applied to this wrapper are visible to the actual loss computation.
-        self.scaler = self.loss.scaler
+        # Composite losses (CombinedLoss) hold no scaler of their own; neither does a wrapper around one.
+        inner_scaler = getattr(self.loss, "scaler", None)
+        if inner_scaler is not None:
+            self.scaler = inner_scaler
+        else:
+            del self.scaler
         self.supports_sharding = getattr(self.loss, "supports_sharding", True)
 
     # -- scaler delegation --------------------------------------------------
@@ -520,6 +525,7 @@ class FunctionalLoss(BaseLoss):
         group: ProcessGroup | None = None,
         squash_mode: Squash_mode = "avg",
         valid_counts: torch.Tensor | None = None,
+        element_weights: torch.Tensor | None = None,
         **_kwargs,
     ) -> torch.Tensor | list[torch.Tensor]:
         is_sharded = grid_shard_slice is not None
@@ -530,6 +536,9 @@ class FunctionalLoss(BaseLoss):
 
         if weights is not None:
             out = out * weights
+        if element_weights is not None:
+            # Point-wise weights in the target's shape (e.g. from ObsSourceWeightedLoss).
+            out = out * element_weights.to(out.dtype)
 
         out = self.scale(
             out,

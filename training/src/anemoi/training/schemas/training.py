@@ -610,22 +610,27 @@ class ObsSourceWeightedMSELossSchema(BaseLossSchema):
 
     @model_validator(mode="after")
     def check_sources(self) -> Self:
-        if self.sources is not None:
-            fallbacks = [name for name, source in self.sources.items() if not source.requires]
-            if len(fallbacks) != 1:
-                msg = f"Exactly one source must have no `requires` (the fallback), got {fallbacks}."
-                raise ValueError(msg)
-            codes = [code for source in self.sources.values() for code in source.reportype_codes]
-            if len(codes) != len(set(codes)):
-                msg = "Report-type codes must identify one source each."
-                raise ValueError(msg)
-        names = set(self.sources) if self.sources is not None else {"sonde", "aircraft", "amv"}
-        for option in ("weights", "reportype_codes"):
-            unknown = sorted(set(getattr(self, option) or {}) - names)
-            if unknown:
-                msg = f"{option} names unknown sources {unknown}, expected {sorted(names)}."
-                raise ValueError(msg)
+        _check_obs_sources(self)
         return self
+
+
+def _check_obs_sources(options: BaseModel) -> None:
+    """Check the source options shared by ObsSourceWeightedMSELoss and ObsSourceWeightedLoss."""
+    if options.sources is not None:
+        fallbacks = [name for name, source in options.sources.items() if not source.requires]
+        if len(fallbacks) != 1:
+            msg = f"Exactly one source must have no `requires` (the fallback), got {fallbacks}."
+            raise ValueError(msg)
+        codes = [code for source in options.sources.values() for code in source.reportype_codes]
+        if len(codes) != len(set(codes)):
+            msg = "Report-type codes must identify one source each."
+            raise ValueError(msg)
+    names = set(options.sources) if options.sources is not None else {"sonde", "aircraft", "amv"}
+    for option in ("weights", "reportype_codes"):
+        unknown = sorted(set(getattr(options, option) or {}) - names)
+        if unknown:
+            msg = f"{option} names unknown sources {unknown}, expected {sorted(names)}."
+            raise ValueError(msg)
 
 
 class SpectralProjectionConfigSchema(BaseModel):
@@ -731,6 +736,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
     "anemoi.training.losses.HuberLoss": "huber",
     "anemoi.training.losses.ObsSourceWeightedMSELoss": "obs_source_weighted",
+    "anemoi.training.losses.ObsSourceWeightedLoss": "obs_source_wrapper",
     "anemoi.training.losses.GraphLaplacianSmoothnessLoss": "graph_smoothness",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
 }
@@ -816,7 +822,8 @@ class CombinedLossSchema(BaseLossSchema):
         return self
 
 
-LossSchemas = Annotated[
+# The losses any loss config may hold, and that ObsSourceWeightedLoss may wrap.
+_LossSchemaUnion = (
     Annotated[BaseLossSchema, Tag("base")]
     | Annotated[HuberLossSchema, Tag("huber")]
     | Annotated[ObsSourceWeightedMSELossSchema, Tag("obs_source_weighted")]
@@ -830,7 +837,43 @@ LossSchemas = Annotated[
     | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
     | Annotated[SpectralLossSchema, Tag("spectral")]
     | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")]
-    | Annotated[MultiScaleLossSchema, Tag("multiscale")],
+    | Annotated[MultiScaleLossSchema, Tag("multiscale")]
+)
+_InnerLossSchemas = Annotated[_LossSchemaUnion, Discriminator(_loss_discriminator)]
+
+
+class ObsSourceWeightedLossSchema(BaseModel):
+    """Observation-source weighting of the upper-air targets around any inner loss (e.g. the CRPS)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    target_: Literal["anemoi.training.losses.ObsSourceWeightedLoss"] = Field(..., alias="_target_")
+    "ObsSourceWeightedLoss target."
+    loss_fn: _InnerLossSchemas
+    "Inner loss; its leaf losses need ``ignore_nans: true``, as zero-weight targets reach them as NaN."
+    variables: list[str] = Field(default_factory=lambda: ["u", "v"])
+    "Variable families whose ``{family}_{level}`` model outputs are weighted."
+    sources: dict[str, ObservationSourceSchema] | None = None
+    "Observing systems in inference priority order. Defaults to sonde / aircraft / AMV."
+    weights: dict[str, NonNegativeFloat] | None = None
+    "Shorthand overriding the weight of named sources."
+    reportype_variable: str | None = None
+    "Per-cell report-type code (a loss-only ``target`` variable with normaliser ``none``)."
+    reportype_codes: dict[str, list[float]] | None = None
+    "Shorthand overriding the report-type codes of named sources."
+    level_pattern: str = r"^([A-Za-z0-9]+)_(\d+)$"
+    "Regular expression splitting a variable name into its family and level."
+    preserve_variable_share: bool = True
+    "Renormalise each weighted variable's weights to mean 1 over its valid elements."
+
+    @model_validator(mode="after")
+    def check_sources(self) -> Self:
+        _check_obs_sources(self)
+        return self
+
+
+LossSchemas = Annotated[
+    _LossSchemaUnion | Annotated[ObsSourceWeightedLossSchema, Tag("obs_source_wrapper")],
     Discriminator(_loss_discriminator),
 ]
 

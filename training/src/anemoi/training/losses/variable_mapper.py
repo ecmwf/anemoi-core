@@ -30,6 +30,9 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+# Loss arguments in the prediction's (MODEL_OUTPUT) index space, filtered like the prediction.
+PREDICTION_SPACE_KWARGS = ("element_weights",)
+
 
 class LossVariableMapper(BaseLossWrapper):
     """Loss wrapper to filter variables to compute the loss on."""
@@ -300,6 +303,32 @@ class LossVariableMapper(BaseLossWrapper):
         remapped_scaler_indices = (*scaler_indices[:-1], self._restore_indexer_type(mapped_indices, variable_indexer))
         return remapped_scaler_indices, len(mapped_indices) == 0
 
+    @staticmethod
+    def _filter_prediction_kwargs(loss_kwargs: dict[str, Any], pred: "Source", pred_indices: Any) -> dict[str, Any]:
+        """Filter the loss arguments that live in the prediction's index space like the prediction.
+
+        ``element_weights`` (of ObsSourceWeightedLoss) holds one weight per model output on the variable
+        axis: one tensor for a gridded source, one per sample (in ``per_sample_kwargs``) for a tabular one.
+        """
+        index = torch.as_tensor(pred_indices, dtype=torch.long)
+
+        def select(value: torch.Tensor) -> torch.Tensor:
+            axis = pred.layout.axis("variables", ndim=value.ndim)
+            return value.index_select(axis, index.to(value.device)).contiguous()
+
+        for key in PREDICTION_SPACE_KWARGS:
+            value = loss_kwargs.get(key)
+            if isinstance(value, torch.Tensor):
+                loss_kwargs[key] = select(value)
+        per_sample = loss_kwargs.get("per_sample_kwargs")
+        if per_sample and any(key in per_sample for key in PREDICTION_SPACE_KWARGS):
+            per_sample = dict(per_sample)
+            for key in PREDICTION_SPACE_KWARGS:
+                if key in per_sample:
+                    per_sample[key] = [select(value) for value in per_sample[key]]
+            loss_kwargs["per_sample_kwargs"] = per_sample
+        return loss_kwargs
+
     def forward(
         self,
         pred: "Source",
@@ -351,7 +380,7 @@ class LossVariableMapper(BaseLossWrapper):
         pred_filtered = pred_filtered.contiguous()
         target_filtered = target_filtered.contiguous()
 
-        loss_kwargs = dict(kwargs)
+        loss_kwargs = self._filter_prediction_kwargs(dict(kwargs), pred, pred_indices)
         loss_kwargs.update(
             {
                 "scaler_indices": scaler_indices,
