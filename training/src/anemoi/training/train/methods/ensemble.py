@@ -18,6 +18,7 @@ from torch.utils.checkpoint import checkpoint
 from anemoi.models.data import Batch
 from anemoi.models.distributed.graph import gather_tensor
 from anemoi.training.diagnostics.callbacks.plot_adapter import EnsemblePlotAdapterWrapper
+from anemoi.training.train.methods.base import _NO_REFERENCE
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.index_space import IndexSpace
@@ -208,6 +209,9 @@ class EnsembleTraining(BaseTrainingModule):
         target_layout: IndexSpace | str | None = None,
         **_kwargs,
     ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor], Source]:
+        reference = _kwargs.pop("reference", _NO_REFERENCE)
+        if reference is not _NO_REFERENCE and reference is not None:
+            reference = self._gather_source_members(reference)
         y_pred_ens = self._gather_source_members(y_pred)
 
         y_pred_ens_full, y_full, grid_shard_slice = self._prepare_tensors_for_loss(
@@ -236,6 +240,7 @@ class EnsembleTraining(BaseTrainingModule):
             dataset_name=dataset_name,
             pred_layout=pred_layout,
             target_layout=target_layout,
+            extra_loss_kwargs=self._reference_loss_kwargs(reference, gathered=y_pred_ens_full is not y_pred_ens),
         )
 
         # Compute metrics if in validation mode
@@ -354,11 +359,18 @@ class EnsembleTraining(BaseTrainingModule):
             if weight > 0:
                 # The correctors run on the members held locally, before the loss gathers them.
                 y_pred_loss = self._loss_prediction(y_pred, y)
+                reference = self.loss_reference(
+                    skip_input if skip_input is not None else x,
+                    y_pred_loss,
+                    # Step 0 with a skip_input is the all-zero DA cold start (no background yet).
+                    cold_start=step_index == 0 and skip_input is not None,
+                )
                 loss_next, metrics_next, y_preds_next = checkpoint(
                     self.compute_loss_metrics,
                     y_pred_loss,
                     y,
                     **task_step_kwargs,
+                    **({} if reference is None else {"reference": reference}),
                     validation_mode=validation_mode,
                     pred_layout=IndexSpace.MODEL_OUTPUT,
                     target_layout=IndexSpace.DATA_FULL,

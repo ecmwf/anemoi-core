@@ -300,3 +300,34 @@ def test_corrector_changes_the_loss_but_not_the_state() -> None:
     # and the corrector trains
     (grad,) = torch.autograd.grad(corrected_output.loss, corrector.correctors["obs"].out.bias)
     assert grad.abs().sum() > 0
+
+
+class _ReferenceLeaf(torch.nn.Module):
+    """A leaf loss that asks for the residual base, like SpectralIncrementSmoothnessLoss."""
+
+    needs_reference = True
+
+    def iter_leaf_losses(self) -> Any:
+        yield self
+
+
+def test_increment_losses_get_the_residual_base_of_each_step() -> None:
+    task = _da_task(da_flow_dependent_skip=True, da_loss_weight=1.0)
+    module = _module(task)
+    module.loss = torch.nn.ModuleDict({"data": _ReferenceLeaf()})
+    module._step(_batch(_num_times(task)))
+
+    references = [call["reference"]["data"] for call in module.loss_calls]
+    assert references[0] is None  # the all-zero DA cold start: no background yet
+    prog_in = _indices().model.input.prognostic
+    for step in range(1, 4):
+        base = module.forward_kwargs[step].get("skip_input")
+        # the background after a DA blend, the step input after a forecast step
+        expected = base["data"] if base is not None else None
+        reference = references[step].values
+        assert reference.shape == (1, 1, 1, GRID, 2)
+        if expected is not None:
+            torch.testing.assert_close(reference, expected.values[:, -1:, ..., prog_in])
+    plain = _module(_da_task())
+    plain._step(_batch(_num_times(plain.task)))
+    assert all("reference" not in call for call in plain.loss_calls)  # nothing asked, nothing passed

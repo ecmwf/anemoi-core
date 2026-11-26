@@ -30,8 +30,9 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
-# Loss arguments in the prediction's (MODEL_OUTPUT) index space, filtered like the prediction.
-PREDICTION_SPACE_KWARGS = ("element_weights",)
+# Loss arguments in the prediction's (MODEL_OUTPUT) index space, filtered like the prediction: the per-element
+# weights of ObsSourceWeightedLoss and the residual base of SpectralIncrementSmoothnessLoss.
+PREDICTION_SPACE_KWARGS = ("element_weights", "reference")
 
 
 class LossVariableMapper(BaseLossWrapper):
@@ -307,8 +308,9 @@ class LossVariableMapper(BaseLossWrapper):
     def _filter_prediction_kwargs(loss_kwargs: dict[str, Any], pred: "Source", pred_indices: Any) -> dict[str, Any]:
         """Filter the loss arguments that live in the prediction's index space like the prediction.
 
-        ``element_weights`` (of ObsSourceWeightedLoss) holds one weight per model output on the variable
-        axis: one tensor for a gridded source, one per sample (in ``per_sample_kwargs``) for a tabular one.
+        ``element_weights`` (of ObsSourceWeightedLoss) and ``reference`` (of SpectralIncrementSmoothnessLoss)
+        hold one value per model output on the variable axis: one tensor for a gridded source, one per sample
+        (in ``per_sample_kwargs``) for a tabular one.
         """
         index = torch.as_tensor(pred_indices, dtype=torch.long)
 

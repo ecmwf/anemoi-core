@@ -69,11 +69,18 @@ class SingleTraining(BaseTrainingModule):
             raw_y_preds = Batch({name: y_pred[name] for name in self.target_dataset_names if name in y_pred})
             if weight > 0:
                 y_pred_loss = self._loss_prediction(y_pred, y)
+                reference = self.loss_reference(
+                    skip_input if skip_input is not None else x,
+                    y_pred_loss,
+                    # Step 0 with a skip_input is the all-zero DA cold start (no background yet).
+                    cold_start=step_index == 0 and skip_input is not None,
+                )
                 loss_next, metrics_next, y_preds_next = checkpoint(
                     self.compute_loss_metrics,
                     y_pred_loss,
                     y,
                     **task_kwargs,
+                    **({} if reference is None else {"reference": reference}),
                     validation_mode=validation_mode,
                     pred_layout=IndexSpace.MODEL_OUTPUT,
                     target_layout=IndexSpace.DATA_FULL,

@@ -912,6 +912,15 @@ class LossCurvePlot(BasePerBatchPlotCallback):
                 y_true_batch, _, _ = pl_module.task.get_targets(batch_obj, data_indices, **task_kwargs)
                 y_true_batch = pl_module.preprocess_targets(y_true_batch)
                 y_true = y_true_batch[dataset_name]
+                # The residual base is not available here, so increment losses (needs_reference) get
+                # reference=None and contribute zero: the plot shows the data-fit terms only.
+                reference_kwargs = (
+                    {"reference": None}
+                    if any(
+                        getattr(leaf, "needs_reference", False) for leaf in self.loss[dataset_name].iter_leaf_losses()
+                    )
+                    else {}
+                )
                 loss = reduce_to_last_dim(
                     self.loss[dataset_name](
                         y_hat,
@@ -919,6 +928,7 @@ class LossCurvePlot(BasePerBatchPlotCallback):
                         pred_layout=IndexSpace.MODEL_OUTPUT,
                         target_layout=IndexSpace.DATA_FULL,
                         squash=False,
+                        **reference_kwargs,
                     )
                     .detach()
                     .cpu()

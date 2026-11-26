@@ -750,6 +750,41 @@ class SpectralLossSchema(BaseLossSchema):
         extra = "allow"
 
 
+class SpectralIncrementSmoothnessLossSchema(BaseLossSchema):
+    """Schema for SpectralIncrementSmoothnessLoss."""
+
+    target_: Literal["anemoi.training.losses.SpectralIncrementSmoothnessLoss"] = Field(..., alias="_target_")
+    "Spectral smoothness penalty on the increment (pred - residual base)."
+    transform: Literal["octahedral_sht", "reduced_sht"] = "octahedral_sht"
+    "Spherical-harmonic transform; octahedral_sht needs nlat, reduced_sht needs grid."
+    nlat: int | None = Field(default=None, gt=0)
+    "Number of latitudes of the octahedral grid (192 for O96)."
+    grid: str | None = None
+    "Reduced Gaussian grid name for reduced_sht (n320)."
+    truncation: int | None = Field(default=None, gt=0)
+    "Optional spectral truncation."
+    order: int = Field(default=2, ge=1)
+    "Number of Laplacians: 1 = Laplacian, 2 = biharmonic."
+    length_scale_km: float = Field(default=100.0, gt=0.0)
+    "Length unit of the operator (penalty in length_scale^(4*order))."
+    min_wavenumber: int = Field(default=0, ge=0)
+    "Total wavenumbers below this are not penalised (high-pass); 0 penalises all."
+    penalty_weight: float = 1.0
+    "Multiplier on the penalty."
+    ignore_nans: Literal[False] = False
+    "Must be False: spectral transforms cannot handle NaNs."
+
+    @model_validator(mode="after")
+    def check_transform_grid(self) -> Self:
+        if self.transform == "octahedral_sht" and self.nlat is None:
+            msg = "transform octahedral_sht needs nlat (192 for O96)."
+            raise ValueError(msg)
+        if self.transform == "reduced_sht" and self.grid is None:
+            msg = "transform reduced_sht needs grid (e.g. n320)."
+            raise ValueError(msg)
+        return self
+
+
 _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.combined.CombinedLoss": "combined",
     "anemoi.training.losses.MultiscaleLossWrapper": "multiscale",
@@ -768,6 +803,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.HuberLoss": "huber",
     "anemoi.training.losses.ObsSourceWeightedMSELoss": "obs_source_weighted",
     "anemoi.training.losses.BandNaNAwareMSELoss": "band_nan_aware_mse",
+    "anemoi.training.losses.SpectralIncrementSmoothnessLoss": "increment_smoothness",
     "anemoi.training.losses.ObsSourceWeightedLoss": "obs_source_wrapper",
     "anemoi.training.losses.GraphLaplacianSmoothnessLoss": "graph_smoothness",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
@@ -798,6 +834,7 @@ class CombinedLossSchema(BaseLossSchema):
             | Annotated[HuberLossSchema, Tag("huber")]
             | Annotated[ObsSourceWeightedMSELossSchema, Tag("obs_source_weighted")]
             | Annotated[BandNaNAwareMSELossSchema, Tag("band_nan_aware_mse")]
+            | Annotated[SpectralIncrementSmoothnessLossSchema, Tag("increment_smoothness")]
             | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_smoothness")]
             | Annotated[CRPSSchema, Tag("crps")]
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
@@ -861,6 +898,7 @@ _LossSchemaUnion = (
     | Annotated[HuberLossSchema, Tag("huber")]
     | Annotated[ObsSourceWeightedMSELossSchema, Tag("obs_source_weighted")]
     | Annotated[BandNaNAwareMSELossSchema, Tag("band_nan_aware_mse")]
+    | Annotated[SpectralIncrementSmoothnessLossSchema, Tag("increment_smoothness")]
     | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_smoothness")]
     | Annotated[CombinedLossSchema, Tag("combined")]
     | Annotated[CRPSSchema, Tag("crps")]

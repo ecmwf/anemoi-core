@@ -85,6 +85,10 @@ LOGGER = logging.getLogger(__name__)
 
 
 # helpers for building the loss config
+# Marks a dataset loss call without a ``reference`` argument (its loss does not take one).
+_NO_REFERENCE = object()
+
+
 def validation_metric_keys(metric: torch.nn.Module) -> list[str] | None:
     """Metric keys a validation metric restricts its logging to (None: every metric range)."""
     return getattr(getattr(metric, "loss", metric), "metric_keys", None)
@@ -979,6 +983,62 @@ class BaseTrainingModule(pl.LightningModule, ABC):
 
         return self._evaluate_loss(loss, y_pred, y, **loss_kwargs)
 
+    def _loss_needs_reference(self, dataset_name: str) -> bool:
+        """Whether a leaf of the dataset's loss consumes the residual base (``needs_reference``)."""
+        losses = self.__dict__.get("_modules", {}).get("loss") or {}
+        loss = losses[dataset_name] if dataset_name in losses else None  # noqa: SIM401 (ModuleDict has no get)
+        return loss is not None and any(getattr(leaf, "needs_reference", False) for leaf in loss.iter_leaf_losses())
+
+    def loss_reference(self, base: Batch, y_pred: Batch, cold_start: bool = False) -> dict[str, Source | None] | None:
+        """Residual base of a step in the prediction's (model-output) layout, for increment losses.
+
+        Only the datasets whose loss declares ``needs_reference`` (e.g. SpectralIncrementSmoothnessLoss)
+        get one; None when there are none. ``base`` is what the model's residual saw: ``skip_input`` when
+        one was passed (the model background after a DA step), otherwise the step input. Its last input
+        time is broadcast over the output times (as the residual does) and written into the prognostic
+        output positions; diagnostics have no base and are NaN, which the loss rejects if they are
+        selected. Detached: the penalty targets the increment produced at this step, not the state it
+        started from.
+
+        At the DA cold start (an all-zero ``skip_input`` before any background exists) the base is not a
+        state, so the datasets get ``None`` and the loss contributes zero. Tabular datasets get ``None``.
+        """
+        names = [name for name in self.target_dataset_names if name in y_pred and self._loss_needs_reference(name)]
+        if not names:
+            return None
+        reference: dict[str, Source | None] = {}
+        for name in names:
+            pred = y_pred[name]
+            if cold_start or pred.is_tabular or name not in base:
+                reference[name] = None
+                continue
+            source = base[name]
+            if source.layout != pred.layout:
+                msg = (
+                    f"Residual base and prediction of {name!r} have different layouts: {source.layout}, {pred.layout}."
+                )
+                raise ValueError(msg)
+            time_axis = pred.layout.axis("time", ndim=pred.values.ndim)
+            var_axis = pred.layout.axis("variables", ndim=pred.values.ndim)
+            indices = self.data_indices[name].model
+            prog_in = indices.input.prognostic.to(device=pred.values.device, dtype=torch.long)
+            prog_out = indices.output.prognostic.to(device=pred.values.device, dtype=torch.long)
+            values = source.values.detach()
+            last = values.narrow(time_axis, values.shape[time_axis] - 1, 1).index_select(var_axis, prog_in)
+            shape = list(pred.values.shape)
+            shape[var_axis] = len(prog_out)
+            ref = torch.full_like(pred.values, float("nan"), requires_grad=False)
+            reference[name] = pred.clone(values=ref.index_copy(var_axis, prog_out, last.expand(shape).to(ref.dtype)))
+        return reference
+
+    def _reference_loss_kwargs(self, reference: object, gathered: bool) -> dict[str, Any]:
+        """The ``reference`` loss argument of one dataset, gathered like its prediction."""
+        if reference is _NO_REFERENCE:
+            return {}
+        if reference is not None and gathered:
+            reference = reference.allgather(self.model_comm_group)
+        return {"reference": None if reference is None else reference.values}
+
     @staticmethod
     def _check_metric_keys(metrics: torch.nn.ModuleDict, metric_ranges: dict) -> None:
         """Fail at build time if a metric asks for metric keys that are never computed."""
@@ -1081,6 +1141,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         tuple[torch.Tensor | None, dict[str, torch.Tensor], Source]
             Loss, metrics dictionary (if validation_mode), and full predictions.
         """
+        reference = kwargs.pop("reference", _NO_REFERENCE)
         # Prepare tensors for loss/metrics computation
         y_pred_full, y_full, grid_shard_slice = self._prepare_tensors_for_loss(
             y_pred,
@@ -1094,6 +1155,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             y=y_full,
             grid_shard_slice=grid_shard_slice,
             dataset_name=dataset_name,
+            extra_loss_kwargs=self._reference_loss_kwargs(reference, gathered=y_pred_full is not y_pred),
             **kwargs,
         )
 
@@ -1137,6 +1199,9 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         """
         assert isinstance(y_pred, Batch), "y_pred must be a dict keyed by dataset name"
         assert isinstance(y, Batch), "y must be a dict keyed by dataset name"
+        # ``reference`` (residual base per dataset, for increment losses) arrives keyed by dataset
+        # name; each dataset's loss gets its own (None when it has no background).
+        references = kwargs.pop("reference", None)
         # Prepare tensors for loss/metrics computation
         total_loss, metrics_next, y_preds = None, {}, {}
         for dataset_name in self.target_dataset_names:
@@ -1149,12 +1214,15 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 )
                 raise ValueError(err_msg)
 
+            dataset_kwargs = dict(kwargs)
+            if references is not None and dataset_name in references:
+                dataset_kwargs["reference"] = references[dataset_name]
             dataset_loss, dataset_metrics, y_preds[dataset_name] = self.compute_dataset_loss_metrics(
                 y_pred[dataset_name],
                 y[dataset_name],
                 validation_mode=validation_mode,
                 dataset_name=dataset_name,
-                **kwargs,
+                **dataset_kwargs,
             )
 
             if dataset_loss is not None:
