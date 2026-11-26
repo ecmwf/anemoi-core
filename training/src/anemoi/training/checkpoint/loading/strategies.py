@@ -17,6 +17,7 @@ from typing import NoReturn
 
 import torch
 
+from anemoi.models.layers.categorical import extend_categorical_state_dict
 from anemoi.training.checkpoint.exceptions import CheckpointLoadError
 from anemoi.training.checkpoint.loading.base import LoadingStrategy
 from anemoi.training.checkpoint.loading.base import extract_checkpoint_variables_metadata
@@ -96,6 +97,10 @@ class WeightsOnlyLoader(LoadingStrategy):
 
         state_dict = self._extract_state_dict(context)
 
+        if self.skip_mismatched:
+            # Pad grown categorical vocabularies (on a copy) so they are not skipped for their shape.
+            state_dict = dict(state_dict)
+            extend_categorical_state_dict(context.model, state_dict)
         skipped = self._shape_mismatched_keys(context.model, state_dict) if self.skip_mismatched else {}
         if skipped:
             state_dict = {key: value for key, value in state_dict.items() if key not in skipped}
@@ -259,6 +264,10 @@ class TransferLearningLoader(LoadingStrategy):
         source_state = self._extract_state_dict(context)
         target_state = context.model.state_dict()
 
+        # Categorical embeddings whose vocabulary was appended to are padded first (on a copy), so
+        # they keep their trained rows instead of being dropped for the shape mismatch.
+        source_state = dict(source_state)
+        extend_categorical_state_dict(context.model, source_state)
         filtered, skipped = filter_state_dict(source_state, target_state)
 
         if not self.skip_mismatched:
