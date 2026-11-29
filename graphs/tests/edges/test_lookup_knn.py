@@ -182,7 +182,8 @@ def test_cache_unchanged_node_set_never_flagged_on_cuda():
 
 def test_cell_formula_ignores_vector_length_near_poles():
     """float32 coordinates deviate from unit length by ~1e-7; near the poles this must not move a query out of its
-    cell by more than the table's margin (asin(z) did, by up to ~0.01 degrees on a 0.25-degree grid)."""
+    cell by more than the table's margin (asin(z) did, by up to ~0.01 degrees on a 0.25-degree grid).
+    """
     from anemoi.graphs.triton.lookup_knn import cells_reference
 
     nlat, nlon, lat0, dlat, dlon = 720, 1440, -90.0, 0.25, 0.25
