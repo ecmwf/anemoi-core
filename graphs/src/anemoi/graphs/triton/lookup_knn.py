@@ -54,9 +54,14 @@ except ImportError as e:  # pragma: no cover - triton ships with CUDA builds of 
 
 @triton.jit
 def cell_index(qx, qy, qz, nlat, nlon, lat0, dlat, dlon):
-    """Cell of each query on the latitude/longitude grid, in float32."""
+    """Cell of each query on the latitude/longitude grid, in float32.
+
+    The latitude is atan2(z, hypot(x, y)) rather than asin(z): it does not depend on the length of the vector, and it
+    stays well conditioned near the poles, where asin(z) turns the ~1e-7 deviation from unit length of float32
+    coordinates into latitude errors larger than the cell margin of the table.
+    """
     rad2deg: tl.constexpr = 57.29577951308232  # a jitted function may not read a plain module global
-    lat = libdevice.asin(tl.minimum(tl.maximum(qz, -1.0), 1.0)) * rad2deg
+    lat = libdevice.atan2(qz, tl.sqrt(qx * qx + qy * qy)) * rad2deg
     lon = libdevice.atan2(qy, qx) * rad2deg
     ilat = tl.floor((lat - lat0) / dlat).to(tl.int32)
     ilat = tl.minimum(tl.maximum(ilat, 0), nlat - 1)
@@ -68,7 +73,7 @@ def cell_index(qx, qy, qz, nlat, nlon, lat0, dlat, dlon):
 
 def cells_reference(q: torch.Tensor, nlat: int, nlon: int, lat0: float, dlat: float, dlon: float) -> torch.Tensor:
     """``cell_index`` in torch, for queries on the CPU or without Triton. Kept equal to it by a test."""
-    lat = torch.rad2deg(torch.asin(q[:, 2].clamp(-1, 1)))
+    lat = torch.rad2deg(torch.atan2(q[:, 2], torch.sqrt(q[:, 0] * q[:, 0] + q[:, 1] * q[:, 1])))
     lon = torch.rad2deg(torch.atan2(q[:, 1], q[:, 0]))
     ilat = torch.floor((lat - lat0) / dlat).long().clamp(0, nlat - 1)
     ilon = torch.floor((lon + 180.0) / dlon).long() % nlon
@@ -94,8 +99,8 @@ def _query_kernel(
     KP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    # int64: the output offset offs * K overflows int32 once Q * K reaches 2^31
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     m = offs < Q
     qx = tl.load(q_ptr + offs * 3 + 0, mask=m, other=1.0)
     qy = tl.load(q_ptr + offs * 3 + 1, mask=m, other=0.0)
@@ -113,6 +118,8 @@ def _query_kernel(
         tl.full([BLOCK, KP], -inf, tl.float32),
     )
     best_i = tl.full([BLOCK, KP], -1, dtype=tl.int32)
+    # the current worst of the k best and its column, recomputed only after a candidate was accepted
+    worst, wpos = tl.max(best_d, axis=1, return_indices=True)
     for j in range(tl.max(n, axis=0)):
         valid = m & (j < n)
         c = tl.load(cand_ptr + start + j, mask=valid, other=0)
@@ -124,10 +131,14 @@ def _query_kernel(
         dz = pz - qz
         d = tl.where(valid, dx * dx + dy * dy + dz * dz, inf)
         # replace the current worst of the k best if the candidate is closer
-        worst, wpos = tl.max(best_d, axis=1, return_indices=True)
-        upd = (col == wpos[:, None]) & (d < worst)[:, None]
+        accept = d < worst
+        upd = (col == wpos[:, None]) & accept[:, None]
         best_d = tl.where(upd, d[:, None], best_d)
         best_i = tl.where(upd, c[:, None], best_i)
+        # once the k best fill up most candidates are rejected; the reduction over the k columns is then skipped
+        # for the whole tile (a branch on a tile-wide value, so no divergence)
+        if tl.max(accept.to(tl.int32), axis=0) > 0:
+            worst, wpos = tl.max(best_d, axis=1, return_indices=True)
 
     o = offs[:, None] * K + col
     om = m[:, None] & (col < K)

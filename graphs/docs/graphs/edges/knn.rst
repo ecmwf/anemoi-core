@@ -155,3 +155,27 @@ more queries than searched nodes (for example millions of data or
 observation points against a hidden mesh) or when the same node set is
 searched repeatedly. A build expected to take more than about 30
 seconds is announced with a warning.
+
+The speed of the search also depends on the order of the queries. The
+kernel handles queries in tiles of 32 or 64 consecutive ones, and each
+tile scans as many candidates as its widest cell holds. Queries ordered
+by location (consecutive queries in the same or neighbouring cells, as
+in a grid stored row by row) share cells: the tile's memory reads
+overlap and stay in cache. Queries in random order (observations, for
+example) each read a different cell. Searching a 167k-node mesh on an
+A100:
+
++------------------+-------------+-------------------+------------+
+| 6.5M queries     | random      | sorted by cell    | sorting    |
+|                  | order       |                   | (once)     |
++==================+=============+===================+============+
+| k = 3            | 1.66 ms     | 0.76 ms           | 3.5 ms     |
++------------------+-------------+-------------------+------------+
+| k = 16           | 10.6 ms     | 8.2 ms            | 3.5 ms     |
++------------------+-------------+-------------------+------------+
+| k = 64           | 80.4 ms     | 69.0 ms           | 3.5 ms     |
++------------------+-------------+-------------------+------------+
+
+The search does not reorder the queries itself, because for small k
+sorting costs more than it saves. Sorting pays off when the same
+queries are searched repeatedly, or for large k.

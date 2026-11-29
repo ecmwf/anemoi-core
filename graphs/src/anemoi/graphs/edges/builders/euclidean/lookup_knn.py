@@ -23,8 +23,9 @@ be broken differently from a brute-force search.
 
 Layout. One equal-angle latitude/longitude grid over the sphere. Candidate lists are stored flat with per-cell
 offsets and lengths, so the many small cells near the poles cost little. Points are given as unit vectors, so no
-convention for the range of latitude or longitude is assumed; the grid's own latitude comes from asin(z) and its
-longitude from atan2(y, x), and the longitude index wraps. On CUDA the query is the fused Triton kernel in
+convention for the range of latitude or longitude is assumed; the grid's own latitude comes from
+atan2(z, hypot(x, y)), which does not depend on the vector's length and is well conditioned at the poles, and its
+longitude from atan2(y, x); the longitude index wraps. On CUDA the query is the fused Triton kernel in
 ``anemoi.graphs.triton.lookup_knn``, which computes each query's cell, streams its candidates and keeps the k best
 in registers.
 
@@ -32,7 +33,7 @@ Cell size. Only the speed and the table size depend on it, not the result. The d
 spacing sqrt(4 pi / N), so no grid-specific formula is needed; on regular global grids this is within a few percent of
 the nearest-neighbour distance, and on stretched grids it sizes the cells between the fine and the coarse spacing. The
 table is built for point sets that cover the globe (possibly with varying density); for regional point sets the build
-raises LookupKNNNotSupported (there is no automatic fallback: use the brute-force backend for those).
+raises LookupKNNNotSupported (there is no automatic fallback: use the auto or sklearn backend for those).
 
 The KNN edge builders use this search with ``backend: lookup``. It pays off when there are many more queries than
 table cells (a few per searched point) or when the same node set is searched repeatedly; a build expected to be slow
@@ -102,7 +103,8 @@ class LookupKNN:
         max_dk_spacing: float = 8.0,
         margin_deg: float = 1e-3,
     ) -> None:
-        self.points = points.float().contiguous()
+        # an own copy: a view of the caller's tensor would follow in-place changes the candidate lists do not
+        self.points = points.detach().to(torch.float32, copy=True).contiguous()
         self.k = k
         n = points.shape[0]
         if n < k:
@@ -276,7 +278,8 @@ class LookupKNN:
         """Indices (int64) and chord distances of the k nearest points for each query, (Q, k) each.
 
         The neighbours of a query are not sorted by distance. On CUDA this is the fused Triton kernel in
-        ``anemoi.graphs.triton.lookup_knn``, which documents ``block`` and ``num_warps``; otherwise torch.
+        ``anemoi.graphs.triton.lookup_knn``, which documents ``block`` and ``num_warps``; otherwise torch. Queries
+        ordered by location are faster than queries in random order (up to 2x for k=3; see the KNN edges docs).
         """
         assert k <= self.k, f"table built for k <= {self.k}, asked for {k}"
         q = queries.float().contiguous()
@@ -326,36 +329,87 @@ def _meta(x: torch.Tensor) -> tuple:
     return (tuple(x.shape), str(x.device), x.dtype)
 
 
-def _fingerprint(x: torch.Tensor) -> torch.Tensor:
-    """Summary of the coordinate values, to detect that a cached node set has changed. Stays on the device."""
-    xd = x.double()
-    return torch.stack([xd.sum(), (xd * xd).sum(), xd[0, 0], xd[-1, -1]])
+class LookupKNNStaleTable(RuntimeError):
+    """A cached node set changed after its table was verified, so earlier results came from a stale table."""
+
+
+def _fingerprint_weights(n: int, device: torch.device) -> torch.Tensor:
+    """Distinct weights in [0.5, 1.5) for the 3n coordinates (a Weyl sequence), so the fingerprint depends on order."""
+    i = torch.arange(3 * n, device=device, dtype=torch.float64)
+    return (torch.frac(i * 0.6180339887498949) + 0.5).float()
+
+
+def _fingerprint(x: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """The weighted sum of all coordinates: a 0-d tensor that stays on the device.
+
+    Moving the nodes changes it, and so does reordering them, as every coordinate has its own weight. It is an
+    elementwise product followed by a torch reduction of that freshly allocated (so always aligned) product, which
+    gives bitwise identical results for identical inputs, whatever the layout of ``x``; a matmul or dot product
+    could depend on the float32 matmul precision setting or on the alignment of ``x``. Being a float32 sum, it can
+    miss a change of a few nodes by less than about 1e-4 (a few hundred metres); it is meant to catch a different
+    node set under a cached name. Its kernels take about 25 us for 167k nodes and 0.25 ms for 6.5M on an A100.
+    """
+    return (x.float().contiguous().view(-1) * weights).sum()
 
 
 class _CacheEntry:
     """A cached table and what is needed to tell that it was built from the node set it is being used for.
 
-    Every call compares the metadata, which happens on the host and so never synchronises: a node set of a
-    different size, as a set of observations rebuilt per batch is, is recognised there. The coordinate values are
-    compared once per table, on the first reuse, because comparing them on every call would synchronise with the
-    device inside the training loop and drain its queue for far more than the comparison itself costs. A node set
-    that changes under a fixed name therefore shows up on its first reuse, and a table that survives that check is
-    then trusted for the rest of the run.
+    Every call compares the metadata (shape, device, dtype) on the host, which never synchronises: a node set of a
+    different size, as a set of observations rebuilt per batch is, is recognised there and rebuilt. The coordinate
+    values are compared
+
+    - on CPU tensors, exactly, on every call (it costs no synchronisation); a mismatch rebuilds the table;
+    - on the first reuse of a CUDA table, exactly, on the host (the one synchronisation per table); a mismatch
+      rebuilds the table;
+    - on later reuses of a CUDA table, through a fingerprint (``_fingerprint``) and without synchronising: each call
+      ORs its mismatch into a flag on the device, which is copied to pinned host memory behind an event and read once
+      the copy has completed, usually on the next call. Comparing on the host on every call would synchronise with
+      the device inside the training loop. A mismatch found this way raises LookupKNNStaleTable, because the calls
+      since the change have already returned edges from the stale table; the entry is dropped, so that a further
+      call rebuilds it.
     """
 
     def __init__(self, x: torch.Tensor, k: int) -> None:
         self.meta = _meta(x)
-        self.fingerprint: torch.Tensor | None = _fingerprint(x)
         self.table = LookupKNN(x, k=k)
+        self.verified = False  # the coordinates have been compared exactly once
+        self.weights: torch.Tensor | None = None  # CUDA: fingerprint weights, and the fingerprint of the table's set
+        self.fingerprint: torch.Tensor | None = None
+        self._stale: torch.Tensor | None = None  # CUDA: mismatch flag accumulated on the device
+        self._stale_host: torch.Tensor | None = None  # CUDA: pinned host copy of it
+        self._read_event: "torch.cuda.Event | None" = None  # recorded after the copy to _stale_host
 
     def matches(self, x: torch.Tensor) -> bool:
+        """Whether ``x`` is the node set the table was built from; False means rebuild. See the class docstring."""
         if self.meta != _meta(x):
             return False
+        if not self.verified or not x.is_cuda:
+            self.verified = True
+            return bool(torch.equal(self.table.points, x.float()))
+        self._check_async(x)
+        return True
+
+    def _check_async(self, x: torch.Tensor) -> None:
+        """Raise if an earlier call's deferred comparison found a change; queue this call's comparison."""
+        if self._read_event is not None and self._read_event.query():
+            if bool(self._stale_host):
+                raise LookupKNNStaleTable(
+                    "LookupKNN: the coordinates of a cached node set changed after its table was verified, so the "
+                    "edges of the calls since the change were computed from a stale table. The lookup backend is "
+                    "meant for node sets that stay fixed under a name."
+                )
+            self._read_event = None
         if self.fingerprint is None:
-            return True
-        same = bool(torch.equal(self.fingerprint, _fingerprint(x)))  # once per table: the only synchronisation
-        self.fingerprint = None
-        return same
+            self.weights = _fingerprint_weights(x.shape[0], x.device)
+            self.fingerprint = _fingerprint(self.table.points, self.weights)
+            self._stale = torch.zeros((), dtype=torch.bool, device=x.device)
+            self._stale_host = torch.zeros((), dtype=torch.bool).pin_memory()
+        self._stale |= _fingerprint(x, self.weights) != self.fingerprint
+        if self._read_event is None:
+            self._stale_host.copy_(self._stale, non_blocking=True)
+            self._read_event = torch.cuda.Event()
+            self._read_event.record()
 
 
 def clear_lookup_cache() -> None:
@@ -374,13 +428,19 @@ def lookup_knn(x: torch.Tensor, y: torch.Tensor, k: int, name: str) -> torch.Ten
 
     Each use checks ``x`` against the cached node set (see ``_CacheEntry``): if they differ (two different node sets
     under the same name, or a node set whose coordinates change between calls, as in a graph rebuilt per batch), the
-    table is rebuilt with a warning. Raises LookupKNNNotSupported for point sets the table does not support.
+    table is rebuilt with a warning, or, for a change on CUDA that is only found after the call that met it, raises
+    LookupKNNStaleTable. Raises LookupKNNNotSupported for point sets the table does not support.
     """
     if x.shape[0] == 0 or y.shape[0] == 0:
         return torch.empty((2, 0), dtype=torch.long, device=y.device)
     key = (name, k)
     entry = _CACHE.get(key)
-    if entry is not None and not entry.matches(x):
+    try:
+        matches = entry is None or entry.matches(x)
+    except LookupKNNStaleTable as e:
+        del _CACHE[key]
+        raise LookupKNNStaleTable(f"{e} Node set: {name!r}, k={k}.") from None
+    if not matches:
         if name not in _WARNED_REBUILD:
             LOGGER.warning(
                 "LookupKNN: the coordinates of node set %r differ from its cached table; rebuilding. Tables are "

@@ -7,6 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import inspect
 import math
 
 import pytest
@@ -130,6 +131,106 @@ def test_cache_changing_node_set_rebuilds():
     for n, seed in ((2000, 22), (2500, 23), (2500, 24)):  # a new size, then a new set of the same size
         x = _sphere(n, seed=seed)
         _assert_exact(x, y, lk.lookup_knn(x, y, 3, name="data")[1].view(-1, 3), 3)
+
+
+def test_cache_permuted_node_set_rebuilds():
+    """The same points in another order are a different node set: the table's indices refer to positions."""
+    lk.clear_lookup_cache()
+    x, y = _sphere(2000, seed=30), _sphere(500, seed=31)
+    lk.lookup_knn(x, y, 3, name="perm")
+    perm = torch.cat([torch.tensor([0]), torch.randperm(1998, generator=torch.Generator().manual_seed(0)) + 1])
+    xp = torch.cat([x[perm], x[-1:]])  # first and last node unchanged
+    _assert_exact(xp, y, lk.lookup_knn(xp, y, 3, name="perm")[1].view(-1, 3), 3)
+
+
+def test_cache_change_after_verification_rebuilds_on_cpu():
+    """On the CPU the coordinates are compared on every call, not only on the first reuse."""
+    lk.clear_lookup_cache()
+    x1, x2, y = _sphere(2000, seed=32), _sphere(2000, seed=33), _sphere(500, seed=34)
+    for x in (x1, x1, x1, x2):
+        _assert_exact(x, y, lk.lookup_knn(x, y, 3, name="data")[1].view(-1, 3), 3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the deferred comparison is CUDA only")
+def test_cache_change_after_verification_raises_on_cuda():
+    """On CUDA a change after the first reuse is found without synchronising, on a later call, and raises."""
+    lk.clear_lookup_cache()
+    x1, x2, y = _sphere(2000, seed=35).cuda(), _sphere(2000, seed=36).cuda(), _sphere(500, seed=37).cuda()
+    lk.lookup_knn(x1, y, 3, name="data")
+    lk.lookup_knn(x1, y, 3, name="data")  # first reuse: verified on the host
+    lk.lookup_knn(x2, y, 3, name="data")  # the change: answered from the stale table, flagged on the device
+    torch.cuda.synchronize()
+    with pytest.raises(lk.LookupKNNStaleTable, match="'data'"):
+        lk.lookup_knn(x2, y, 3, name="data")
+    # the stale entry was dropped: the next call rebuilds it
+    _assert_exact(x2.cpu(), y.cpu(), lk.lookup_knn(x2, y, 3, name="data")[1].view(-1, 3).cpu(), 3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the deferred comparison is CUDA only")
+def test_cache_unchanged_node_set_never_flagged_on_cuda():
+    """Equal coordinates in a new tensor, a non-contiguous or a misaligned one: the same fingerprint, no false alarm."""
+    lk.clear_lookup_cache()
+    x, y = _sphere(2000, seed=38).cuda(), _sphere(500, seed=39).cuda()
+    misaligned = torch.cat([torch.zeros(1, 3, device="cuda"), x])[1:]  # contiguous, 12 bytes into its storage
+    for xi in (x, x, x.clone(), x.t().contiguous().t(), x.double().float(), misaligned):
+        lk.lookup_knn(xi, y, 3, name="mesh")
+        torch.cuda.synchronize()  # let each deferred comparison complete, so the next call reads it
+    lk.lookup_knn(x, y, 3, name="mesh")
+    torch.cuda.synchronize()
+    lk.lookup_knn(x, y, 3, name="mesh")
+
+
+def test_cell_formula_ignores_vector_length_near_poles():
+    """float32 coordinates deviate from unit length by ~1e-7; near the poles this must not move a query out of its
+    cell by more than the table's margin (asin(z) did, by up to ~0.01 degrees on a 0.25-degree grid)."""
+    from anemoi.graphs.triton.lookup_knn import cells_reference
+
+    nlat, nlon, lat0, dlat, dlon = 720, 1440, -90.0, 0.25, 0.25
+    margin = inspect.signature(LookupKNN).parameters["margin_deg"].default
+    lat_b = 90.0 - dlat  # boundary between the two northernmost rows
+    lat = lat_b + torch.linspace(-0.01, 0.01, 20001, dtype=torch.float64)
+    lon = torch.linspace(-180, 180, 20001, dtype=torch.float64)
+    q64 = lk._latlon_deg_to_xyz(lat, lon)
+    true_row = torch.floor((lat - lat0) / dlat).long()
+    for eps in (-3e-7, -1e-7, 1e-7, 3e-7):
+        row = cells_reference((q64 * (1 + eps)).float(), nlat, nlon, lat0, dlat, dlon) // nlon
+        beyond_margin = (row != true_row) & ((lat - lat_b).abs() > margin)
+        assert not beyond_margin.any(), f"|q| = 1{eps:+g}: {int(beyond_margin.sum())} queries in the wrong row"
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("k", [7, 16])
+def test_lookup_knn_exact_larger_k(device, k):
+    """k that is not a power of two (padded columns in the kernel) and k above 8."""
+    x = _sphere(3000, seed=42).to(device)
+    y = torch.cat([_sphere(4000, seed=43), _stress_queries()]).to(device)
+    idx, _ = LookupKNN(x, k=k).query(y, k)
+    _assert_exact(x.cpu(), y.cpu(), idx.cpu(), k)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel")
+def test_kernel_output_offsets_do_not_overflow_int32():
+    """Queries x k beyond 2^31 outputs: the rows past 2^31 are written correctly (int64 offsets)."""
+    from anemoi.graphs.triton import lookup_knn as tk
+
+    k = 64
+    q_count = (1 << 31) // k + 1024
+    if torch.cuda.mem_get_info()[0] < 20 * 2**30:
+        pytest.skip("needs about 18 GB of free GPU memory")
+    table = LookupKNN(_sphere(20000, seed=41).cuda(), k=k)
+    q = torch.randn(q_count, 3, device="cuda", generator=torch.Generator("cuda").manual_seed(0))
+    q = q / q.norm(dim=1, keepdim=True)
+    idx, dist = tk.query(
+        q, table.points, table.start, table.len, table.cand, k,
+        table.nlat, table.nlon, table.lat0, table.dlat, table.dlon,
+    )  # fmt: skip
+    tail_i, tail_d = idx[-1024:].long().cpu(), dist[-1024:].cpu()
+    q_tail = q[-1024:].cpu()
+    del idx, dist
+    torch.cuda.empty_cache()
+    _assert_exact(table.points.cpu(), q_tail, tail_i, k)
+    ref = torch.sort((table.points.cpu()[tail_i] - q_tail[:, None]).norm(dim=2), dim=1).values
+    assert torch.allclose(torch.sort(tail_d, dim=1).values, ref, atol=1e-6)
 
 
 def test_cache_limit(monkeypatch):
