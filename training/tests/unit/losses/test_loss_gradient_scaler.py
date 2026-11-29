@@ -106,6 +106,13 @@ def test_forward_is_identity() -> None:
     assert out.values.requires_grad
     assert out.variables == source.variables
     assert out.layout == source.layout
+    # A new source holds the views that carry the rescaling; the input source is left untouched,
+    # and neither the data nor the metadata is copied.
+    assert out is not source
+    assert source.values is x
+    assert out.values is not x
+    assert out.values.data_ptr() == x.data_ptr()
+    assert out.coordinates is source.coordinates
 
 
 def test_power_one_equalises_norms_per_row() -> None:
@@ -334,7 +341,7 @@ def test_no_group_does_not_communicate(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_single_rank_group_does_not_communicate(monkeypatch: pytest.MonkeyPatch) -> None:
     _forbid_all_reduce(monkeypatch)
-    monkeypatch.setattr(scaler_tensor.dist, "get_world_size", lambda group=None: 1)  # noqa: ARG005
+    monkeypatch.setattr(scaler_tensor.dist, "get_world_size", lambda **_: 1)
 
     x = torch.zeros(SHAPE, dtype=torch.float64, requires_grad=True)
     (LossScaler()(_gridded(x), group=object()).values * _upstream()).sum().backward()
@@ -348,7 +355,7 @@ def test_tabular_samples_share_one_all_reduce(monkeypatch: pytest.MonkeyPatch) -
         calls.append((tensor.shape, group))
         tensor.mul_(2.0)  # what a sum over two ranks holding the same data would give
 
-    monkeypatch.setattr(scaler_tensor.dist, "get_world_size", lambda group=None: 2)  # noqa: ARG005
+    monkeypatch.setattr(scaler_tensor.dist, "get_world_size", lambda **_: 2)
     monkeypatch.setattr(scaler_tensor.dist, "all_reduce", all_reduce)
 
     layout = TABULAR_LAYOUTS[0]
@@ -404,12 +411,6 @@ def test_scaler_is_stateless() -> None:
 def test_invalid_options_raise(kwargs: dict, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         LossScaler(**kwargs)
-
-
-def test_plain_tensor_is_rejected() -> None:
-    """A bare tensor has no layout, so the scaler cannot tell which axes to reduce over."""
-    with pytest.raises(TypeError, match="expects a Source"):
-        LossScaler()(torch.zeros(SHAPE, requires_grad=True))
 
 
 def test_function_rejects_reducing_the_variable_dimension() -> None:

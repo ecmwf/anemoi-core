@@ -751,7 +751,7 @@ def test_base_compute_loss_passes_group_to_scaler_only_when_sharded(
     expect_group: bool,
 ) -> None:
     group = object()
-    scaler = MagicMock(side_effect=lambda source, group: source)
+    scaler = MagicMock(side_effect=lambda source, **_: source)
     module = _scaling_module(scaler, group=group)
     module.loss = {"data": CaptureLoss()}
 

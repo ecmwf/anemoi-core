@@ -22,7 +22,7 @@ config_validation: True
 
 system:
   input:
-    graph: none
+    graph: null  # build the graph in memory
     dataset: dwd/2024-12-11_00/dataset_20220101_20230101_6H.zarr
     forcing_dataset: dwd/2024-12-11_00/forcings_20220101_20230101_6H.zarr
   output:

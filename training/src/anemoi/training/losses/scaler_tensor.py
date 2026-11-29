@@ -237,20 +237,6 @@ class LossScaler(nn.Module):
         self.power = power
         self.max_gain = max_gain
 
-    def _scale(
-        self,
-        tensors: Sequence[torch.Tensor],
-        layout: TensorLayout,
-        group: ProcessGroup | None,
-    ) -> tuple[torch.Tensor, ...]:
-        ndim = tensors[0].ndim
-        var_dim = layout.axis(TensorDim.VARIABLE, ndim=ndim)
-        reduce_dims = tuple(
-            layout.axis(name, ndim=ndim) for name in (TensorDim.ENSEMBLE_DIM, TensorDim.GRID) if layout.has_axis(name)
-        )
-        out = LossScaleFunction.apply(reduce_dims, var_dim, self.power, self.max_gain, group, *tensors)
-        return (out,) if isinstance(out, torch.Tensor) else tuple(out)
-
     def forward(self, source: Source, group: ProcessGroup | None = None) -> Source:
         """Apply the gradient rescaling to the predictions.
 
@@ -264,19 +250,20 @@ class LossScaler(nn.Module):
         Returns
         -------
         Source
-            The same source, with rescaled gradients in the backward pass.
+            A copy of the source (sharing all metadata) whose values carry the rescaling in the backward pass.
         """
-        if not isinstance(source, Source):
-            msg = (
-                f"LossScaler expects a Source (gridded or tabular), got {type(source).__name__}: "
-                "the axes to reduce over are taken from the source layout."
-            )
-            raise TypeError(msg)
-        if source.is_tabular:
-            if not source.values:
-                return source
-            return source.clone(values=list(self._scale(source.values, source.layout, group)))
-        return source.clone(values=self._scale([source.values], source.layout, group)[0])
+        # A tabular source holds one tensor per sample: all of them go through one autograd node,
+        # so the backward needs a single all-reduce.
+        tensors = source.values if source.is_tabular else [source.values]
+        ndim, layout = tensors[0].ndim, source.layout
+        var_dim = layout.axis(TensorDim.VARIABLE, ndim=ndim)
+        reduce_dims = tuple(
+            layout.axis(name, ndim=ndim) for name in (TensorDim.ENSEMBLE_DIM, TensorDim.GRID) if layout.has_axis(name)
+        )
+        scaled = LossScaleFunction.apply(reduce_dims, var_dim, self.power, self.max_gain, group, *tensors)
+        # Only these new views carry the rescaling, so the loss must read them. clone() is a shallow
+        # dataclasses.replace: the input source stays untouched and no tensor data is copied.
+        return source.clone(values=list(scaled) if source.is_tabular else scaled[0])
 
     @classmethod
     def from_config(cls, config: object) -> "LossScaler | None":
