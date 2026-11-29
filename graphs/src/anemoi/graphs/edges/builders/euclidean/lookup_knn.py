@@ -106,7 +106,7 @@ class LookupKNN:
         self.k = k
         n = points.shape[0]
         if n < k:
-            raise LookupKNNNotSupported(f"{n} points, fewer than k={k}; use the brute_force backend")
+            raise LookupKNNNotSupported(f"{n} points, fewer than k={k}; use the auto or sklearn backend")
         self.spacing_deg = mean_spacing_deg(n)
         if cell_deg is None:
             # Half the mean spacing. The cell size only trades build time against query time, never the result:
@@ -216,7 +216,7 @@ class LookupKNN:
         if float(dk.max()) > max_dk_chord:
             raise LookupKNNNotSupported(
                 f"a cell centre's {self.k}-th nearest point is more than {self.max_dk_deg:.2f} deg away: the point "
-                "set does not cover the globe (e.g. a regional grid); use the brute_force backend for it"
+                "set does not cover the globe (e.g. a regional grid); use the auto or sklearn backend for it"
             )
 
     def _chunk_cdist(

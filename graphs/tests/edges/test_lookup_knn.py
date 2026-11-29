@@ -95,7 +95,7 @@ def test_regional_point_set_is_refused():
     with pytest.raises(LookupKNNNotSupported):
         LookupKNN(x, k=3)
     lk.clear_lookup_cache()
-    with pytest.raises(LookupKNNNotSupported, match="brute_force"):
+    with pytest.raises(LookupKNNNotSupported, match="auto or sklearn backend"):
         lk.lookup_knn(x, _sphere(10, seed=6), 3, name="regional")
 
 

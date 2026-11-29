@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 import logging
+from typing import Literal
 
 import numpy as np
 import torch
@@ -16,12 +17,11 @@ from torch_geometric.nn import knn
 
 from anemoi.graphs.edges.builders.euclidean.base import BaseDistanceEdgeBuilders
 from anemoi.graphs.edges.builders.euclidean.lookup_knn import lookup_knn
-from anemoi.graphs.utils import cuda_device_of
 from anemoi.graphs.utils import intersect_edges
 
 LOGGER = logging.getLogger(__name__)
 
-KNN_BACKENDS = ("brute_force", "lookup")
+KNN_BACKENDS = ("auto", "sklearn", "lookup")
 
 
 def _node_set_key(name: str, mask_attr_name: str | None) -> str:
@@ -32,6 +32,8 @@ def _node_set_key(name: str, mask_attr_name: str | None) -> str:
 class BaseKNNEdges(BaseDistanceEdgeBuilders):
     """Base class for KNN-based edges."""
 
+    BACKENDS = KNN_BACKENDS
+
     def __init__(
         self,
         source_name: str,
@@ -39,14 +41,12 @@ class BaseKNNEdges(BaseDistanceEdgeBuilders):
         num_nearest_neighbours: int,
         source_mask_attr_name: str | None = None,
         target_mask_attr_name: str | None = None,
-        backend: str = "brute_force",
+        backend: Literal["auto", "sklearn", "lookup"] = "auto",
     ) -> None:
-        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name)
+        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name, backend=backend)
         assert isinstance(num_nearest_neighbours, int), "Number of nearest neighbours must be an integer."
         assert num_nearest_neighbours > 0, "Number of nearest neighbours must be positive."
-        assert backend in KNN_BACKENDS, f"KNN backend must be one of {KNN_BACKENDS}, got {backend!r}."
         self.num_nearest_neighbours = num_nearest_neighbours
-        self.backend = backend
 
         LOGGER.info(
             "Using KNN-Edges (with %d nearest neighbours, %s backend) between %s and %s.",
@@ -97,20 +97,17 @@ class BaseKNNEdges(BaseDistanceEdgeBuilders):
         target_coords: torch.Tensor,
         num_nearest_neighbours: int,
         skip_flip: bool = False,
-    ) -> torch.Tensor | None:
-        """Compute the edge index with the lookup-table search (exact) if selected, else None (brute force).
+    ) -> torch.Tensor:
+        """Compute the edge index with the lookup-table search (exact).
 
         See ``anemoi.graphs.edges.builders.euclidean.lookup_knn``. ``source_coords`` is the searched node set: the
         source nodes for KNNEdges, the target nodes for ReversedKNNEdges (which swaps them and sets ``skip_flip``).
         """
-        if self.backend != "lookup":
-            return None
         if skip_flip:
             searched = _node_set_key(self.target_name, self.target_mask_attr_name)
         else:
             searched = _node_set_key(self.source_name, self.source_mask_attr_name)
-        with cuda_device_of(source_coords.device):
-            edge_index = lookup_knn(source_coords, target_coords, num_nearest_neighbours, name=searched)
+        edge_index = lookup_knn(source_coords, target_coords, num_nearest_neighbours, name=searched)
         if not skip_flip:
             edge_index = torch.flip(edge_index, [0])
         return edge_index
@@ -161,8 +158,8 @@ class KNNEdges(BaseKNNEdges):
         The name of the source mask attribute to filter edge connections.
     target_mask_attr_name : str | None
         The name of the target mask attribute to filter edge connections.
-    backend : str
-        Nearest-neighbour search: "brute_force" (default; pyg-lib if installed, else scikit-learn) or "lookup"
+    backend : {"auto", "sklearn", "lookup"}
+        Nearest-neighbour search: "auto" (default; pyg-lib if installed, else scikit-learn), "sklearn" or "lookup"
         (exact lookup-table search, see anemoi.graphs.edges.builders.euclidean.lookup_knn; for node sets covering
         the globe, fast when there are many queries per searched node or the same node set is searched repeatedly;
         regional node sets raise an error).
@@ -195,8 +192,8 @@ class ReversedKNNEdges(KNNEdges):
         The name of the source mask attribute to filter edge connections.
     target_mask_attr_name : str | None
         The name of the target mask attribute to filter edge connections.
-    backend : str
-        Nearest-neighbour search: "brute_force" (default; pyg-lib if installed, else scikit-learn) or "lookup"
+    backend : {"auto", "sklearn", "lookup"}
+        Nearest-neighbour search: "auto" (default; pyg-lib if installed, else scikit-learn), "sklearn" or "lookup"
         (exact lookup-table search, see anemoi.graphs.edges.builders.euclidean.lookup_knn; for node sets covering
         the globe, fast when there are many queries per searched node or the same node set is searched repeatedly;
         regional node sets raise an error).
@@ -211,13 +208,7 @@ class ReversedKNNEdges(KNNEdges):
         Update the graph with the edges.
     """
 
-    def compute_edge_index_from_coords(
-        self,
-        source_coords: torch.Tensor,
-        target_coords: torch.Tensor,
-        **kwargs,
-    ) -> torch.Tensor:
-        return super().compute_edge_index_from_coords(target_coords, source_coords, skip_flip=True, **kwargs)
+    reversed_search = True
 
 
 class MutualKNNEdges(BaseDistanceEdgeBuilders):
@@ -249,8 +240,8 @@ class MutualKNNEdges(BaseDistanceEdgeBuilders):
         The name of the source mask attribute to filter edge connections.
     target_mask_attr_name : str | None
         The name of the target mask attribute to filter edge connections.
-    backend : str
-        Nearest-neighbour search: "brute_force" (default; pyg-lib if installed, else scikit-learn) or "lookup"
+    backend : {"auto", "sklearn", "lookup"}
+        Nearest-neighbour search: "auto" (default; pyg-lib if installed, else scikit-learn), "sklearn" or "lookup"
         (exact lookup-table search, see anemoi.graphs.edges.builders.euclidean.lookup_knn; for node sets covering
         the globe, fast when there are many queries per searched node or the same node set is searched repeatedly;
         regional node sets raise an error).
@@ -265,6 +256,8 @@ class MutualKNNEdges(BaseDistanceEdgeBuilders):
         Update the graph with the edges.
     """
 
+    BACKENDS = KNN_BACKENDS
+
     def __init__(
         self,
         source_name: str,
@@ -273,23 +266,21 @@ class MutualKNNEdges(BaseDistanceEdgeBuilders):
         reversed_num_nearest_neighbours: int | None = None,
         source_mask_attr_name: str | None = None,
         target_mask_attr_name: str | None = None,
-        backend: str = "brute_force",
+        backend: Literal["auto", "sklearn", "lookup"] = "auto",
     ) -> None:
-        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name)
+        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name, backend=backend)
         assert isinstance(num_nearest_neighbours, int), "Number of nearest neighbours must be an integer."
         assert num_nearest_neighbours > 0, "Number of nearest neighbours must be positive."
 
         if reversed_num_nearest_neighbours is None:
             reversed_num_nearest_neighbours = num_nearest_neighbours
-        assert isinstance(
-            reversed_num_nearest_neighbours, int
-        ), "Reversed number of nearest neighbours must be an integer."
+        assert isinstance(reversed_num_nearest_neighbours, int), (
+            "Reversed number of nearest neighbours must be an integer."
+        )
         assert reversed_num_nearest_neighbours > 0, "Reversed number of nearest neighbours must be positive."
 
-        assert backend in KNN_BACKENDS, f"KNN backend must be one of {KNN_BACKENDS}, got {backend!r}."
         self.num_nearest_neighbours = num_nearest_neighbours
         self.reversed_num_nearest_neighbours = reversed_num_nearest_neighbours
-        self.backend = backend
 
         LOGGER.info(
             "Using MutualKNN-Edges (forward k=%d, reversed k=%d) between %s and %s.",
@@ -321,7 +312,12 @@ class MutualKNNEdges(BaseDistanceEdgeBuilders):
         # Reversed: for each source node, its nearest target nodes.
         # knn(x=target, y=source) -> rows (source_idx, target_idx); already (source, target).
         reversed_ = knn(target_coords, source_coords, k=reversed_num_nearest_neighbours)
-        return intersect_edges(forward, reversed_)
+        edge_index = intersect_edges(forward, reversed_)
+        # The rows are already (source, target); skip_flip means the coordinate arguments were
+        # swapped upstream and are expected the other way round, matching the scikit-learn branch.
+        if skip_flip:
+            edge_index = torch.flip(edge_index, [0])
+        return edge_index
 
     def _compute_edge_index_lookup(
         self,
@@ -329,17 +325,19 @@ class MutualKNNEdges(BaseDistanceEdgeBuilders):
         target_coords: torch.Tensor,
         num_nearest_neighbours: int,
         reversed_num_nearest_neighbours: int,
-        **_kwargs,
-    ) -> torch.Tensor | None:
-        """Mutual edges from the lookup-table search if selected, else None (brute force)."""
-        if self.backend != "lookup":
-            return None
+        skip_flip: bool = False,
+    ) -> torch.Tensor:
+        """Mutual edges from the lookup-table search, like :meth:`_compute_edge_index_pyg`."""
         source_key = _node_set_key(self.source_name, self.source_mask_attr_name)
         target_key = _node_set_key(self.target_name, self.target_mask_attr_name)
-        with cuda_device_of(source_coords.device):
-            forward = lookup_knn(source_coords, target_coords, num_nearest_neighbours, name=source_key)
-            reversed_ = lookup_knn(target_coords, source_coords, reversed_num_nearest_neighbours, name=target_key)
-        return intersect_edges(torch.flip(forward, [0]), reversed_)
+        if skip_flip:  # the coordinates were swapped upstream, and so are the node sets they belong to
+            source_key, target_key = target_key, source_key
+        forward = lookup_knn(source_coords, target_coords, num_nearest_neighbours, name=source_key)
+        reversed_ = lookup_knn(target_coords, source_coords, reversed_num_nearest_neighbours, name=target_key)
+        edge_index = intersect_edges(torch.flip(forward, [0]), reversed_)
+        if skip_flip:
+            edge_index = torch.flip(edge_index, [0])
+        return edge_index
 
     def _compute_adj_matrix_sklearn(
         self,

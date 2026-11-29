@@ -30,8 +30,8 @@ class KNNEdgeSchema(BaseModel):
     "Mask to apply to source nodes of the edges. Default to None."
     target_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to target nodes of the edges. Default to None."
-    backend: Literal["brute_force", "lookup"] = Field(default="brute_force")
-    "Search backend: brute_force (pyg-lib or scikit-learn) or lookup (exact lookup table). Default to brute_force."
+    backend: Literal["auto", "sklearn", "lookup"] = Field(default="auto")
+    "Search backend: auto (pyg-lib if installed, else sklearn), sklearn or lookup (exact lookup table). Default: auto."
 
 
 class MutualKNNEdgeSchema(BaseModel):
@@ -45,8 +45,8 @@ class MutualKNNEdgeSchema(BaseModel):
     "Mask to apply to source nodes of the edges. Default to None."
     target_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to target nodes of the edges. Default to None."
-    backend: Literal["brute_force", "lookup"] = Field(default="brute_force")
-    "Search backend: brute_force (pyg-lib or scikit-learn) or lookup (exact lookup table). Default to brute_force."
+    backend: Literal["auto", "sklearn", "lookup"] = Field(default="auto")
+    "Search backend: auto (pyg-lib if installed, else sklearn), sklearn or lookup (exact lookup table). Default: auto."
 
 
 class CutoffEdgeSchema(BaseModel):
@@ -64,6 +64,11 @@ class CutoffEdgeSchema(BaseModel):
     "Mask to apply to target nodes of the edges. Default to None."
     max_num_neighbours: PositiveInt = Field(default=64, example=64)
     "Maximum number of nearest neighbours to consider when building edges. Default to 64."
+    backend: Literal["auto", "sklearn"] = Field(default="auto")
+    (
+        "Neighbour search backend. 'auto' uses pyg-lib when installed, else sklearn. 'sklearn' keeps the nearest "
+        "max_num_neighbours within the cut-off; pyg-lib keeps an arbitrary subset of them. Default to 'auto'."
+    )
 
     @model_validator(mode="after")
     def validate_cutoff_params(self):

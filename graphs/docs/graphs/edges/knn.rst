@@ -103,8 +103,9 @@ produces only the genuine boundary edges:
  Lookup-table search
 #######################
 
-By default the nearest neighbours are found with a brute-force search
-(pyg-lib if installed, scikit-learn otherwise). ``KNNEdges``,
+By default (``backend: auto``) the nearest neighbours are found with a
+brute-force search: pyg-lib if installed, scikit-learn otherwise
+(``backend: sklearn`` forces scikit-learn). ``KNNEdges``,
 ``ReversedKNNEdges`` and ``MutualKNNEdges`` accept ``backend: lookup``
 to search through a lookup table instead:
 
@@ -131,7 +132,7 @@ The cell size is half the mean node spacing :math:`\sqrt{4\pi/N}`, so no
 grid-specific formula is needed. The table is meant for node sets that
 cover the globe (O-, N- and icosahedral grids, HEALPix, stretched
 grids, ...); for regional node sets it raises an error, and the
-``brute_force`` backend should be used instead.
+``auto`` or ``sklearn`` backend should be used instead.
 
 Tables are cached by the name of the searched node set (and its mask,
 if one is applied) together with ``num_nearest_neighbours``, so that
