@@ -184,6 +184,10 @@ class PiecewiseSigmaSchedule(SigmaSchedule):
     ``sigma_transition``. The remaining ``num_steps - num_steps_high`` steps go on
     down to ``sigma_min`` and include the terminal step to zero, so at least two
     steps must be left for them. :class:`SigmaSchedule` appends the terminal zero.
+
+    Each segment is either ``"exponential"`` or ``"karras"``. ``rho_high`` and
+    ``rho_low`` set the Karras ``rho`` of their segment, 7.0 when left out, and
+    may only be given for a Karras segment.
     """
 
     def __init__(
@@ -195,7 +199,6 @@ class PiecewiseSigmaSchedule(SigmaSchedule):
         num_steps_high: int,
         high_schedule_type: str = "exponential",
         low_schedule_type: str = "karras",
-        rho: float = 7.0,
         rho_high: float | None = None,
         rho_low: float | None = None,
     ) -> None:
@@ -203,11 +206,9 @@ class PiecewiseSigmaSchedule(SigmaSchedule):
         self.sigma_transition = float(sigma_transition)
         if not self.sigma_min < self.sigma_transition < self.sigma_max:
             raise ValueError("sigma_transition must be strictly between sigma_min and sigma_max.")
-        if high_schedule_type not in {"exponential", "karras"}:
-            raise ValueError(f"Unsupported high_schedule_type: {high_schedule_type!r}.")
-        if low_schedule_type not in {"exponential", "karras"}:
-            raise ValueError(f"Unsupported low_schedule_type: {low_schedule_type!r}.")
 
+        if self.num_steps < 3:
+            raise ValueError(f"The piecewise schedule needs num_steps of at least 3; got {self.num_steps}.")
         self.num_steps_high = int(num_steps_high)
         self.num_steps_low = self.num_steps - self.num_steps_high
         if self.num_steps_high < 1 or self.num_steps_low < 2:
@@ -218,8 +219,19 @@ class PiecewiseSigmaSchedule(SigmaSchedule):
 
         self.high_schedule_type = high_schedule_type
         self.low_schedule_type = low_schedule_type
-        self.rho_high = float(rho if rho_high is None else rho_high)
-        self.rho_low = float(rho if rho_low is None else rho_low)
+        self.rho_high = self._segment_rho("high", high_schedule_type, rho_high)
+        self.rho_low = self._segment_rho("low", low_schedule_type, rho_low)
+
+    @staticmethod
+    def _segment_rho(segment: str, schedule_type: str, rho: float | None) -> float | None:
+        """Check the type of one segment and return its Karras ``rho``, or None for an exponential segment."""
+        if schedule_type == "exponential":
+            if rho is not None:
+                raise ValueError(f"rho_{segment} only applies to a karras {segment} segment, not an exponential one.")
+            return None
+        if schedule_type == "karras":
+            return 7.0 if rho is None else float(rho)
+        raise ValueError(f"Unsupported {segment}_schedule_type: {schedule_type!r}.")
 
     @staticmethod
     def _build_segment(
@@ -227,7 +239,7 @@ class PiecewiseSigmaSchedule(SigmaSchedule):
         sigma_start: float,
         sigma_end: float,
         num_points: int,
-        rho: float,
+        rho: float | None,
         device: torch.device | None,
         dtype_compute: torch.dtype,
     ) -> torch.Tensor:

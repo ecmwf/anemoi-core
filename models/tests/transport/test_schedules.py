@@ -83,13 +83,17 @@ def test_piecewise_sigma_schedule_uses_requested_segment_types() -> None:
         ({"sigma_transition": 100.0}, "sigma_transition"),
         ({"num_steps_high": 0}, "num_steps_high"),
         ({"num_steps_high": 7}, "num_steps_high"),
-        ({"high_schedule_type": "linear"}, "Unsupported"),
+        ({"num_steps": 2, "num_steps_high": 1}, "num_steps of at least 3"),
+        ({"high_schedule_type": "linear"}, "Unsupported high_schedule_type"),
+        ({"low_schedule_type": "linear"}, "Unsupported low_schedule_type"),
+        ({"rho_high": 3.0}, "rho_high"),
+        ({"low_schedule_type": "exponential", "rho_low": 3.0}, "rho_low"),
     ],
 )
 def test_piecewise_sigma_schedule_validates_configuration(kwargs: dict[str, object], match: str) -> None:
-    kwargs = {"sigma_transition": 10.0, "num_steps_high": 4} | kwargs
+    kwargs = {"num_steps": 8, "sigma_transition": 10.0, "num_steps_high": 4} | kwargs
     with pytest.raises(ValueError, match=match):
-        PiecewiseSigmaSchedule(sigma_max=100.0, sigma_min=0.02, num_steps=8, **kwargs)
+        PiecewiseSigmaSchedule(sigma_max=100.0, sigma_min=0.02, **kwargs)
 
 
 @pytest.mark.parametrize(
