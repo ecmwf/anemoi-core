@@ -84,6 +84,11 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
         With ``ignore_nans=True``, points where the prediction is NaN are excluded as well, otherwise a NaN
         prediction propagates to the loss.
 
+        The targets must be in [0, 1] in normalised space, which the loss cannot guarantee as it does not see the
+        normaliser. On its first forward call only (all its samples), the loss checks the valid targets and raises
+        a ``ValueError`` if any lie outside [0, 1], for example because the variable is standardised with
+        ``mean-std``. Later batches are not checked, so the normaliser config remains the user's responsibility.
+
         Parameters
         ----------
         focal_gamma : float, optional
@@ -118,6 +123,42 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
         self.alpha = None if alpha is None else float(alpha)
         self.pos_weight = float(pos_weight)
         self.eps = float(eps)
+        # Plain attributes, not buffers: they must not appear in the state_dict.
+        self._target_range_checked = False
+        self._target_range_stats: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+    def _accumulate_target_range(self, target: torch.Tensor, valid: torch.Tensor) -> None:
+        """Accumulate, without a host sync, whether any valid target is outside [0, 1] and their min and max.
+
+        Called by ``_forward_impl`` for every tensor evaluated (a tabular source has one per sample) until
+        ``_apply_pairwise`` has checked the accumulated result. Empty samples are safe.
+        """
+        t = target.float()
+        bad = (((t < 0) | (t > 1)) & valid).any()
+        inf = torch.full((1,), torch.inf, dtype=t.dtype, device=t.device)
+        low = torch.cat([torch.where(valid, t, inf).reshape(-1), inf]).amin()
+        high = torch.cat([torch.where(valid, t, -inf).reshape(-1), -inf]).amax()
+        if self._target_range_stats is not None:
+            old_bad, old_low, old_high = self._target_range_stats
+            bad, low, high = old_bad | bad, torch.minimum(old_low, low), torch.maximum(old_high, high)
+        self._target_range_stats = (bad, low, high)
+
+    def _raise_if_target_out_of_range(self) -> None:
+        """Check the accumulated target range with one host sync, then mark the check as done."""
+        stats, self._target_range_stats = self._target_range_stats, None
+        if stats is None:
+            return
+        bad, low, high = stats
+        if bad.item():
+            msg = (
+                "BinaryCrossEntropyLoss targets must be in [0, 1], in normalised space, but the first batch has "
+                f"valid targets from {low.item():.4g} to {high.item():.4g}. "
+                "The variable is probably normalised with 'mean-std' or 'std' (variables not listed in the "
+                "normaliser config get its 'default' method, often 'mean-std'). List it under 'none' (or use "
+                "'min-max' or 'max') in data.datasets.<dataset>.processors.normalizer.config."
+            )
+            raise ValueError(msg)
+        self._target_range_checked = True
 
     def calculate_difference(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Calculate the pointwise BCE or focal loss.
@@ -166,7 +207,16 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
         if target.is_tabular and _tabular_shard_group(target, group) is not None:
             msg = "BinaryCrossEntropyLoss does not support tabular targets that are split across ranks."
             raise NotImplementedError(msg)
-        return super()._apply_pairwise(pred, target, func, group=group, **kwargs)
+        if self._target_range_checked:
+            return super()._apply_pairwise(pred, target, func, group=group, **kwargs)
+        # First call: every sample of the call (one per sample for tabular sources) is accumulated, then checked.
+        self._target_range_stats = None
+        try:
+            loss = super()._apply_pairwise(pred, target, func, group=group, **kwargs)
+            self._raise_if_target_out_of_range()
+        finally:
+            self._target_range_stats = None
+        return loss
 
     def _forward_impl(
         self,
@@ -233,6 +283,8 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
             valid = ~torch.isnan(target)
             if self.ignore_nans:
                 valid &= ~torch.isnan(pred)
+            if not self._target_range_checked:
+                self._accumulate_target_range(target, valid)
             pred = pred.float().masked_fill(~valid, 0.5)
             target = target.float().masked_fill(~valid, 0.0)
 

@@ -167,6 +167,56 @@ def test_nan_target_with_nan_prediction_is_excluded(ignore_nans: bool) -> None:
     torch.testing.assert_close(loss(_src(nan_pred), _src(nan_target)), loss(_src(pred), _src(nan_target)))
 
 
+def test_out_of_range_target_raises_on_first_call() -> None:
+    pred, target = _data()
+    target[0, ..., 0, :] = -0.5
+    target[1, ..., 1, :] = 1.5
+    with pytest.raises(ValueError, match="normalis") as excinfo:
+        _loss()(_src(pred), _src(target))
+    assert "-0.5" in str(excinfo.value)
+    assert "1.5" in str(excinfo.value)
+    assert "none" in str(excinfo.value)
+
+
+def test_in_range_targets_pass_the_check() -> None:
+    pred, target = _data()
+    loss = _loss()
+    assert torch.isfinite(loss(_src(pred), _src(target)))
+    soft = torch.rand_like(pred)
+    assert torch.isfinite(_loss()(_src(pred), _src(soft)))
+
+
+def test_target_check_ignores_nan_targets() -> None:
+    pred, target = _data()
+    target[0, ..., 3, :] = torch.nan
+    assert torch.isfinite(_loss()(_src(pred), _src(target)))
+    # A NaN target does not hide an out-of-range one.
+    target[1, ..., 2, :] = 2.0
+    with pytest.raises(ValueError, match="normalis"):
+        _loss()(_src(pred), _src(target))
+
+
+def test_target_check_ignores_points_where_prediction_is_nan_only_if_ignore_nans() -> None:
+    pred, target = _data()
+    target[0, ..., 3, :] = 2.0
+    pred[0, ..., 3, :] = torch.nan
+    with pytest.raises(ValueError, match="normalis"):
+        _loss(ignore_nans=False)(_src(pred), _src(target))
+    assert torch.isfinite(_loss(ignore_nans=True)(_src(pred), _src(target)))
+
+
+def test_target_check_runs_once_and_is_not_in_state_dict() -> None:
+    pred, target = _data()
+    loss = _loss()
+    assert "_target_range_checked" not in loss.state_dict()
+    loss(_src(pred), _src(target))
+    # Documents the check-once behaviour: later batches are not checked.
+    bad = target.clone()
+    bad[0, ..., 0, :] = -0.5
+    assert torch.isfinite(loss(_src(pred), _src(bad)))
+    assert "_target_range_checked" not in loss.state_dict()
+
+
 def test_nan_prediction_follows_ignore_nans() -> None:
     pred, target = _data()
     nan_pred = pred.clone()
@@ -432,6 +482,38 @@ def test_tabular_nan_targets_are_averaged_over_valid_observations() -> None:
     valid = ~torch.isnan(target)
     expected = torch.stack([pointwise[valid[:, i], i].mean() for i in range(2)])
     torch.testing.assert_close(out, expected)
+
+
+def _tabular(samples: list[torch.Tensor]) -> TabularSource:
+    return TabularSource(
+        name="obs",
+        values=samples,
+        variables=["a", "b"],
+        statistics={},
+        coordinates=[torch.zeros(sample.shape[0], 2) for sample in samples],
+        layout=TensorLayout(grid=0, variables=1),
+        boundaries=[(slice(0, sample.shape[0]),) for sample in samples],
+        timedeltas=[torch.zeros(sample.shape[0]) for sample in samples],
+    )
+
+
+def test_target_check_covers_every_tabular_sample_of_the_first_call() -> None:
+    """Each sample is evaluated separately: an in-range first sample must not end the check."""
+    pred = [torch.full((2, 2), 0.5), torch.full((3, 2), 0.5)]
+    target = [torch.tensor([[1.0, 0.0], [0.0, 1.0]]), torch.tensor([[1.0, 0.0], [torch.nan, 3.0], [0.0, 1.0]])]
+    loss = BinaryCrossEntropyLoss()
+    with pytest.raises(ValueError, match="normalis") as excinfo:
+        loss(_tabular(pred), _tabular(target))
+    assert "3" in str(excinfo.value)
+    assert not loss._target_range_checked
+    assert loss._target_range_stats is None
+
+    # In range in every sample: passes, marks the check as done and keeps no state.
+    target[1][1, 1] = 1.0
+    assert torch.isfinite(loss(_tabular(pred), _tabular(target), squash=False)).all()
+    assert loss._target_range_checked
+    assert loss._target_range_stats is None
+    assert not any("target_range" in key for key in loss.state_dict())
 
 
 def test_weights_multiply_pointwise_loss() -> None:

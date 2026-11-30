@@ -70,8 +70,8 @@ reference it in the config as follows:
 ``BinaryCrossEntropyLoss`` is intended for rare 0/1 fields, such as a
 mask. The prediction must be a **probability in [0, 1]**, not a logit,
 for example the output of a sigmoid bounding on that variable. The
-target must be in [0, 1], so the variable should not be normalised
-(``none`` normaliser). The options are:
+target must also be in [0, 1], so the variable must not be standardised.
+The options are:
 
 -  ``focal_gamma`` (default 0): focusing parameter of the focal loss. 0
    gives the plain binary cross-entropy; larger values down-weight points
@@ -80,8 +80,11 @@ target must be in [0, 1], so the variable should not be normalised
    alpha`` on negatives.
 -  ``pos_weight`` (default 1): extra factor on the positive term.
 -  ``eps`` (default 1e-6): the prediction is clamped to ``[eps, 1 -
-   eps]``, so saturated predictions of exactly 0 or 1 give a finite loss
-   (and no gradient on the clamped side).
+   eps]``, so saturated predictions of exactly 0 or 1 give a finite loss.
+   The clamp is straight-through: outside it the gradient is the one at
+   the nearest bound, with the right sign, so confidently wrong points
+   keep learning. Near saturation gradients reach about ``1 / eps``, which
+   can overflow in float16, so train with bfloat16 or float32.
 
 The loss is computed in float32 with autocast disabled. Points where the
 target is NaN are excluded from the loss and from its normalisation (the
@@ -119,6 +122,32 @@ only, next to other losses on the remaining variables:
                  scalers: [general_variable, nan_mask_weights, node_weights]
                  ignore_nans: true
             loss_weights: [1.0, 1.0]
+
+The loss is computed in normalised space, and it checks the targets of
+its first batch: it raises a ``ValueError`` if any valid target lies
+outside [0, 1], as happens when the variable is normalised with
+``mean-std``. Variables not listed in the normaliser config get its
+``default`` method, often ``mean-std``. List the variable under ``none``
+(or use ``min-max`` or ``max``) in
+``data.datasets.<dataset>.processors.normalizer.config``:
+
+.. code:: yaml
+
+   data:
+      datasets:
+         your_dataset_name:
+            processors:
+               normalizer:
+                  _target_: anemoi.models.preprocessing.normalizer.InputNormalizer
+                  config:
+                     default: "mean-std"
+                     none:
+                        - "tc_mask"
+
+.. note::
+
+   Only the first batch is checked, so the normaliser config remains
+   your responsibility.
 
 ******************************
  Probabilistic Loss Functions
