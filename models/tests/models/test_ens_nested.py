@@ -312,6 +312,16 @@ def test_parameters_and_global_rollout_match_the_parent(graph, models):
         assert torch.equal(torch.get_rng_state(), nested_rng), f"RNG state differs, fine {mode}"
     nested.fine_enabled = True
 
+    # Under CPU autocast (as anemoi-inference runs) the fine noise projection keeps its float32 matrix.
+    outputs = []
+    for model in (nested, parent):
+        torch.manual_seed(7)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            outputs.append(_step(model, x0, fcstep=0))
+    assert torch.equal(outputs[0]["data"].values, outputs[1]["data"].values)
+    assert torch.isfinite(outputs[0]["lam"].values).all()
+    assert nested.fine_noise_projection.projection_matrix.dtype == torch.float32
+
 
 def test_regional_loss_trains_only_the_fine_level(graph, models):
     nested, parent = models

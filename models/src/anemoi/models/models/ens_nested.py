@@ -353,6 +353,8 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     def _fine_noise(self, latent_noise: Tensor, batch_size: int) -> Tensor:
         """The global noise conditioning, one row per global node, averaged onto the fine nodes."""
         noise = einops.rearrange(latent_noise, "(batch grid) vars -> batch grid vars", batch=batch_size)
-        matrix = self.fine_noise_projection.get_edges(device=noise.device, dtype=noise.dtype)
-        noise = self.fine_noise_projector(noise, matrix)
+        # In float32: get_edges(dtype=...) would replace the stored matrix with the cast copy, and sparse
+        # products have no bfloat16 kernel on CPU.
+        matrix = self.fine_noise_projection.get_edges(device=noise.device)
+        noise = self.fine_noise_projector(noise.float(), matrix).to(latent_noise.dtype)
         return einops.rearrange(noise, "batch grid vars -> (batch grid) vars")
