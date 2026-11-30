@@ -153,7 +153,8 @@ def segment_knn_edges(
     method: Method = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Self-join edges: (source_index, destination_index), int64, from each point (destination) to its neighbours
-    (sources), see :func:`segment_knn`. Points with fewer than k neighbours get fewer edges."""
+    (sources), see :func:`segment_knn`. Points with fewer than k neighbours get fewer edges.
+    """
     idx, _ = segment_knn(x, None, k, x_offsets=offsets, min_chord=min_chord, max_chord=max_chord, method=method)
     valid = idx >= 0
     destination = torch.arange(idx.shape[0], device=idx.device).unsqueeze(1).expand_as(idx)
