@@ -16,8 +16,6 @@ gradients. gloo: float64, dense mask; nccl: float32, Triton kernels.
 Run with ``pytest --distributed [--distributed-world-size N] [--distributed-backend nccl]``.
 """
 
-import math
-
 import pytest
 import torch
 import torch.distributed as dist
@@ -25,6 +23,9 @@ from omegaconf import DictConfig
 from omegaconf import OmegaConf
 from torch_geometric.data import HeteroData
 
+from anemoi.models.data import Batch
+from anemoi.models.data import TensorLayout
+from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
 from anemoi.models.layers.reduced_grid import ReducedGrid
@@ -33,6 +34,7 @@ from tests.distributed._distributed_runner import _run_distributed_test
 
 NUM_CHANNELS = 32
 COMPLETE_ON_EVERY_RANK = ("trainable", "no_gradscaling")
+LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
 
 CASES = {
     # name: (grid family, data grid, hidden grid)
@@ -41,13 +43,9 @@ CASES = {
 }
 
 
-def _grid_coords(grid: ReducedGrid) -> torch.Tensor:
-    rows, positions = grid.rows_and_positions
-    lat = torch.deg2rad(torch.tensor(grid.row_latitudes, dtype=torch.float64))[rows]
-    lengths = torch.tensor(grid.row_lengths, dtype=torch.float64)[rows]
-    shifts = torch.tensor(grid.shifts, dtype=torch.float64)[rows]
-    lon = 2 * math.pi * (positions + shifts / 2) / lengths
-    return torch.stack([lat, lon], dim=1).float()
+def _data_indices() -> dict[str, IndexCollection]:
+    data_config = DictConfig({"forcing": ["force"], "diagnostic": ["diag"], "target": []})
+    return {"data": IndexCollection(data_config, {"prog0": 0, "prog1": 1, "force": 2, "diag": 3})}
 
 
 def _transformer(family: str, kernel_size, num_bands: int, backend: str) -> dict:
@@ -72,6 +70,7 @@ def _build(case: str, num_bands: int, backend: str) -> AnemoiModelEncProcDec:
     config = OmegaConf.create(
         {
             "model": {
+                "num_channels": NUM_CHANNELS,
                 "model": {
                     "_target_": "anemoi.models.models.AnemoiModelEncProcDec",
                     "hidden_nodes_name": "hidden",
@@ -88,7 +87,7 @@ def _build(case: str, num_bands: int, backend: str) -> AnemoiModelEncProcDec:
                 "encoders": {
                     "0": {
                         "source_datasets": ["data"],
-                        "dataset_fusing_strategy": "not_supported",
+                        "dataset_fusing_strategy": "none",
                         "mapper": {
                             "_target_": "anemoi.models.layers.mapper.TransformerForwardMapper",
                             "qk_norm": True,
@@ -117,17 +116,28 @@ def _build(case: str, num_bands: int, backend: str) -> AnemoiModelEncProcDec:
     )
     graph = HeteroData()
     for name, grid in (("data", data), ("hidden", hidden)):
-        graph[name].x = _grid_coords(grid)
+        graph[name].x = grid.coords.float()
         graph[name].num_nodes = grid.num_points
-    data_config = DictConfig({"forcing": ["force"], "diagnostic": ["diag"], "target": []})
-    data_indices = {"data": IndexCollection(data_config, {"prog0": 0, "prog1": 1, "force": 2, "diag": 3})}
     return AnemoiModelEncProcDec(
         model_config=config.model,
-        data_indices=data_indices,
+        data_indices=_data_indices(),
         statistics={"data": None},
-        n_step_input=2,
-        n_step_output=1,
-        graph_data=graph,
+        n_step_input={"data": 2},
+        n_step_output={"data": 1},
+        static_graph_data=graph,
+        dynamic_graph_config={"nodes": {}, "edges": {}},
+    )
+
+
+def _source(variables: list[str], values: torch.Tensor, coordinates: torch.Tensor, shard_sizes=None) -> GriddedSource:
+    return GriddedSource(
+        name="data",
+        variables=variables,
+        layout=LAYOUT,
+        statistics={},
+        values=values,
+        coordinates=coordinates,
+        shard_sizes=shard_sizes,
     )
 
 
@@ -145,15 +155,31 @@ def _model_matches_one_gpu_rank(rank, world_size, device, group, case, num_bands
     split_model.load_state_dict(one_gpu.state_dict())
     one_gpu, split_model = one_gpu.to(device, dtype), split_model.to(device, dtype)
 
+    indices = _data_indices()["data"].model
+    input_vars, output_vars = list(indices.input.ordered_names), list(indices.output.ordered_names)
     generator = torch.Generator().manual_seed(1)
-    num_input_vars = 3
-    x_full = torch.randn(1, 2, 1, num_points, num_input_vars, generator=generator, dtype=torch.float64).to(
+    x_full = torch.randn(1, 2, 1, num_points, len(input_vars), generator=generator, dtype=torch.float64).to(
         device, dtype
     )
+    forcing = torch.randn(1, 1, 1, num_points, 1, generator=generator, dtype=torch.float64).to(device, dtype)
+    output_shape = (1, 1, 1, num_points, len(output_vars))
+    coords = data.coords.float().to(device)
+
+    def run(model, x, own=slice(None), sizes=None, group=None):
+        """Forecast for input ``x``, given on the points ``own`` of the data grid."""
+        target = _source(
+            output_vars, torch.zeros(output_shape, device=device, dtype=dtype)[..., own, :], coords[own], sizes
+        )
+        return model(
+            Batch({"data": _source(input_vars, x, coords[own], sizes)}),
+            Batch({"data": _source(["force"], forcing[..., own, :], coords[own], sizes)}),
+            {"data": target.template()},
+            model_comm_group=group,
+        )["data"].values
 
     # The reference: this rank alone, over the whole grids.
     x_ref = x_full.clone().requires_grad_()
-    ref_out = one_gpu({"data": x_ref})["data"]
+    ref_out = run(one_gpu, x_ref)
     upstream = torch.randn(ref_out.shape, generator=generator, dtype=torch.float64).to(device, dtype)
     (ref_out * upstream).sum().backward()
 
@@ -162,7 +188,7 @@ def _model_matches_one_gpu_rank(rank, world_size, device, group, case, num_bands
     if input_split:
         # The batch kept split: each rank passes in and gets back its own points.
         x = x_full[..., own, :].clone().requires_grad_()
-        out = split_model({"data": x}, model_comm_group=group, grid_shard_sizes={"data": sizes})["data"]
+        out = run(split_model, x, own, sizes, group)
         torch.testing.assert_close(
             out, ref_out[..., own, :].detach(), rtol=rtol, atol=atol, msg=lambda m: f"output: {m}"
         )
@@ -173,7 +199,7 @@ def _model_matches_one_gpu_rank(rank, world_size, device, group, case, num_bands
     else:
         # Every rank passes in the whole input and gets back the whole output; the model splits inside.
         x = x_full.clone().requires_grad_()
-        out = split_model({"data": x}, model_comm_group=group)["data"]
+        out = run(split_model, x, group=group)
         torch.testing.assert_close(out, ref_out.detach(), rtol=rtol, atol=atol, msg=lambda m: f"output: {m}")
         (out * upstream).sum().backward()
 

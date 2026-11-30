@@ -7,8 +7,6 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-import math
-
 import pytest
 import torch
 from hydra.errors import InstantiationException
@@ -16,6 +14,9 @@ from omegaconf import DictConfig
 from omegaconf import OmegaConf
 from torch_geometric.data import HeteroData
 
+from anemoi.models.data import Batch
+from anemoi.models.data import TensorLayout
+from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridAttentionWrapper
@@ -25,6 +26,7 @@ from anemoi.models.schemas.models import BaseModelSchema
 DATA_GRID = ReducedGrid.octahedral(8)
 HIDDEN_GRID = ReducedGrid.octahedral(4)
 NUM_CHANNELS = 32
+LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
 
 TRANSFORMER = {
     "num_channels": NUM_CHANNELS,
@@ -34,25 +36,17 @@ TRANSFORMER = {
     "window_size": None,
     "dropout_p": 0.0,
     "attention_implementation": "neighbourhood",
+    "qk_norm": False,
     "cpu_offload": False,
     "gradient_checkpointing": False,
     "layer_kernels": {},
 }
 
 
-def grid_coords(grid: ReducedGrid) -> torch.Tensor:
-    """Latitude and longitude in radians of the points of ``grid``, in grid order."""
-    rows, positions = grid.rows_and_positions
-    lat = torch.deg2rad(torch.tensor(grid.row_latitudes, dtype=torch.float64))[rows]
-    lengths = torch.tensor(grid.row_lengths, dtype=torch.float64)[rows]
-    lon = 2 * math.pi * positions / lengths
-    return torch.stack([lat, lon], dim=1).float()
-
-
 def _graph(data_order: torch.Tensor | None = None) -> HeteroData:
     graph = HeteroData()
     for name, grid in (("data", DATA_GRID), ("hidden", HIDDEN_GRID)):
-        graph[name].x = grid_coords(grid)
+        graph[name].x = grid.coords.float()
         graph[name].num_nodes = grid.num_points
     if data_order is not None:
         graph["data"].x = graph["data"].x[data_order]
@@ -63,6 +57,7 @@ def _model_config(neighbourhood: dict) -> DictConfig:
     return OmegaConf.create(
         {
             "model": {
+                "num_channels": NUM_CHANNELS,
                 "model": {
                     "_target_": "anemoi.models.models.AnemoiModelEncProcDec",
                     "hidden_nodes_name": "hidden",
@@ -73,14 +68,13 @@ def _model_config(neighbourhood: dict) -> DictConfig:
                 "processor": {
                     "_target_": "anemoi.models.layers.processor.TransformerProcessor",
                     "num_layers": 2,
-                    "qk_norm": False,
                     "neighbourhood": {**neighbourhood, "kernel_size": [3, 5]},
                     **TRANSFORMER,
                 },
                 "encoders": {
                     "0": {
                         "source_datasets": ["data"],
-                        "dataset_fusing_strategy": "not_supported",
+                        "dataset_fusing_strategy": "none",
                         "mapper": {
                             "_target_": "anemoi.models.layers.mapper.TransformerForwardMapper",
                             "neighbourhood": {**neighbourhood, "kernel_size": [5, 7]},
@@ -115,23 +109,44 @@ def _data_indices() -> dict[str, IndexCollection]:
     return {"data": IndexCollection(data_config, name_to_index)}
 
 
+def _model(model_config: DictConfig, graph: HeteroData) -> AnemoiModelEncProcDec:
+    return AnemoiModelEncProcDec(
+        model_config=model_config,
+        data_indices=_data_indices(),
+        statistics={"data": None},
+        n_step_input={"data": 2},
+        n_step_output={"data": 1},
+        static_graph_data=graph,
+        dynamic_graph_config={"nodes": {}, "edges": {}},
+    )
+
+
 def _build(graph: HeteroData | None = None, neighbourhood: dict | None = None) -> AnemoiModelEncProcDec:
     config = _model_config(neighbourhood or {"grid": "octahedral", "backend": "sdpa"})
     # Checks the configuration as training does before building the model.
     BaseModelSchema(**OmegaConf.to_container(config.model))
-    return AnemoiModelEncProcDec(
-        model_config=config.model,
-        data_indices=_data_indices(),
-        statistics={"data": None},
-        n_step_input=2,
-        n_step_output=1,
-        graph_data=graph if graph is not None else _graph(),
+    return _model(config.model, graph if graph is not None else _graph())
+
+
+def _source(variables: list[str], num_steps: int, seed: int, data_order: torch.Tensor | None) -> GriddedSource:
+    values = torch.randn(
+        2, num_steps, 1, DATA_GRID.num_points, len(variables), generator=torch.Generator().manual_seed(seed)
+    )
+    coords = DATA_GRID.coords.float()
+    if data_order is not None:
+        values, coords = values[..., data_order, :], coords[data_order]
+    return GriddedSource(
+        name="data", variables=variables, layout=LAYOUT, statistics={}, values=values, coordinates=coords
     )
 
 
-def _inputs(batch_size: int = 2) -> dict[str, torch.Tensor]:
-    num_input_vars = len(_data_indices()["data"].model.input)
-    return {"data": torch.randn(batch_size, 2, 1, DATA_GRID.num_points, num_input_vars)}
+def _run(model: AnemoiModelEncProcDec, data_order: torch.Tensor | None = None) -> torch.Tensor:
+    """Forecast for two samples of random inputs; ``data_order`` gives the same inputs with the data points reordered."""
+    indices = _data_indices()["data"].model
+    inputs = Batch({"data": _source(list(indices.input.ordered_names), 2, 1, data_order)})
+    target_forcings = Batch({"data": _source(["force"], 1, 2, data_order)})
+    target = Batch({"data": _source(list(indices.output.ordered_names), 1, 3, data_order)})
+    return model(inputs, target_forcings, target.template())["data"].values
 
 
 def test_every_attention_layer_uses_the_grid_neighbourhood():
@@ -148,7 +163,7 @@ def test_every_attention_layer_uses_the_grid_neighbourhood():
 def test_forward_shape_and_gradients():
     torch.manual_seed(0)
     model = _build()
-    out = model(_inputs())["data"]
+    out = _run(model)
     num_output_vars = len(_data_indices()["data"].model.output)
     assert out.shape == (2, 1, 1, DATA_GRID.num_points, num_output_vars)
 
@@ -167,9 +182,8 @@ def test_data_nodes_in_another_order_give_the_same_forecast():
     # Same weights; the node coordinates saved with the model stay as each graph has them.
     out_of_order.load_state_dict(dict(in_order.named_parameters()), strict=False)
 
-    x = _inputs()
-    expected = in_order(x)["data"][..., perm, :]
-    got = out_of_order({"data": x["data"][..., perm, :]})["data"]
+    expected = _run(in_order)[..., perm, :]
+    got = _run(out_of_order, data_order=perm)
     torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-5)
 
 
@@ -185,14 +199,7 @@ def test_rotary_embeddings_reach_encoder_processor_and_decoder():
     for part in (config.model.processor, config.model.encoders["0"].mapper, config.model.decoders["0"].mapper):
         part.rotary_embeddings = {"max_frequency": 30.0, "backend": "torch"}
     BaseModelSchema(**OmegaConf.to_container(config.model))
-    model = AnemoiModelEncProcDec(
-        model_config=config.model,
-        data_indices=_data_indices(),
-        statistics={"data": None},
-        n_step_input=2,
-        n_step_output=1,
-        graph_data=_graph(),
-    )
+    model = _model(config.model, _graph())
     encoder, decoder = model.encoder["0"].proc.attention.rotary, model.decoder["0"].proc.attention.rotary
     processor = {layer.attention.rotary for layer in model.processor.proc}
     assert len(processor) == 1 and isinstance(next(iter(processor)), SphericalRotaryEmbedding)
@@ -200,7 +207,7 @@ def test_rotary_embeddings_reach_encoder_processor_and_decoder():
     assert (encoder.query_cos.shape[0], encoder.key_cos.shape[0]) == (HIDDEN_GRID.num_points, DATA_GRID.num_points)
     assert (decoder.query_cos.shape[0], decoder.key_cos.shape[0]) == (DATA_GRID.num_points, HIDDEN_GRID.num_points)
 
-    out = model(_inputs())["data"]
+    out = _run(model)
     out.pow(2).mean().backward()
     assert all(p.grad is not None for name, p in model.named_parameters() if ".attention.lin_" in name)
 
@@ -223,17 +230,10 @@ def test_icosahedral_processor_between_plain_attention_mappers():
     graph = _graph()
     graph["hidden"].x = icosahedron_coords(2).float()
     graph["hidden"].num_nodes = graph["hidden"].x.shape[0]
-    model = AnemoiModelEncProcDec(
-        model_config=DictConfig(checked),
-        data_indices=_data_indices(),
-        statistics={"data": None},
-        n_step_input=2,
-        n_step_output=1,
-        graph_data=graph,
-    )
+    model = _model(DictConfig(checked), graph)
     assert all(isinstance(layer.attention.attention, IcosahedralAttentionWrapper) for layer in model.processor.proc)
 
-    out = model(_inputs())["data"]
+    out = _run(model)
     out.pow(2).mean().backward()
     processor = [
         p for name, p in model.named_parameters() if name.startswith("processor.") and ".attention.lin_" in name
