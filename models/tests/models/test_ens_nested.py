@@ -18,6 +18,8 @@ import pytest
 import torch
 from omegaconf import DictConfig
 from omegaconf import OmegaConf
+from pydantic import TypeAdapter
+from pydantic import ValidationError
 
 from anemoi.models.data import Batch
 from anemoi.models.data import TensorLayout
@@ -25,6 +27,8 @@ from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.models import AnemoiEnsModelEncProcDec
 from anemoi.models.models import AnemoiEnsModelEncProcDecNested
+from anemoi.models.schemas.models import ModelSchema
+from anemoi.models.schemas.models import NestedEnsModelSchema
 from anemoi.models.utils.graphs import build_graph
 from anemoi.utils.config import DotDict
 
@@ -198,7 +202,7 @@ def _model_config(num_channels: int = 16, fine_channels: int = 8) -> DictConfig:
     )
 
 
-def _build(model_class: type, graph, dynamic_graph_config) -> AnemoiEnsModelEncProcDec:
+def _build(model_class: type, graph, dynamic_graph_config, model_config=None) -> AnemoiEnsModelEncProcDec:
     data_indices = {
         name: IndexCollection(
             DictConfig({"forcing": [], "diagnostic": [], "target": []}), {v: i for i, v in enumerate(variables)}
@@ -213,7 +217,7 @@ def _build(model_class: type, graph, dynamic_graph_config) -> AnemoiEnsModelEncP
         for name, variables in VARIABLES.items()
     }
     return model_class(
-        model_config=_model_config(),
+        model_config=_model_config() if model_config is None else model_config,
         static_graph_data=graph,
         dynamic_graph_config=dynamic_graph_config,
         data_indices=data_indices,
@@ -376,3 +380,26 @@ def test_fine_level_reads_the_global_latent(graph, models):
     assert torch.equal(runs[0]["encoded"], runs[1]["encoded"])
     assert (runs[0]["fine"][:, margin] != runs[1]["fine"][:, margin]).any(dim=-1).all()
     assert not torch.equal(runs[0]["lam"], runs[1]["lam"])
+
+
+def test_misconfigured_fine_level_is_refused(graph):
+    """The schema and the model both refuse a fine level without the nested model, and the reverse."""
+    schema = TypeAdapter(ModelSchema)
+    config = OmegaConf.to_container(_model_config())
+    config["output_mask"] = {"datasets": {}}
+    assert isinstance(schema.validate_python(config), NestedEnsModelSchema)
+    parent_target = {
+        **config,
+        "model": {**config["model"], "_target_": "anemoi.models.models.AnemoiEnsModelEncProcDec"},
+    }
+    no_fine_level = {key: value for key, value in config.items() if key != "fine_level"}
+    for invalid in (parent_target, no_fine_level):
+        with pytest.raises(ValidationError, match="fine_level must be set exactly"):
+            schema.validate_python(invalid)
+
+    with pytest.raises(AssertionError, match="needs a model.fine_level"):
+        _build(AnemoiEnsModelEncProcDecNested, *graph, OmegaConf.create(no_fine_level))
+    trainables = _model_config()
+    trainables.node_trainable_parameters = {"hidden_fine": 2}
+    with pytest.raises(AssertionError, match="node_trainable_parameters must be 0"):
+        _build(AnemoiEnsModelEncProcDecNested, *graph, trainables)

@@ -277,6 +277,24 @@ class BaseModelSchema(PydanticBaseModel):
                     data[field] = OmegaConf.create({str(k): v for k, v in data[field].items()})
         return data
 
+    # Checked on the raw data in every member of the ModelSchema union, which would otherwise pick another member.
+    @model_validator(mode="before")
+    @classmethod
+    def validate_fine_level_target(cls, data: Any) -> Any:
+        """``fine_level`` goes with the nested ensemble model, and that model needs it."""
+        nested_models = {
+            DefinedModels.ANEMOI_ENS_MODEL_ENC_PROC_DEC_NESTED.value,
+            DefinedModels.ANEMOI_ENS_MODEL_ENC_PROC_DEC_NESTED_SHORT.value,
+        }
+        target = (data.get("model") or {}).get("_target_")
+        has_fine_level = data.get("fine_level") is not None
+        if (target in nested_models) != has_fine_level:
+            msg = (
+                f"model.fine_level must be set exactly when the model is AnemoiEnsModelEncProcDecNested, got {target}."
+            )
+            raise ValueError(msg)
+        return data
+
     # Checked here rather than in HierarchicalModelSchema: a hierarchical config also validates as
     # BaseModelSchema, so a check that only HierarchicalModelSchema runs would be skipped.
     @model_validator(mode="after")

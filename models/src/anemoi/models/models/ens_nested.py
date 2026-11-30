@@ -12,7 +12,6 @@ import logging
 from typing import Optional
 
 import einops
-import torch
 from hydra.utils import instantiate
 from torch import Tensor
 from torch.distributed.distributed_c10d import ProcessGroup
@@ -68,7 +67,8 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     ) -> None:
         # Read before super().__init__, which keeps the coordinates of the fine mesh (see
         # _static_coordinate_node_names) and builds the fine modules.
-        fine_level = DotDict(model_config).fine_level
+        fine_level = DotDict(model_config).get("fine_level")
+        assert fine_level is not None, f"{type(self).__name__} needs a model.fine_level block."
         self.fine_enabled = fine_level.get("enabled", True)
         self.fine_dataset = fine_level.dataset
         self.fine_hidden_name = fine_level.hidden_nodes_name
@@ -101,6 +101,11 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             "model.model.hidden_nodes_name."
         )
         assert self.is_dataset_static[name], f"The fine-level dataset '{name}' must be gridded."
+        trainables = {n: self.node_attributes.num_trainable_parameters[n] for n in (name, fine_hidden)}
+        assert not any(trainables.values()), (
+            f"node_trainable_parameters must be 0 for the fine level's node sets, got {trainables}: they would add keys "
+            "to the parent's node_attributes, which must stay as pretrained."
+        )
         for edge_type in self._fine_edge_types().values():
             assert edge_type in static_graph.edge_types, f"The graph has no '{edge_type}' edges for the fine level."
 
@@ -141,7 +146,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             fine_level.encoder,
             _recursive_=False,  # Avoids instantiation of layer_kernels here
             in_channels_src=self.input_dim[self.fine_dataset],
-            in_channels_dst=COORDS_DIM + self.node_attributes.num_trainable_parameters[self.fine_hidden_name],
+            in_channels_dst=COORDS_DIM,
             edge_dim=self.fine_encoder_graph_provider.edge_dim,
         )
 
@@ -241,9 +246,6 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
 
         fine_coordinates = self._hidden_coordinates(self.fine_hidden_name).to(batch.device)
         x_fine = einops.repeat(latlons_to_sincos(fine_coordinates), "n f -> (repeat n) f", repeat=batch_size)
-        fine_trainable_parameters = self.node_attributes(self.fine_hidden_name, batch_size=batch_size)
-        if fine_trainable_parameters is not None:
-            x_fine = torch.cat([x_fine, fine_trainable_parameters], dim=-1)
         shard_sizes_fine = get_shard_sizes(x_fine, 0, model_comm_group)
         x_fine = shard_tensor(x_fine, 0, shard_sizes_fine, model_comm_group)
 
