@@ -15,6 +15,7 @@ from typing import Any
 
 import torch
 from omegaconf import DictConfig
+from torch.utils.checkpoint import checkpoint
 
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.losses.base import BaseLoss
@@ -186,11 +187,21 @@ class CombinedLoss(BaseLoss):
         loss = None
         for i, loss_fn in enumerate(self.losses):
             loss_kwargs = self._forward_kwargs_for_loss(loss_fn, kwargs)
-            if loss is not None:
-                loss += self.loss_weights[i] * loss_fn(pred, target, **loss_kwargs)
-            else:
-                loss = self.loss_weights[i] * loss_fn(pred, target, **loss_kwargs)
+            term = self._evaluate_term(loss_fn, pred, target, loss_kwargs)
+            loss = self.loss_weights[i] * term if loss is None else loss + self.loss_weights[i] * term
         return loss
+
+    @staticmethod
+    def _evaluate_term(loss_fn: BaseLoss, pred: torch.Tensor, target: torch.Tensor, loss_kwargs: dict[str, Any]) -> torch.Tensor:
+        """Evaluate one term; when training, do not keep its graph alive until the backward pass.
+
+        Every term smooths and scores the full prediction at several scales, so all the terms' graphs held at once
+        dominate GPU memory. The term is wrapped in activation checkpointing: only its output is kept, and its graph is
+        recomputed, one term at a time, while the backward pass reaches it. Values and gradients are unchanged.
+        """
+        if torch.is_grad_enabled() and (pred.requires_grad or target.requires_grad):
+            return checkpoint(loss_fn, pred, target, **loss_kwargs, use_reentrant=False)
+        return loss_fn(pred, target, **loss_kwargs)
 
     @functools.wraps(ScaleTensor.add_scaler, assigned=("__doc__", "__annotations__"))
     def add_scaler(self, dimension: int | tuple[int], scaler: torch.Tensor, *, name: str | None = None) -> None:
