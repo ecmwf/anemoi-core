@@ -55,6 +55,8 @@ class DefinedModels(str, Enum):
     ANEMOI_MODEL_ENC_PROC_DEC_SHORT = "anemoi.models.models.AnemoiModelEncProcDec"
     ANEMOI_ENS_MODEL_ENC_PROC_DEC = "anemoi.models.models.ens_encoder_processor_decoder.AnemoiEnsModelEncProcDec"
     ANEMOI_ENS_MODEL_ENC_PROC_DEC_SHORT = "anemoi.models.models.AnemoiEnsModelEncProcDec"
+    ANEMOI_ENS_MODEL_ENC_PROC_DEC_NESTED = "anemoi.models.models.ens_nested.AnemoiEnsModelEncProcDecNested"
+    ANEMOI_ENS_MODEL_ENC_PROC_DEC_NESTED_SHORT = "anemoi.models.models.AnemoiEnsModelEncProcDecNested"
     ANEMOI_MODEL_HIER_ENC_PROC_DEC = "anemoi.models.models.hierarchical.AnemoiModelEncProcDecHierarchical"
     ANEMOI_MODEL_HIER_ENC_PROC_DEC_SHORT = "anemoi.models.models.AnemoiModelEncProcDecHierarchical"
     ANEMOI_TRANSPORT_MODEL_ENC_PROC_DEC = (
@@ -357,6 +359,51 @@ class EnsModelSchema(BaseModelSchema):
     "Whether to condition the noise injection on the residual connection."
 
 
+class FineLevelDecoderSchema(BaseModel):
+    target_node_features: list[Literal[tuple(sorted(VALID_TARGET_FEATURES))]] = Field(
+        default_factory=lambda: ["encoded_data"]
+    )
+    "Decoder target node features of the fine-level dataset."
+    mapper: GraphTransformerDecoderSchema
+    "Mapper from the fine mesh to the fine-level dataset."
+
+
+class FineLevelSchema(BaseModel):
+    """A regional fine stream: its dataset is encoded on a regional mesh that reads the global latent."""
+
+    enabled: bool = Field(default=True)
+    "Run the fine stream. When off, the model is its parent."
+    dataset: str = Field(example="lam")
+    "Regional dataset encoded and decoded by the fine stream; not listed under encoders or decoders."
+    hidden_nodes_name: str = Field(example="hidden_fine")
+    "Regional hidden mesh of the fine stream."
+    num_channels: PositiveInt = Field(example=512)
+    "Width of the fine latent."
+    noise_edge_weight_attribute: Optional[str] = Field(default=None)
+    "Edge attribute weighting the projection of the global noise conditioning onto the fine mesh (uniform if None)."
+    encoder: GraphTransformerEncoderSchema
+    "Mapper from the dataset to the fine mesh."
+    coarse_to_fine: GraphTransformerDecoderSchema
+    "Mapper from the global to the fine mesh; its output is added to the fine latent."
+    processor: GraphTransformerProcessorSchema
+    "Processor of the fine mesh."
+    decoder: FineLevelDecoderSchema
+    "Decoder from the fine mesh to the dataset."
+
+    @model_validator(mode="after")
+    def check_num_channels(self) -> FineLevelSchema:
+        widths = {"encoder": self.encoder.num_channels, "processor": self.processor.num_channels}
+        if any(width != self.num_channels for width in widths.values()):
+            msg = f"fine_level num_channels ({self.num_channels}) must match the encoder and processor ones {widths}."
+            raise ValueError(msg)
+        return self
+
+
+class NestedEnsModelSchema(EnsModelSchema):
+    fine_level: FineLevelSchema
+    "Regional fine stream of AnemoiEnsModelEncProcDecNested."
+
+
 class TransportModelSchema(BaseModelSchema):
     model: TransportModel = Field(default_factory=TransportModel)
     "Transport model schema."
@@ -434,6 +481,7 @@ class HierarchicalModelSchema(BaseModelSchema):
 ModelSchema = Union[
     BaseModelSchema,
     EnsModelSchema,
+    NestedEnsModelSchema,
     HierarchicalModelSchema,
     TransportModelSchema,
     TransportTendModelSchema,
