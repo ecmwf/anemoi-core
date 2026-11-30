@@ -12,6 +12,7 @@ from torch_geometric.data import HeteroData
 
 from anemoi.graphs.edges import CutOffEdges
 from anemoi.graphs.edges import ReversedCutOffEdges
+from anemoi.graphs.edges.attributes import EdgeLength
 
 
 @pytest.mark.parametrize("edge_builder", [CutOffEdges, ReversedCutOffEdges])
@@ -58,6 +59,24 @@ def test_cutoff_with_distance_km(edge_builder, graph_with_nodes: HeteroData):
     assert ("test_nodes", "to", "test_nodes") not in graph_with_nodes.edge_types
     builder.update_graph(graph_with_nodes)
     assert ("test_nodes", "to", "test_nodes") in graph_with_nodes.edge_types
+
+
+def test_multiple_cutoff_builders_recompute_shared_attributes(graph_with_nodes: HeteroData):
+    """Shared attributes are refreshed after each builder appends edges to the relation."""
+    edge_type = ("test_nodes", "to", "test_nodes")
+    attributes = [EdgeLength()]
+
+    narrow = CutOffEdges("test_nodes", "test_nodes", cutoff_distance_km=500.0, attributes=attributes)
+    wide = CutOffEdges("test_nodes", "test_nodes", cutoff_distance_km=20000.0, attributes=attributes)
+
+    narrow.update_graph(graph_with_nodes)
+    narrow_edge_count = graph_with_nodes[edge_type].edge_index.shape[1]
+    assert graph_with_nodes[edge_type].edge_length.shape[0] == narrow_edge_count
+
+    wide.update_graph(graph_with_nodes)
+    combined_edge_count = graph_with_nodes[edge_type].edge_index.shape[1]
+    assert combined_edge_count > narrow_edge_count
+    assert graph_with_nodes[edge_type].edge_length.shape[0] == combined_edge_count
 
 
 @pytest.mark.parametrize("edge_builder", [CutOffEdges, ReversedCutOffEdges])
