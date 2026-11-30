@@ -12,7 +12,6 @@ import logging
 import os
 from abc import ABC
 from abc import abstractmethod
-from typing import NamedTuple
 from typing import Optional
 
 import torch
@@ -1694,14 +1693,6 @@ class TransformerBackwardMapper(TransformerBaseMapper):
         return self.node_data_extractor(x_dst)
 
 
-class ProcessorEdges(NamedTuple):
-    """Connections between nodes in one set, with edge features and per-rank sizes when split."""
-
-    edge_attr: Tensor
-    edge_index: Adj
-    edge_shard_sizes: ShardSizes
-
-
 class BackwardMapperWithProcessors(nn.Module):
     """Map from the hidden mesh to the target nodes, with optional processing at either end.
 
@@ -1799,8 +1790,8 @@ class BackwardMapperWithProcessors(nn.Module):
         model_comm_group: Optional[ProcessGroup] = None,
         keep_x_dst_sharded: bool = False,
         cond: Optional[tuple[Tensor, Tensor]] = None,
-        hidden_edges: Optional[ProcessorEdges] = None,
-        output_edges: Optional[ProcessorEdges] = None,
+        hidden_edges: Optional[tuple[Tensor, Adj, ShardSizes]] = None,
+        output_edges: Optional[tuple[Tensor, Adj, ShardSizes]] = None,
         **kwargs,
     ) -> Tensor:
         """Run the mapper and any configured processors.
@@ -1809,15 +1800,19 @@ class BackwardMapperWithProcessors(nn.Module):
         ``shard_info.src_nodes`` gives their sizes. The output processor and the head work on each rank's target
         rows. Even a rank with zero rows runs both so their parameters stay in the gradient calculation.
         In a split model, the result is gathered unless ``keep_x_dst_sharded`` is set.
+
+        ``hidden_edges`` and ``output_edges`` are what a graph provider's ``get_edges`` returns for the
+        processor's nodes: the edge features, the edge index and the edge split sizes.
         """
         x_src, x_dst = x
         if self.hidden_processor is not None:
+            hidden_edge_attr, hidden_edge_index, hidden_edge_shard_sizes = hidden_edges
             x_src = self.hidden_processor(
                 x=x_src,
                 batch_size=batch_size,
-                shard_info=GraphShardInfo(nodes=shard_info.src_nodes, edges=hidden_edges.edge_shard_sizes),
-                edge_attr=hidden_edges.edge_attr,
-                edge_index=hidden_edges.edge_index,
+                shard_info=GraphShardInfo(nodes=shard_info.src_nodes, edges=hidden_edge_shard_sizes),
+                edge_attr=hidden_edge_attr,
+                edge_index=hidden_edge_index,
                 model_comm_group=model_comm_group,
                 **({"cond": cond[0]} if cond is not None else {}),
             )
@@ -1845,12 +1840,13 @@ class BackwardMapperWithProcessors(nn.Module):
         if dst_shard_sizes is None and model_is_distributed(model_comm_group):
             dst_shard_sizes = balanced_shard_sizes(x_dst.shape[0], model_comm_group)
 
+        output_edge_attr, output_edge_index, output_edge_shard_sizes = output_edges
         x_out = self.output_processor(
             x=x_out,
             batch_size=batch_size,
-            shard_info=GraphShardInfo(nodes=dst_shard_sizes, edges=output_edges.edge_shard_sizes),
-            edge_attr=output_edges.edge_attr,
-            edge_index=output_edges.edge_index,
+            shard_info=GraphShardInfo(nodes=dst_shard_sizes, edges=output_edge_shard_sizes),
+            edge_attr=output_edge_attr,
+            edge_index=output_edge_index,
             model_comm_group=model_comm_group,
             **({"cond": cond_dst} if cond_dst is not None else {}),
         )

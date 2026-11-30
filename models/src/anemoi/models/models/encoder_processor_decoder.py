@@ -34,7 +34,6 @@ from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.graph_provider import DynamicGraphProvider
 from anemoi.models.layers.graph_provider import NoOpGraphProvider
 from anemoi.models.layers.graph_provider import create_graph_provider
-from anemoi.models.layers.mapper import ProcessorEdges
 from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET
 from anemoi.models.layers.node_embedder import NoOpNodeEmbedder
 from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
@@ -191,14 +190,12 @@ def _processor_graph_provider(
     )
 
 
-def _processor_edges(graph_provider, *, device: torch.device, dtype: torch.dtype, **get_edges_kwargs) -> ProcessorEdges:
+def _processor_edges(
+    graph_provider, *, device: torch.device, dtype: torch.dtype, **get_edges_kwargs
+) -> tuple[Tensor, Tensor, ShardSizes]:
     """Fetch the processor's edges, move them to ``device`` and cast their features to ``dtype``."""
     edge_attr, edge_index, edge_shard_sizes = graph_provider.get_edges(**get_edges_kwargs)
-    return ProcessorEdges(
-        edge_attr=edge_attr.to(device=device, dtype=dtype),
-        edge_index=edge_index.to(device),
-        edge_shard_sizes=edge_shard_sizes,
-    )
+    return edge_attr.to(device=device, dtype=dtype), edge_index.to(device), edge_shard_sizes
 
 
 class AnemoiModelEncProcDec(BaseGraphModel):
@@ -926,7 +923,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         device: torch.device,
         dtype: torch.dtype,
         model_comm_group: ProcessGroup | None = None,
-    ) -> dict[str, ProcessorEdges]:
+    ) -> dict[str, tuple[Tensor, Tensor, ShardSizes]]:
         """Return ``hidden_edges`` and ``output_edges`` for the decoder processors that are configured."""
         processor_edges = {}
         if decoder_name in self.decoder_hidden_graph_provider:
