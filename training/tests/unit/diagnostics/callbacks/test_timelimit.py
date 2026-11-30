@@ -22,6 +22,7 @@ from anemoi.training.diagnostics.callbacks.stopping import TimeLimit
 def mock_trainer() -> Mock:
     training_process = Mock(Trainer)
     training_process.should_stop = False
+    training_process.strategy.broadcast.side_effect = lambda value: value
     return training_process
 
 

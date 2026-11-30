@@ -125,9 +125,11 @@ def test_on_load_checkpoint_applies_corrections_regardless_of_weights_initialize
     import anemoi.training.train.methods.base as methods_base
 
     corrected: list[dict] = []
+    correction_configs: list[object] = []
 
-    def _recording_corrections(checkpoint: dict, _model: torch.nn.Module) -> dict:
+    def _recording_corrections(checkpoint: dict, _model: torch.nn.Module, config: object) -> dict:
         corrected.append(checkpoint)
+        correction_configs.append(config)
         return checkpoint
 
     monkeypatch.setattr(methods_base, "apply_checkpoint_corrections", _recording_corrections)
@@ -141,6 +143,7 @@ def test_on_load_checkpoint_applies_corrections_regardless_of_weights_initialize
     BaseTrainingModule.on_load_checkpoint(module, checkpoint)
 
     assert corrected == [checkpoint]
+    assert correction_configs == [module.config]
     assert module._ckpt_model_name_to_index == {"data": DummyIndex().name_to_index}
 
 

@@ -404,8 +404,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 _recursive_=False,  # Avoids instantiation of layer_kernels here
                 in_channels_src=self.latent_aggregator.hidden_dim,
                 in_channels_dst=decoder_in_channels_dst[0],
-                out_channels_dst=self.decoder_output_steps[decoder_name]
-                * len(self.decoder_output_names[decoder_name]),
+                out_channels_dst=self.decoder_output_steps[decoder_name] * len(self.decoder_output_names[decoder_name]),
                 edge_dim=decoder_edge_dims[0],
             )
 

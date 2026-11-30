@@ -249,9 +249,7 @@ class TestGraphTransformerProcessor:
         assert build_halo.call_count == 2
         assert len(graphtransformer_processor._halo_info_cache) == 2
 
-    def test_processor_keeps_equal_layouts_separate_by_graph_identity(
-        self, graphtransformer_processor, monkeypatch
-    ):
+    def test_processor_keeps_equal_layouts_separate_by_graph_identity(self, graphtransformer_processor, monkeypatch):
         group = Mock()
         shard_info = GraphShardInfo(nodes=[60, 40], edges=[120, 80])
         x = torch.empty(60, graphtransformer_processor.num_channels)

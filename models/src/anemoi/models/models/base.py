@@ -359,18 +359,12 @@ class BaseGraphModel(nn.Module):
             strategy = self.decoder_fusing_strategy[decoder_name]
             if strategy == "union":
                 output_names = list(
-                    dict.fromkeys(
-                        name
-                        for dataset_name in datasets
-                        for name in outputs_by_dataset[dataset_name]
-                    )
+                    dict.fromkeys(name for dataset_name in datasets for name in outputs_by_dataset[dataset_name])
                 )
             elif strategy == "not_supported":
                 output_names = outputs_by_dataset[datasets[0]]
             else:
-                raise ValueError(
-                    f"Decoder '{decoder_name}' has unsupported dataset fusing strategy '{strategy}'."
-                )
+                raise ValueError(f"Decoder '{decoder_name}' has unsupported dataset fusing strategy '{strategy}'.")
 
             output_index = {name: index for index, name in enumerate(output_names)}
             self.decoder_output_names[decoder_name] = output_names
