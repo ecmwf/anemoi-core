@@ -9,6 +9,8 @@
 
 from typing import Any
 
+from omegaconf import open_dict
+
 from anemoi.models.migrations import CkptType
 from anemoi.models.migrations import MigrationMetadata
 
@@ -21,20 +23,21 @@ metadata = MigrationMetadata(
 )
 # <-- END DO NOT CHANGE
 
-# Attention options of the transformer processor, encoders and decoders that the model has no
-# counterpart for.
+# Attention options of the transformer processor and mappers that the model has no counterpart for.
 REMOVED_OPTIONS = ("softcap", "use_alibi_slopes", "use_rotary_embeddings")
 
 
 def _attention_sections(model_config: Any) -> dict[str, Any]:
-    """The processor, encoder and decoder settings in the model config, by their path in it.
+    """The processor and mapper settings in the model config, by their path in it.
 
-    Covers both the single ``encoder``/``decoder`` sections and the per-dataset ``encoders``/``decoders``.
+    Covers the single ``encoder``/``decoder`` sections, the mappers of the per-dataset
+    ``encoders``/``decoders``, and the hierarchical model's ``upscale_mapper``/``downscale_mapper``.
     """
-    sections = {name: model_config.get(name) for name in ("processor", "encoder", "decoder")}
+    names = ("processor", "encoder", "decoder", "upscale_mapper", "downscale_mapper")
+    sections = {name: model_config.get(name) for name in names}
     for group in ("encoders", "decoders"):
         for name, section in (model_config.get(group) or {}).items():
-            sections[f"{group}.{name}"] = section
+            sections[f"{group}.{name}.mapper"] = section.get("mapper")
     return {path: section for path, section in sections.items() if section is not None}
 
 
@@ -42,7 +45,7 @@ def migrate(ckpt: CkptType) -> CkptType:
     """Migrate the checkpoint.
 
     Removes the attention options ``softcap``, ``use_alibi_slopes`` and
-    ``use_rotary_embeddings`` from the processor, encoder and decoder configs.
+    ``use_rotary_embeddings`` from the processor and mapper configs.
     The model weights are unchanged: none of these options has weights of its own.
 
     Before: ``model.processor.softcap: 0.0``, ``model.processor.use_alibi_slopes: False``,
@@ -68,7 +71,8 @@ def migrate(ckpt: CkptType) -> CkptType:
     ValueError
         If the checkpoint was trained with softcapping, ALiBi slopes or flash-attn rotary embeddings.
     """
-    sections = _attention_sections(ckpt["hyper_parameters"]["config"].model)
+    config = ckpt["hyper_parameters"]["config"]
+    sections = _attention_sections(config.model)
 
     switched_on = [
         f"model.{path}.{option}"
@@ -82,7 +86,9 @@ def migrate(ckpt: CkptType) -> CkptType:
             "does not support. Use an anemoi-models release from before this migration to run it."
         )
 
-    for section in sections.values():
-        for option in REMOVED_OPTIONS:
-            section.pop(option, None)
+    # Saved configs are often locked against adding or removing keys, so unlock them while removing.
+    with open_dict(config):
+        for section in sections.values():
+            for option in REMOVED_OPTIONS:
+                section.pop(option, None)
     return ckpt
