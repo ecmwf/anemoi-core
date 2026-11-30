@@ -25,6 +25,7 @@ from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.graph import shard_tensor
 from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.layers.ensemble import NoiseConditioning
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
 from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
@@ -73,6 +74,29 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             graph_data=static_graph,
             sparse_projector_num_chunks=model_config.get("sparse_projector", {}).get("num_chunks", 1),
         )
+
+        # With decoder noise enabled, each decoder gets the main processor's noise on the hidden mesh and a
+        # separate draw for each target row.
+        self.decoder_noise_injector = None
+        decoder_noise_config = model_config.get("decoder_noise_injector")
+        if decoder_noise_config is not None:
+            if not isinstance(self.noise_injector, NoiseConditioning):
+                raise ValueError(
+                    "decoder_noise_injector conditions the decoders on the processor noise as well, so the "
+                    f"noise_injector must be a NoiseConditioning (got {type(self.noise_injector).__name__})."
+                )
+            if decoder_noise_config.noise_channels_dim != model_config.noise_injector.noise_channels_dim:
+                raise ValueError(
+                    "The decoder and processor noise must have the same number of channels, as the decoder layer "
+                    f"norms take both (got {decoder_noise_config.noise_channels_dim} and "
+                    f"{model_config.noise_injector.noise_channels_dim})."
+                )
+            if decoder_noise_config.get("noise_matrix") is not None or decoder_noise_config.get("noise_edges_name"):
+                raise ValueError(
+                    "decoder_noise_injector draws independent noise for each target row; it takes no "
+                    "noise_matrix or noise_edges_name."
+                )
+            self.decoder_noise_injector = instantiate(decoder_noise_config, _recursive_=False)
 
     def _calculate_input_dim(self, dataset_name: str) -> int:
         base_input_dim = super()._calculate_input_dim(dataset_name)
@@ -274,6 +298,16 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                 )
             )
 
+            mapper_kwargs = None
+            if self.decoder_noise_injector is not None:
+                target_noise = self.decoder_noise_injector.noise_for_rows(
+                    target_data_latent.shape[0],
+                    shard_sizes_data,
+                    device=target_data_latent.device,
+                    model_comm_group=model_comm_group,
+                )
+                mapper_kwargs = {"cond": (latent_noise, target_noise)}
+
             x_out = self._decode_rows(
                 dataset_name,
                 x_latent_proc,
@@ -286,6 +320,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                 edge_dtype=x_latent.dtype,
                 keep_x_dst_sharded=in_out_sharded[dataset_name],  # keep x_out sharded iff in_out_sharded
                 model_comm_group=model_comm_group,
+                mapper_kwargs=mapper_kwargs,
             )
 
             x_out_dict[dataset_name] = self._assemble_output(

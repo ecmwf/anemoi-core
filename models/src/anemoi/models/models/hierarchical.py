@@ -182,6 +182,12 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
             )
 
         # Decoders: first hidden level -> data
+        for decoder_name, decoder_config in model_config.decoders.items():
+            if "mapper" in decoder_config.mapper:
+                raise NotImplementedError(
+                    f"Decoder '{decoder_name}' has processors of its own ({decoder_config.mapper._target_}), "
+                    "which the hierarchical model does not support."
+                )
         self.decoder_graph_provider = nn.ModuleDict()
         for dataset_name in self.dataset_names:
             if dataset_name not in self.target_datasets:

@@ -606,6 +606,8 @@ def test_tendency_transport_forward_network_uses_dense_source_view_override() ->
     model.processor = _Processor()
     model.latent_aggregator = SumAggregator(input_channels=4, source_channels={"data": 4})
     model.decoder = {"data": _Decoder()}
+    model.decoder_hidden_graph_provider = {}
+    model.decoder_output_graph_provider = {}
     model.encoder_graph_provider = {"data": _GraphProvider()}
     model.processor_graph_provider = {"hidden": _GraphProvider()}
     model.decoder_graph_provider = {"data": _GraphProvider()}
@@ -742,6 +744,8 @@ def test_transport_decoder_combines_corrupted_target_with_explicit_target_featur
     model.processor = _Processor()
     model.latent_aggregator = SumAggregator(input_channels=4, source_channels={"obs": 4})
     model.decoder = {"obs": decoder}
+    model.decoder_hidden_graph_provider = {}
+    model.decoder_output_graph_provider = {}
     model.encoder_graph_provider = {"obs": _GraphProvider()}
     model.processor_graph_provider = {"hidden": _GraphProvider()}
     model.decoder_graph_provider = {"obs": _GraphProvider()}

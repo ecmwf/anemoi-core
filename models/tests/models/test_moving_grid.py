@@ -88,6 +88,7 @@ def _model(model_type):
     model.static_graph_geometry = stub_graph_geometry(hidden=2)
     model.condition_on_residual = False
     model.noise_injector = lambda x, **kwargs: (x, None)
+    model.decoder_noise_injector = None
     model.input_datasets = model.target_datasets = ["grid"]
     model.dataset2encoder = model.dataset2decoder = {"grid": "0"}
     model.encoder2datasets = {"0": ["grid"]}
@@ -95,6 +96,8 @@ def _model(model_type):
     model.encoder_src_projection = nn.ModuleDict()
     model.encoder = nn.ModuleDict({"0": _Encoder()})
     model.decoder = nn.ModuleDict({"0": _Decoder()})
+    model.decoder_hidden_graph_provider = {}
+    model.decoder_output_graph_provider = {}
     model.encoder_graph_provider = nn.ModuleDict({"grid": _dynamic_graph()})
     model.decoder_graph_provider = nn.ModuleDict({"0": _dynamic_graph(), "grid": _dynamic_graph()})
     model.processor_graph_provider = {"hidden": _ProcessorGraph()}

@@ -173,6 +173,56 @@ class NoiseConditioning(BaseNoiseInjector):
 
         LOGGER.info("processor noise channels = %d", self.noise_channels)
 
+    def noise_for_rows(
+        self,
+        num_rows: int,
+        shard_sizes: ShardSizes,
+        *,
+        device: torch.device,
+        noise_dtype: torch.dtype = torch.float32,
+        model_comm_group: Optional[ProcessGroup] = None,
+    ) -> Tensor:
+        """Draw a conditioning vector for each decoder target row.
+
+        Each row represents one grid point or observation from the target dataset for one sample and ensemble member.
+        Rows follow batch order. Within each sample, the target points appear in order for each ensemble member in turn.
+        Each row gets an independent Gaussian draw. The model's GPUs use the same random seed and draw noise for all
+        rows, so each row gets the same values however the rows are split. The noise MLP transforms each scaled draw
+        into a conditioning vector.
+
+        Parameters
+        ----------
+        num_rows : int
+            Number of target rows held on this device.
+        shard_sizes : list of int, tuple of int, or None
+            When the rows are split, these counts give the number of consecutive rows held by each GPU in group
+            order. Each GPU keeps the noise for its own rows. With ``None``, every GPU holds all rows and keeps
+            the same full set of draws.
+        device : torch.device
+            Device on which to draw the noise.
+        noise_dtype : torch.dtype, optional
+            Data type for the Gaussian draws. Defaults to ``torch.float32``.
+        model_comm_group : ProcessGroup or None, optional
+            Group of GPUs running this model together. Use ``None`` when running on a single device.
+
+        Returns
+        -------
+        torch.Tensor
+            Conditioning vectors of shape ``(num_rows, self.noise_channels)``, in the same order as the target
+            rows on this device. They condition the decoder's mapper at its destination nodes and its output
+            processor when present.
+        """
+        noise = draw_noise(
+            (num_rows, self.noise_channels),
+            device=device,
+            dtype=noise_dtype,
+            model_comm_group=model_comm_group,
+            shard_sizes=shard_sizes,
+            shard_dim=0,
+        )
+        noise = noise * self.noise_std
+        return checkpoint(self.noise_mlp, noise, use_reentrant=False)
+
     def forward(
         self,
         x: Tensor,

@@ -7,8 +7,10 @@
 # nor does it submit to any jurisdiction.
 #
 
+from typing import Annotated
 from typing import Any
 from typing import Literal
+from typing import Optional
 from typing import Union
 
 from pydantic import Field
@@ -16,9 +18,15 @@ from pydantic import NonNegativeFloat
 from pydantic import NonNegativeInt
 from pydantic import model_validator
 
+from anemoi.utils.schemas import BaseModel
+
 from .common_components import GNNModelComponent
 from .common_components import PointWiseMapperComponent
 from .common_components import TransformerModelComponent
+from .processor import GNNProcessorSchema
+from .processor import GraphTransformerProcessorSchema
+from .processor import PointWiseMLPProcessorSchema
+from .processor import TransformerProcessorSchema
 
 
 class GNNDecoderSchema(GNNModelComponent):
@@ -93,3 +101,39 @@ class PointWiseBackwardMapperSchema(PointWiseMapperComponent):
     "Hidden dimension of the Point-wise decoder. Default to 512."
     initialise_data_extractor_zero: bool = Field(default=False)
     "Initialise the data extractor with zeros. Default to False."
+
+
+DecoderProcessorSchemas = Annotated[
+    Union[
+        GNNProcessorSchema,
+        GraphTransformerProcessorSchema,
+        TransformerProcessorSchema,
+        PointWiseMLPProcessorSchema,
+    ],
+    Field(discriminator="target_"),
+]
+
+
+class BackwardMapperWithProcessorsSchema(BaseModel):
+    """Settings for a backward mapper with optional processing before and after it."""
+
+    target_: Literal["anemoi.models.layers.mapper.BackwardMapperWithProcessors"] = Field(..., alias="_target_")
+    "The decoder class to create."
+    hidden_processor: Optional[DecoderProcessorSchemas] = Field(default=None)
+    """Run on the hidden mesh before mapping. Its channel count must match the hidden features.
+
+    A GNNProcessor or GraphTransformerProcessor needs edges between nodes on that mesh."""
+    mapper: Union[
+        GNNDecoderSchema,
+        GraphTransformerDecoderSchema,
+        TransformerDecoderSchema,
+        PointWiseBackwardMapperSchema,
+    ] = Field(..., discriminator="target_")
+    "Mapper from the hidden mesh to the target nodes."
+    output_processor: Optional[DecoderProcessorSchemas] = Field(default=None)
+    """Run on the target nodes after mapping.
+
+    The mapper produces ``num_channels`` features per node for this processor. A LayerNorm and a linear layer
+    turn the processed features into predictions. The mapper's ``initialise_data_extractor_zero`` option sets
+    the final linear layer's weights and bias to zero. A GNNProcessor or GraphTransformerProcessor needs
+    edges between nodes in the target dataset."""

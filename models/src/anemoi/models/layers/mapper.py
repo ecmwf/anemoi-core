@@ -12,9 +12,11 @@ import logging
 import os
 from abc import ABC
 from abc import abstractmethod
+from typing import NamedTuple
 from typing import Optional
 
 import torch
+from hydra.utils import instantiate
 from torch import Tensor
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import offload_wrapper
@@ -31,6 +33,10 @@ from anemoi.models.distributed.khop_edges import ensure_edges_are_dst_sorted
 from anemoi.models.distributed.khop_edges import shard_edges_1hop
 from anemoi.models.distributed.khop_edges import shard_graph_to_local
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
+from anemoi.models.distributed.shapes import GraphShardInfo
+from anemoi.models.distributed.shapes import ShardSizes
+from anemoi.models.distributed.shapes import balanced_shard_sizes
+from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.block import GraphConvMapperBlock
 from anemoi.models.layers.block import GraphTransformerMapperBlock
 from anemoi.models.layers.block import TransformerMapperBlock
@@ -1686,3 +1692,170 @@ class TransformerBackwardMapper(TransformerBaseMapper):
 
     def post_process(self, x_dst):
         return self.node_data_extractor(x_dst)
+
+
+class ProcessorEdges(NamedTuple):
+    """Connections between nodes in one set, with edge features and per-rank sizes when split."""
+
+    edge_attr: Tensor
+    edge_index: Adj
+    edge_shard_sizes: ShardSizes
+
+
+class BackwardMapperWithProcessors(nn.Module):
+    """Map from the hidden mesh to the target nodes, with optional processing at either end.
+
+    The hidden processor runs before the mapper with the same number of channels as the hidden features.
+    If there is an output processor, the mapper produces the channel count it needs. A LayerNorm and a linear
+    layer turn the processed features into predictions. If the mapper sets ``initialise_data_extractor_zero=True``,
+    the final linear layer starts with zero weights and bias.
+
+    Supply ``hidden_edges`` or ``output_edges`` for each processor that runs, using an empty edge set when it
+    works without edges. If a conditioning pair is given, the mapper receives both parts. The hidden processor
+    receives the source part and the output processor receives the target part.
+    """
+
+    def __init__(
+        self,
+        *,
+        in_channels_src: int,
+        in_channels_dst: int,
+        out_channels_dst: int,
+        edge_dim: int,
+        mapper: DotDict,
+        hidden_processor: Optional[DotDict] = None,
+        output_processor: Optional[DotDict] = None,
+        hidden_edge_dim: int = 0,
+        output_edge_dim: int = 0,
+    ) -> None:
+        """Set up the mapper and any processors.
+
+        Parameters
+        ----------
+        in_channels_src : int
+            Number of channels on each hidden node.
+        in_channels_dst : int
+            Number of input channels on each target node.
+        out_channels_dst : int
+            Number of prediction channels on each target node.
+        edge_dim : int
+            Number of features per mapper edge.
+        mapper : DotDict
+            Settings for the backward mapper.
+        hidden_processor : DotDict, optional
+            Settings for the hidden processor. Its ``num_channels`` must equal ``in_channels_src``.
+        output_processor : DotDict, optional
+            Settings for the processor on the target nodes.
+        hidden_edge_dim : int, optional
+            Number of features per hidden processor edge. Defaults to zero.
+        output_edge_dim : int, optional
+            Number of features per output processor edge. Defaults to zero.
+        """
+        super().__init__()
+
+        self.hidden_processor = None
+        if hidden_processor is not None:
+            self.hidden_processor = instantiate(
+                hidden_processor,
+                _recursive_=False,  # Let the processor build its layers from layer_kernels.
+                edge_dim=hidden_edge_dim,
+            )
+            if self.hidden_processor.num_channels != in_channels_src:
+                raise ValueError(
+                    f"The hidden_processor has {self.hidden_processor.num_channels} channels, but the latent it "
+                    f"processes has {in_channels_src}."
+                )
+
+        mapper_kwargs = {"out_channels_dst": out_channels_dst}
+        self.output_processor = None
+        self.head = None
+        if output_processor is not None:
+            self.output_processor = instantiate(output_processor, _recursive_=False, edge_dim=output_edge_dim)
+            width = self.output_processor.num_channels
+            self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, out_channels_dst))
+            if mapper.get("initialise_data_extractor_zero", False):
+                nn.init.zeros_(self.head[1].weight)
+                nn.init.zeros_(self.head[1].bias)
+            mapper_kwargs["out_channels_dst"] = width
+            if "initialise_data_extractor_zero" in mapper:
+                mapper_kwargs["initialise_data_extractor_zero"] = False
+
+        self.mapper = instantiate(
+            mapper,
+            _recursive_=False,  # Let the mapper build its layers from layer_kernels.
+            in_channels_src=in_channels_src,
+            in_channels_dst=in_channels_dst,
+            edge_dim=edge_dim,
+            **mapper_kwargs,
+        )
+
+    def forward(
+        self,
+        x: PairTensor,
+        batch_size: int,
+        shard_info: BipartiteGraphShardInfo,
+        edge_attr: Optional[Tensor] = None,
+        edge_index: Optional[Adj] = None,
+        model_comm_group: Optional[ProcessGroup] = None,
+        keep_x_dst_sharded: bool = False,
+        cond: Optional[tuple[Tensor, Tensor]] = None,
+        hidden_edges: Optional[ProcessorEdges] = None,
+        output_edges: Optional[ProcessorEdges] = None,
+        **kwargs,
+    ) -> Tensor:
+        """Run the mapper and any configured processors.
+
+        Pass node features, mapper edges and conditioning in the mapper's layout. If the source rows are split,
+        ``shard_info.src_nodes`` gives their sizes. The output processor and the head work on each rank's target
+        rows. Even a rank with zero rows runs both so their parameters stay in the gradient calculation.
+        In a split model, the result is gathered unless ``keep_x_dst_sharded`` is set.
+        """
+        x_src, x_dst = x
+        if self.hidden_processor is not None:
+            x_src = self.hidden_processor(
+                x=x_src,
+                batch_size=batch_size,
+                shard_info=GraphShardInfo(nodes=shard_info.src_nodes, edges=hidden_edges.edge_shard_sizes),
+                edge_attr=hidden_edges.edge_attr,
+                edge_index=hidden_edges.edge_index,
+                model_comm_group=model_comm_group,
+                **({"cond": cond[0]} if cond is not None else {}),
+            )
+
+        x_out = self.mapper(
+            (x_src, x_dst),
+            batch_size=batch_size,
+            shard_info=shard_info,
+            edge_attr=edge_attr,
+            edge_index=edge_index,
+            model_comm_group=model_comm_group,
+            keep_x_dst_sharded=keep_x_dst_sharded or self.output_processor is not None,
+            **({"cond": cond} if cond is not None else {}),
+            **kwargs,
+        )
+        if self.output_processor is None:
+            return x_out
+
+        # Keep the same row split for the target features and their conditioning.
+        # When every rank starts with all target rows, split them as evenly as possible.
+        dst_shard_sizes = shard_info.dst_nodes
+        cond_dst = None
+        if cond is not None:
+            cond_dst, _ = ensure_sharded(cond[1], 0, dst_shard_sizes, model_comm_group)
+        if dst_shard_sizes is None and model_is_distributed(model_comm_group):
+            dst_shard_sizes = balanced_shard_sizes(x_dst.shape[0], model_comm_group)
+
+        x_out = self.output_processor(
+            x=x_out,
+            batch_size=batch_size,
+            shard_info=GraphShardInfo(nodes=dst_shard_sizes, edges=output_edges.edge_shard_sizes),
+            edge_attr=output_edges.edge_attr,
+            edge_index=output_edges.edge_index,
+            model_comm_group=model_comm_group,
+            **({"cond": cond_dst} if cond_dst is not None else {}),
+        )
+        # Run the head on local rows so each rank contributes their gradients to the head.
+        x_out = maybe_checkpoint(self.head, self.training, x_out)
+        if not keep_x_dst_sharded:
+            x_out = gather_tensor(x_out, 0, dst_shard_sizes, model_comm_group)
+        return x_out

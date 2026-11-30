@@ -55,6 +55,71 @@ encoded latent. Reproduce it with two changes:
 
 See :ref:`usage-multi-dataset` for the full list of target features.
 
+Decoder processors
+==================
+
+A decoder can run processors of its own around its mapper. Its mapper is
+then a ``BackwardMapperWithProcessors``, which holds the backward mapper as
+``mapper`` and two optional processors:
+
+-  ``hidden_processor`` runs on the hidden mesh before the mapper, with
+   the latent's number of channels.
+
+-  ``output_processor`` runs on the output grid after the mapper. The
+   mapper's output layer (LayerNorm and Linear, or an MLP for the GNN
+   mapper) then projects onto the processor's ``num_channels``, so the
+   processor can be narrower than the latent, and a LayerNorm and Linear
+   head maps the processor output onto the output variables.
+   ``initialise_data_extractor_zero`` on the mapper then sets this head
+   to zero.
+
+Both take any processor (``TransformerProcessor``,
+``GraphTransformerProcessor``, ``GNNProcessor``,
+``PointWiseMLPProcessor``). A graph processor needs edges from its node
+set to itself in the graph: ``hidden -> hidden`` for the hidden
+processor, ``data -> data`` for the output processor. A
+``GraphTransformerProcessor`` needs one fixed edge set, so it is limited
+to decoders with a single target dataset and static edges. The
+hierarchical model does not support decoder processors.
+
+A conditioning of the decoder, such as the noise level of a transport
+model, reaches every stage: the hidden processor gets the conditioning
+on the hidden mesh, the mapper both, and the output processor the
+conditioning on the output grid. The ensemble model conditions its
+decoders when it has a ``decoder_noise_injector`` (see below).
+
+.. code:: yaml
+
+   decoders:
+     "0":
+       target_datasets: [data]
+       mapper:
+         _target_: anemoi.models.layers.mapper.BackwardMapperWithProcessors
+         hidden_processor:   # optional, on the hidden mesh
+           _target_: anemoi.models.layers.processor.TransformerProcessor
+           num_channels: ${model.num_channels}
+           num_layers: 2
+           # ... processor configuration
+         mapper:
+           _target_: anemoi.models.layers.mapper.GraphTransformerBackwardMapper
+           # ... mapper configuration
+         output_processor:   # optional, on the output grid
+           _target_: anemoi.models.layers.processor.GraphTransformerProcessor
+           num_channels: 256
+           num_layers: 2
+           trainable_size: 0
+           sub_graph_edge_attributes: ${model.attributes.edges}
+           # ... processor configuration
+
+   # graph config: edges for the output processor
+   edges:
+     - source_name: data
+       target_name: data
+       edge_builders:
+         - _target_: anemoi.graphs.edges.KNNEdges
+           num_nearest_neighbours: 8
+       attributes: ${graph.attributes.edges}
+
 ******************************************
  Ensemble Encoder-Processor-Decoder Model
 ******************************************
@@ -67,6 +132,27 @@ Key features:
 #. Based on the base encoder-processor-decoder architecture
 #. Injects noise in the processor for each ensemble member using
    :class:`anemoi.models.layers.normalization.ConditionalLayerNorm`
+
+#. Optionally conditions the decoders on noise too. With a
+   ``decoder_noise_injector`` the model draws independent noise for
+   every target row; each decoder is then conditioned on the processor
+   noise on the hidden mesh and on this noise on the output grid, in
+   every stage of a ``BackwardMapperWithProcessors``. The decoder layer
+   norms must then be ``ConditionalLayerNorm``, and the
+   ``noise_injector`` must be a ``NoiseConditioning`` with the same
+   ``noise_channels_dim``.
+
+   .. code:: yaml
+
+      model:
+        decoder_noise_injector:
+          _target_: anemoi.models.layers.ensemble.NoiseConditioning
+          noise_std: 1
+          noise_channels_dim: ${model.noise_injector.noise_channels_dim}
+          noise_mlp_hidden_dim: 32
+          layer_kernels:
+            Activation:
+              _target_: torch.nn.GELU
 
 .. autoclass:: anemoi.models.models.ens_encoder_processor_decoder.AnemoiEnsModelEncProcDec
    :members:
