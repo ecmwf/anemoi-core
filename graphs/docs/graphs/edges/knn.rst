@@ -179,3 +179,54 @@ A100:
 The search does not reorder the queries itself, because for small k
 sorting costs more than it saves. Sorting pays off when the same
 queries are searched repeatedly, or for large k.
+
+##########################################
+ Segmented search for changing point sets
+##########################################
+
+The lookup table pays off for a fixed node set. Observations change
+every batch and need not cover the globe. For them,
+``anemoi.graphs.edges.builders.euclidean.segment_knn`` finds, for each
+point, the k nearest points of the same segment (a time window, a
+sample) within a distance range. The lower bound is exclusive, so
+coincident points are never neighbours. Points with fewer neighbours in
+range get fewer edges.
+
+.. code:: python
+
+   from anemoi.graphs.edges.builders.euclidean.segment_knn import km_to_chord
+   from anemoi.graphs.edges.builders.euclidean.segment_knn import segment_knn_edges
+
+   # xyz: (N, 3) unit vectors of the reports, ordered by time window
+   source, destination = segment_knn_edges(
+       xyz,
+       8,
+       offsets=[0, n_window_1, n_window_1 + n_window_2],
+       min_chord=km_to_chord(2.0),
+       max_chord=km_to_chord(150.0),
+   )
+
+Nothing is precomputed. On CUDA one of two Triton kernels runs,
+chosen automatically:
+
+- a tiled brute force, for small segments or an unbounded distance;
+- a cell list bounded by the maximum distance, for segments of 2,000
+  points or more: a query only scans the cells around its own.
+
+On the CPU the search is a float64 brute force. The kernels compute
+distances in float32 from coordinate differences, exact to under a
+metre, so only pairs within that of a bound or of a tie can come out
+differently.
+
+Searching 8 neighbours between 2 and 150 km in one window of
+station-like reports, on an A100:
+
++-----------+---------------------+-----------+------------+
+| reports   | float64 brute force | tiled     | cell list  |
++===========+=====================+===========+============+
+| 10,000    | 16 ms               | 3.7 ms    | 0.87 ms    |
++-----------+---------------------+-----------+------------+
+| 100,000   | 1.2 s               | 148 ms    | 2.1 ms     |
++-----------+---------------------+-----------+------------+
+| 1,000,000 | --                  | --        | 40 ms      |
++-----------+---------------------+-----------+------------+

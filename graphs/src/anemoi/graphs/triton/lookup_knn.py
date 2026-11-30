@@ -18,38 +18,14 @@ are never written out.
 formula in torch for the CPU path. ``test_lookup_knn.py`` asserts that the two agree.
 """
 
-import logging
-
 import torch
 
-LOGGER = logging.getLogger(__name__)
-
-
-class DummyModule:
-    """Dummy module to allow import of Triton modules when Triton is not available."""
-
-    def __getattribute__(self, name):
-        return DummyModule()
-
-    def __call__(self, *_, **__):
-        return DummyModule()
-
-    def __getitem__(self, key):
-        return DummyModule()
-
-
-try:
-    import triton
-    import triton.language as tl
-    from triton.language.extra import libdevice
-
-    HAS_TRITON = True
-except ImportError as e:  # pragma: no cover - triton ships with CUDA builds of torch
-    LOGGER.debug("Triton failed to import, the lookup KNN query falls back to torch: %s", e)
-    triton = DummyModule()
-    tl = DummyModule()
-    libdevice = DummyModule()
-    HAS_TRITON = False
+from anemoi.graphs.triton._compat import HAS_TRITON  # noqa: F401 - re-exported, used by lookup_knn
+from anemoi.graphs.triton._compat import libdevice
+from anemoi.graphs.triton._compat import tl
+from anemoi.graphs.triton._compat import triton
+from anemoi.graphs.triton.topk import topk_init
+from anemoi.graphs.triton.topk import topk_insert
 
 
 @triton.jit
@@ -109,17 +85,7 @@ def _query_kernel(
     start = tl.load(start_ptr + cell, mask=m, other=0)
     n = tl.load(len_ptr + cell, mask=m, other=0)
 
-    # the k best squared distances per query; padding columns (KP > K) hold -inf so they are never the worst
-    col = tl.arange(0, KP)[None, :]
-    inf = float("inf")
-    best_d = tl.where(
-        col < K,
-        tl.full([BLOCK, KP], inf, tl.float32),
-        tl.full([BLOCK, KP], -inf, tl.float32),
-    )
-    best_i = tl.full([BLOCK, KP], -1, dtype=tl.int32)
-    # the current worst of the k best and its column, recomputed only after a candidate was accepted
-    worst, wpos = tl.max(best_d, axis=1, return_indices=True)
+    col, best_d, best_i, worst, wpos = topk_init(BLOCK, K, KP)
     for j in range(tl.max(n, axis=0)):
         valid = m & (j < n)
         c = tl.load(cand_ptr + start + j, mask=valid, other=0)
@@ -129,16 +95,8 @@ def _query_kernel(
         dx = px - qx
         dy = py - qy
         dz = pz - qz
-        d = tl.where(valid, dx * dx + dy * dy + dz * dz, inf)
-        # replace the current worst of the k best if the candidate is closer
-        accept = d < worst
-        upd = (col == wpos[:, None]) & accept[:, None]
-        best_d = tl.where(upd, d[:, None], best_d)
-        best_i = tl.where(upd, c[:, None], best_i)
-        # once the k best fill up most candidates are rejected; the reduction over the k columns is then skipped
-        # for the whole tile (a branch on a tile-wide value, so no divergence)
-        if tl.max(accept.to(tl.int32), axis=0) > 0:
-            worst, wpos = tl.max(best_d, axis=1, return_indices=True)
+        d = tl.where(valid, dx * dx + dy * dy + dz * dz, float("inf"))
+        best_d, best_i, worst, wpos = topk_insert(best_d, best_i, worst, wpos, col, d, c)
 
     o = offs[:, None] * K + col
     om = m[:, None] & (col < K)
