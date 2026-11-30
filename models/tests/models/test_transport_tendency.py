@@ -17,6 +17,7 @@ from omegaconf import DictConfig
 from anemoi.models.data import Batch
 from anemoi.models.data.layout import TensorLayout
 from anemoi.models.data.sources import GriddedSource
+from anemoi.models.data.time import TimeAxis
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
 from anemoi.models.preprocessing import Processors
@@ -325,16 +326,14 @@ def test_reference_state_is_latest_prognostic_input_with_its_statistics() -> Non
 def test_reference_state_keeps_the_time_of_the_latest_input_step() -> None:
     model = _tendency_model(n_step_output=1)
     model.residual = torch.nn.ModuleDict({"data": DummyResidual()})
-    reference_date = [datetime.datetime(2024, 1, 1, 12)]
+    reference_date = (datetime.datetime(2024, 1, 1, 12),)
     inputs = _source(torch.randn(1, 2, 1, 3, 3), ["prog0", "prog1", "force"]).clone(
-        time_offsets=(datetime.timedelta(hours=-6), datetime.timedelta(0)),
-        reference_date=reference_date,
+        time=TimeAxis((datetime.timedelta(hours=-6), datetime.timedelta(0)), reference_date),
     )
 
     reference = model.reference_state(Batch({"data": inputs}), grid_shard_sizes=None, model_comm_group=None)["data"]
 
-    assert reference.time_offsets == (datetime.timedelta(0),)
-    assert reference.reference_date == reference_date
+    assert reference.time == TimeAxis((datetime.timedelta(0),), reference_date)
     torch.testing.assert_close(reference.values, inputs.values[:, -1:, ..., :2])
 
 

@@ -57,9 +57,9 @@ class BaseAnemoiReader(ABC):
 
     Subclasses define :attr:`data_type`, :attr:`grid_size`, :attr:`layout`,
     :attr:`supporting_arrays` and :meth:`get_sample`, which builds its sample through
-    :func:`~anemoi.models.data.sample.create_batched_struct`. A reader whose points carry
-    their own times also overrides :meth:`measure_from_reference`. Dataset properties
-    (dates, variables, statistics, frequency, ...) are read from the opened store.
+    :func:`~anemoi.models.data.sample.create_batched_struct`. A reader with several
+    sequences also overrides :meth:`step_dates`. Dataset properties (dates, variables,
+    statistics, frequency, ...) are read from the opened store.
 
     With a reader group of more than one rank, each rank keeps only its own part of
     each sample: its share of the grid, or of each time window's observations. The DDP
@@ -252,18 +252,19 @@ class BaseAnemoiReader(ABC):
         self,
         sample: BaseSample,
         sequence: int,
-        reference: int,
+        reference_date: np.datetime64,
         positions: TimeIndices,
     ) -> BaseSample:
-        """Return ``sample`` with its time steps measured from the sample's reference time.
+        """Return ``sample`` with its time steps measured from ``reference_date``.
 
-        ``reference`` is the position of the reference time (relative offset 0) in ``sequence``
-        and ``positions`` are the positions the sample was read from. The sample gets the
-        reference date and one time offset per step (see
+        ``reference_date`` is the anchor time of the sample (relative offset 0), shared by every
+        dataset, and ``positions`` are the positions of ``sequence`` the sample was read from.
+        The sample gets a time axis with that reference date and one offset per step, from the
+        dates the steps were read at (see
         :meth:`~anemoi.models.data.sample.BaseSample.with_time_reference`); a tabular sample also
         moves its point timedeltas onto the reference time.
         """
-        reference_date = self.step_dates(sequence, reference)[0]
+        reference_date = np.datetime64(reference_date, "s")
         offsets = self.step_dates(sequence, positions) - reference_date
         return sample.with_time_reference(reference_date, offsets)
 

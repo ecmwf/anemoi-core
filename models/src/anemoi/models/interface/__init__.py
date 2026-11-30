@@ -7,6 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import datetime
 import uuid
 from typing import Optional
 
@@ -21,7 +22,10 @@ from anemoi.models.data.batch import Batch
 from anemoi.models.data.layout import TensorLayout
 from anemoi.models.data.sample import create_batched_struct
 from anemoi.models.data.sources import BaseTemplate
+from anemoi.models.data.sources import Source
 from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.time import TimeAxis
+from anemoi.models.data.time import format_offsets
 from anemoi.models.preprocessing import Processors
 from anemoi.models.preprocessing.spatial import SpatialPreprocessor
 from anemoi.models.utils.config import get_multiple_datasets_config
@@ -45,6 +49,12 @@ class AnemoiModelInterface(torch.nn.Module):
         Number of input timesteps provided to the model for each dataset and location.
     n_step_output : dict[str, int]
         Number of output timesteps predicted by the model for each dataset and location.
+    input_offsets : dict[str, list[datetime.timedelta]] | None
+        The time offsets of the input steps of each dataset, from the forecast reference time,
+        or ``None`` when the model does not know them. ``n_step_input`` counts them.
+    output_offsets : dict[str, list[datetime.timedelta]] | None
+        The time offsets of the output steps of each dataset, from the same reference time,
+        or ``None`` when the model does not know them. ``n_step_output`` counts them.
     statistics : dict
         Statistics for the data.
     metadata : dict
@@ -77,12 +87,16 @@ class AnemoiModelInterface(torch.nn.Module):
         data_types: dict[str, str],
         statistics_tendencies: dict | None = None,
         supporting_arrays: dict | None = None,
+        input_offsets: dict[str, list[datetime.timedelta]] | None = None,
+        output_offsets: dict[str, list[datetime.timedelta]] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         self.id = str(uuid.uuid4())
         self.n_step_input = n_step_input
         self.n_step_output = n_step_output
+        self.input_offsets = _checked_offsets(input_offsets, n_step_input, "input")
+        self.output_offsets = _checked_offsets(output_offsets, n_step_output, "output")
         self.statistics = statistics
         self.statistics_tendencies = statistics_tendencies
         self.metadata = metadata
@@ -224,7 +238,7 @@ class AnemoiModelInterface(torch.nn.Module):
         n_steps = n_steps or {}
         samples = {
             name: create_batched_struct(statistics=self._statistics_for(name, payload["variables"]), **payload)
-            for name, payload in payloads.items()
+            for name, payload in self._with_model_offsets(payloads, role).items()
         }
         for name, sample in samples.items():
             if name not in n_steps or not sample.layout.has_axis("time"):
@@ -261,7 +275,24 @@ class AnemoiModelInterface(torch.nn.Module):
                 batch_size=batch_size,
                 time_size=self.n_step_output[name],
             )
-            for name, payload in target_template.items()
+            for name, payload in self._with_model_offsets(target_template, "target template").items()
+        }
+
+    def _with_model_offsets(self, payloads: dict[str, dict], role: str) -> dict[str, dict]:
+        """Return ``payloads`` with the model's offsets as the ``time_offsets`` of those that give none.
+
+        The input payloads take the model's input offsets; the target forcing and template its
+        output offsets. A payload that gives its own ``time_offsets`` keeps them, to be checked
+        against the model's afterwards.
+        """
+        offsets = self.input_offsets if role == "input" else self.output_offsets
+        if offsets is None:
+            return payloads
+        return {
+            name: payload
+            if "time_offsets" in payload or name not in offsets
+            else {**payload, "time_offsets": offsets[name]}
+            for name, payload in payloads.items()
         }
 
     def unwrap_batch(
@@ -310,10 +341,10 @@ class AnemoiModelInterface(torch.nn.Module):
                 "layout": layout.axis_names,
                 **tabular_payload,
             }
-            if sample.time_offsets is not None:
-                payload["time_offsets"] = sample.time_offsets
-            if sample.reference_date is not None:
-                payload["reference_date"] = sample.reference_date[0]
+            if sample.time is not None:
+                payload["time_offsets"] = sample.time.offsets
+                if sample.time.reference is not None:
+                    payload["reference_date"] = sample.time.reference[0]
             unwrapped[dataset_name] = payload
 
         return unwrapped
@@ -340,13 +371,17 @@ class AnemoiModelInterface(torch.nn.Module):
             carry ``timedeltas`` and ``boundaries``. The ``layout`` names exactly the axes
             of ``values``, in any order; it may leave out the ``ensemble`` axis, which then
             has one member. A gridded ``time`` axis must hold the model's input steps.
-            Optional ``time_offsets`` (one ``timedelta`` per step) and ``reference_date``
-            describe the payload's times and are passed on to the outputs that carry them.
+            Optional ``time_offsets`` (one ``timedelta`` per step, from the forecast
+            reference time) and ``reference_date`` (the absolute reference time) describe the
+            payload's times. A model that knows its input offsets fills in missing
+            ``time_offsets`` and rejects different ones.
         target_template : Optional[dict[str, dict]]
             Output geometry, one payload per dataset to decode; required despite the
             default. Like an input payload without ``values``, naming the variables to decode.
             Only the datasets given here are decoded. Its ``layout`` is the layout the
-            prediction is returned in.
+            prediction is returned in. Its ``time_offsets`` default to the model's output
+            offsets, and its ``reference_date`` to the input's, so the prediction is returned
+            with ``time_offsets`` and, when the reference is known, ``reference_date``.
         target_forcing : Optional[dict[str, dict]]
             Decoder conditioning, one payload per decoded dataset, holding the forcing
             variables at the output valid times. ``None`` for decoders that take no forcings.
@@ -370,11 +405,16 @@ class AnemoiModelInterface(torch.nn.Module):
 
         # Convert input data to batch
         x = self._get_batch(x, self.n_step_input, "input")
+        x = self._placed_in_time(x, self.input_offsets, None, "input")
+        reference = x.time_reference
+
         target_forcing = self._get_batch(target_forcing, self.n_step_output, "target forcing")
+        target_forcing = self._placed_in_time(target_forcing, self.output_offsets, reference, "target forcing")
 
         target = self._get_template(
             target_template, ensemble_size=x.ensemble_size, batch_size=x.batch_size, device=x.device
         )
+        target = self._placed_in_time(target, self.output_offsets, reference, "target template")
 
         # Prepare kwargs for model's predict_step
         predict_kwargs = {
@@ -398,5 +438,73 @@ class AnemoiModelInterface(torch.nn.Module):
             pred_batch, layouts={name: payload["layout"] for name, payload in target_template.items()}
         )
 
+    @staticmethod
+    def _placed_in_time(
+        batch: Batch | dict[str, BaseTemplate],
+        offsets: dict[str, list[datetime.timedelta]] | None,
+        reference: tuple[datetime.datetime, ...] | None,
+        role: str,
+    ) -> Batch | dict[str, BaseTemplate]:
+        """Return ``batch`` with every dataset placed at the model's ``offsets`` from ``reference``.
+
+        A payload that gave no ``time_offsets`` takes the model's; one that gave them must
+        agree. A payload that gave no ``reference_date`` takes ``reference`` (the input's);
+        one that gave it must agree. Nothing is filled in for a dataset whose offsets the
+        model does not know.
+        """
+        if offsets is None:
+            return batch
+        placed = {name: _place_in_time(name, item, offsets.get(name), reference, role) for name, item in batch.items()}
+        return Batch(placed) if isinstance(batch, Batch) else placed
+
     def _update_metadata(self) -> None:
         self.model.fill_metadata(self.metadata)
+
+
+def _checked_offsets(
+    offsets: dict[str, list[datetime.timedelta]] | None,
+    n_steps: dict[str, int],
+    role: str,
+) -> dict[str, tuple[datetime.timedelta, ...]] | None:
+    """Return the per-dataset ``offsets`` as tuples, checked to count the dataset's ``n_steps``."""
+    if offsets is None:
+        return None
+    checked = {}
+    for name, dataset_offsets in offsets.items():
+        checked[name] = tuple(dataset_offsets)
+        if name in n_steps and len(checked[name]) != n_steps[name]:
+            msg = (
+                f"Dataset {name!r}: the model takes {n_steps[name]} {role} steps but was given the "
+                f"{role} offsets {format_offsets(checked[name])}."
+            )
+            raise ValueError(msg)
+    return checked
+
+
+def _place_in_time(
+    name: str,
+    item: Source | BaseTemplate,
+    offsets: tuple[datetime.timedelta, ...] | None,
+    reference: tuple[datetime.datetime, ...] | None,
+    role: str,
+) -> Source | BaseTemplate:
+    """Return ``item`` with its time axis at ``offsets`` from ``reference``, keeping what it already states."""
+    if offsets is None:
+        return item
+    if item.time is None:
+        return item.with_time(TimeAxis(offsets, reference))
+    if item.time.offsets != offsets:
+        msg = (
+            f"Dataset {name!r}: the {role} payload places its steps at the time offsets "
+            f"{format_offsets(item.time.offsets)}, but the model takes them at {format_offsets(offsets)}."
+        )
+        raise ValueError(msg)
+    if item.time.reference is None:
+        return item.with_time(item.time.with_reference(reference))
+    if reference is not None and item.time.reference != reference:
+        msg = (
+            f"Dataset {name!r}: the {role} payload is measured from the reference date "
+            f"{item.time.reference}, but the input from {reference}."
+        )
+        raise ValueError(msg)
+    return item

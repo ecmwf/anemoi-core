@@ -238,6 +238,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             metadata=metadata,
             n_step_input=self.n_step_input,
             n_step_output=self.n_step_output,
+            input_offsets=dict.fromkeys(self.dataset_names, self.task.get_input_offsets()),
+            output_offsets=dict.fromkeys(self.dataset_names, self.task.get_output_offsets()),
             supporting_arrays=supporting_arrays.copy(),
         )
 
@@ -1004,6 +1006,13 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         tuple[torch.Tensor | None, dict[str, torch.Tensor], Source]
             Loss, metrics dictionary (if validation_mode), and full predictions.
         """
+        if y_pred.time is not None and y.time is not None and y_pred.time != y.time:
+            msg = (
+                f"Dataset {dataset_name!r}: the prediction is at the times {y_pred.time} but the target "
+                f"at {y.time}; the loss compares steps at different times."
+            )
+            raise ValueError(msg)
+
         # Prepare tensors for loss/metrics computation
         y_pred_full, y_full, grid_shard_slice = self._prepare_tensors_for_loss(
             y_pred,

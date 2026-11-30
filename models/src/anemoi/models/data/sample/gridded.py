@@ -62,13 +62,7 @@ class GriddedSample(BaseSample):
     template_type: ClassVar[type[GriddedTemplate]] = GriddedTemplate
     REQUIRED_AXES: ClassVar[tuple[str, ...]] = ("time", "grid", "variables")
     OPTIONAL_AXES: ClassVar[tuple[str, ...]] = ("ensemble",)
-    _METADATA_ATTRS: ClassVar[tuple[str, ...]] = (
-        "variables",
-        "statistics",
-        "time_offsets",
-        "coordinates",
-        "shard_sizes",
-    )
+    _METADATA_ATTRS: ClassVar[tuple[str, ...]] = ("variables", "statistics", "coordinates", "shard_sizes")
 
     def _validate_layout(self) -> None:
         if not self.layout.has_axis("time"):

@@ -31,6 +31,7 @@ from anemoi.models.data import GriddedSample
 from anemoi.models.data import TabularSample
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.batch import Batch
+from anemoi.models.data.time import TimeAxis
 from anemoi.training.data.readers import TabularDataReader
 
 _DATASET_NAME = "npp_atms"
@@ -129,13 +130,16 @@ def test_tabular_reader_measures_timedeltas_from_the_reference_time() -> None:
     reader.data.dates = np.arange("2024-01-01T00", "2024-01-02T00", np.timedelta64(6, "h"), dtype="datetime64[s]")
     sample = reader.get_sample(0, [1, 2])
 
-    measured = reader.measure_from_reference(sample, sequence=0, reference=2, positions=[1, 2])
+    reference_date = np.datetime64("2024-01-01T12:00:00", "s")
+    measured = reader.measure_from_reference(sample, sequence=0, reference_date=reference_date, positions=[1, 2])
 
     # Window 0 is read at 06h and window 1 at 12h; the reference time is 12h.
     expected = torch.as_tensor(payload.timedeltas, dtype=torch.float32) + torch.tensor([-21600.0] * 2 + [0.0] * 2)
     torch.testing.assert_close(measured.timedeltas, expected)
-    assert measured.reference_date == datetime.datetime.fromisoformat("2024-01-01T12:00")
-    assert measured.time_offsets == (datetime.timedelta(hours=-6), datetime.timedelta(0))
+    assert measured.time == TimeAxis(
+        (datetime.timedelta(hours=-6), datetime.timedelta(0)),
+        (datetime.datetime.fromisoformat("2024-01-01T12:00"),),
+    )
 
 
 def test_tabular_sample_rejects_offsets_for_a_different_number_of_windows() -> None:

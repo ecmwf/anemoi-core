@@ -73,7 +73,13 @@ class TestMultiDataset:
 
         for name, reader in multi_dataset.data_readers.items():
             reader.get_sample.assert_called_once_with(0, [11, 13, 17])
-            reader.measure_from_reference.assert_called_once_with(reader.get_sample.return_value, 0, 11, [11, 13, 17])
+            # The reference date is the anchor time, shared by every reader (mock dates are seconds).
+            reader.measure_from_reference.assert_called_once_with(
+                reader.get_sample.return_value,
+                0,
+                np.datetime64(11, "s"),
+                [11, 13, 17],
+            )
             assert sample[name] is reader.get_sample.return_value
 
     def test_set_relative_date_indices_updates_contiguous_indices(self, multi_dataset: MultiDataset) -> None:

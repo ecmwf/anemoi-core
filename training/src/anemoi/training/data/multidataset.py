@@ -156,14 +156,16 @@ class MultiDataset(Dataset):
 
         Each value is the reader's :class:`~anemoi.models.data.BaseSample`, so that
         the dataloader's collate function can build a :class:`anemoi.models.data.Batch`.
-        Time offsets, and observation timedeltas, are measured from the sample's reference time.
+        Every dataset's time offsets, and observation timedeltas, are measured from the anchor
+        time of the sample, which is the reference date of them all.
         """
+        reference_date = self.anchors.times[index]
         x: dict[str, BaseSample] = {}
         for name, data_reader in self.data_readers.items():
             sequence, position = (int(v) for v in self.anchors.rows[name][index])
             time_steps = offset_time_indices(position, self.relative_date_indices[name])
             sample = data_reader.get_sample(sequence, time_steps)
-            x[name] = data_reader.measure_from_reference(sample, sequence, position, time_steps)
+            x[name] = data_reader.measure_from_reference(sample, sequence, reference_date, time_steps)
 
         return x
 

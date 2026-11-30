@@ -22,8 +22,7 @@ from anemoi.models.data.sample.base import BaseSample
 from anemoi.models.data.sample.base import host_float32
 from anemoi.models.data.sources import TabularSource
 from anemoi.models.data.sources import TabularTemplate
-from anemoi.models.data.time import as_time_offsets
-from anemoi.models.data.time import check_time_offsets
+from anemoi.models.data.time import TimeAxis
 from anemoi.models.distributed.shapes import ShardSizes
 
 
@@ -41,7 +40,7 @@ class TabularSample(BaseSample):
         ``(N,)`` time offset of each point, in seconds.
     boundaries : tuple[slice, ...]
         One slice per time window along the grid axis. The windows' times are given by
-        :attr:`time_offsets`.
+        :attr:`time`.
     shard_sizes : list[ShardSizes], optional
         Read-time sharding descriptor, one per time window.
     """
@@ -54,16 +53,10 @@ class TabularSample(BaseSample):
     template_type: ClassVar[type[TabularTemplate]] = TabularTemplate
     REQUIRED_AXES: ClassVar[tuple[str, ...]] = ("grid", "variables")
     OPTIONAL_AXES: ClassVar[tuple[str, ...]] = ("ensemble",)
-    _DYNAMIC_ATTRS: ClassVar[tuple[str, ...]] = (
-        "reference_date",
-        "coordinates",
-        "timedeltas",
-        "boundaries",
-        "shard_sizes",
-    )
+    _DYNAMIC_ATTRS: ClassVar[tuple[str, ...]] = ("coordinates", "timedeltas", "boundaries", "shard_sizes")
     # Unsharded samples collate to ``shard_sizes=None``: :class:`TabularSource` reads that as
     # replicated, whereas a list of ``None`` entries would wrongly read as sharded.
-    _OPTIONAL_DYNAMIC_ATTRS: ClassVar[tuple[str, ...]] = ("reference_date", "shard_sizes")
+    _OPTIONAL_DYNAMIC_ATTRS: ClassVar[tuple[str, ...]] = ("shard_sizes",)
 
     def _validate_layout(self) -> None:
         if self.layout.has_axis("time") or self.layout.has_axis("batch"):
@@ -83,19 +76,22 @@ class TabularSample(BaseSample):
 
         The point timedeltas the reader gives are measured from each window's own date; they are
         shifted by that window's offset, so they are measured from the reference time too and an
-        earlier window has more negative timedeltas than a later one.
+        earlier window has more negative timedeltas than a later one. This happens once: a sample
+        that already has a time axis is refused, so the points are never shifted twice (to move the
+        reference afterwards, see :meth:`~anemoi.models.data.sources.Source.rebase_time`).
         """
-        offsets = as_time_offsets(time_offsets)
-        check_time_offsets(self.__class__.__name__, offsets, self.time_size)
+        if self.time is not None:
+            msg = (
+                f"{self.__class__.__name__}: the windows are already measured from a reference time "
+                f"({self.time}); shifting their points again would move them twice."
+            )
+            raise ValueError(msg)
+        time = TimeAxis(time_offsets, None if reference_date is None else (reference_date,))
+        time.check(self.__class__.__name__, self.time_size, batch_size=1)
         shift = torch.zeros_like(self.timedeltas)
-        for window, offset in zip(self.boundaries, offsets, strict=True):
+        for window, offset in zip(self.boundaries, time.offsets, strict=True):
             shift[window] = offset.total_seconds()
-        return replace(
-            self,
-            reference_date=reference_date,
-            time_offsets=offsets,
-            timedeltas=self.timedeltas + shift,
-        )
+        return replace(self, time=time, timedeltas=self.timedeltas + shift)
 
     @classmethod
     def _collate_layout(cls, layout: TensorLayout) -> TensorLayout:
@@ -133,7 +129,7 @@ class TabularSample(BaseSample):
         shard_sizes: list[ShardSizes] | None = None,
         batch_size: int = 1,
         time_size: int | None = None,
-        reference_date: Any = None,
+        time: TimeAxis | None = None,
         **common: Any,
     ) -> TabularTemplate:
         """Build a :class:`TabularTemplate` whose ``batch_size`` samples all share this geometry.
@@ -152,7 +148,7 @@ class TabularSample(BaseSample):
             timedeltas=[timedeltas] * batch_size,
             boundaries=[boundaries] * batch_size,
             shard_sizes=None if shard_sizes is None else [shard_sizes] * batch_size,
-            reference_date=None if reference_date is None else [reference_date] * batch_size,
+            time=cls._template_time(time, batch_size),
         )
 
     @staticmethod

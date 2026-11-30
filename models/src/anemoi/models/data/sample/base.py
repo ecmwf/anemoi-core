@@ -9,7 +9,6 @@
 
 """The base class of the samples, and the helpers shared by its kinds."""
 
-import datetime
 from abc import ABC
 from abc import abstractmethod
 from collections.abc import Callable
@@ -28,10 +27,7 @@ import torch
 from anemoi.models.data.layout import TensorLayout
 from anemoi.models.data.sources import BaseTemplate
 from anemoi.models.data.sources import Source
-from anemoi.models.data.time import TimeOffsets
-from anemoi.models.data.time import as_datetime
-from anemoi.models.data.time import as_time_offsets
-from anemoi.models.data.time import check_time_offsets
+from anemoi.models.data.time import TimeAxis
 
 
 @dataclass(frozen=True, eq=False, slots=True, kw_only=True)
@@ -63,13 +59,10 @@ class BaseSample(ABC):
         ``(N, 2)`` ``(latitude, longitude)`` of each point, in **radians**.
     statistics : Mapping[str, Any], optional
         Per-statistic arrays over the variable axis, as produced by ``anemoi-datasets``.
-    time_offsets : tuple[datetime.timedelta, ...], optional
-        One offset per entry of the time axis (a gridded step or a tabular window), measured
-        from the sample's reference time (relative offset 0). Shared by every sample of a batch.
-        ``None`` when unknown.
-    reference_date : datetime.datetime, optional
-        Absolute date of the reference time, so ``reference_date + time_offsets[t]`` is the
-        time of step ``t``. ``None`` when unknown.
+    time : TimeAxis, optional
+        When the entries of the time axis (gridded steps or tabular windows) are: one offset per
+        entry from the sample's reference time, and the reference date of this one sample (see
+        :class:`~anemoi.models.data.time.TimeAxis`). ``None`` when unknown.
     """
 
     values: torch.Tensor | None
@@ -77,17 +70,17 @@ class BaseSample(ABC):
     layout: TensorLayout
     coordinates: torch.Tensor
     statistics: Mapping[str, Any] = field(default_factory=dict)
-    time_offsets: TimeOffsets | None = None
-    reference_date: datetime.datetime | None = None
+    time: TimeAxis | None = None
 
     def __post_init__(self) -> None:
-        """Check the kind's layout, then normalise the time information and check its length."""
+        """Check the kind's layout, then the time axis against it."""
         self._validate_layout()
-        object.__setattr__(self, "time_offsets", as_time_offsets(self.time_offsets))
-        if self.reference_date is not None:
-            object.__setattr__(self, "reference_date", as_datetime(self.reference_date))
-        if self.time_size is not None:
-            check_time_offsets(self.__class__.__name__, self.time_offsets, self.time_size)
+        if self.time is not None:
+            if not isinstance(self.time, TimeAxis):
+                msg = f"{self.__class__.__name__}.time must be a TimeAxis or None, got {type(self.time).__name__}."
+                raise TypeError(msg)
+            if self.time_size is not None:
+                self.time.check(self.__class__.__name__, self.time_size, batch_size=1)
 
     @abstractmethod
     def _validate_layout(self) -> None:
@@ -101,8 +94,11 @@ class BaseSample(ABC):
         ...
 
     def with_time_reference(self, reference_date: Any, time_offsets: Sequence[Any]) -> Self:
-        """Return the sample with its time steps placed at ``reference_date + time_offsets``."""
-        return replace(self, reference_date=reference_date, time_offsets=time_offsets)
+        """Return the sample with its time steps placed at ``reference_date + time_offsets``.
+
+        ``reference_date`` may be ``None`` when only the offsets are known.
+        """
+        return replace(self, time=TimeAxis(time_offsets, None if reference_date is None else (reference_date,)))
 
     @classmethod
     @abstractmethod
@@ -137,16 +133,21 @@ class BaseSample(ABC):
         ``name``, the ``batch_size``, ``ensemble_size`` and ``time_size`` of the batch to
         decode, and the arguments specific to this kind. The default passes them on
         unchanged, except for the per-sample ``layout``, which becomes the layout of the
-        collated source as in :meth:`collate`, and the ``reference_date``, which is repeated
-        for each of the ``batch_size`` samples; a kind whose template describes its geometry
-        differently converts them.
+        collated source as in :meth:`collate`, and the ``time``, whose reference date is
+        repeated for each of the ``batch_size`` samples; a kind whose template describes its
+        geometry differently converts them.
         """
         del n_points, device
         kwargs["layout"] = cls._collate_layout(kwargs["layout"])
-        reference_date = kwargs.pop("reference_date", None)
-        if reference_date is not None:
-            kwargs["reference_date"] = [reference_date] * kwargs.get("batch_size", 1)
+        kwargs["time"] = cls._template_time(kwargs.get("time"), kwargs.get("batch_size", 1))
         return cls.template_type(**kwargs)
+
+    @staticmethod
+    def _template_time(time: TimeAxis | None, batch_size: int) -> TimeAxis | None:
+        """Return the one sample's time axis repeated for the ``batch_size`` samples of a template."""
+        if time is None or time.reference is None:
+            return time
+        return time.with_reference(time.reference * batch_size)
 
     # The :class:`Source` subclass this kind collates into.
     source_type: ClassVar[type[Source]]
@@ -163,13 +164,13 @@ class BaseSample(ABC):
     OPTIONAL_AXES: ClassVar[tuple[str, ...]] = ()
 
     # Fields that describe the dataset rather than the sample: identical across the batch.
-    _METADATA_ATTRS: ClassVar[tuple[str, ...]] = ("variables", "statistics", "time_offsets")
+    _METADATA_ATTRS: ClassVar[tuple[str, ...]] = ("variables", "statistics")
 
     # Fields that vary between samples, kept as one value per sample by :meth:`_collate_dynamic_attrs`.
-    _DYNAMIC_ATTRS: ClassVar[tuple[str, ...]] = ("reference_date",)
+    _DYNAMIC_ATTRS: ClassVar[tuple[str, ...]] = ()
 
     # Dynamic fields that may be ``None``: collated to ``None`` when unset in every sample.
-    _OPTIONAL_DYNAMIC_ATTRS: ClassVar[tuple[str, ...]] = ("reference_date",)
+    _OPTIONAL_DYNAMIC_ATTRS: ClassVar[tuple[str, ...]] = ()
 
     @classmethod
     @abstractmethod
@@ -229,8 +230,9 @@ class BaseSample(ABC):
         """Collate the samples of one dataset into a batched :attr:`source_type`.
 
         The metadata (variables, statistics, layout) is shared by the samples and taken
-        once; the data and the per-sample fields are combined by the kind's hooks.
-        Samples without data are rejected: a :class:`Source` always holds data.
+        once; the time axis shares its offsets and keeps one reference date per sample (see
+        :meth:`TimeAxis.collate`); the data and the per-sample fields are combined by the
+        kind's hooks. Samples without data are rejected: a :class:`Source` always holds data.
         """
         n_without_data = sum(s.values is None for s in samples)
         if n_without_data:
@@ -251,8 +253,9 @@ class BaseSample(ABC):
         attrs = cls._collate_dynamic_attrs(samples)
         data = cls._collate_data(samples)
         validate_layout_against(name, metadata["layout"], data)
+        time = TimeAxis.collate(name, [s.time for s in samples])
 
-        return cls.source_type(name=name, values=data, **metadata, **attrs)
+        return cls.source_type(name=name, values=data, time=time, **metadata, **attrs)
 
 
 def _same_metadata(value: Any, expected: Any) -> bool:

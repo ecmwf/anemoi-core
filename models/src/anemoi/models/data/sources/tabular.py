@@ -8,11 +8,13 @@
 # nor does it submit to any jurisdiction.
 
 
+import datetime
 import logging
 from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
+from typing import Any
 
 import numpy as np
 import torch
@@ -23,8 +25,6 @@ from anemoi.models.data.flat import FlatSource
 from anemoi.models.data.sources.base import BaseTemplate
 from anemoi.models.data.sources.base import Source
 from anemoi.models.data.sources.base import _index_list
-from anemoi.models.data.sources.base import time_tree_lines
-from anemoi.models.data.time import select_time_offsets
 from anemoi.models.distributed.graph import gather_tensor
 from anemoi.models.distributed.noise import draw_noise
 from anemoi.models.distributed.shapes import ShardSizes
@@ -70,6 +70,12 @@ def _fold_members(source: "TabularSource", sample: torch.Tensor) -> torch.Tensor
         )
         raise ValueError(msg)
     return sample.flatten(ensemble_axis, grid_axis)
+
+
+def _rebased_timedeltas(timedeltas: list[torch.Tensor], delta: datetime.timedelta) -> list[torch.Tensor]:
+    """Return the per-sample point timedeltas measured from a reference moved on by ``delta``."""
+    seconds = delta.total_seconds()
+    return [t - seconds for t in timedeltas]
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -152,6 +158,10 @@ class TabularSource(Source):
         if self.values and any(sample.dtype != self.values[0].dtype for sample in self.values):
             msg = f"{self.__class__.__name__} {self.name!r} requires the same dtype for every sample."
             raise ValueError(msg)
+
+    def _rebased_payload(self, delta: datetime.timedelta) -> dict[str, Any]:
+        """The point timedeltas are measured from the reference time too, so they drop by ``delta``."""
+        return {"timedeltas": _rebased_timedeltas(self.timedeltas, delta)}
 
     @property
     def grid_size(self) -> None:
@@ -507,7 +517,7 @@ class TabularSource(Source):
         indices : int, slice, or sequence of int
             Positions along the logical *time* axis. Picks the corresponding
             boundary slices from ``boundaries`` (per sample), updating data,
-            coordinates, timedeltas, the boundary list and ``time_offsets``
+            coordinates, timedeltas, the boundary list and the time axis
             consistently. Times stay measured from the same reference time.
 
         Returns
@@ -560,14 +570,14 @@ class TabularSource(Source):
             timedeltas=new_timedeltas,
             boundaries=new_boundaries,
             shard_sizes=new_shard_sizes,
-            time_offsets=select_time_offsets(self.time_offsets, idx_list),
+            time=None if self.time is None else self.time.select(idx_list),
         )
 
     def concat_time(self, *others: "TabularSource") -> "TabularSource":
         """Return a new view with the time windows of ``others`` appended after this source's.
 
         Sample by sample, data, coordinates and timedeltas are concatenated along the node axis,
-        and the window boundaries, shard sizes and time offsets are extended accordingly. The
+        and the window boundaries, shard sizes and time axis are extended accordingly. The
         sources must share their reference dates, so their times are measured from the same reference.
 
         Parameters
@@ -591,8 +601,7 @@ class TabularSource(Source):
                 "layout": (self.layout, other.layout),
                 "ensemble size": (self.ensemble_size, other.ensemble_size),
                 "sharding": (self.shard_sizes is None, other.shard_sizes is None),
-                "reference dates": (self.reference_date, other.reference_date),
-                "time offsets known": (self.time_offsets is None, other.time_offsets is None),
+                "time axis known": (self.time is not None, other.time is not None),
             }
             mismatch = {key: values for key, values in mismatch.items() if values[0] != values[1]}
             if mismatch:
@@ -624,9 +633,7 @@ class TabularSource(Source):
             timedeltas=new_timedeltas,
             boundaries=new_boundaries,
             shard_sizes=new_shard_sizes,
-            time_offsets=(
-                None if self.time_offsets is None else tuple(o for source in sources for o in source.time_offsets)
-            ),
+            time=None if self.time is None else self.time.concat(*(other.time for other in others)),
         )
 
     def tree(self, prefix: str = "") -> Tree:
@@ -662,8 +669,8 @@ class TabularSource(Source):
             else:
                 tree.add(f"Dim {axis + 1} ({name}): {self.values[0].shape[axis]}")
 
-        for line in time_tree_lines(self):
-            tree.add(line)
+        if self.time is not None:
+            tree.add(f"Time: {self.time}")
 
         return tree
 
@@ -711,6 +718,10 @@ class TabularTemplate(BaseTemplate):
             msg = f"Inconsistent time sizes across batch samples: {sorted(time_sizes)}"
             raise ValueError(msg)
         return time_sizes.pop()
+
+    def _rebased_payload(self, delta: datetime.timedelta) -> dict[str, Any]:
+        """The point timedeltas are measured from the reference time too, so they drop by ``delta``."""
+        return {"timedeltas": _rebased_timedeltas(self.timedeltas, delta)}
 
     @property
     def node_counts(self) -> list[int]:
