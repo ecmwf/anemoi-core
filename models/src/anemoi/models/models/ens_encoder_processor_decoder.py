@@ -9,6 +9,7 @@
 
 
 import logging
+from dataclasses import dataclass
 from dataclasses import replace
 from typing import Optional
 
@@ -24,6 +25,7 @@ from anemoi.models.data.sources import BaseTemplate
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.graph import shard_tensor
 from anemoi.models.distributed.shapes import GraphShardInfo
+from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
@@ -31,6 +33,24 @@ from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ProcessedLatent:
+    """The processed hidden latent of one ensemble forward pass, with what decoding it needs."""
+
+    x_latent: Tensor  # after the latent skip connection
+    latent_noise: Tensor | None  # the processor's noise conditioning
+    edge_dtype: torch.dtype
+    fcstep: int
+    batch_ens_size: int
+    hidden_coordinates: Tensor
+    hidden_coordinates_batched: Tensor
+    hidden_batch_sizes: tuple[int, ...]
+    shard_sizes_hidden: ShardSizes
+    in_out_sharded: dict[str, bool]
+    x_skip_dict: dict[str, Tensor | None]
+    x_data_latent_dict: dict[str, Tensor]
 
 
 class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
@@ -152,6 +172,17 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         Batch
             Model output, one source per decoded dataset.
         """
+        latent = self._process_latent(batch, fcstep=fcstep, model_comm_group=model_comm_group)
+        return Batch(self._decode_latent(latent, batch, target_forcings, target_template, model_comm_group))
+
+    def _process_latent(
+        self,
+        batch: Batch,
+        *,
+        fcstep: int,
+        model_comm_group: Optional[ProcessGroup] = None,
+    ) -> ProcessedLatent:
+        """Encode the batch onto the hidden mesh, draw the noise and run the processor."""
         dataset_names = list(batch.keys())
 
         batch_size = batch.batch_size
@@ -256,7 +287,30 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         if self.latent_skip:
             x_latent_proc = x_latent_proc + x_latent
 
-        # Decoder
+        return ProcessedLatent(
+            x_latent=x_latent_proc,
+            latent_noise=latent_noise,
+            edge_dtype=x_latent.dtype,
+            fcstep=fcstep,
+            batch_ens_size=batch_ens_size,
+            hidden_coordinates=hidden_coordinates,
+            hidden_coordinates_batched=hidden_coordinates_batched,
+            hidden_batch_sizes=hidden_batch_sizes,
+            shard_sizes_hidden=shard_sizes_hidden,
+            in_out_sharded=in_out_sharded,
+            x_skip_dict=x_skip_dict,
+            x_data_latent_dict=x_data_latent_dict,
+        )
+
+    def _decode_latent(
+        self,
+        latent: ProcessedLatent,
+        batch: Batch,
+        target_forcings: Batch,
+        target_template: dict[str, BaseTemplate],
+        model_comm_group: Optional[ProcessGroup] = None,
+    ) -> dict:
+        """Decode the processed latent onto every dataset in the template that has a decoder."""
         x_out_dict = {}
         for dataset_name, target_dataset_template in target_template.items():
             if dataset_name not in self.target_datasets:
@@ -265,10 +319,10 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             target_coords, target_data_latent, shard_sizes_data, data_batch_sizes, data_timedeltas = (
                 self._assemble_target(
                     batch[dataset_name],
-                    x_data_latent_dict.get(dataset_name, None),
+                    latent.x_data_latent_dict.get(dataset_name, None),
                     target_forcings.get(dataset_name, None),
                     target_dataset_template,
-                    batch_size=batch_ens_size,
+                    batch_size=latent.batch_ens_size,
                     model_comm_group=model_comm_group,
                     dataset_name=dataset_name,
                 )
@@ -276,24 +330,24 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
 
             x_out = self._decode_rows(
                 dataset_name,
-                x_latent_proc,
+                latent.x_latent,
                 (target_coords, target_data_latent, shard_sizes_data, data_batch_sizes, data_timedeltas),
-                batch_size=batch_ens_size,
-                hidden_coordinates=hidden_coordinates,
-                hidden_coordinates_batched=hidden_coordinates_batched,
-                hidden_batch_sizes=hidden_batch_sizes,
-                shard_sizes_hidden=shard_sizes_hidden,
-                edge_dtype=x_latent.dtype,
-                keep_x_dst_sharded=in_out_sharded[dataset_name],  # keep x_out sharded iff in_out_sharded
+                batch_size=latent.batch_ens_size,
+                hidden_coordinates=latent.hidden_coordinates,
+                hidden_coordinates_batched=latent.hidden_coordinates_batched,
+                hidden_batch_sizes=latent.hidden_batch_sizes,
+                shard_sizes_hidden=latent.shard_sizes_hidden,
+                edge_dtype=latent.edge_dtype,
+                keep_x_dst_sharded=latent.in_out_sharded[dataset_name],  # keep x_out sharded iff in_out_sharded
                 model_comm_group=model_comm_group,
             )
 
             x_out_dict[dataset_name] = self._assemble_output(
                 x_out,
-                x_skip_dict.get(dataset_name, None),
+                latent.x_skip_dict.get(dataset_name, None),
                 target_dataset_template,
                 dtype=x_out.dtype,
                 dataset_name=dataset_name,
             )
 
-        return Batch(x_out_dict)
+        return x_out_dict
