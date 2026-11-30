@@ -640,7 +640,7 @@ axis ahead of ``l, m`` when passing the forward wrapper's output to the inverse.
       training_loss:
         datasets:
           your_dataset_name:
-            _target_: anemoi.training.losses.spectral.LogSpectralDistance
+            _target_: anemoi.training.losses.LogSpectralDistance
             transform: fft2d
             x_dim: 10
             y_dim: 10
@@ -678,7 +678,7 @@ regular array expected by FFT2D.
    training_loss:
      datasets:
        your_dataset_name:
-         _target_: anemoi.training.losses.spectral.SpectralCRPSLoss
+         _target_: anemoi.training.losses.SpectralCRPSLoss
          transform: fft2d
          x_dim: 256
          y_dim: 128
@@ -700,7 +700,7 @@ Gaussian-weighted nearest-neighbour weights.
    training_loss:
      datasets:
        your_dataset_name:
-         _target_: anemoi.training.losses.spectral.LogSpectralDistance  # any spectral loss
+         _target_: anemoi.training.losses.LogSpectralDistance  # any spectral loss
          transform: fft2d
          x_dim: 256
          y_dim: 128
@@ -713,7 +713,7 @@ Gaussian-weighted nearest-neighbour weights.
    training_loss:
      datasets:
        your_dataset_name:
-         _target_: anemoi.training.losses.spectral.LogSpectralDistance  # any spectral loss
+         _target_: anemoi.training.losses.LogSpectralDistance  # any spectral loss
          transform: fft2d
          x_dim: 256
          y_dim: 128
@@ -757,7 +757,7 @@ Use this for limited-area or other regular 2D fields that can be reshaped to
    training_loss:
      datasets:
        your_dataset_name:
-         _target_: anemoi.training.losses.spectral.SpectralCRPSLoss
+         _target_: anemoi.training.losses.SpectralCRPSLoss
          # Transform selection / geometry
          transform: fft2d
          x_dim: 256
@@ -800,7 +800,7 @@ supported.
    training_loss:
      datasets:
        your_dataset_name:
-         _target_: anemoi.training.losses.spectral.SpectralAMSELoss
+         _target_: anemoi.training.losses.SpectralAMSELoss
          transform: fft2d
          x_dim: 256
          y_dim: 128
@@ -887,7 +887,7 @@ Spectral losses can be combined with standard grid-point losses through
          _target_: anemoi.training.losses.combined.CombinedLoss
          losses:
            - _target_: anemoi.training.losses.MSELoss
-           - _target_: anemoi.training.losses.spectral.SpectralCRPSLoss
+           - _target_: anemoi.training.losses.SpectralCRPSLoss
              transform: fft2d
              x_dim: 256
              y_dim: 128
