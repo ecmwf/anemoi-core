@@ -9,6 +9,7 @@
 
 
 import logging
+from typing import TYPE_CHECKING
 from typing import Optional
 
 import einops
@@ -28,6 +29,7 @@ from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
 from anemoi.models.layers.graph_provider import create_graph_provider
 from anemoi.models.layers.sparse_projector import SparseProjector
+from anemoi.models.layers.utils import _uses_dropout
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
 from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
 from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
@@ -36,6 +38,9 @@ from anemoi.models.models.target_features import EncodedDataFeature
 from anemoi.models.models.target_features import create_decoding_target_features
 from anemoi.models.utils.config import COORDS_DIM
 from anemoi.utils.config import DotDict
+
+if TYPE_CHECKING:
+    from anemoi.models.data.sources.base import Source
 
 LOGGER = logging.getLogger(__name__)
 
@@ -52,6 +57,10 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
 
     The fine modules are top-level attributes (``fine_*`` and ``coarse_to_fine*``), so the parent's
     parameter names are unchanged and a pretrained global checkpoint loads into it as is.
+
+    With ``fine_level.enabled: false``, or without the regional dataset in a batch, the forward is the
+    parent's, but the fine graph and modules are still built and their parameters get no gradient
+    (DDP then needs ``find_unused_parameters``, or the fine level frozen).
     """
 
     def __init__(
@@ -81,6 +90,12 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             n_step_input=n_step_input,
             n_step_output=n_step_output,
         )
+
+    def _calculate_target_dim(self, dataset_name: str) -> int:
+        # The fine level decodes its dataset with its own target features; the parent sees no decoder for it.
+        if dataset_name == self.fine_dataset:
+            return 0
+        return super()._calculate_target_dim(dataset_name)
 
     def _static_coordinate_node_names(self) -> list[str]:
         return [*super()._static_coordinate_node_names(), self.fine_hidden_name]
@@ -126,6 +141,9 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     ) -> None:
         super()._build_networks(model_config, static_graph, dynamic_graph_config)
         self._check_fine_routing(static_graph)
+        LOGGER.info(
+            "Dataset %s is encoded and decoded by the fine level, on %s.", self.fine_dataset, self.fine_hidden_name
+        )
 
         fine_level = model_config.fine_level
         num_channels = fine_level.num_channels
@@ -174,10 +192,12 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             edge_weight_attribute=fine_level.get("noise_edge_weight_attribute"),
             row_normalize=True,
         )
-        self.fine_noise_projector = SparseProjector()
+        self.fine_noise_projector = SparseProjector(
+            num_chunks=model_config.get("sparse_projector", {}).get("num_chunks", 1)
+        )
 
         self.fine_target_features = create_decoding_target_features(
-            fine_level.decoder.target_node_features, [self.fine_dataset], self
+            fine_level.decoder.get("target_node_features", ["encoded_data"]), [self.fine_dataset], self
         )
         for feature in self.fine_target_features.features:
             if not isinstance(feature, EncodedDataFeature):  # it checks the parent's encoders; the fine one exists
@@ -196,6 +216,9 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             f"fine_level.encoder and fine_level.processor must have fine_level.num_channels ({num_channels}) channels, "
             f"got {self.fine_encoder.hidden_dim} and {self.fine_processor.num_channels}."
         )
+        # A random draw in the fine stream would shift the global noise of the next step.
+        fine_modules = (self.fine_encoder, self.coarse_to_fine, self.fine_processor, self.fine_decoder)
+        assert not any(_uses_dropout(module) for module in fine_modules), "The fine level must not use dropout."
 
     def forward(
         self,
@@ -239,7 +262,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         target_forcings: Batch,
         target_template: BaseTemplate,
         model_comm_group: Optional[ProcessGroup] = None,
-    ):
+    ) -> "Source":
         """Encode the regional dataset on the fine mesh, add the global latent, process and decode it."""
         name = self.fine_dataset
         batch_size = latent.batch_ens_size
@@ -345,7 +368,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             shard_info=BipartiteGraphShardInfo(
                 src_nodes=shard_sizes_fine, dst_nodes=flat_template.shard_sizes, edges=edge_shard_sizes
             ),
-            edge_attr=edge_attr.to(dtype=latent.edge_dtype),
+            edge_attr=edge_attr.to(dtype=x_fine_proc.dtype),
             edge_index=edge_index,
             model_comm_group=model_comm_group,
             keep_x_dst_sharded=latent.in_out_sharded[name],

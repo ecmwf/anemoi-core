@@ -390,7 +390,7 @@ class FineLevelSchema(BaseModel):
     """A regional fine stream: its dataset is encoded on a regional mesh that reads the global latent."""
 
     enabled: bool = Field(default=True)
-    "Run the fine stream. When off, the model is its parent."
+    "Run the fine stream. When off, the forward is the parent's; the fine graph and modules are still built."
     dataset: str = Field(example="lam")
     "Regional dataset encoded and decoded by the fine stream; not listed under encoders or decoders."
     hidden_nodes_name: str = Field(example="hidden_fine")
