@@ -239,13 +239,13 @@ def _source(name: str, values: torch.Tensor, graph) -> GriddedSource:
     )
 
 
-def _inputs(graph, seed: int = 1) -> Batch:
+def _inputs(graph, seed: int = 1, batch_size: int = 1) -> Batch:
     generator = torch.Generator().manual_seed(seed)
     return Batch(
         {
             name: _source(
                 name,
-                torch.randn(1, 2, ENSEMBLE_SIZE, graph[name].num_nodes, len(variables), generator=generator),
+                torch.randn(batch_size, 2, ENSEMBLE_SIZE, graph[name].num_nodes, len(variables), generator=generator),
                 graph,
             )
             for name, variables in VARIABLES.items()
@@ -295,26 +295,30 @@ def test_parameters_and_global_rollout_match_the_parent(graph, models):
     parent.load_state_dict(nested_state, strict=False)
 
     x0 = _inputs(graph[0])
-    for mode in ("on", "off", "no_lam"):
-        nested.fine_enabled = mode != "off"
-        x_nested = x0 if mode != "no_lam" else Batch({"data": x0["data"]})
-        x_parent = x0
-        torch.manual_seed(7)
-        nested_outputs = []
-        for fcstep in (0, 1):
-            y = _step(nested, x_nested, fcstep)
-            assert ("lam" in y) == (mode == "on")
-            nested_outputs.append(y["data"].values)
-            x_nested = _advance(x_nested, y)
-        nested_rng = torch.get_rng_state()
+    try:
+        for mode in ("on", "off", "no_lam"):
+            nested.fine_enabled = mode != "off"
+            x_nested = x0 if mode != "no_lam" else Batch({"data": x0["data"]})
+            x_parent = x0
+            torch.manual_seed(7)
+            nested_outputs = []
+            for fcstep in (0, 1):
+                y = _step(nested, x_nested, fcstep)
+                assert ("lam" in y) == (mode == "on")
+                nested_outputs.append(y["data"].values)
+                x_nested = _advance(x_nested, y)
+            nested_rng = torch.get_rng_state()
 
-        torch.manual_seed(7)
-        for fcstep, nested_output in zip((0, 1), nested_outputs, strict=True):
-            y = _step(parent, x_parent, fcstep)
-            assert torch.equal(y["data"].values, nested_output), f"global output differs at step {fcstep}, fine {mode}"
-            x_parent = _advance(x_parent, y)
-        assert torch.equal(torch.get_rng_state(), nested_rng), f"RNG state differs, fine {mode}"
-    nested.fine_enabled = True
+            torch.manual_seed(7)
+            for fcstep, nested_output in zip((0, 1), nested_outputs, strict=True):
+                y = _step(parent, x_parent, fcstep)
+                assert torch.equal(y["data"].values, nested_output), (
+                    f"global output differs at step {fcstep}, fine {mode}"
+                )
+                x_parent = _advance(x_parent, y)
+            assert torch.equal(torch.get_rng_state(), nested_rng), f"RNG state differs, fine {mode}"
+    finally:
+        nested.fine_enabled = True
 
     # Under CPU autocast (as anemoi-inference runs) the fine noise projection keeps its float32 matrix.
     outputs = []
@@ -380,6 +384,18 @@ def test_fine_level_reads_the_global_latent(graph, models):
     assert torch.equal(runs[0]["encoded"], runs[1]["encoded"])
     assert (runs[0]["fine"][:, margin] != runs[1]["fine"][:, margin]).any(dim=-1).all()
     assert not torch.equal(runs[0]["lam"], runs[1]["lam"])
+
+    # Two samples: changing the global input of the second leaves the regional output of the first alone.
+    x = _inputs(graph[0], batch_size=2)
+    values = x["data"].values.clone()
+    values[1] += 1.0
+    outputs = []
+    with torch.no_grad():
+        for inputs in (x, x.replace("data", x["data"].clone(values=values))):
+            torch.manual_seed(7)
+            outputs.append(_step(nested, inputs, fcstep=0)["lam"].values)
+    assert torch.equal(outputs[0][0], outputs[1][0])
+    assert not torch.equal(outputs[0][1], outputs[1][1])
 
 
 def test_misconfigured_fine_level_is_refused(graph):
