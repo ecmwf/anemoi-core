@@ -9,6 +9,7 @@
 
 
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Literal
 
@@ -116,13 +117,33 @@ class CRPS(BaseLoss):
         ens_size = preds.shape[-1]
         assert ens_size > 1, "Ensemble size must be greater than 1."
 
-        if backend == "naive":
-            return self._kernel_crps_naive(preds, targets, alpha)
-        if backend == "stable":
-            return self._kernel_crps_stable(preds, targets, alpha)
+        if backend not in ("naive", "stable"):
+            msg = f"Unknown CRPS backend {backend!r}. Expected one of: 'naive', 'stable'."
+            raise ValueError(msg)
+        kernel = self._kernel_crps_naive if backend == "naive" else self._kernel_crps_stable
 
-        msg = f"Unknown CRPS backend {backend!r}. Expected one of: 'naive', 'stable'."
-        raise ValueError(msg)
+        if not torch.is_grad_enabled():
+            return self._kernel_crps_in_chunks(kernel, preds, targets, alpha)
+        return kernel(preds, targets, alpha)
+
+    # Largest pairwise tensor (number of elements, 2**28 = 1 GiB in float32) built at once when no gradients are needed.
+    MAX_PAIRWISE_ELEMENTS = 2**28
+
+    def _kernel_crps_in_chunks(self, kernel: Callable, preds: torch.Tensor, targets: torch.Tensor, alpha: float) -> torch.Tensor:
+        """Evaluate the kernel on chunks of variables to bound memory (validation metrics, no gradients).
+
+        Each variable is scored independently, so the chunks give exactly the same values as one call. For the full
+        N320 grid, 6 steps, 87 variables and 4 member pairs the stable kernel's pairwise tensors are 4.2 GiB each and
+        several are alive at once, which does not fit next to the model on a 64 GB GPU.
+        """
+        batch, steps, n_vars, latlon, ens_size = preds.shape
+        chunk = max(1, self.MAX_PAIRWISE_ELEMENTS // (batch * steps * latlon * ens_size * ens_size))
+        if chunk >= n_vars:
+            return kernel(preds, targets, alpha)
+        return torch.cat(
+            [kernel(preds[:, :, i : i + chunk], targets[:, :, i : i + chunk], alpha) for i in range(0, n_vars, chunk)],
+            dim=2,
+        )
 
     @staticmethod
     def _kernel_crps_naive(preds: torch.Tensor, targets: torch.Tensor, alpha: float) -> torch.Tensor:
