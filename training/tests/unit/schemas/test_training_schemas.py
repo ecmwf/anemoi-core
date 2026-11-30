@@ -18,11 +18,21 @@ from anemoi.training.schemas.training import MultiscaleConfigDiskSchema
 from anemoi.training.schemas.training import MultiscaleConfigOnTheFlySchema
 from anemoi.training.schemas.training import MultiScaleLossSchema
 from anemoi.training.schemas.training import OptimizerSchema
+from anemoi.training.schemas.training import TargetWeightedLossSchema
 from anemoi.training.schemas.training import TimeAggregateLossWrapperSchema
 
 _TIME_AGG_CFG = {
     "_target_": "anemoi.training.losses.aggregate.TimeAggregateLossWrapper",
     "time_aggregation_types": ["mean", "diff"],
+    "loss_fn": {
+        "_target_": "anemoi.training.losses.MSELoss",
+        "scalers": ["node_weights"],
+    },
+}
+
+_TARGET_WEIGHTED_CFG = {
+    "_target_": "anemoi.training.losses.TargetWeightedLoss",
+    "zero_target_weights": {"tp": 0.5},
     "loss_fn": {
         "_target_": "anemoi.training.losses.MSELoss",
         "scalers": ["node_weights"],
@@ -279,6 +289,7 @@ def test_combined_loss_with_multiscale_mixed_mode_rejected() -> None:
 _LOSS_WRAPPERS = [
     pytest.param(TimeAggregateLossWrapperSchema, _TIME_AGG_CFG, "loss_fn", id="time_aggregate"),
     pytest.param(MultiScaleLossSchema, _MULTISCALE_BASE, "per_scale_loss", id="multiscale"),
+    pytest.param(TargetWeightedLossSchema, _TARGET_WEIGHTED_CFG, "loss_fn", id="target_weighted"),
 ]
 
 
