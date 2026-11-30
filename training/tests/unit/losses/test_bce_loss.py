@@ -231,7 +231,71 @@ def test_saturated_inputs_give_finite_loss_and_gradients(dtype: torch.dtype) -> 
 
     assert out.dtype == torch.float32
     assert torch.isfinite(out)
-    assert torch.isfinite(pred.grad).all()
+    # float16 is not supported near saturation: gradients up to ~1/eps can overflow to inf, but never NaN.
+    if dtype == torch.float16:
+        assert not torch.isnan(pred.grad).any()
+    else:
+        assert torch.isfinite(pred.grad).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("kwargs", [{}, {"focal_gamma": 2.0, "alpha": 0.25}], ids=["bce", "focal"])
+def test_wrong_side_saturated_points_get_gradient_of_correct_sign(dtype: torch.dtype, kwargs: dict) -> None:
+    # Confidently wrong (and out of range) predictions must keep a gradient that points towards the target.
+    values = [0.0, -0.1, 1e-8, 1.0, 1.1]
+    targets = [1.0, 1.0, 1.0, 0.0, 0.0]
+    pred = torch.tensor(values, dtype=dtype).reshape(1, 1, 1, 5, 1).requires_grad_(True)
+    target = torch.tensor(targets, dtype=torch.float32).reshape(1, 1, 1, 5, 1)
+    loss = BinaryCrossEntropyLoss(**kwargs)
+    loss.add_scaler(TensorDim.GRID, torch.ones(5) / 5)
+
+    out = loss(_src(pred), _src(target))
+    out.backward()
+
+    assert out.dtype == torch.float32
+    assert torch.isfinite(out)
+    # float16 is not supported near saturation: gradients up to ~1/eps can overflow to inf (sign kept), not NaN.
+    if dtype == torch.float16:
+        assert not torch.isnan(pred.grad).any()
+    else:
+        assert torch.isfinite(pred.grad).all()
+    grad = pred.grad.float()
+    assert torch.all(grad[target == 1] < 0)
+    assert torch.all(grad[target == 0] > 0)
+
+
+def test_sigmoid_in_range_matches_binary_cross_entropy_with_logits() -> None:
+    logits = torch.tensor([-10.0, 10.0, -2.0, 2.0, -0.5, 0.5, 3.0, -3.0, 0.0, 1.0, -1.0, 5.0])
+    target = torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])
+    z = logits.reshape(1, 1, 1, GRID, 1).requires_grad_(True)
+    y = target.reshape(1, 1, 1, GRID, 1)
+
+    out = _loss()(_src(torch.sigmoid(z)), _src(y))
+    out.backward()
+
+    z_ref = logits.reshape(1, 1, 1, GRID, 1).requires_grad_(True)
+    expected = F.binary_cross_entropy_with_logits(z_ref, y)
+    expected.backward()
+
+    torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-4)
+    torch.testing.assert_close(z.grad, z_ref.grad, rtol=1e-3, atol=1e-5)
+
+
+def test_sigmoid_out_of_range_logits_keep_gradient_of_correct_sign() -> None:
+    # Beyond about +-log(1/eps) the prediction is clamped but the gradient keeps its sign.
+    # Logit +20 is avoided: the sigmoid rounds to exactly 1.0 in float32 and its own gradient is zero.
+    z = torch.tensor([-20.0, 15.0]).reshape(1, 1, 1, 2, 1).requires_grad_(True)
+    target = torch.tensor([1.0, 0.0]).reshape(1, 1, 1, 2, 1)
+    loss = BinaryCrossEntropyLoss()
+    loss.add_scaler(TensorDim.GRID, torch.ones(2) / 2)
+
+    out = loss(_src(torch.sigmoid(z)), _src(target))
+    out.backward()
+
+    assert torch.isfinite(out)
+    assert torch.isfinite(z.grad).all()
+    assert z.grad[0, 0, 0, 0, 0] < 0
+    assert z.grad[0, 0, 0, 1, 0] > 0
 
 
 def test_cpu_autocast_bfloat16_computes_in_float32() -> None:

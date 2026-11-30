@@ -62,8 +62,20 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
 
         The loss is computed in float32 with autocast disabled, using explicit logarithms (the fused
         ``torch.nn.functional.binary_cross_entropy`` is not allowed under CUDA autocast).
-        The prediction is clamped to :math:`[\epsilon, 1 - \epsilon]`, so saturated predictions (exactly 0 or 1)
-        give a finite loss, and a zero gradient on the clamped side.
+        The loss value uses the prediction clamped to :math:`[\epsilon, 1 - \epsilon]`, so saturated predictions
+        (exactly 0 or 1) give a finite loss. Outside that range the gradient is the one at the nearest bound
+        (a straight-through clamp), so it stays non-zero and points the right way: confidently wrong points,
+        including values outside [0, 1] from leaky bounds, keep learning.
+
+        Use a bounding that keeps a gradient, such as ``SigmoidBounding`` or a leaky bounding
+        (``LeakyHardtanhBounding``), both in ``anemoi.models.layers.bounding``. A plain ``HardtanhBounding``
+        has zero gradient outside its range, which the loss cannot recover. Likewise, once a sigmoid output
+        rounds to exactly 0 or 1 its own derivative is zero, so no loss can recover those points
+        (in float32 this happens for logits above about 17).
+
+        Gradients near saturation are as large as about :math:`1 / \epsilon` (times the weights). In float16
+        they can exceed the maximum representable value (65504) and overflow, so float16 is not supported
+        near saturation: train with bfloat16 or float32 mixed precision.
 
         Points where the target is NaN are always excluded, whatever ``ignore_nans``, because the BCE of a
         zero-filled point is not zero. Excluded points contribute nothing to the loss and are also removed from
@@ -82,7 +94,10 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
         pos_weight : float, optional
             Extra factor > 0 on the positive term, by default 1.0.
         eps : float, optional
-            Clamp of the prediction to [eps, 1 - eps], by default 1e-6.
+            Clamp of the prediction to [eps, 1 - eps], by default 1e-6. With a sigmoid output the gradient is
+            exact for logits within about :math:`\pm\log(1/\epsilon)` (about :math:`\pm 13.8` at the default).
+            Beyond that it keeps the right sign but shrinks roughly as :math:`p / \epsilon` in the lower tail
+            and :math:`(1 - p) / \epsilon` in the upper tail, until the sigmoid itself saturates (see above).
         ignore_nans : bool, optional
             Also exclude points where the prediction is NaN, by default False.
         """
@@ -122,7 +137,10 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
             Pointwise loss in float32
         """
         with torch.autocast(device_type=pred.device.type, enabled=False):
-            p = pred.float().clamp(self.eps, 1.0 - self.eps)
+            # Straight-through clamp in float32: the forward value is clamped to [eps, 1 - eps], the gradient
+            # passes through unchanged. In float16 or bfloat16, 1 - eps would round to 1 and log1p(-p) to -inf.
+            pf = pred.float()
+            p = pf + (pf.clamp(self.eps, 1.0 - self.eps) - pf).detach()
             y = target.float()
 
             pos = -torch.log(p)
