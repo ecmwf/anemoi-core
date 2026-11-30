@@ -1,0 +1,358 @@
+# (C) Copyright 2026 Anemoi contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation
+# nor does it submit to any jurisdiction.
+
+
+import logging
+from typing import Optional
+
+import einops
+import torch
+from hydra.utils import instantiate
+from torch import Tensor
+from torch.distributed.distributed_c10d import ProcessGroup
+from torch_geometric.data import HeteroData
+
+from anemoi.models.data.batch import Batch
+from anemoi.models.data.sources import BaseTemplate
+from anemoi.models.data_indices.collection import IndexCollection
+from anemoi.models.distributed.graph import shard_tensor
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
+from anemoi.models.distributed.shapes import GraphShardInfo
+from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.distributed.utils import model_is_distributed
+from anemoi.models.layers.graph_provider import ProjectionGraphProvider
+from anemoi.models.layers.graph_provider import create_graph_provider
+from anemoi.models.layers.sparse_projector import SparseProjector
+from anemoi.models.models.encoder_processor_decoder import EncoderSource
+from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
+from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
+from anemoi.models.models.ens_encoder_processor_decoder import ProcessedLatent
+from anemoi.models.models.target_features import EncodedDataFeature
+from anemoi.models.models.target_features import create_decoding_target_features
+from anemoi.models.utils.config import COORDS_DIM
+from anemoi.utils.config import DotDict
+
+LOGGER = logging.getLogger(__name__)
+
+
+class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
+    """Ensemble model with a one-way fine stream over a regional dataset.
+
+    The global path is the parent's, unchanged. The regional dataset (``fine_level.dataset``) is
+    encoded onto a regional hidden mesh (``fine_level.hidden_nodes_name``). That fine latent receives
+    the detached global latent through a coarse-to-fine mapper, runs through its own processor,
+    conditioned on the global noise projected onto the fine mesh, and is decoded onto the regional
+    dataset. Nothing flows back to the global path, and no random numbers are drawn, so the global
+    output and the RNG stream are those of the parent.
+
+    The fine modules are top-level attributes (``fine_*`` and ``coarse_to_fine*``), so the parent's
+    parameter names are unchanged and a pretrained global checkpoint loads into it as is.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_config: DotDict,
+        static_graph_data: HeteroData,
+        dynamic_graph_config: DotDict,
+        data_indices: dict[str, IndexCollection],
+        statistics: dict[str, dict],
+        n_step_input: dict[str, int],
+        n_step_output: dict[str, int],
+    ) -> None:
+        # Read before super().__init__, which keeps the coordinates of the fine mesh (see
+        # _static_coordinate_node_names) and builds the fine modules.
+        fine_level = DotDict(model_config).fine_level
+        self.fine_enabled = fine_level.get("enabled", True)
+        self.fine_dataset = fine_level.dataset
+        self.fine_hidden_name = fine_level.hidden_nodes_name
+        super().__init__(
+            model_config=model_config,
+            static_graph_data=static_graph_data,
+            dynamic_graph_config=dynamic_graph_config,
+            data_indices=data_indices,
+            statistics=statistics,
+            n_step_input=n_step_input,
+            n_step_output=n_step_output,
+        )
+
+    def _static_coordinate_node_names(self) -> list[str]:
+        return [*super()._static_coordinate_node_names(), self.fine_hidden_name]
+
+    def _check_fine_routing(self, static_graph: HeteroData) -> None:
+        """The fine dataset and mesh must stay out of the parent's routing, and exist in the graph."""
+        name, fine_hidden = self.fine_dataset, self.fine_hidden_name
+        assert name in self.dataset_names, (
+            f"fine_level.dataset '{name}' is not one of the datasets {self.dataset_names}."
+        )
+        assert name not in self.input_datasets and name not in self.target_datasets, (
+            f"Dataset '{name}' is encoded or decoded by model.encoders/decoders; the fine level encodes and decodes "
+            "it, so remove it from those."
+        )
+        assert len(self.hidden_names) == 1 and fine_hidden not in self.hidden_names, (
+            f"The fine level needs one global hidden mesh and its own fine mesh, got global meshes {self.hidden_names} "
+            f"and fine mesh '{fine_hidden}'. Route every dataset (including '{name}') to the global mesh in "
+            "model.model.hidden_nodes_name."
+        )
+        assert self.is_dataset_static[name], f"The fine-level dataset '{name}' must be gridded."
+        for edge_type in self._fine_edge_types().values():
+            assert edge_type in static_graph.edge_types, f"The graph has no '{edge_type}' edges for the fine level."
+
+    def _fine_edge_types(self) -> dict[str, tuple[str, str, str]]:
+        name, fine_hidden, hidden = self.fine_dataset, self.fine_hidden_name, self.hidden_names[0]
+        return {
+            "encoder": (name, "to", fine_hidden),
+            "coarse_to_fine": (hidden, "to", fine_hidden),
+            "processor": (fine_hidden, "to", fine_hidden),
+            "decoder": (fine_hidden, "to", name),
+        }
+
+    def _build_networks(
+        self,
+        model_config: DotDict,
+        static_graph: HeteroData,
+        dynamic_graph_config: DotDict,
+    ) -> None:
+        super()._build_networks(model_config, static_graph, dynamic_graph_config)
+        self._check_fine_routing(static_graph)
+
+        fine_level = model_config.fine_level
+        num_channels = fine_level.num_channels
+        edge_types = self._fine_edge_types()
+
+        def graph_provider(component: str, mapper_config: DotDict):
+            src, _, dst = edge_types[component]
+            return create_graph_provider(
+                graph=static_graph[edge_types[component]],
+                edge_attribute_names=mapper_config.get("sub_graph_edge_attributes"),
+                src_size=static_graph[src].num_nodes,
+                dst_size=static_graph[dst].num_nodes,
+                trainable_size=mapper_config.get("trainable_size", 0),
+            )
+
+        self.fine_encoder_graph_provider = graph_provider("encoder", fine_level.encoder)
+        self.fine_encoder = instantiate(
+            fine_level.encoder,
+            _recursive_=False,  # Avoids instantiation of layer_kernels here
+            in_channels_src=self.input_dim[self.fine_dataset],
+            in_channels_dst=COORDS_DIM + self.node_attributes.num_trainable_parameters[self.fine_hidden_name],
+            edge_dim=self.fine_encoder_graph_provider.edge_dim,
+        )
+
+        self.coarse_to_fine_graph_provider = graph_provider("coarse_to_fine", fine_level.coarse_to_fine)
+        self.coarse_to_fine = instantiate(
+            fine_level.coarse_to_fine,
+            _recursive_=False,
+            in_channels_src=self.latent_aggregator.hidden_dim,
+            in_channels_dst=num_channels,
+            out_channels_dst=num_channels,
+            edge_dim=self.coarse_to_fine_graph_provider.edge_dim,
+        )
+
+        self.fine_processor_graph_provider = graph_provider("processor", fine_level.processor)
+        self.fine_processor = instantiate(
+            fine_level.processor,
+            _recursive_=False,
+            edge_dim=self.fine_processor_graph_provider.edge_dim,
+        )
+
+        # The global noise conditioning, projected onto the fine mesh: no second draw from the RNG.
+        self.fine_noise_projection = ProjectionGraphProvider(
+            graph=static_graph,
+            edges_name=edge_types["coarse_to_fine"],
+            edge_weight_attribute=fine_level.get("noise_edge_weight_attribute"),
+            row_normalize=True,
+        )
+        self.fine_noise_projector = SparseProjector()
+
+        self.fine_target_features = create_decoding_target_features(
+            fine_level.decoder.target_node_features, [self.fine_dataset], self
+        )
+        for feature in self.fine_target_features.features:
+            if not isinstance(feature, EncodedDataFeature):  # it checks the parent's encoders; the fine one exists
+                feature.validate()
+        self.fine_decoder_graph_provider = graph_provider("decoder", fine_level.decoder.mapper)
+        self.fine_decoder = instantiate(
+            fine_level.decoder.mapper,
+            _recursive_=False,
+            in_channels_src=num_channels,
+            in_channels_dst=self.fine_target_features.dim,
+            out_channels_dst=self.output_dim[self.fine_dataset],
+            edge_dim=self.fine_decoder_graph_provider.edge_dim,
+        )
+
+        assert self.fine_encoder.hidden_dim == num_channels and self.fine_processor.num_channels == num_channels, (
+            f"fine_level.encoder and fine_level.processor must have fine_level.num_channels ({num_channels}) channels, "
+            f"got {self.fine_encoder.hidden_dim} and {self.fine_processor.num_channels}."
+        )
+
+    def forward(
+        self,
+        batch: Batch,
+        target_forcings: Batch,
+        target_template: dict[str, BaseTemplate],
+        *,
+        fcstep: int = 0,
+        model_comm_group: Optional[ProcessGroup] = None,
+        **kwargs,
+    ) -> Batch:
+        """Forward pass: the parent's, plus the fine-level output when the regional dataset is predicted.
+
+        With the fine level off, or without the regional dataset in the batch or the template, this is
+        the parent's forward.
+        """
+        name = self.fine_dataset
+        if not self.fine_enabled or name not in batch or name not in target_template:
+            return super().forward(
+                batch,
+                target_forcings,
+                target_template,
+                fcstep=fcstep,
+                model_comm_group=model_comm_group,
+                **kwargs,
+            )
+        if model_is_distributed(model_comm_group):
+            raise NotImplementedError("The fine level does not support model sharding; use one GPU per model.")
+
+        latent = self._process_latent(batch, fcstep=fcstep, model_comm_group=model_comm_group)
+        x_out_dict = self._decode_latent(latent, batch, target_forcings, target_template, model_comm_group)
+        x_out_dict[name] = self._forward_fine(
+            latent, batch, target_forcings, target_template[name], model_comm_group=model_comm_group
+        )
+        return Batch(x_out_dict)
+
+    def _forward_fine(
+        self,
+        latent: ProcessedLatent,
+        batch: Batch,
+        target_forcings: Batch,
+        target_template: BaseTemplate,
+        model_comm_group: Optional[ProcessGroup] = None,
+    ):
+        """Encode the regional dataset on the fine mesh, add the global latent, process and decode it."""
+        name = self.fine_dataset
+        batch_size = latent.batch_ens_size
+
+        fine_coordinates = self._hidden_coordinates(self.fine_hidden_name).to(batch.device)
+        x_fine = einops.repeat(latlons_to_sincos(fine_coordinates), "n f -> (repeat n) f", repeat=batch_size)
+        fine_trainable_parameters = self.node_attributes(self.fine_hidden_name, batch_size=batch_size)
+        if fine_trainable_parameters is not None:
+            x_fine = torch.cat([x_fine, fine_trainable_parameters], dim=-1)
+        shard_sizes_fine = get_shard_sizes(x_fine, 0, model_comm_group)
+        x_fine = shard_tensor(x_fine, 0, shard_sizes_fine, model_comm_group)
+
+        # Encoder
+        data_coords, x_data, x_skip, shard_sizes_data, _, _ = self._assemble_input(
+            batch[name], batch_size=batch_size, model_comm_group=model_comm_group, dataset_name=name
+        )
+        edge_attr, edge_index, edge_shard_sizes = self.fine_encoder_graph_provider.get_edges(
+            batch_size=batch_size,
+            src_coords=data_coords,
+            dst_coords=fine_coordinates,
+            model_comm_group=model_comm_group,
+        )
+        source = EncoderSource(
+            dataset_name=name,
+            x_data_latent=x_data,
+            x_skip=x_skip,
+            edge_attr=edge_attr.to(dtype=x_data.dtype),
+            edge_index=edge_index,
+            shard_info=BipartiteGraphShardInfo(
+                src_nodes=shard_sizes_data, dst_nodes=shard_sizes_fine, edges=edge_shard_sizes
+            ),
+        )
+        source = self._condition_source(source, latent.fcstep)
+        x_data_latent, x_fine = self.fine_encoder(
+            (source.x_data_latent, x_fine),
+            batch_size=batch_size,
+            shard_info=source.shard_info,
+            edge_attr=source.edge_attr,
+            edge_index=source.edge_index,
+            model_comm_group=model_comm_group,
+            keep_x_dst_sharded=True,
+        )
+
+        # Coarse to fine: the fine nodes attend to the global latent, detached so that the regional
+        # loss does not train the global model.
+        edge_attr, edge_index, edge_shard_sizes = self.coarse_to_fine_graph_provider.get_edges(
+            batch_size=batch_size,
+            src_coords=latent.hidden_coordinates,
+            dst_coords=fine_coordinates,
+            model_comm_group=model_comm_group,
+        )
+        x_fine = x_fine + self.coarse_to_fine(
+            (latent.x_latent.detach(), x_fine),
+            batch_size=batch_size,
+            shard_info=BipartiteGraphShardInfo(
+                src_nodes=latent.shard_sizes_hidden, dst_nodes=shard_sizes_fine, edges=edge_shard_sizes
+            ),
+            edge_attr=edge_attr.to(dtype=latent.edge_dtype),
+            edge_index=edge_index,
+            model_comm_group=model_comm_group,
+            keep_x_dst_sharded=True,
+        )
+
+        # Processor
+        noise_kwargs = {}
+        if latent.latent_noise is not None:
+            noise_kwargs["cond"] = self._fine_noise(latent.latent_noise.detach(), batch_size)
+        edge_attr, edge_index, edge_shard_sizes = self.fine_processor_graph_provider.get_edges(
+            src_coords=fine_coordinates,
+            dst_coords=fine_coordinates,
+            batch_size=batch_size,
+            model_comm_group=model_comm_group,
+        )
+        x_fine_proc = self.fine_processor(
+            x=x_fine,
+            batch_size=batch_size,
+            shard_info=GraphShardInfo(nodes=shard_sizes_fine, edges=edge_shard_sizes),
+            edge_attr=edge_attr.to(device=x_fine.device, dtype=x_fine.dtype),
+            edge_index=edge_index.to(x_fine.device),
+            model_comm_group=model_comm_group,
+            **noise_kwargs,
+        )
+        if self.latent_skip:
+            x_fine_proc = x_fine_proc + x_fine
+
+        # Decoder
+        flat_template = target_template.flatten()
+        x_target = self.fine_target_features.tensor(
+            batch[name],
+            x_data_latent,
+            target_forcings.get(name, None),
+            flat_template,
+            batch_size=batch_size,
+            model_comm_group=model_comm_group,
+            dataset_name=name,
+        )
+        edge_attr, edge_index, edge_shard_sizes = self.fine_decoder_graph_provider.get_edges(
+            batch_size=batch_size,
+            src_coords=fine_coordinates,
+            dst_coords=flat_template.coordinates,
+            model_comm_group=model_comm_group,
+        )
+        x_out = self.fine_decoder(
+            (x_fine_proc, x_target),
+            batch_size=batch_size,
+            shard_info=BipartiteGraphShardInfo(
+                src_nodes=shard_sizes_fine, dst_nodes=flat_template.shard_sizes, edges=edge_shard_sizes
+            ),
+            edge_attr=edge_attr.to(dtype=latent.edge_dtype),
+            edge_index=edge_index,
+            model_comm_group=model_comm_group,
+            keep_x_dst_sharded=latent.in_out_sharded[name],
+        )
+        return self._assemble_output(x_out, source.x_skip, target_template, dtype=x_out.dtype, dataset_name=name)
+
+    def _fine_noise(self, latent_noise: Tensor, batch_size: int) -> Tensor:
+        """The global noise conditioning, one row per global node, averaged onto the fine nodes."""
+        noise = einops.rearrange(latent_noise, "(batch grid) vars -> batch grid vars", batch=batch_size)
+        matrix = self.fine_noise_projection.get_edges(device=noise.device, dtype=noise.dtype)
+        noise = self.fine_noise_projector(noise, matrix)
+        return einops.rearrange(noise, "batch grid vars -> (batch grid) vars")
