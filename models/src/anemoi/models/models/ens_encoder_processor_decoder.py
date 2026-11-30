@@ -249,6 +249,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             edge_attr=processor_edge_attr,
             edge_index=processor_edge_index,
             model_comm_group=model_comm_group,
+            graph_cache_key=hidden_name,
             **noise_kwargs,
         )
 

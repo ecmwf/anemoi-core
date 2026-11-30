@@ -249,6 +249,52 @@ class TestGraphTransformerProcessor:
         assert build_halo.call_count == 2
         assert len(graphtransformer_processor._halo_info_cache) == 2
 
+    def test_processor_keeps_equal_layouts_separate_by_graph_identity(
+        self, graphtransformer_processor, monkeypatch
+    ):
+        group = Mock()
+        shard_info = GraphShardInfo(nodes=[60, 40], edges=[120, 80])
+        x = torch.empty(60, graphtransformer_processor.num_channels)
+        edge_index = torch.empty(2, 120, dtype=torch.long)
+        halo_a = Mock(spec=HaloInfo)
+        halo_b = Mock(spec=HaloInfo)
+
+        monkeypatch.setattr(
+            "anemoi.models.layers.processor.model_is_distributed",
+            lambda _group: True,
+        )
+        monkeypatch.setattr(
+            "anemoi.models.layers.processor.halo_cache_specs",
+            lambda graph_shard_info, _group: (tuple(graph_shard_info.nodes), tuple(graph_shard_info.edges)),
+        )
+        monkeypatch.setattr(
+            "anemoi.models.layers.processor.build_graph_partition_from_shard_info",
+            Mock(),
+        )
+        build_halo = Mock(side_effect=[halo_a, halo_b])
+        monkeypatch.setattr("anemoi.models.layers.processor.build_halo_info", build_halo)
+
+        assert (
+            graphtransformer_processor._get_or_build_cached_halo_info(
+                x, edge_index, shard_info, 1, group, graph_cache_key="domain_a_hidden"
+            )
+            is halo_a
+        )
+        assert (
+            graphtransformer_processor._get_or_build_cached_halo_info(
+                x, edge_index, shard_info, 1, group, graph_cache_key="domain_b_hidden"
+            )
+            is halo_b
+        )
+        assert (
+            graphtransformer_processor._get_or_build_cached_halo_info(
+                x, edge_index, shard_info, 1, group, graph_cache_key="domain_a_hidden"
+            )
+            is halo_a
+        )
+        assert build_halo.call_count == 2
+        assert len(graphtransformer_processor._halo_info_cache) == 2
+
     def test_unsorted_edges_are_sorted_before_forward(
         self, graphtransformer_processor, graphtransformer_init, graph_provider
     ):

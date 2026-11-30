@@ -531,6 +531,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         assert dataset_name is not None, "dataset_name must be provided when using multiple datasets."
 
         flat_target_spec: "FlatSource" = target_spec.flatten()
+        grid_shard_sizes = flat_target_spec.shard_sizes
 
         target_features = self.decoders_target_input[self.dataset2decoder[dataset_name]]
         x_target_node_features = target_features.tensor(
@@ -546,7 +547,6 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         target_coords = flat_target_spec.coordinates
         target_timedeltas = flat_target_spec.timedeltas
-        grid_shard_sizes = flat_target_spec.shard_sizes
         target_batch_sizes = gathered_batch_sizes(flat_target_spec.batch_sizes, grid_shard_sizes)
         if grid_shard_sizes is not None:
             target_coords = gather_tensor(target_coords, dim=0, sizes=grid_shard_sizes, mgroup=model_comm_group)
@@ -965,6 +965,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             edge_attr=processor_edge_attr,
             edge_index=processor_edge_index,
             model_comm_group=model_comm_group,
+            graph_cache_key=hidden_name,
         )
 
         # Latent skip connection

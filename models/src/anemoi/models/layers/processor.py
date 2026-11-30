@@ -569,6 +569,7 @@ class GraphTransformerProcessor(BaseProcessor):
         shard_info: GraphShardInfo,
         batch_size: int,
         model_comm_group: Optional[ProcessGroup],
+        graph_cache_key: Optional[str] = None,
     ) -> Optional[HaloInfo]:
         """Return a halo plan shared by all layers for this graph layout.
 
@@ -589,7 +590,10 @@ class GraphTransformerProcessor(BaseProcessor):
             )
         assert shard_info.edges_are_sharded(), "Halo strategy requires edges to be sharded"
 
-        cache_specs = halo_cache_specs(shard_info, model_comm_group)
+        # Different static domain graphs can have identical per-rank node and
+        # edge counts. Include the graph identity so those layouts do not
+        # accidentally share topology-dependent halo metadata.
+        cache_specs = (graph_cache_key, *halo_cache_specs(shard_info, model_comm_group))
         if cache_specs in self._halo_info_cache:
             halo_info = self._halo_info_cache[cache_specs]
             self._cached_halo_info = halo_info
@@ -631,6 +635,7 @@ class GraphTransformerProcessor(BaseProcessor):
         edge_index: Adj,
         model_comm_group: Optional[ProcessGroup] = None,
         edges_are_dst_sorted: bool = True,
+        graph_cache_key: Optional[str] = None,
         *args,
         **kwargs,
     ) -> Tensor:
@@ -655,6 +660,9 @@ class GraphTransformerProcessor(BaseProcessor):
             Edges from graph providers already are. Pass False for custom full-graph
             edges that are not ordered this way. If edges are already sharded, each rank
             is expected to already have the right edges for its local destination nodes.
+        graph_cache_key : str, optional
+            Stable identity of the static graph. This disambiguates domain graphs
+            that happen to have identical sharding layouts.
         *args : tuple
             Additional positional arguments.
         **kwargs : dict
@@ -693,6 +701,7 @@ class GraphTransformerProcessor(BaseProcessor):
                 shard_info,
                 batch_size,
                 model_comm_group,
+                graph_cache_key,
             )
 
         x, edge_attr = self.run_layers(
