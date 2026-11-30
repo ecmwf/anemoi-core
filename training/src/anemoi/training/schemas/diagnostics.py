@@ -18,11 +18,16 @@ from pydantic import BaseModel as PydanticBaseModel
 from pydantic import Field
 from pydantic import NonNegativeInt
 from pydantic import PositiveInt
+from pydantic import field_validator
 from pydantic import model_validator
 from pydantic import root_validator
 
 from anemoi.training.diagnostics.mlflow import MAX_PARAMS_LENGTH
 from anemoi.training.schemas.training import GenericSchema
+from anemoi.training.utils.hyperparameters import HYPERPARAMETERS_FOR_RESUME
+from anemoi.training.utils.hyperparameters import INIT_HYPERPARAMETERS
+from anemoi.training.utils.hyperparameters import OPTIONAL_HYPERPARAMETERS_FOR_INFERENCE_CONVERSION
+from anemoi.training.utils.hyperparameters import REQUIRED_HYPERPARAMETERS_FOR_INFERENCE_CONVERSION
 from anemoi.utils.schemas import BaseModel
 
 LOGGER = logging.getLogger(__name__)
@@ -203,7 +208,7 @@ class BatchOutputPlotSchema(PydanticBaseModel):
     plot_fn: BatchOutputPlotFnSchema
     "Hydra-instantiable plot function (use ``_partial_: true``)."
     with_auxiliary: bool = Field(default=False)
-    "Forward the auxiliary tensor (e.g. corrupted targets) to ``plot_fn``."
+    "Forward the auxiliary tensor (e.g. noisy targets) to ``plot_fn``."
     members: list[int] | int | None = Field(default=None)
     "Ensemble members to select; None means adapter default (all for ensembles)."
     dataset_names: list[str] = Field(default_factory=lambda: ["data"], examples=["data"])
@@ -342,12 +347,61 @@ class Debug(BaseModel):
     "Activate anomaly detection. This will detect and trace back NaNs/Infs, but slow down training."
 
 
-class CheckpointSchema(BaseModel):
+class CheckpointingSchema(BaseModel):
     save_frequency: int | None
     "Frequency at which to save the checkpoints."
     num_models_saved: int
     "Number of model checkpoint to save. Only the last num_models_saved checkpoints will be kept. \
             If set to -1, all checkpoints are kept"
+
+
+class CheckpointSchema(BaseModel):
+    every_n_minutes: CheckpointingSchema | None = None
+    "Checkpointing by time interval."
+    every_n_epochs: CheckpointingSchema | None = None
+    "Checkpointing by epoch frequency."
+    every_n_train_steps: CheckpointingSchema | None = None
+    "Checkpointing by training step frequency."
+    exclude_hyperparameters: list[str] = Field(default_factory=list)
+    "Init arguments of the training module not to store as hyperparameters in the checkpoint. \
+            Only those in OPTIONAL_HYPERPARAMETERS_FOR_INFERENCE_CONVERSION can be excluded; none at present. \
+            The graph is not a hyperparameter: the model builds it from the config."
+
+    @field_validator("exclude_hyperparameters")
+    @classmethod
+    def check_exclude_hyperparameters(cls, names: list[str]) -> list[str]:
+        unknown = sorted(set(names) - INIT_HYPERPARAMETERS)
+        if unknown:
+            excludable = sorted(OPTIONAL_HYPERPARAMETERS_FOR_INFERENCE_CONVERSION)
+            msg = f"Unknown hyperparameters {unknown} in exclude_hyperparameters. " + (
+                f"Choose from {excludable}." if excludable else "No hyperparameter can be excluded at present."
+            )
+            raise ValueError(msg)
+
+        needed_for_resume = sorted(set(names) & HYPERPARAMETERS_FOR_RESUME)
+        if needed_for_resume:
+            msg = f"Hyperparameters {needed_for_resume} are needed to resume training and cannot be excluded."
+            raise ValueError(msg)
+
+        needed_for_conversion = sorted(set(names) & REQUIRED_HYPERPARAMETERS_FOR_INFERENCE_CONVERSION)
+        if needed_for_conversion:
+            msg = (
+                f"Hyperparameters {needed_for_conversion} are needed by `anemoi-training checkpoint inference` "
+                "and cannot be excluded."
+            )
+            raise ValueError(msg)
+
+        optional_for_conversion = sorted(set(names) & set(OPTIONAL_HYPERPARAMETERS_FOR_INFERENCE_CONVERSION))
+        for name in optional_for_conversion:
+            LOGGER.warning(
+                "Excluding '%s' from the checkpoint hyperparameters: conversion of the training checkpoint through "
+                "`anemoi-training checkpoint inference` will require '%s' to be supplied separately. "
+                "This can be done through the %s flag.",
+                name,
+                name,
+                OPTIONAL_HYPERPARAMETERS_FOR_INFERENCE_CONVERSION[name],
+            )
+        return names
 
 
 class WandbSchema(BaseModel):
@@ -560,7 +614,7 @@ class DiagnosticsSchema(BaseModel):
     "Print the memory summary."
     enable_checkpointing: bool
     "Allow model to save checkpoints."
-    checkpoint: dict[str, CheckpointSchema] = Field(default_factory=dict)
-    "Checkpoint schema for defined frequency (every_n_minutes, every_n_epochs, ...)."
+    checkpoint: CheckpointSchema = Field(default_factory=CheckpointSchema)
+    "Checkpoint settings: save frequencies (every_n_minutes, every_n_epochs, ...) and exclude_hyperparameters."
     check_val_every_n_epoch: PositiveInt = Field(default=1, example=1)
     "Run validation every n epochs."

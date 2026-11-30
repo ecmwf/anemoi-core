@@ -46,14 +46,19 @@ choose stable, descriptive names.
    encoders:
      global:                 # user-defined group name (appears in the state-dict)
        source_datasets: [ "era5", "ifs"]  # datasets encoded by this group
-       dataset_fusing_strategy: "not_supported"
+       dataset_fusing_strategy: "sequential"
+       node_embedder:
+         _target_: anemoi.models.layers.node_embedder.LinearNodeEmbedder
+         num_channels: 512   # input channels of this group's mapper
        mapper:
          _target_: anemoi.models.layers.mapper.GraphTransformerForwardMapper
          num_channels: 1024
          # ... mapper configuration
      regional:
        source_datasets: [ "cerra" ]
-       dataset_fusing_strategy: "not_supported"
+       dataset_fusing_strategy: "none"
+       node_embedder:                # pass-through: the mapper takes cerra's input as is
+         _target_: anemoi.models.layers.node_embedder.NoOpNodeEmbedder
        mapper:
          _target_: anemoi.models.layers.mapper.GraphTransformerForwardMapper
          num_channels: 1024
@@ -80,9 +85,41 @@ choose stable, descriptive names.
    group share the same mapper weights.
 
 ``dataset_fusing_strategy``
-   How multiple datasets within a single group are combined if passed during the
-   same forward pass. Currently only ``"not_supported"`` is available; it is a
-   placeholder for future fusing strategies.
+   How the source datasets of an encoder group are combined (see
+   :ref:`usage-multi-dataset-shared-groups`):
+
+   - ``"none"`` (default): no fusion; the node embedder is the pass-through
+     ``NoOpNodeEmbedder``. The mapper takes the assembled input of a source dataset directly, so its input channels are
+     that dataset's assembled input channels. Normally the group lists a single dataset. Several are
+     allowed only if they have the same number of input channels and each batch holds at most
+     one of them (multi-domain training). Training checks this against the
+     data loading policy before it builds the model, and the model raises if a
+     batch ever holds two.
+   - ``"sequential"``: a projecting ``node_embedder`` maps every source dataset onto
+     ``node_embedder.num_channels``, the input channels of the mapper. Each dataset is
+     then encoded in its own pass with the shared mapper weights, in the order
+     listed in ``source_datasets``, and the latent aggregator combines the
+     latents. The datasets may differ in their number of variables. This also works with a single
+     source dataset. The node embedder aligns node features only: the encoder edges of
+     all source datasets must still carry the same number of edge features
+     (see :ref:`usage-multi-dataset-edge-features`).
+   - ``"joint"``: planned, not yet supported. Setting it raises an error.
+
+``node_embedder``
+   The per-dataset input embedding applied before the encoder mapper, named by
+   ``_target_``. Two node embedders are available in
+   ``anemoi.models.layers.node_embedder``:
+
+   - ``NoOpNodeEmbedder`` passes each source dataset's input through unchanged,
+     much like ``NoOpProcessor`` stands in for a processor. It is the node embedder
+     of ``"none"`` groups and the default. ``null`` is read as
+     ``NoOpNodeEmbedder`` too, and any other node embedder set on a ``"none"``
+     group is ignored with a warning. It has no parameters.
+   - ``LinearNodeEmbedder`` applies one linear layer per source dataset onto a
+     positive ``num_channels``. ``"sequential"`` groups need it (or another
+     projecting node embedder); ``NoOpNodeEmbedder`` is rejected there. It uses
+     the mapper's ``layer_kernels`` unless it sets its own. Its weights appear in
+     the state dict as ``encoder_src_projection.<group>.<dataset>.*``.
 
 ``num_channels``
    Note that ``num_channels`` is configured **per mapper** (and on the
@@ -93,16 +130,101 @@ choose stable, descriptive names.
    All datasets encoded by the same encoder group must produce latents
    with consistent shapes (see the target-feature validation below).
 
-***************************************************
- Encoding multiple datasets with the same encoder
-***************************************************
+.. _usage-multi-dataset-shared-groups:
 
-The support for encoding multiple datasets with the same encoder is currently limited to one dataset per encoder.
-Future updates may introduce more flexible dataset fusing strategies. A different strategy can be chosen for each encoder
-by setting the ``dataset_fusing_strategy`` field, which supports the following values:
+*************************************************************
+ Sharing an encoder or decoder between datasets
+*************************************************************
 
-``not_supported``
-   Indicates that multiple datasets per encoder are not currently supported.
+Several datasets can be listed in the same encoder (``source_datasets``) or
+decoder (``target_datasets``) group. They then share the mapper weights, while
+each dataset keeps its own graph edges.
+
+With ``"sequential"``, when several datasets of a group are present in the
+same batch, each is projected by the ``node_embedder``, encoded separately with the
+shared weights, and the latents are merged by the
+:ref:`latent aggregator <usage-latent-aggregator>`.
+
+With ``"none"`` the node embedder passes the input through (``NoOpNodeEmbedder``), and a batch may hold only one of the group's
+datasets. Training rejects a ``"none"`` group whose datasets the loading policy
+puts in the same batch (``SynchronizedLoadingPolicy`` puts every dataset in every
+batch) before it builds the model. Together with ``MultiDomainLoadingPolicy`` (one domain per batch) this
+lets domains with different grids, but the same variables, be trained with one
+set of weights. Use ``"sequential"`` instead if the domains differ in their number of variables.
+
+.. _usage-multi-dataset-edge-features:
+
+Edge features must match
+========================
+
+The datasets of a shared encoder group are encoded by one mapper, whose
+edge-embedding weights expect a fixed number of edge features. The
+``<dataset> -> hidden`` encoder edges of every source dataset in the group must
+therefore carry the same number of edge features. With ``"sequential"`` this
+holds even though the datasets' node features may differ: the ``node_embedder``
+projects node features only, and not edge features. The same applies to a
+``"none"`` group with several datasets.
+
+The number of edge features comes from the graph, not from the model:
+
+- a gridded dataset (static graph) contributes the columns of the edge
+  attributes named in the mapper's ``sub_graph_edge_attributes``, plus the
+  mapper's ``trainable_size``;
+- an observation dataset (dynamic graph) contributes the columns of every
+  attribute declared on its edges in the graph config, and no trainable
+  parameters.
+
+For example, ``edge_length`` (1 column) and ``edge_dirs`` (2 columns) give 3
+features. If the mapper sets ``trainable_size: 8``, a gridded dataset gets 11
+and an observation dataset 3, so the two cannot share an encoder. To fuse them,
+set the mapper's ``trainable_size`` to 0 and declare the same attributes on
+each dataset's encoder edges, or give the datasets separate encoder groups.
+The model checks this when it is built and names the edge feature count of
+each source dataset if they differ.
+
+.. _usage-multi-dataset-hidden-nodes:
+
+********************
+ Hidden node names
+********************
+
+``model.hidden_nodes_name`` defines the hidden mesh(es) of the model and
+accepts three forms:
+
+``str``
+   One hidden mesh used by all datasets.
+
+``list[str]``
+   The hidden meshes of the levels of a hierarchical model.
+
+``dict[str, str]``
+   A hidden mesh per dataset. Several datasets may point to the same mesh. Only
+   valid for multi-domain models, where a different hidden mesh is considered
+   at each step.
+
+   .. code:: yaml
+
+      model:
+        model:
+          hidden_nodes_name:
+            era5_o96: hidden
+            cerra: hidden_cerra
+
+The following rules apply to the mapping form:
+
+- Every dataset of the model must be listed, and no other names may appear.
+- All datasets present in one batch must resolve to the same hidden mesh, so a
+  batch may not mix datasets with different meshes (use
+  ``MultiDomainLoadingPolicy``, which keeps every batch to one domain).
+- All hidden meshes must have the same node attribute dimension, because the
+  processor weights are shared.
+- Hierarchical models do not support the mapping.
+
+The processor graph provider of flat models holds one entry per hidden mesh, so the hidden
+mesh names appear in the model ``state_dict`` (and therefore in checkpoints), in
+the same way as the encoder and decoder group names.
+
+.. _usage-latent-aggregator:
 
 *******************
  Latent aggregator
@@ -134,6 +256,58 @@ Available aggregators (in ``anemoi.models.layers.aggregator``):
    concatenated in the configured dataset order, independently of
    the order of the mapping passed to the model. Every configured dataset
    must be active because omitting one would change the output width.
+
+``PointwiseCrossAttentionAggregator``
+   Pointwise cross-attention over the active dataset latents. The
+   initial hidden-node attributes provide the query and residual, while
+   each dataset latent is projected to ``num_channels`` and used as a
+   named key/value source. Encoder widths may differ and active dataset
+   subsets are supported. The output width is ``num_channels`` and must
+   match the processor width.
+
+   .. code:: yaml
+
+      latent_aggregator:
+        _target_: anemoi.models.layers.aggregator.PointwiseCrossAttentionAggregator
+        num_channels: ${model.num_channels}
+        num_heads: 16
+        attn_channels: null
+        dropout_p: 0.0
+        qkv_bias: false
+        qk_norm: false
+        gradient_checkpointing: true
+        layer_kernels: ${model.layer_kernels}
+
+``GatedFusionAggregator``
+   Sequential gated fusion into a principal dataset latent. The latent of
+   ``principal_source`` (default: the first configured dataset) is the
+   running latent; every other active dataset latent is folded into it by
+   its own ``GatedLatentFusion`` block, which adds
+   ``sigmoid(gate) * MLP([LN(latent), LN(source)])`` as a residual.
+   Because the gate can close, a block can learn to be a no-op.
+   Dataset latents may have different channel dimensions; the output
+   width is that of the principal dataset and must match the processor
+   width. With three or more datasets,
+   the merge order of the non-principal dataset latents is shuffled during training and follows
+   the configured order in evaluation.
+
+   ``value_init_scale`` scales the default initialisation of the output
+   projection of each block's value MLP (and zeroes its bias), while the
+   gate stays open. With ``value_init_scale: 0.0`` every block starts as an
+   exact identity. This makes it possible to add a dataset to a trained
+   model: with the ``transfer_learning`` loading strategy the new dataset's
+   fusion block is missing from the checkpoint and keeps this
+   initialisation, so the model's predictions are unchanged at the start of
+   fine-tuning. With ``value_init_scale: 0.0``, the new dataset's encoder
+   gets no gradient at first.
+
+   .. code:: yaml
+
+      latent_aggregator:
+        _target_: anemoi.models.layers.aggregator.GatedFusionAggregator
+        principal_source: era5
+        value_init_scale: null
+        gradient_checkpointing: false
 
 *********************************
   Decoder target node features
