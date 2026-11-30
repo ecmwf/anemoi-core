@@ -198,11 +198,18 @@ class Source(ABC):
             raise ValueError(msg)
 
         object.__setattr__(self, "_name_to_index", {name: idx for idx, name in enumerate(self.variables)})
+        self._validate_payload()
         _normalise_time_fields(self)
-
-    def _check_time_fields(self) -> None:
-        """Check the time information against the data; called by subclasses once their payload is checked."""
         _check_time_fields(self)
+
+    @abstractmethod
+    def _validate_payload(self) -> None:
+        """Raise unless the kind-specific payload (data, coordinates, ...) is consistent with the metadata.
+
+        Runs after the shared metadata checks and before the time information is checked, which
+        reads the time size from the payload.
+        """
+        ...
 
     @property
     @abstractmethod
@@ -267,7 +274,13 @@ class Source(ABC):
         return self.map_data(torch.Tensor.contiguous)
 
     def clone(self, **kwargs) -> "Source":
-        """Return a new view with replacements, sharing fields that are not replaced."""
+        """Return a new view with replacements, sharing fields that are not replaced.
+
+        The result is validated like a new source: replacement ``values`` with another number of
+        time steps must come with matching ``time_offsets`` (or ``time_offsets=None`` when the
+        steps have no single time, e.g. a time aggregate). To pick time steps, use
+        :meth:`select_time`, which keeps the offsets in step.
+        """
         return replace(self, **kwargs)
 
     def _metadata_kwargs(self) -> dict[str, Any]:
@@ -741,6 +754,6 @@ def time_tree_lines(obj: Source | BaseTemplate) -> list[str]:
     if obj.time_offsets is not None:
         lines.append(f"Time offsets: {format_time_offsets(obj.time_offsets)}")
     if obj.reference_date is not None:
-        dates = ", ".join("?" if d is None else d.isoformat() for d in obj.reference_date)
+        dates = ", ".join(d.isoformat() for d in obj.reference_date)
         lines.append(f"Reference dates: [{dates}]")
     return lines

@@ -35,7 +35,6 @@ from anemoi.models.distributed.utils import model_is_distributed
 LOGGER = logging.getLogger(__name__)
 
 
-# No slots=True: it rebuilds the class, which breaks the zero-argument super() in __post_init__.
 @dataclass(frozen=True, eq=False, kw_only=True)
 class GriddedSource(Source):
     """Gridded data source: every sample of the batch shares one grid.
@@ -57,9 +56,7 @@ class GriddedSource(Source):
     # How a source's axes collapse into ``(nodes, features)``.
     FLATTEN_PATTERN = "(batch ensemble grid) (time variables)"
 
-    def __post_init__(self):
-        super().__post_init__()
-
+    def _validate_payload(self) -> None:
         if isinstance(self.values, list):
             msg = f"{self.__class__.__name__} values must be a single tensor, not a list."
             raise TypeError(msg)
@@ -85,8 +82,6 @@ class GriddedSource(Source):
                     f"but {len(self.variables)} names."
                 )
                 raise ValueError(msg)
-
-        self._check_time_fields()
 
     @property
     def coordinates_are_static(self) -> bool:

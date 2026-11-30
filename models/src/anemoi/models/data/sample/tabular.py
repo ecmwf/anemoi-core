@@ -65,15 +65,13 @@ class TabularSample(BaseSample):
     # replicated, whereas a list of ``None`` entries would wrongly read as sharded.
     _OPTIONAL_DYNAMIC_ATTRS: ClassVar[tuple[str, ...]] = ("reference_date", "shard_sizes")
 
-    def __post_init__(self) -> None:
+    def _validate_layout(self) -> None:
         if self.layout.has_axis("time") or self.layout.has_axis("batch"):
             msg = (
                 f"{self.__class__.__name__} requires a layout without time and batch axes; the time windows are "
                 f"given by 'boundaries' and the batch is a list. Got {self.layout!r}."
             )
             raise ValueError(msg)
-        # No zero-argument super(): slots=True rebuilds the class, which breaks it.
-        BaseSample.__post_init__(self)
 
     @property
     def time_size(self) -> int:

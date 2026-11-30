@@ -245,8 +245,8 @@ class BaseAnemoiReader(ABC):
         sequences override this.
         """
         del sequence
-        dates = np.asarray(self.dates).astype("datetime64[s]")
-        return dates[np.atleast_1d(np.arange(len(dates))[positions])]
+        # Index before converting, so only the requested dates are copied.
+        return np.atleast_1d(np.asarray(self.dates)[positions]).astype("datetime64[s]")
 
     def measure_from_reference(
         self,

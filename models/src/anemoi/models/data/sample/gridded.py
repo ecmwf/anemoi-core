@@ -69,14 +69,11 @@ class GriddedSample(BaseSample):
         "coordinates",
         "shard_sizes",
     )
-    _DYNAMIC_ATTRS: ClassVar[tuple[str, ...]] = ("reference_date",)
 
-    def __post_init__(self) -> None:
+    def _validate_layout(self) -> None:
         if not self.layout.has_axis("time"):
             msg = f"{self.__class__.__name__} requires a layout with a time axis; got {self.layout!r}."
             raise ValueError(msg)
-        # No zero-argument super(): slots=True rebuilds the class, which breaks it.
-        BaseSample.__post_init__(self)
 
     @property
     def time_size(self) -> int | None:

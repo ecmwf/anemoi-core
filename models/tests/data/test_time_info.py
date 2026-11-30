@@ -148,6 +148,14 @@ def test_gridded_source_rejects_offsets_for_another_time_size():
         source.clone(time_offsets=(0 * H,))
 
 
+@pytest.mark.parametrize("build", [_gridded, _tabular])
+def test_reference_dates_are_known_for_every_sample_or_none(build):
+    source = _collate(_timed(build), _timed(build))
+    with pytest.raises(TypeError, match="got NoneType"):
+        source.clone(reference_date=[REF, None])
+    assert source.clone(reference_date=None).reference_date is None
+
+
 def test_template_payload_repeats_the_reference_date_per_sample():
     template = _gridded(
         values=None,

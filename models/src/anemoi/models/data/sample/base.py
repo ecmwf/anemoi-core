@@ -81,12 +81,18 @@ class BaseSample(ABC):
     reference_date: datetime.datetime | None = None
 
     def __post_init__(self) -> None:
-        """Normalise the time information to plain :mod:`datetime` values and check its length."""
+        """Check the kind's layout, then normalise the time information and check its length."""
+        self._validate_layout()
         object.__setattr__(self, "time_offsets", as_time_offsets(self.time_offsets))
         if self.reference_date is not None:
             object.__setattr__(self, "reference_date", as_datetime(self.reference_date))
         if self.time_size is not None:
             check_time_offsets(self.__class__.__name__, self.time_offsets, self.time_size)
+
+    @abstractmethod
+    def _validate_layout(self) -> None:
+        """Raise unless the per-sample layout has the axes this kind requires and none it forbids."""
+        ...
 
     @property
     @abstractmethod

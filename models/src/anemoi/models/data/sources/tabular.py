@@ -72,7 +72,6 @@ def _fold_members(source: "TabularSource", sample: torch.Tensor) -> torch.Tensor
     return sample.flatten(ensemble_axis, grid_axis)
 
 
-# No slots=True: it rebuilds the class, which breaks the zero-argument super() in __post_init__.
 @dataclass(frozen=True, eq=False, kw_only=True)
 class TabularSource(Source):
     """Tabular data source: points that change from sample to sample (e.g. observations).
@@ -109,8 +108,7 @@ class TabularSource(Source):
         """Always ``False``: tabular points change from sample to sample."""
         return False
 
-    def __post_init__(self):
-        super().__post_init__()
+    def _validate_payload(self) -> None:
         for field_name in ("timedeltas", "boundaries"):
             if getattr(self, field_name) is None:
                 msg = f"{self.__class__.__name__} {self.name!r} requires {field_name}; got None."
@@ -154,8 +152,6 @@ class TabularSource(Source):
         if self.values and any(sample.dtype != self.values[0].dtype for sample in self.values):
             msg = f"{self.__class__.__name__} {self.name!r} requires the same dtype for every sample."
             raise ValueError(msg)
-
-        self._check_time_fields()
 
     @property
     def grid_size(self) -> None:

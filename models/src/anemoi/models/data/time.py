@@ -53,11 +53,15 @@ def as_time_offsets(values: Iterable[Any] | None) -> TimeOffsets | None:
     return tuple(as_timedelta(v) for v in values)
 
 
-def as_reference_dates(values: Sequence[Any] | None) -> list[datetime.datetime | None] | None:
-    """Return one reference date per sample as datetimes (``None`` entries kept), or ``None``."""
+def as_reference_dates(values: Sequence[Any] | None) -> list[datetime.datetime] | None:
+    """Return one reference date per sample as datetimes, or ``None`` when the dates are unknown.
+
+    The dates are known for every sample or for none, as when samples are collated: a ``None``
+    entry is rejected.
+    """
     if values is None:
         return None
-    return [None if v is None else as_datetime(v) for v in values]
+    return [as_datetime(v) for v in values]
 
 
 def select_time_offsets(offsets: TimeOffsets | None, indices: Sequence[int]) -> TimeOffsets | None:
@@ -75,13 +79,13 @@ def shift_time_offsets(offsets: TimeOffsets | None, delta: datetime.timedelta) -
 
 
 def shift_reference_dates(
-    dates: list[datetime.datetime | None] | None,
+    dates: list[datetime.datetime] | None,
     delta: datetime.timedelta,
-) -> list[datetime.datetime | None] | None:
+) -> list[datetime.datetime] | None:
     """Return the reference dates moved on by ``delta``."""
     if dates is None:
         return None
-    return [None if d is None else d + delta for d in dates]
+    return [d + delta for d in dates]
 
 
 def check_time_offsets(owner: str, offsets: TimeOffsets | None, time_size: int) -> None:

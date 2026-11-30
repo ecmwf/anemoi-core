@@ -7,6 +7,8 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import datetime
+
 import numpy as np
 import pytest
 import torch
@@ -318,6 +320,22 @@ def test_reference_state_is_latest_prognostic_input_with_its_statistics() -> Non
     assert reference.variables == ["prog0", "prog1"]
     torch.testing.assert_close(reference.values, inputs.values[:, -1:, ..., :2])
     assert all(np.array_equal(reference.statistics[key], STATE_STATISTICS[key][:2]) for key in STATE_STATISTICS)
+
+
+def test_reference_state_keeps_the_time_of_the_latest_input_step() -> None:
+    model = _tendency_model(n_step_output=1)
+    model.residual = torch.nn.ModuleDict({"data": DummyResidual()})
+    reference_date = [datetime.datetime(2024, 1, 1, 12)]
+    inputs = _source(torch.randn(1, 2, 1, 3, 3), ["prog0", "prog1", "force"]).clone(
+        time_offsets=(datetime.timedelta(hours=-6), datetime.timedelta(0)),
+        reference_date=reference_date,
+    )
+
+    reference = model.reference_state(Batch({"data": inputs}), grid_shard_sizes=None, model_comm_group=None)["data"]
+
+    assert reference.time_offsets == (datetime.timedelta(0),)
+    assert reference.reference_date == reference_date
+    torch.testing.assert_close(reference.values, inputs.values[:, -1:, ..., :2])
 
 
 def test_apply_reference_state_truncation_without_shards() -> None:
