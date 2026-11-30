@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from typing import Optional
 
 import einops
+import torch
 from hydra.utils import instantiate
 from torch import Tensor
 from torch.distributed.distributed_c10d import ProcessGroup
@@ -61,6 +62,13 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     With ``fine_level.enabled: false``, or without the regional dataset in a batch, the forward is the
     parent's, but the fine graph and modules are still built and their parameters get no gradient
     (DDP then needs ``find_unused_parameters``, or the fine level frozen).
+
+    The forecast step reaches the fine stream as the input column the parent appends for it, read by
+    the fine encoder's source embedding and, through ``encoded_data``, by the fine decoder's target
+    embedding. Those two weight columns start at zero. At rollout 1 the column is always 0, so its
+    weights get no gradient and stay at zero: a fine stream trained single-step ignores the forecast
+    step instead of adding an untrained offset from the second step on. Rollout training (step 1)
+    gives them a gradient and learns them. The parent's columns are left as built or loaded.
     """
 
     def __init__(
@@ -219,6 +227,23 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         # A random draw in the fine stream would shift the global noise of the next step.
         fine_modules = (self.fine_encoder, self.coarse_to_fine, self.fine_processor, self.fine_decoder)
         assert not any(_uses_dropout(module) for module in fine_modules), "The fine level must not use dropout."
+        self._zero_fine_fcstep_weights()
+
+    def _zero_fine_fcstep_weights(self) -> None:
+        """Zero the fine weights that read the forecast-step column (see the class docstring)."""
+        name = self.fine_dataset
+        # _condition_source appends the forecast step after the input, then the residual conditioning.
+        column = self.input_dim[name] - 1
+        if self.condition_on_residual:
+            column -= self.num_input_channels_prognostic[name]
+        with torch.no_grad():
+            self.fine_encoder.emb_nodes_src.weight[:, column] = 0.0
+            offset = 0  # the target features are concatenated in order
+            for feature in self.fine_target_features.features:
+                if isinstance(feature, EncodedDataFeature):
+                    assert feature.dim == self.input_dim[name], "encoded_data must be the fine encoder's input."
+                    self.fine_decoder.emb_nodes_dst.weight[:, offset + column] = 0.0
+                offset += feature.dim
 
     def forward(
         self,

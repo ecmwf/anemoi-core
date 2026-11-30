@@ -13,6 +13,8 @@ A small global model (``data`` on ``hidden``) with a regional dataset (``lam``) 
 (``hidden_fine``), on CPU.
 """
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
@@ -396,6 +398,44 @@ def test_fine_level_reads_the_global_latent(graph, models):
             outputs.append(_step(nested, inputs, fcstep=0)["lam"].values)
     assert torch.equal(outputs[0][0], outputs[1][0])
     assert not torch.equal(outputs[0][1], outputs[1][1])
+
+
+def test_fine_stream_ignores_the_forecast_step_at_init(graph, models):
+    """The fine weights that read the forecast step start at zero, and still learn from step 1 on."""
+    nested, _ = models
+    column = nested.input_dim["lam"] - 1  # the forecast step; no residual conditioning here
+    weights = (nested.fine_encoder.emb_nodes_src.weight, nested.fine_decoder.emb_nodes_dst.weight)
+    assert all(not weight[:, column].any() for weight in weights)
+    assert nested.encoder["data"].emb_nodes_src.weight[:, nested.input_dim["data"] - 1].any(), "parent column zeroed"
+
+    x = _inputs(graph[0])
+    template = {name: source.clone(values=source.values[:, -1:]).template() for name, source in x.items()}
+    forcings = x.select(variables=[])
+    torch.manual_seed(7)
+    with torch.no_grad():
+        latent = nested._process_latent(x, fcstep=0)
+
+    def fine(fcstep: int) -> torch.Tensor:
+        return nested._forward_fine(replace(latent, fcstep=fcstep), x, forcings, template["lam"]).values
+
+    # Same global latent, forecast step 0 or 1: the regional output is identical.
+    with torch.no_grad():
+        assert torch.equal(fine(0), fine(1))
+        original = [weight[:, column].clone() for weight in weights]
+        try:
+            for weight in weights:
+                weight[:, column] = 1.0
+            assert not torch.equal(fine(0), fine(1)), "the forecast-step column does not reach the output"
+        finally:
+            for weight, value in zip(weights, original, strict=True):
+                weight[:, column] = value
+
+    # No gradient at step 0, so a single-step run keeps them at zero; a gradient at step 1.
+    for fcstep in (0, 1):
+        nested.zero_grad(set_to_none=True)
+        (fine(fcstep) ** 2).mean().backward()
+        assert all(weight.grad[:, column].any() == bool(fcstep) for weight in weights), f"fcstep {fcstep}"
+    nested.zero_grad(set_to_none=True)
 
 
 def test_misconfigured_fine_level_is_refused(graph):
