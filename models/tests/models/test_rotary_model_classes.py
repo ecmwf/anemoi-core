@@ -21,6 +21,9 @@ from omegaconf import DictConfig
 from omegaconf import OmegaConf
 from torch_geometric.data import HeteroData
 
+from anemoi.models.data import Batch
+from anemoi.models.data import TensorLayout
+from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.attention import MultiHeadSelfAttention
 from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
@@ -46,6 +49,7 @@ TRANSFORMER = {
     "gradient_checkpointing": False,
     "rotary_embeddings": ROTARY,
 }
+LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
 
 
 def conditional_kernels(condition_shape: int, with_shape: bool = True) -> dict:
@@ -91,7 +95,7 @@ def base_config(model_target: str, hidden_nodes_name, processor_kernels=None, ma
                 "encoders": {
                     "0": {
                         "source_datasets": ["data"],
-                        "dataset_fusing_strategy": "not_supported",
+                        "dataset_fusing_strategy": "none",
                         "mapper": mapper("forward", mapper_kernels or {}),
                     }
                 },
@@ -131,16 +135,31 @@ def build(model_class, config: DictConfig, hidden_names: list[str], **extra):
         model_config=config.model,
         data_indices=data_indices(),
         statistics={"data": None},
-        n_step_input=2,
-        n_step_output=1,
-        graph_data=graph(hidden_names),
+        n_step_input={"data": 2},
+        n_step_output={"data": 1},
+        static_graph_data=graph(hidden_names),
+        dynamic_graph_config={"nodes": {}, "edges": {}},
         **extra,
     )
 
 
-def inputs(ensemble: int = 1) -> dict[str, torch.Tensor]:
-    num_vars = len(data_indices()["data"].model.input)
-    return {"data": torch.randn(2, 2, ensemble, DATA.num_points, num_vars, generator=torch.Generator().manual_seed(1))}
+def source(variables: list[str], num_steps: int, ensemble: int, seed: int) -> GriddedSource:
+    values = torch.randn(
+        2, num_steps, ensemble, DATA.num_points, len(variables), generator=torch.Generator().manual_seed(seed)
+    )
+    return GriddedSource(
+        name="data", variables=variables, layout=LAYOUT, statistics={}, values=values, coordinates=DATA.coords.float()
+    )
+
+
+def batches(ensemble: int = 1) -> dict:
+    """Two samples of model inputs, the target forcings and the template of the prediction."""
+    indices = data_indices()["data"].model
+    return {
+        "inputs": Batch({"data": source(list(indices.input.ordered_names), 2, ensemble, seed=1)}),
+        "target_forcings": Batch({"data": source(["force"], 1, ensemble, seed=2)}),
+        "target": Batch({"data": source(list(indices.output.ordered_names), 1, ensemble, seed=3)}),
+    }
 
 
 def attention_layers(model) -> list[MultiHeadSelfAttention]:
@@ -176,19 +195,19 @@ def check_rotary_everywhere(model) -> None:
 
 
 def run_deterministic(model):
-    return model(inputs())["data"]
+    b = batches()
+    return model(b["inputs"], b["target_forcings"], b["target"].template())["data"].values
 
 
 def run_ensemble(model):
-    return model(inputs(ensemble=2), fcstep=0)["data"]
+    b = batches(ensemble=2)
+    return model(b["inputs"], b["target_forcings"], b["target"].template(), fcstep=0)["data"].values
 
 
 def run_transport(model):
-    x = inputs()
-    num_out = len(data_indices()["data"].model.output)
-    y_noised = {"data": torch.randn(2, 1, 1, DATA.num_points, num_out, generator=torch.Generator().manual_seed(2))}
+    b = batches()
     sigma = {"data": torch.full((2, 1, 1, 1, 1), 0.5)}
-    return model(x, y_noised, sigma)["data"]
+    return model(b["inputs"], b["target"], sigma, target_forcings=b["target_forcings"])["data"].values
 
 
 def deterministic_case():
@@ -294,3 +313,29 @@ def test_hierarchical_levels_turn_with_their_own_head_size():
     assert level_head_dims == {"hidden_0": 8, "hidden_1": 16}
     upscale = model.upscale["hidden_0"].proc.attention.rotary
     assert (upscale.query_cos.shape[0], upscale.key_cos.shape[0]) == (HIDDEN[1].num_points, HIDDEN[0].num_points)
+
+
+def test_component_on_node_sets_that_differ_is_refused():
+    model_class, config, hidden_names, extra, _ = deterministic_case()
+    model = build(model_class, config, hidden_names, **extra)
+    with pytest.raises(ValueError, match="decoder '0' uses node positions, so it needs one set of nodes"):
+        model._mapper_node_coords("decoder '0'", config.model.decoders["0"].mapper, ["hidden"], ["data", "hidden"])
+
+
+def test_component_on_nodes_without_static_coordinates_is_refused():
+    model_class, config, hidden_names, extra, _ = deterministic_case()
+    model = build(model_class, config, hidden_names, **extra)
+    with pytest.raises(
+        ValueError, match="encoder 'obs' uses node positions .* only gridded datasets and hidden meshes"
+    ):
+        model._mapper_node_coords("encoder 'obs'", config.model.encoders["0"].mapper, ["obs"], ["hidden"])
+
+
+def test_component_without_node_positions_gets_no_coordinates():
+    model_class, config, hidden_names, extra, _ = deterministic_case()
+    plain_config = without_rotary(config)
+    model = build(model_class, plain_config, hidden_names, **extra)
+    # Nodes without coordinates are fine when nothing reads their positions.
+    assert (
+        model._mapper_node_coords("encoder 'obs'", plain_config.model.encoders["0"].mapper, ["obs"], ["hidden"]) == {}
+    )
