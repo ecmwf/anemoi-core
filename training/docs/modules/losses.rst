@@ -68,14 +68,21 @@ reference it in the config as follows:
 ``TargetWeightedLoss`` wraps a point-wise loss (``MSELoss``,
 ``MAELoss``, ``HuberLoss``, ``LogCoshLoss`` or the ensemble ``CRPS``) and down-weights the grid
 points of selected variables whose target is zero. It is meant for
-sparse, non-negative targets, such as a mask that is one in a single
+sparse, binary targets, such as a mask that is one in a single
 grid cell around an event and zero elsewhere, where the few positive
 points contribute little to an unweighted loss and the model is pulled
 towards small values.
 
 For each variable in ``zero_target_weights`` the point-wise error is
 multiplied by ``1`` where the target is positive and by the given weight
-where the target is zero (or negative). The weights are passed to the
+where the target is zero (or negative). The test ``target > 0`` is
+applied to the target as the loss receives it, that is after the
+normalisation of the model pre-processors, not to the raw data. The
+configured variables must therefore use a zero-preserving normaliser
+(``none``, ``std`` or ``max``; ``none`` is typical for masks). With
+``mean-std`` or ``min-max`` a raw zero is generally shifted to a non-zero
+value (unless the mean or minimum is zero), so the split into positive and
+non-positive targets would not be the one intended. The weights are passed to the
 inner loss as its ``weights`` argument, so they multiply the error before
 the scalers and the reduction of the inner loss and compose
 multiplicatively with all scalers (node weights, ``general_variable``,
@@ -92,7 +99,9 @@ sources are supported.
          your_dataset_name:
             _target_: anemoi.training.losses.TargetWeightedLoss
             zero_target_weights:
-               tc_mask: 1.0e-3 # weight of zero targets, positive targets have weight 1
+               # weight of zero targets, positive targets have weight 1;
+               # tc_mask must use a zero-preserving normaliser (none, std or max)
+               tc_mask: 1.0e-3
             loss_fn:
                _target_: anemoi.training.losses.MSELoss
                scalers: [general_variable, node_weights]
@@ -117,7 +126,7 @@ zero), and with the weight ``w`` of zero targets the minimiser of the
 weighted squared error is ``q = p / (p + w (1 - p))``. Small ``w`` thus
 raises the output wherever ``p`` is not negligible compared with ``w``:
 the output is a cost-sensitive score, not a calibrated probability. This
-holds for binary targets only. For general positive targets the weight
+holds for binary targets only. For other non-negative targets the weight
 just changes the relative cost of the zero-target points. The loss value
 is not comparable with the unweighted loss.
 

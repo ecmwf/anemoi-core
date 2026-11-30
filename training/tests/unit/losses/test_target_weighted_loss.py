@@ -519,6 +519,19 @@ def test_tabular_sources() -> None:
     torch.testing.assert_close(result, expected / 2)
 
 
+def test_weights_follow_the_sign_of_the_tensor_passed_in() -> None:
+    """The ``> 0`` test is on the target as given (normalised in training), so a shifted mask is split on its sign."""
+    names = ["tc"]
+    pred = [torch.zeros(2, 1)]
+    target = [torch.tensor([[-0.5], [0.5]])]  # e.g. a 0/1 mask after a ``mean-std`` shift
+    loss = TargetWeightedLoss(loss_fn=MSELoss(), zero_target_weights={"tc": W0})
+
+    result = loss(_tabular_view(pred, names), _tabular_view(target, names), squash=False)
+
+    # Only the positive entry has weight 1, the negative one is down-weighted although it is not zero
+    torch.testing.assert_close(result, torch.tensor([(W0 * 0.25 + 0.25) / 2]))
+
+
 def test_tabular_sources_with_ignore_nans() -> None:
     names = ["a", "tc"]
     pred = [torch.tensor([[1.0, 2.0], [2.0, 3.0], [1.0, 1.0]])]

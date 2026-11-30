@@ -492,6 +492,7 @@ class TargetWeightedLossSchema(BaseModel):
     scalers: list[str] | None = None
     "Scalers to apply to the wrapped loss (delegated to inner loss_fn)."
     ignore_nans: bool = False
+    "Allow nans in the loss. Or-ed with ``loss_fn.ignore_nans``; ``true`` requires it on ``loss_fn`` too."
 
     @field_validator("loss_fn", mode="before")
     @classmethod
@@ -506,6 +507,11 @@ class TargetWeightedLossSchema(BaseModel):
             with open_dict(v):
                 v["scalers"] = []
         return v
+
+    @model_validator(mode="after")
+    def check_ignore_nans_matches_inner(self) -> Self:
+        _check_wrapper_ignore_nans("TargetWeightedLoss", self.ignore_nans, self.loss_fn)
+        return self
 
 
 class MultiScaleLossSchema(BaseModel):

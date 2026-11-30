@@ -42,12 +42,19 @@ class TargetWeightedLoss(BaseLossWrapper):
     variable weights, ...). Other variables are unchanged, and with an empty ``zero_target_weights``
     the result equals the inner loss.
 
-    This is useful for sparse, non-negative targets (e.g. a mask that is one in a single grid
+    The ``> 0`` test is applied to the target as the loss receives it, i.e. after the normalisation
+    of the model pre-processors, not to the raw data. A raw zero stays zero only for the zero-preserving
+    normalisers (``none``, ``std`` and ``max``), so the configured variables must use one of them
+    (``none`` is typical for masks). With ``mean-std`` or ``min-max`` the raw zero is generally
+    shifted to a non-zero value (unless the mean or minimum is zero) and the positive/non-positive
+    split is no longer that of the raw target.
+
+    This is useful for sparse, binary targets (e.g. a mask that is one in a single grid
     cell around an event and zero elsewhere). For a binary target that is 1 with conditional
     probability ``p``, the plain squared error is minimised by ``p`` itself, and with the zero-target
     weight ``w`` the minimiser of the weighted squared error is ``q = p / (p + w * (1 - p))``, i.e. a
-    cost-sensitive score and not a calibrated probability. This holds for binary targets only: for
-    general positive targets the weight only changes the relative cost of the zero-target points.
+    cost-sensitive score and not a calibrated probability. This holds for binary targets only; for
+    other non-negative targets the weight only changes the relative cost of the zero-target points.
 
     The inner loss must apply ``weights`` to its point-wise error (``applies_weights`` is True): ``MSELoss``,
     ``MAELoss``, ``HuberLoss``, ``LogCoshLoss`` and the ensemble ``CRPS``. Other losses (spectral losses,
@@ -76,7 +83,8 @@ class TargetWeightedLoss(BaseLossWrapper):
         loss_fn : BaseLoss
             Inner point-wise loss that applies ``weights`` (``applies_weights`` is True).
         zero_target_weights : Mapping[str, float] | None
-            Variable name -> weight applied to the point-wise error where the target is not positive.
+            Variable name -> weight applied to the point-wise error where the (normalised) target is not
+            positive. The variables must use a zero-preserving normaliser (``none``, ``std`` or ``max``).
             Weights must be finite and strictly positive. Positive targets have weight 1.
             If None or empty, the result equals the inner loss.
         ignore_nans : bool, optional
@@ -137,7 +145,10 @@ class TargetWeightedLoss(BaseLossWrapper):
         return zero_weights.view(shape)
 
     def _target_weights(self, variables: list[str], target: torch.Tensor, layout: TensorLayout) -> torch.Tensor:
-        """Weight of every target point: 1 where the target is positive, the zero-target weight elsewhere."""
+        """Weight of every target point: 1 where the target is positive, the zero-target weight elsewhere.
+
+        The sign is taken on ``target`` as passed in, which is the normalised target in training.
+        """
         zero_weights = self._zero_weights(variables, target, layout)
         # NaN targets are not positive: whatever their weight, the inner loss gives them no error
         return torch.where(target > 0, torch.ones_like(zero_weights), zero_weights)
