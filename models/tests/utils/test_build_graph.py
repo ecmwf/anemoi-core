@@ -71,13 +71,21 @@ def test_build_graph_splits_static_and_dynamic_and_saves(tmp_path: Path) -> None
 def test_build_graph_fills_static_parts_missing_from_loaded_graph(tmp_path: Path) -> None:
     graph_path = tmp_path / "graph.pt"
     build_graph(_graph_config([("grid", "hidden")]), IS_STATIC, "hidden", graph_path=graph_path)
+    # Tamper with the stored graph: values a rebuild from the config could not reproduce.
+    stored = torch.load(graph_path, weights_only=False)
+    stored["grid"].marker = torch.arange(len(LATITUDES))
+    stored["grid", "to", "hidden"].edge_length = torch.linspace(0.123, 0.987, stored["grid", "to", "hidden"].num_edges)
+    torch.save(stored, graph_path)
     stored = torch.load(graph_path, weights_only=False)
 
     graph, _ = build_graph(
         _graph_config([("grid", "hidden"), ("hidden", "grid")]), IS_STATIC, "hidden", graph_path=graph_path
     )
 
-    # The loaded part is kept bit for bit, the missing edges are built, and the file is left untouched.
+    # The loaded part is kept bit for bit (tampered values included, so a rebuild would fail), the missing edges
+    # are built, and the file is left untouched.
+    assert torch.equal(graph["grid"].marker, torch.arange(len(LATITUDES)))
+    assert torch.equal(graph["grid", "to", "hidden"].edge_length, stored["grid", "to", "hidden"].edge_length)
     for type_name in [*stored.node_types, *stored.edge_types]:
         assert set(graph[type_name].keys()) == set(stored[type_name].keys())
         for key, value in stored[type_name].items():
