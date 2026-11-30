@@ -77,8 +77,15 @@ def test_build_graph_fills_static_parts_missing_from_loaded_graph(tmp_path: Path
         _graph_config([("grid", "hidden"), ("hidden", "grid")]), IS_STATIC, "hidden", graph_path=graph_path
     )
 
-    # The loaded edges are kept, the missing ones are built, and the file is left untouched.
-    assert torch.equal(graph["grid", "to", "hidden"].edge_index, stored["grid", "to", "hidden"].edge_index)
+    # The loaded part is kept bit for bit, the missing edges are built, and the file is left untouched.
+    for type_name in [*stored.node_types, *stored.edge_types]:
+        assert set(graph[type_name].keys()) == set(stored[type_name].keys())
+        for key, value in stored[type_name].items():
+            if isinstance(value, torch.Tensor):
+                assert graph[type_name][key].dtype == value.dtype
+                assert torch.equal(graph[type_name][key], value)
+            else:
+                assert graph[type_name][key] == value
     assert ("hidden", "to", "grid") in graph.edge_types
     assert ("hidden", "to", "grid") not in torch.load(graph_path, weights_only=False).edge_types
 
