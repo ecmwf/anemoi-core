@@ -9,7 +9,6 @@
 
 
 import logging
-import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -31,10 +30,6 @@ from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.base import BaseLossWrapper
 
 LOGGER = logging.getLogger(__name__)
-
-# Select the variables of an inner LossVariableMapper before smoothing instead of after (same maths: the smoothing is
-# applied independently to every variable). Set ANEMOI_NO_LOSS_PREFILTER=1 to get the stock behaviour back.
-PREFILTER_VARIABLES = os.environ.get("ANEMOI_NO_LOSS_PREFILTER", "0") != "1"
 
 
 class MultiscaleLossWrapper(BaseLossWrapper):
@@ -323,7 +318,11 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         return x, y
 
     def _variable_mapper_to_prefilter(self):
-        """Return the LossVariableMapper below this wrapper if it selects a variable subset, else None."""
+        """Return the LossVariableMapper below this wrapper if it selects a variable subset, else None.
+
+        forward() selects that subset *before* smoothing: the smoothing is applied independently to every variable, so the
+        result is the same as smoothing everything and selecting afterwards, but only the selected variables are smoothed.
+        """
         from anemoi.training.losses.variable_mapper import LossVariableMapper
 
         node = self.loss
@@ -351,8 +350,7 @@ class MultiscaleLossWrapper(BaseLossWrapper):
     ) -> torch.Tensor:
         mapper = self._variable_mapper_to_prefilter()
         if (
-            PREFILTER_VARIABLES
-            and squash
+            squash
             and mapper is not None
             and kwargs.get("pred_layout") is not None
             and kwargs.get("target_layout") is not None

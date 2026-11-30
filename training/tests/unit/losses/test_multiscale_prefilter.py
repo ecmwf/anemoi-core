@@ -21,7 +21,6 @@ from torch_geometric.data import HeteroData
 
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
-from anemoi.training.losses import multiscale as multiscale_module
 from anemoi.training.losses.loss import get_loss_function
 from anemoi.training.losses.multiscale import MultiscaleLossWrapper
 from anemoi.training.utils.index_space import IndexSpace
@@ -32,6 +31,18 @@ NUM_ENS = 2
 MODEL_VARIABLES = 3  # a, b, c
 DATA_VARIABLES = 4  # a, b, c + the target-only variable "imerg"
 LAYOUT_KWARGS = {"pred_layout": IndexSpace.MODEL_OUTPUT, "target_layout": IndexSpace.DATA_FULL}
+
+
+_PREFILTERING_MAPPER = MultiscaleLossWrapper._variable_mapper_to_prefilter
+
+
+def _set_prefilter(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    """Test seam: with enabled=False every variable is smoothed before the selection, as the code used to do."""
+    monkeypatch.setattr(
+        MultiscaleLossWrapper,
+        "_variable_mapper_to_prefilter",
+        _PREFILTERING_MAPPER if enabled else (lambda _self: None),
+    )
 
 
 @pytest.fixture
@@ -122,9 +133,9 @@ def test_prefilter_matches_stock_loss_and_gradient(
 ) -> None:
     loss_fn = _build(kind, predicted, target_variables, data_indices, smoothing_provider, mocker)
 
-    monkeypatch.setattr(multiscale_module, "PREFILTER_VARIABLES", False)
+    _set_prefilter(monkeypatch, False)
     stock_loss, stock_grad = _loss_and_grad(loss_fn)
-    monkeypatch.setattr(multiscale_module, "PREFILTER_VARIABLES", True)
+    _set_prefilter(monkeypatch, True)
     patched_loss, patched_grad = _loss_and_grad(loss_fn)
 
     torch.testing.assert_close(patched_loss, stock_loss)
@@ -143,12 +154,12 @@ def test_smoothing_only_sees_selected_variables(
     loss_fn = _build(kind, ["b"], ["imerg"], data_indices, smoothing_provider, mocker)
     spy = mocker.spy(MultiscaleLossWrapper, "_smooth_for_loss")
 
-    monkeypatch.setattr(multiscale_module, "PREFILTER_VARIABLES", False)
+    _set_prefilter(monkeypatch, False)
     _loss_and_grad(loss_fn)
     assert {(call.args[1].shape[-1], call.args[2].shape[-1]) for call in spy.call_args_list} == {(MODEL_VARIABLES, DATA_VARIABLES)}
 
     spy.reset_mock()
-    monkeypatch.setattr(multiscale_module, "PREFILTER_VARIABLES", True)
+    _set_prefilter(monkeypatch, True)
     _loss_and_grad(loss_fn)
     assert {(call.args[1].shape[-1], call.args[2].shape[-1]) for call in spy.call_args_list} == {(1, 1)}
 
@@ -162,11 +173,11 @@ def test_no_variable_selection_is_left_untouched(
     """Without predicted_variables the mapper keeps all model outputs: nothing may be selected before smoothing."""
     loss_fn = _build("per_step", None, None, data_indices, smoothing_provider, mocker)
     spy = mocker.spy(MultiscaleLossWrapper, "_smooth_for_loss")
-    monkeypatch.setattr(multiscale_module, "PREFILTER_VARIABLES", True)
+    _set_prefilter(monkeypatch, True)
     patched_loss, patched_grad = _loss_and_grad(loss_fn)
     assert {call.args[1].shape[-1] for call in spy.call_args_list} == {MODEL_VARIABLES}
 
-    monkeypatch.setattr(multiscale_module, "PREFILTER_VARIABLES", False)
+    _set_prefilter(monkeypatch, False)
     stock_loss, stock_grad = _loss_and_grad(loss_fn)
     torch.testing.assert_close(patched_loss, stock_loss)
     torch.testing.assert_close(patched_grad, stock_grad)
@@ -182,9 +193,9 @@ def test_per_variable_loss_is_not_prefiltered(
     loss_fn = _build("per_step", ["b"], ["imerg"], data_indices, smoothing_provider, mocker)
     pred, target = _inputs()
 
-    monkeypatch.setattr(multiscale_module, "PREFILTER_VARIABLES", False)
+    _set_prefilter(monkeypatch, False)
     stock = loss_fn(pred, target, squash=False, **LAYOUT_KWARGS)
-    monkeypatch.setattr(multiscale_module, "PREFILTER_VARIABLES", True)
+    _set_prefilter(monkeypatch, True)
     patched = loss_fn(pred, target, squash=False, **LAYOUT_KWARGS)
 
     assert patched.shape == (MODEL_VARIABLES,)
