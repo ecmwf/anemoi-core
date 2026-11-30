@@ -29,12 +29,17 @@ def _checkpoint(model: dict) -> dict:
     }
 
 
-def test_options_are_removed_from_processor_encoders_and_decoders() -> None:
+def _coder(**options) -> dict:
+    """A per-dataset encoder or decoder entry, with the attention settings in its mapper."""
+    return {"source_datasets": ["era5"], "mapper": _transformer(**options)}
+
+
+def test_options_are_removed_from_processor_and_mappers() -> None:
     checkpoint = _checkpoint(
         {
             "processor": _transformer(),
-            "encoders": {"era5": _transformer(), "obs": _transformer()},
-            "decoders": {"era5": _transformer()},
+            "encoders": {"era5": _coder(), "obs": _coder()},
+            "decoders": {"era5": _coder()},
         }
     )
     state_dict = dict(checkpoint["state_dict"])
@@ -42,9 +47,23 @@ def test_options_are_removed_from_processor_encoders_and_decoders() -> None:
     migration.migrate(checkpoint)
 
     model = checkpoint["hyper_parameters"]["config"].model
-    for section in (model.processor, model.encoders.era5, model.encoders.obs, model.decoders.era5):
+    mappers = (model.encoders.era5.mapper, model.encoders.obs.mapper, model.decoders.era5.mapper)
+    for section in (model.processor, *mappers):
         assert set(section) == {"num_heads", "attention_implementation"}
+    assert model.encoders.era5.source_datasets == ["era5"]
     assert checkpoint["state_dict"] == state_dict
+
+
+def test_options_are_removed_from_a_struct_mode_config() -> None:
+    checkpoint = _checkpoint({"processor": _transformer(), "encoders": {"era5": _coder()}})
+    OmegaConf.set_struct(checkpoint["hyper_parameters"]["config"], True)
+
+    migration.migrate(checkpoint)
+
+    model = checkpoint["hyper_parameters"]["config"].model
+    for section in (model.processor, model.encoders.era5.mapper):
+        assert set(section) == {"num_heads", "attention_implementation"}
+    assert OmegaConf.is_struct(checkpoint["hyper_parameters"]["config"])
 
 
 def test_options_are_removed_from_single_encoder_and_decoder() -> None:
@@ -57,8 +76,23 @@ def test_options_are_removed_from_single_encoder_and_decoder() -> None:
         assert not set(section) & set(migration.REMOVED_OPTIONS)
 
 
+def test_options_are_removed_from_hierarchical_level_mappers() -> None:
+    checkpoint = _checkpoint(
+        {"processor": _transformer(), "upscale_mapper": _transformer(), "downscale_mapper": _transformer()}
+    )
+
+    migration.migrate(checkpoint)
+
+    model = checkpoint["hyper_parameters"]["config"].model
+    for section in (model.upscale_mapper, model.downscale_mapper):
+        assert not set(section) & set(migration.REMOVED_OPTIONS)
+
+
 def test_configs_without_the_options_are_unchanged() -> None:
-    model = {"processor": {"num_layers": 16, "mlp_hidden_ratio": 4}, "encoders": {"era5": {"trainable_size": 8}}}
+    model = {
+        "processor": {"num_layers": 16, "mlp_hidden_ratio": 4},
+        "encoders": {"era5": {"source_datasets": ["era5"], "mapper": {"trainable_size": 8}}},
+    }
     checkpoint = _checkpoint(model)
 
     migration.migrate(checkpoint)
@@ -70,7 +104,7 @@ def test_configs_without_the_options_are_unchanged() -> None:
     ("option", "value"), [("softcap", 30.0), ("use_alibi_slopes", True), ("use_rotary_embeddings", True)]
 )
 def test_checkpoints_trained_with_an_option_switched_on_are_refused(option, value) -> None:
-    checkpoint = _checkpoint({"processor": _transformer(), "decoders": {"era5": _transformer(**{option: value})}})
+    checkpoint = _checkpoint({"processor": _transformer(), "encoders": {"era5": _coder(**{option: value})}})
 
-    with pytest.raises(ValueError, match=f"model.decoders.era5.{option}"):
+    with pytest.raises(ValueError, match=f"model.encoders.era5.mapper.{option}"):
         migration.migrate(checkpoint)
