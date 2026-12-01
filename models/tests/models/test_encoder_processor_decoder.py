@@ -15,7 +15,13 @@ from torch import nn
 from anemoi.models.data import TensorLayout
 from anemoi.models.layers.aggregator import PointwiseCrossAttentionAggregator
 from anemoi.models.models.encoder_processor_decoder import AnemoiModelEncProcDec
+from anemoi.models.utils.config import COORDS_DIM
 from tests.batch_builders import build_batch
+from tests.models.test_hierarchical_model import N_LAT
+from tests.models.test_hierarchical_model import N_LON
+from tests.models.test_hierarchical_model import N_STEP_OUTPUT
+from tests.models.test_hierarchical_model import build_interface
+from tests.models.test_hierarchical_model import forward_inputs
 
 
 class _AggregationReached(RuntimeError):
@@ -307,3 +313,30 @@ def test_sequential_projects_each_source_through_its_node_embedder(legacy_module
         for value, name in enumerate(["dataset_a", "dataset_b"], start=1):
             expected = node_embedder[name](torch.full((1, 4), float(value)))
             torch.testing.assert_close(model.latent_aggregator.latents[name], expected)
+
+
+def test_joint_encoder_joins_datasets_on_the_same_grid() -> None:
+    """A real model with two gridded datasets on the same nodes and one 'joint' encoder: only the
+    first dataset adds the node coordinates, and the forward pass decodes both.
+    """
+    datasets = {"era5": True, "aux": True}
+    model_interface = build_interface(
+        ["hidden_1"],
+        datasets,
+        joint=("era5", "aux"),
+        model_target="anemoi.models.models.AnemoiModelEncProcDec",
+    )
+    model = model_interface.model
+    assert type(model) is AnemoiModelEncProcDec
+    assert list(model.encoder_graph_provider) == ["era5"]
+    assert model.input_dim["aux"] == model.input_dim["era5"] - COORDS_DIM
+    assert model.encoder["joint"].in_channels_src == model.input_dim["era5"] + model.input_dim["aux"]
+
+    batch, forcings, templates = forward_inputs(model_interface, datasets, batch_size=2)
+    with torch.no_grad():
+        out = model(batch, forcings, templates)
+
+    assert set(out.keys()) == set(datasets)
+    for name in datasets:
+        assert out[name].values.shape == (2, N_STEP_OUTPUT, 1, N_LAT * N_LON, len(out[name].variables))
+        assert torch.all(torch.isfinite(out[name].values))
