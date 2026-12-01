@@ -55,38 +55,60 @@ encoded latent. Reproduce it with two changes:
 
 See :ref:`usage-multi-dataset` for the full list of target features.
 
-Decoder processors
-==================
+Staged decoders
+===============
 
-A decoder can run processors of its own around its mapper. Its mapper is
-then a ``BackwardMapperWithProcessors``, which holds the backward mapper as
-``mapper`` and two optional processors:
+A decoder can decode in stages. Its mapper is then a
+``StagedBackwardMapper``, which runs a list of stages in order. Each
+stage is either:
 
--  ``hidden_processor`` runs on the hidden mesh before the mapper, with
-   the latent's number of channels.
+-  ``processor``: runs on the nodes the features are on. Any processor
+   works (``TransformerProcessor``, ``GraphTransformerProcessor``,
+   ``GNNProcessor``, ``PointWiseMLPProcessor``), and its
+   ``num_channels`` must match the width of the features it receives.
 
--  ``output_processor`` runs on the output grid after the mapper. The
-   mapper's output layer (LayerNorm and Linear, or an MLP for the GNN
-   mapper) then projects onto the processor's ``num_channels``, so the
-   processor can be narrower than the latent, and a LayerNorm and Linear
-   head maps the processor output onto the output variables.
-   ``initialise_data_extractor_zero`` on the mapper then sets this head
-   to zero.
+-  ``mapper`` with ``nodes``: moves the features onto the node set
+   ``nodes``, or ``target`` for the dataset being decoded. A named node
+   set must have fixed nodes in the static graph: a mesh without data,
+   a gridded dataset or the hidden mesh. It must not be a dataset the
+   decoder decodes; those are reached with ``target``. A mapper onto
+   the node set the features are already on changes their width only;
+   a ``PointWiseBackwardMapper`` can do only that.
 
-Both take any processor (``TransformerProcessor``,
-``GraphTransformerProcessor``, ``GNNProcessor``,
-``PointWiseMLPProcessor``). A graph processor needs edges from its node
-set to itself in the graph: ``hidden -> hidden`` for the hidden
-processor, ``data -> data`` for the output processor. A
-``GraphTransformerProcessor`` needs one fixed edge set, so it is limited
-to decoders with a single target dataset and static edges. The
-hierarchical model does not support decoder processors.
+The chain starts on the hidden mesh, maps onto ``target`` once and
+stays there. A mapper produces the width of the processor after it, or
+its own ``num_channels`` when a mapper follows. Every backward mapper
+projects the features it receives onto its own ``num_channels`` when
+their width differs, so a mapper can work narrower than the stage
+before it. If the last stage is a processor, a LayerNorm
+and a Linear head map its features onto the output variables;
+otherwise the last mapper does. A narrow processor on the output grid
+is therefore cheap: the mapper before it (its output layer is a
+LayerNorm and Linear, or an MLP for the GNN mapper) projects onto the
+processor's width. ``initialise_data_extractor_zero`` may only be set
+on the last mapper, where it sets the layer that makes the predictions
+to zero.
+
+A mapper onto a node set without data gives its nodes the sine and
+cosine of their coordinates and their ``node_trainable_parameters`` as
+destination features. Graph processors and graph mappers need edges in
+the graph between the node sets they connect, and every stage uses its
+own edges, separate from those of the main processor. The mapper onto the
+target nodes uses the edges from the node set before it, so once a
+decoder passes through a mesh its ``hidden -> data`` edges are no longer
+used. A ``GraphTransformerProcessor`` needs one fixed edge set, so on
+the target nodes it is limited to decoders with a single gridded
+dataset. The hierarchical model does not support staged decoders.
 
 A conditioning of the decoder, such as the noise level of a transport
-model, reaches every stage: the hidden processor gets the conditioning
-on the hidden mesh, the mapper both, and the output processor the
-conditioning on the output grid. The ensemble model conditions its
-decoders when it has a ``decoder_noise_injector`` (see below).
+model, reaches every stage: each stage gets the conditioning on the node
+sets it runs on or connects. The transport model uses the same noise
+level on every node set. The ensemble model conditions its decoders
+when it has a ``decoder_noise_injector`` (see below); it draws its noise
+on a named node set separately for each dataset the decoder decodes.
+
+This decoder processes on the hidden mesh, maps onto a finer mesh
+``n320`` without data, processes there and maps onto the target nodes:
 
 .. code:: yaml
 
@@ -94,31 +116,38 @@ decoders when it has a ``decoder_noise_injector`` (see below).
      "0":
        target_datasets: [data]
        mapper:
-         _target_: anemoi.models.layers.mapper.BackwardMapperWithProcessors
-         hidden_processor:   # optional, on the hidden mesh
-           _target_: anemoi.models.layers.processor.TransformerProcessor
-           num_channels: ${model.num_channels}
-           num_layers: 2
-           # ... processor configuration
-         mapper:
-           _target_: anemoi.models.layers.mapper.GraphTransformerBackwardMapper
-           # ... mapper configuration
-         output_processor:   # optional, on the output grid
-           _target_: anemoi.models.layers.processor.GraphTransformerProcessor
-           num_channels: 256
-           num_layers: 2
-           trainable_size: 0
-           sub_graph_edge_attributes: ${model.attributes.edges}
-           # ... processor configuration
+         _target_: anemoi.models.layers.mapper.StagedBackwardMapper
+         stages:
+           - processor:   # on the hidden mesh
+               _target_: anemoi.models.layers.processor.TransformerProcessor
+               num_channels: ${model.num_channels}
+               num_layers: 2
+               # ... processor configuration
+           - mapper:      # hidden -> n320, out to the next processor's width
+               _target_: anemoi.models.layers.mapper.GraphTransformerBackwardMapper
+               # ... mapper configuration
+             nodes: n320
+           - processor:   # on n320
+               _target_: anemoi.models.layers.processor.GraphTransformerProcessor
+               num_channels: 256
+               num_layers: 2
+               trainable_size: 0
+               sub_graph_edge_attributes: ${model.attributes.edges}
+               # ... processor configuration
+           - mapper:      # n320 -> target, out to the output variables
+               _target_: anemoi.models.layers.mapper.GraphTransformerBackwardMapper
+               num_channels: 256
+               # ... mapper configuration
+             nodes: target
 
-   # graph config: edges for the output processor
+   # graph config: the n320 nodes and the edges of the stages
+   nodes:
+     n320:
+       node_builder: ...
    edges:
-     - source_name: data
-       target_name: data
-       edge_builders:
-         - _target_: anemoi.graphs.edges.KNNEdges
-           num_nearest_neighbours: 8
-       attributes: ${graph.attributes.edges}
+     - {source_name: hidden, target_name: n320, edge_builders: [...], attributes: ${graph.attributes.edges}}
+     - {source_name: n320, target_name: n320, edge_builders: [...], attributes: ${graph.attributes.edges}}
+     - {source_name: n320, target_name: data, edge_builders: [...], attributes: ${graph.attributes.edges}}
 
 ******************************************
  Ensemble Encoder-Processor-Decoder Model
@@ -135,10 +164,11 @@ Key features:
 
 #. Optionally conditions the decoders on noise too. With a
    ``decoder_noise_injector`` the model draws independent noise for
-   every target row; each decoder is then conditioned on the processor
-   noise on the hidden mesh and on this noise on the output grid, in
-   every stage of a ``BackwardMapperWithProcessors``. The decoder layer
-   norms must then be ``ConditionalLayerNorm``, and the
+   every target row and for every node of the node sets a staged decoder
+   maps onto; each decoder is then conditioned on the processor noise on the
+   hidden mesh and on this noise elsewhere, in every stage of a
+   ``StagedBackwardMapper``. The decoder layer norms must then be
+   ``ConditionalLayerNorm``, and the
    ``noise_injector`` must be a ``NoiseConditioning`` with the same
    ``noise_channels_dim``.
 

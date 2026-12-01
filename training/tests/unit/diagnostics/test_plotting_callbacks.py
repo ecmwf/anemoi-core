@@ -152,6 +152,7 @@ def test_graph_trainable_features_plot_handles_noop_processor_graph_provider():
     model = DummyModel()
     model._graph_name_data = "data"
     model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = None
     model.decoder_graph_provider = None
     model.processor_graph_provider = NoOpGraphProvider()
@@ -171,6 +172,7 @@ def test_graph_trainable_features_plot_handles_noop_mapper_graph_providers():
     model = DummyModel()
     model._graph_name_data = "data"
     model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = NoOpGraphProvider()
     model.decoder_graph_provider = NoOpGraphProvider()
     model.processor_graph_provider = NoOpGraphProvider()
@@ -193,6 +195,7 @@ def test_graph_trainable_features_plot_handles_missing_dataset_key_in_provider_m
     model = DummyModel()
     model._graph_name_data = "data"
     model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = {"other": TrainableProvider()}
     model.decoder_graph_provider = {"other": TrainableProvider()}
     model.processor_graph_provider = None
@@ -217,6 +220,7 @@ def test_graph_trainable_features_plot_finds_processor_provider_by_hidden_mesh()
 
     model = DummyModel()
     model.dataset2hidden = {"data": "hidden_a", "other": "hidden_b"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = None
     model.decoder_graph_provider = None
     model.processor_graph_provider = {"hidden_a": data_provider, "hidden_b": other_provider}
@@ -1448,3 +1452,47 @@ def test_sample_plot_fn_global_non_equirectangular_projection_does_not_crash(pro
     assert fig is not None
     fig.clear()
     plt.close(fig)
+
+
+def test_graph_feature_plots_handle_different_feature_counts():
+    # A mesh a staged decoder maps onto can carry fewer learned features than the hidden mesh or the dataset.
+    import matplotlib as mpl
+
+    mpl.use("Agg")
+    from types import SimpleNamespace
+
+    import torch
+
+    from anemoi.training.diagnostics.evaluation.plotting.graph import plot_graph_edge_features
+    from anemoi.training.diagnostics.evaluation.plotting.graph import plot_graph_node_features
+
+    generator = torch.Generator().manual_seed(0)
+    coordinates = {
+        "hidden": torch.rand(6, 2, generator=generator),
+        "mesh": torch.rand(4, 2, generator=generator),
+    }
+    node_figure = plot_graph_node_features(
+        None,
+        {"hidden": torch.rand(6, 3, generator=generator), "mesh": torch.rand(4, 1, generator=generator)},
+        node_coordinates=coordinates,
+    )
+    titles = [ax.get_title() for ax in node_figure.axes if ax.get_title()]
+    assert titles == [f"hidden trainable feature #{i}" for i in (1, 2, 3)] + ["mesh trainable feature #1"]
+
+    def edges(num_features: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            edge_index_base=torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]]),
+            trainable=SimpleNamespace(trainable=torch.rand(4, num_features, generator=generator)),
+        )
+
+    edge_figure = plot_graph_edge_features(
+        None,
+        {("hidden", "mesh"): edges(2), ("mesh", "mesh"): edges(1)},
+        node_coordinates=coordinates,
+    )
+    titles = [ax.get_title() for ax in edge_figure.axes if ax.get_title()]
+    assert titles == [
+        "hidden -> mesh trainable feature #1",
+        "hidden -> mesh trainable feature #2",
+        "mesh -> mesh trainable feature #1",
+    ]

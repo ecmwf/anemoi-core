@@ -22,13 +22,11 @@ from torch_geometric.data import HeteroData
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.sources import BaseTemplate
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.models.distributed.graph import shard_tensor
 from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.distributed.shapes import balanced_shard_sizes
 from anemoi.models.layers.ensemble import NoiseConditioning
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
-from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -198,15 +196,9 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         hidden_coordinates = self._hidden_coordinates(hidden_name).to(batch.device)
         hidden_coordinates_batched = einops.repeat(hidden_coordinates, "n f -> (repeat n) f", repeat=batch_ens_size)
         hidden_batch_sizes = (hidden_coordinates.shape[0],) * batch_ens_size
-        x_hidden_latent = latlons_to_sincos(hidden_coordinates)
-        x_hidden_latent = einops.repeat(x_hidden_latent, "n f -> (repeat n) f", repeat=batch_ens_size)
-
-        hidden_trainable_parameters = self.node_attributes(hidden_name, batch_size=batch_ens_size)
-        if hidden_trainable_parameters is not None:
-            x_hidden_latent = torch.cat([x_hidden_latent, hidden_trainable_parameters], dim=-1)
-
-        shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group)
-        x_hidden_latent = shard_tensor(x_hidden_latent, 0, shard_sizes_hidden, model_comm_group)
+        x_hidden_latent, shard_sizes_hidden = self._static_node_features(
+            hidden_name, batch_ens_size, batch.device, model_comm_group
+        )
 
         # Encoders, in config order, over their source datasets in listed order
         for encoder_name, source_datasets in self.encoder2datasets.items():
@@ -298,29 +290,39 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                 )
             )
 
-            mapper_kwargs = None
+            mapper_kwargs, node_cond = None, None
             if self.decoder_noise_injector is not None:
+                device = target_data_latent.device
+                num_target_rows = sum(shard_sizes_data) if shard_sizes_data is not None else target_data_latent.shape[0]
                 target_noise = self.decoder_noise_injector.noise_for_rows(
-                    target_data_latent.shape[0],
-                    shard_sizes_data,
-                    device=target_data_latent.device,
-                    model_comm_group=model_comm_group,
+                    num_target_rows, shard_sizes_data, device=device, model_comm_group=model_comm_group
                 )
                 mapper_kwargs = {"cond": (latent_noise, target_noise)}
+
+                def node_cond(name: str, device: torch.device = device) -> Tensor:
+                    # The processor noise on the hidden mesh; a separate draw per node elsewhere, split across the
+                    # group like the node features.
+                    if name == hidden_name:
+                        return latent_noise
+                    num_rows = self.graph_geometry.num_nodes[name] * batch_ens_size
+                    return self.decoder_noise_injector.noise_for_rows(
+                        num_rows,
+                        balanced_shard_sizes(num_rows, model_comm_group),
+                        device=device,
+                        model_comm_group=model_comm_group,
+                    )
 
             x_out = self._decode_rows(
                 dataset_name,
                 x_latent_proc,
                 (target_coords, target_data_latent, shard_sizes_data, data_batch_sizes, data_timedeltas),
                 batch_size=batch_ens_size,
-                hidden_coordinates=hidden_coordinates,
-                hidden_coordinates_batched=hidden_coordinates_batched,
-                hidden_batch_sizes=hidden_batch_sizes,
                 shard_sizes_hidden=shard_sizes_hidden,
                 edge_dtype=x_latent.dtype,
                 keep_x_dst_sharded=in_out_sharded[dataset_name],  # keep x_out sharded iff in_out_sharded
                 model_comm_group=model_comm_group,
                 mapper_kwargs=mapper_kwargs,
+                node_cond=node_cond,
             )
 
             x_out_dict[dataset_name] = self._assemble_output(

@@ -99,6 +99,41 @@ def create_graph_provider(
         return NoOpGraphProvider()
 
 
+def build_graph_provider(
+    src: str, dst: str, layer_config, static_graph: HeteroData, dynamic_graph_config
+) -> "BaseGraphProvider":
+    """Create the provider of the edges from the nodes in ``src`` to those in ``dst`` for one layer.
+
+    The edges come from the static graph when it has them, or else from the per-batch recipe in
+    ``dynamic_graph_config``; with neither the provider hands out no edges. The layer's settings name the edge
+    attributes to use and how many values to learn per edge.
+    """
+    edge_type = (src, "to", dst)
+    # Indexing a HeteroData with a missing edge type would add an empty one to the graph, so check first.
+    static_edges = static_graph[edge_type] if edge_type in static_graph.edge_types else None
+    return create_graph_provider(
+        graph=static_edges,
+        edge_attribute_names=layer_config.get("sub_graph_edge_attributes"),
+        **dynamic_graph_config.get(edge_type, {}),
+        src_size=static_graph[src].num_nodes,
+        dst_size=static_graph[dst].num_nodes,
+        trainable_size=layer_config.get("trainable_size", 0),
+    )
+
+
+def check_layer_edges(layer: nn.Module, provider: "BaseGraphProvider", label: str, src: str, dst: str) -> None:
+    """Refuse a layer that reads edges (its class sets ``uses_edges``) but gets none from ``provider``.
+
+    Such a layer would otherwise run without any edges. ``label`` names the layer in the error, e.g.
+    "The encoder '0'".
+    """
+    if getattr(layer, "uses_edges", False) and isinstance(provider, NoOpGraphProvider):
+        raise ValueError(
+            f"{label} is a {type(layer).__name__}, which needs edges from {src!r} to {dst!r}, but the graph has "
+            f"none; add an edge block from {src} to {dst} to the graph config (e.g. with KNNEdges)."
+        )
+
+
 def normalize_projection_edges_name(
     edges_name: tuple[str, str, str] | list[str] | None,
 ) -> tuple[str, str, str]:

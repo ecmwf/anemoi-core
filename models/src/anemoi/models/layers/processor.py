@@ -60,6 +60,12 @@ class NoOpProcessor(nn.Module):
 class BaseProcessor(nn.Module, ABC):
     """Base Processor."""
 
+    # Whether the processor reads edges between the nodes it runs on.
+    uses_edges: bool = False
+    # Whether the processor needs one fixed edge set: it reuses its plan for exchanging nodes between GPUs
+    # whenever the split sizes match, and that plan depends on which nodes the edges connect.
+    needs_fixed_edges: bool = False
+
     def __init__(
         self,
         *,
@@ -323,6 +329,8 @@ class TransformerProcessor(BaseProcessor):
 class GNNProcessor(BaseProcessor):
     """GNN Processor."""
 
+    uses_edges = True
+
     def __init__(
         self,
         *,
@@ -462,6 +470,9 @@ class GNNProcessor(BaseProcessor):
 
 class GraphTransformerProcessor(BaseProcessor):
     """Processor."""
+
+    uses_edges = True
+    needs_fixed_edges = True
 
     def __init__(
         self,

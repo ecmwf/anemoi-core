@@ -107,7 +107,8 @@ def get_edge_trainable_modules(model: Any, dataset_name: str) -> dict[tuple[str,
     hidden = model.dataset2hidden[dataset_name]
     provider_specs = (
         ("encoder_graph_provider", dataset_name, (dataset_name, hidden)),
-        ("decoder_graph_provider", dataset_name, (hidden, dataset_name)),
+        # A staged decoder can map onto the dataset from a node set other than the hidden mesh.
+        ("decoder_graph_provider", dataset_name, (model.decoder_source_nodes(dataset_name), dataset_name)),
         ("processor_graph_provider", hidden, (hidden, hidden)),
     )
     for provider_name, provider_key, edge_key in provider_specs:
@@ -271,8 +272,12 @@ def plot_graph_node_features(
 
         lat, lon = latlons[:, 0], latlons[:, 1]
 
+        # Node sets can carry different numbers of learned features; spare panels in a row stay empty.
         for i in range(ncols):
             ax_ = ax[row, i] if ncols > 1 else ax[row]
+            if i >= node_features.shape[-1]:
+                ax_.set_axis_off()
+                continue
             single_plot(
                 fig,
                 ax_,
@@ -326,8 +331,12 @@ def plot_graph_edge_features(
         edge_index = graph_mapper.edge_index_base.cpu().numpy()
         edge_features = graph_mapper.trainable.trainable.cpu().detach().numpy()
 
+        # Edge sets can carry different numbers of learned features; spare panels in a row stay empty.
         for i in range(ncols):
             ax_ = ax[row, i] if ncols > 1 else ax[row]
+            if i >= edge_features.shape[-1]:
+                ax_.set_axis_off()
+                continue
             feature = edge_features[..., i]
 
             top_perc = np.quantile(feature, 1 - q_extreme_limit)

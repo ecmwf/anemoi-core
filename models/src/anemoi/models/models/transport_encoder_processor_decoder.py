@@ -10,6 +10,7 @@
 
 import functools
 import logging
+from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import replace
@@ -352,14 +353,14 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             conditioning = shard_tensor(conditioning, 0, shard_sizes, model_comm_group)
         return conditioning
 
-    def _hidden_conditioning(
+    def _node_set_conditioning(
         self,
         rows: torch.Tensor,
-        hidden_name: str,
+        node_set: str,
         model_comm_group: Optional[ProcessGroup],
     ) -> torch.Tensor:
-        """Conditioning over all nodes of the hidden mesh ``hidden_name``, split evenly across the model group."""
-        conditioning = self._repeat_rows(rows, [self.graph_geometry.num_nodes[hidden_name]] * rows.shape[0])
+        """Conditioning over all nodes of the static node set ``node_set``, split evenly across the model group."""
+        conditioning = self._repeat_rows(rows, [self.graph_geometry.num_nodes[node_set]] * rows.shape[0])
         shard_sizes = get_shard_sizes(conditioning, 0, model_comm_group=model_comm_group)
         return shard_tensor(conditioning, 0, shard_sizes, model_comm_group)
 
@@ -390,21 +391,26 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         noisy_target: Batch,
         condition: dict[str, torch.Tensor],
         model_comm_group: Optional[ProcessGroup] = None,
-    ) -> tuple[dict[str, dict], dict[str, torch.Tensor], dict[str, dict]]:
+    ) -> tuple[dict[str, dict], dict[str, torch.Tensor], dict[str, dict], Callable[[str], torch.Tensor]]:
+        """Conditioning of the encoders, the processor and the decoders.
+
+        Returns the encoder and decoder mapper arguments by dataset, the processor arguments, and a function that
+        gives the conditioning on any static node set, for the node sets a staged decoder maps onto.
+        """
         rows = self._embed_condition_per_member(condition)
 
-        # The hidden-node conditioning is built once per hidden mesh and shared by the datasets using it.
-        hidden_conditioning: dict[str, torch.Tensor] = {}
+        # The conditioning on a static node set is built once and shared by the datasets and decoders using it.
+        node_set_conditioning: dict[str, torch.Tensor] = {}
 
-        def conditioning_of_hidden(hidden_name: str) -> torch.Tensor:
-            if hidden_name not in hidden_conditioning:
-                hidden_conditioning[hidden_name] = self._hidden_conditioning(rows, hidden_name, model_comm_group)
-            return hidden_conditioning[hidden_name]
+        def conditioning_of(node_set: str) -> torch.Tensor:
+            if node_set not in node_set_conditioning:
+                node_set_conditioning[node_set] = self._node_set_conditioning(rows, node_set, model_comm_group)
+            return node_set_conditioning[node_set]
 
         fwd_mapper_kwargs, bwd_mapper_kwargs = {}, {}
         for dataset_name, target_view in noisy_target.items():
             c_target = self._node_conditioning(rows, target_view, model_comm_group)
-            c_hidden = conditioning_of_hidden(self.dataset2hidden[dataset_name])
+            c_hidden = conditioning_of(self.dataset2hidden[dataset_name])
 
             # Conditioning enters each mapper with the same node layout as its features: the encoder
             # of a tabular dataset sees its history nodes and its noisy-target nodes, block by block.
@@ -428,12 +434,12 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
                 continue
             c_history = self._node_conditioning(rows, history_view, model_comm_group)
             fwd_mapper_kwargs[dataset_name] = {
-                "cond": (c_history, conditioning_of_hidden(self.dataset2hidden[dataset_name])),
+                "cond": (c_history, conditioning_of(self.dataset2hidden[dataset_name])),
             }
 
         dataset_names = list(dict.fromkeys([*x.keys(), *noisy_target.keys()]))
-        processor_kwargs = {"cond": conditioning_of_hidden(self._get_active_hidden_name(dataset_names))}
-        return fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs
+        processor_kwargs = {"cond": conditioning_of(self._get_active_hidden_name(dataset_names))}
+        return fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs, conditioning_of
 
     def forward(
         self,
@@ -474,7 +480,7 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             self._assert_valid_sharding(batch_size, ensemble_size, in_out_sharded[dataset_name], model_comm_group)
 
         # Embed the current noise level or time and pass it to the conditional layers.
-        fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs = self._build_conditioning_kwargs(
+        fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs, node_set_conditioning = self._build_conditioning_kwargs(
             batch, noisy_target, condition, model_comm_group=model_comm_group
         )
 
@@ -487,13 +493,9 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         hidden_coordinates = self._hidden_coordinates(hidden_name).to(batch.device)
         hidden_coordinates_batched = einops.repeat(hidden_coordinates, "n f -> (repeat n) f", repeat=bse)
         hidden_batch_sizes = (hidden_coordinates.shape[0],) * bse
-        x_hidden_latent = latlons_to_sincos(hidden_coordinates)
-        x_hidden_latent = einops.repeat(x_hidden_latent, "n f -> (repeat n) f", repeat=bse)
-        hidden_trainable_parameters = self.node_attributes(hidden_name, batch_size=bse)
-        if hidden_trainable_parameters is not None:
-            x_hidden_latent = torch.cat([x_hidden_latent, hidden_trainable_parameters], dim=-1)
-        shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group=model_comm_group)
-        x_hidden_latent = shard_tensor(x_hidden_latent, 0, shard_sizes_hidden, model_comm_group)
+        x_hidden_latent, shard_sizes_hidden = self._static_node_features(
+            hidden_name, bse, batch.device, model_comm_group
+        )
 
         # Encoders run as in the deterministic model: in config order, each over its source
         # datasets, with the noisy target as part of the rows of each predicted dataset.
@@ -627,14 +629,12 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
                 x_latent_proc,
                 (target_coords, target_data_latent, shard_sizes_target, target_batch_sizes, target_timedeltas),
                 batch_size=bse,
-                hidden_coordinates=hidden_coordinates,
-                hidden_coordinates_batched=hidden_coordinates_batched,
-                hidden_batch_sizes=hidden_batch_sizes,
                 shard_sizes_hidden=shard_sizes_hidden,
                 edge_dtype=x_latent.dtype,
                 keep_x_dst_sharded=in_out_sharded[dataset_name],
                 model_comm_group=model_comm_group,
                 mapper_kwargs=bwd_mapper_kwargs[dataset_name],
+                node_cond=node_set_conditioning,
             )
 
             target_view = noisy_target[dataset_name]

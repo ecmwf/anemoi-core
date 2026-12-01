@@ -447,6 +447,28 @@ GRIDDED_ONLY = {GRIDDED: True}
 MIXED = {GRIDDED: True, TABULAR: False}
 
 
+def test_staged_decoder_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    model_config = _model_config
+
+    def staged_model_config(*args, **kwargs) -> dict:
+        config = model_config(*args, **kwargs)
+        for decoder in config["decoders"].values():
+            decoder["mapper"] = {
+                "_target_": "anemoi.models.layers.mapper.StagedBackwardMapper",
+                "stages": [{"mapper": decoder["mapper"], "nodes": "target"}],
+            }
+        return config
+
+    monkeypatch.setattr(sys.modules[__name__], "_model_config", staged_model_config)
+    with pytest.raises(Exception, match="hierarchical model does not support") as raised:
+        build_interface(TWO_LEVELS, GRIDDED_ONLY, level_processing=False)
+    # Hydra may wrap the model's error; the refusal itself is a NotImplementedError.
+    error = raised.value
+    while not isinstance(error, NotImplementedError) and error.__cause__ is not None:
+        error = error.__cause__
+    assert isinstance(error, NotImplementedError)
+
+
 @pytest.fixture(scope="module")
 def three_level_interface() -> AnemoiModelInterface:
     return build_interface(THREE_LEVELS, MIXED, level_processing=True)

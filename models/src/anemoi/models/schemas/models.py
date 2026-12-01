@@ -32,10 +32,10 @@ from anemoi.utils.schemas import BaseModel
 
 from .aggregator import AggregatorSchema  # noqa: TC001
 from .bounding import BoundingSchema
-from .decoder import BackwardMapperWithProcessorsSchema  # noqa: TC001
 from .decoder import GNNDecoderSchema  # noqa: TC001
 from .decoder import GraphTransformerDecoderSchema  # noqa: TC001
 from .decoder import PointWiseBackwardMapperSchema  # noqa: TC001
+from .decoder import StagedBackwardMapperSchema  # noqa: TC001
 from .decoder import TransformerDecoderSchema  # noqa: TC001
 from .encoder import GNNEncoderSchema  # noqa: TC001
 from .encoder import GraphTransformerEncoderSchema  # noqa: TC001
@@ -219,11 +219,17 @@ class DecodersSchema(BaseModel):
         GraphTransformerDecoderSchema,
         TransformerDecoderSchema,
         PointWiseBackwardMapperSchema,
-        BackwardMapperWithProcessorsSchema,
+        StagedBackwardMapperSchema,
     ] = Field(
         ...,
         discriminator="target_",
     )
+
+    @model_validator(mode="after")
+    def check_staged_node_sets(self) -> "DecodersSchema":
+        if isinstance(self.mapper, StagedBackwardMapperSchema):
+            self.mapper.layout().check_node_sets(self.target_datasets)
+        return self
 
 
 class BaseModelSchema(PydanticBaseModel):

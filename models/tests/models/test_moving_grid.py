@@ -96,8 +96,8 @@ def _model(model_type):
     model.encoder_src_projection = nn.ModuleDict()
     model.encoder = nn.ModuleDict({"0": _Encoder()})
     model.decoder = nn.ModuleDict({"0": _Decoder()})
-    model.decoder_hidden_graph_provider = {}
-    model.decoder_output_graph_provider = {}
+    model.decoder_stage_graph_provider = {}
+    model.decoder_node_sets = {}
     model.encoder_graph_provider = nn.ModuleDict({"grid": _dynamic_graph()})
     model.decoder_graph_provider = nn.ModuleDict({"0": _dynamic_graph(), "grid": _dynamic_graph()})
     model.processor_graph_provider = {"hidden": _ProcessorGraph()}
@@ -120,7 +120,7 @@ def _model(model_type):
     model.data_indices = {
         "grid": IndexCollection(DictConfig({"forcing": [], "diagnostic": [], "target": []}), {"a": 0}),
     }
-    model._build_conditioning_kwargs = lambda *args, **kwargs: ({"grid": {}}, {}, {"grid": {}})
+    model._build_conditioning_kwargs = lambda *args, **kwargs: ({"grid": {}}, {}, {"grid": {}}, None)
     return model
 
 

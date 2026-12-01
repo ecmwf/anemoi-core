@@ -28,9 +28,8 @@ from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.layers.graph_provider import BaseGraphProvider
-from anemoi.models.layers.graph_provider import create_graph_provider
+from anemoi.models.layers.graph_provider import build_graph_provider
 from anemoi.models.models import AnemoiModelEncProcDec
-from anemoi.models.models.encoder_processor_decoder import _edges_or_none
 from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
 from anemoi.models.utils.config import COORDS_DIM
 from anemoi.utils.config import DotDict
@@ -66,15 +65,7 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
         dynamic_graph_config: DotDict,
     ) -> BaseGraphProvider:
         """Build the graph provider for the edges from ``src_name`` to ``dst_name``."""
-        edge_type = (src_name, "to", dst_name)
-        return create_graph_provider(
-            graph=_edges_or_none(static_graph, edge_type),
-            edge_attribute_names=layer_config.get("sub_graph_edge_attributes"),
-            **dynamic_graph_config.get(edge_type, {}),
-            src_size=static_graph[src_name].num_nodes,
-            dst_size=static_graph[dst_name].num_nodes,
-            trainable_size=layer_config.get("trainable_size", 0),
-        )
+        return build_graph_provider(src_name, dst_name, layer_config, static_graph, dynamic_graph_config)
 
     def _build_networks(self, model_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict) -> None:
         """Builds the model components."""
@@ -183,11 +174,13 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
 
         # Decoders: first hidden level -> data
         for decoder_name, decoder_config in model_config.decoders.items():
-            if "mapper" in decoder_config.mapper:
+            if "stages" in decoder_config.mapper:
                 raise NotImplementedError(
-                    f"Decoder '{decoder_name}' has processors of its own ({decoder_config.mapper._target_}), "
-                    "which the hierarchical model does not support."
+                    f"Decoder '{decoder_name}' is a {decoder_config.mapper._target_} with stages, which the "
+                    "hierarchical model does not support."
                 )
+        # No staged decoders: every decoder maps onto its dataset from the first hidden level.
+        self.decoder_stage_graph_provider = nn.ModuleDict()
         self.decoder_graph_provider = nn.ModuleDict()
         for dataset_name in self.dataset_names:
             if dataset_name not in self.target_datasets:

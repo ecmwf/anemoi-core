@@ -115,7 +115,8 @@ class MapperGraphExport(Callback):
                 provider,
                 dataset_name,
                 "decoder",
-                hidden_name,
+                # A staged decoder can map onto the dataset from a node set other than the hidden mesh.
+                model.decoder_source_nodes(dataset_name),
                 f"{dataset_name}_output",
             )
 

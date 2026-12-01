@@ -234,8 +234,18 @@ class TestGNNBackwardMapper(TestGNNBaseMapper):
 
     @pytest.fixture
     def mapper_init(self):
-        # Latent destination features (``encoded_data``): ``in_channels_dst == num_channels``.
-        return MapperConfig(in_channels_dst=MapperConfig.num_channels)
+        # The source features are the processed latent, and the destination features latent too
+        # (``encoded_data``): both at the mapper's width.
+        return MapperConfig(in_channels_src=MapperConfig.num_channels, in_channels_dst=MapperConfig.num_channels)
+
+    def test_source_features_of_another_width_are_projected(self, mapper_init, graph_provider, device):
+        config = {**asdict(mapper_init), "in_channels_src": 3, "edge_dim": graph_provider.edge_dim}
+        mapper = GNNBackwardMapper(**config).to(device)
+        x_src = torch.rand(self.NUM_SRC_NODES, 3, device=device)
+        x_dst = torch.rand(self.NUM_DST_NODES, mapper_init.in_channels_dst, device=device)
+
+        x_src, _ = mapper.pre_process((x_src, x_dst))
+        assert x_src.shape == (self.NUM_SRC_NODES, mapper_init.num_channels)
 
     @pytest.fixture
     def mapper(self, mapper_init, graph_provider, device):
@@ -344,7 +354,7 @@ class TestGNNBackwardMapper(TestGNNBaseMapper):
     def test_forward_embeds_non_latent_destination_features(self, graph_provider, device):
         # Destination features that are not latent (e.g. observation coordinates and forcings)
         # are embedded to num_channels before message passing.
-        mapper_init = MapperConfig(in_channels_dst=5)
+        mapper_init = MapperConfig(in_channels_src=MapperConfig.num_channels, in_channels_dst=5)
         config = asdict(mapper_init)
         config["edge_dim"] = graph_provider.edge_dim
         mapper = GNNBackwardMapper(**config).to(device)
