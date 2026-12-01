@@ -55,6 +55,8 @@ encoded latent. Reproduce it with two changes:
 
 See :ref:`usage-multi-dataset` for the full list of target features.
 
+.. _staged-decoders:
+
 Staged decoders
 ===============
 
@@ -148,6 +150,192 @@ This decoder processes on the hidden mesh, maps onto a finer mesh
      - {source_name: hidden, target_name: n320, edge_builders: [...], attributes: ${graph.attributes.edges}}
      - {source_name: n320, target_name: n320, edge_builders: [...], attributes: ${graph.attributes.edges}}
      - {source_name: n320, target_name: data, edge_builders: [...], attributes: ${graph.attributes.edges}}
+
+Processors around the mapper
+----------------------------
+
+The simplest staged decoder adds layers on both sides of the usual
+mapper: a processor on the hidden mesh at the latent width, the mapper
+onto the target, and a narrower processor on the output grid. The
+mapper's output layer projects onto the narrow width, and a LayerNorm
+and Linear head after the last processor make the predictions. The
+processor on the hidden mesh uses the ``hidden -> hidden`` edges the
+main processor already has; the one on the output grid needs edges
+between neighbouring grid points:
+
+.. code:: yaml
+
+   model:
+     decoders:
+       "0":
+         target_datasets: [data]
+         target_node_features: [encoded_data]
+         mapper:
+           _target_: anemoi.models.layers.mapper.StagedBackwardMapper
+           stages:
+             - processor:   # on the hidden mesh, at the latent width
+                 _target_: anemoi.models.layers.processor.GraphTransformerProcessor
+                 num_channels: ${model.num_channels}
+                 num_layers: 2
+                 trainable_size: ${model.edge_trainable_parameters.hidden2hidden}
+                 sub_graph_edge_attributes: ${model.attributes.edges}
+                 # ... processor configuration
+             - mapper:      # hidden -> data, out to the next processor's width
+                 _target_: anemoi.models.layers.mapper.GraphTransformerBackwardMapper
+                 num_channels: ${model.num_channels}
+                 trainable_size: ${model.edge_trainable_parameters.hidden2data}
+                 sub_graph_edge_attributes: ${model.attributes.edges}
+                 # ... mapper configuration
+               nodes: target
+             - processor:   # on the output grid, 256 wide; a head follows
+                 _target_: anemoi.models.layers.processor.GraphTransformerProcessor
+                 num_channels: 256
+                 num_layers: 2
+                 num_heads: 2
+                 trainable_size: 8
+                 sub_graph_edge_attributes: ${model.attributes.edges}
+                 # ... processor configuration, with layer_kernels sized for 256 channels
+
+   graph:
+     edges:
+       # ... the encoder, processor and decoder edges as before, plus:
+       - source_name: data
+         target_name: data
+         edge_builders:
+           - _target_: anemoi.graphs.edges.KNNEdges
+             num_nearest_neighbours: 8
+         attributes: ${graph.attributes.edges}
+
+Observations through an N320 mesh
+---------------------------------
+
+A decoder for a tabular dataset of observations can do its spatial work
+on a static mesh and only then map onto the observations. Here the
+decoder processes on the hidden mesh, maps onto an N320 mesh without
+data, processes there and maps onto the observations, whose edges are
+built for each batch from their coordinates. Nothing runs on the
+observation points themselves. The observations have no encoder in
+this setup, so their destination features are their coordinates and
+forcings at the output time:
+
+.. code:: yaml
+
+   model:
+     node_trainable_parameters:
+       data: 8
+       hidden: 8
+       n320: 8              # learned values per n320 node, next to its sin/cos coordinates
+     decoders:
+       obs:
+         target_datasets: [obs]
+         target_node_features: [coordinates, target_forcings]
+         mapper:
+           _target_: anemoi.models.layers.mapper.StagedBackwardMapper
+           stages:
+             - processor:   # on the hidden mesh
+                 _target_: anemoi.models.layers.processor.TransformerProcessor
+                 num_channels: ${model.num_channels}
+                 num_layers: 2
+                 # ... processor configuration
+             - mapper:      # hidden -> n320, static edges
+                 _target_: anemoi.models.layers.mapper.GraphTransformerBackwardMapper
+                 num_channels: 256
+                 trainable_size: 8          # learned values per edge
+                 sub_graph_edge_attributes: ${model.attributes.edges}
+                 # ... mapper configuration
+               nodes: n320
+             - processor:   # on n320, static edges
+                 _target_: anemoi.models.layers.processor.GraphTransformerProcessor
+                 num_channels: 256
+                 num_layers: 2
+                 num_heads: 2
+                 trainable_size: 8
+                 sub_graph_edge_attributes: ${model.attributes.edges}
+                 # ... processor configuration
+             - mapper:      # n320 -> obs, edges built for each batch
+                 _target_: anemoi.models.layers.mapper.GraphTransformerBackwardMapper
+                 num_channels: 256
+                 num_heads: 2
+                 trainable_size: 0          # edges built per batch carry no learned values
+                 # ... mapper configuration
+               nodes: target
+
+   graph:
+     nodes:
+       n320:
+         node_builder:
+           _target_: anemoi.graphs.nodes.ReducedGaussianGridNodes
+           grid: n320
+     edges:
+       # ... the encoder, processor and decoder edges as before, plus:
+       - source_name: hidden
+         target_name: n320
+         edge_builders:
+           - _target_: anemoi.graphs.edges.KNNEdges
+             num_nearest_neighbours: 3
+         attributes: ${graph.attributes.edges}
+       - source_name: n320
+         target_name: n320
+         edge_builders:
+           - _target_: anemoi.graphs.edges.KNNEdges
+             num_nearest_neighbours: 8
+         attributes: ${graph.attributes.edges}
+       - source_name: n320     # obs are tabular, so these edges are built for each batch
+         target_name: obs
+         edge_builders:
+           - _target_: anemoi.graphs.edges.KNNEdges
+             num_nearest_neighbours: 4
+         attributes:
+           edge_length: {_target_: anemoi.graphs.edges.attributes.EdgeLength, norm: unit-max}
+           edge_dirs: {_target_: anemoi.graphs.edges.attributes.EdgeDirection, norm: unit-std}
+           timedeltas:  # each observation's time offset
+             _target_: anemoi.graphs.edges.attributes.Timedeltas
+             node_axis: target
+             scale_seconds: 3600
+
+The same decoder without learned parameters on the mesh: leave ``n320``
+out of ``node_trainable_parameters``, so each n320 node only gets the
+sine and cosine of its coordinates, and set ``trainable_size: 0`` on the
+stages with static edges, so their edges only carry the attributes from
+the graph. The edges onto the observations never carry learned values.
+
+.. code:: yaml
+
+   model:
+     node_trainable_parameters:
+       data: 8
+       hidden: 8               # no n320 entry
+     decoders:
+       obs:
+         mapper:
+           stages:
+             - processor: {...}                    # unchanged
+             - mapper: {..., trainable_size: 0}    # hidden -> n320
+               nodes: n320
+             - processor: {..., trainable_size: 0} # on n320
+             - mapper: {..., trainable_size: 0}    # n320 -> obs
+               nodes: target
+
+Changing the width on the target nodes
+--------------------------------------
+
+A ``PointWiseBackwardMapper`` stays on its nodes and only changes the
+width. After a mapper onto the target with its own ``num_channels``, it
+can make the predictions on each target node:
+
+.. code:: yaml
+
+   stages:
+     - mapper:      # n320 -> target, keeps its own 256 channels since a mapper follows
+         _target_: anemoi.models.layers.mapper.GraphTransformerBackwardMapper
+         num_channels: 256
+         # ... mapper configuration
+       nodes: target
+     - mapper:      # on the target nodes: 256 channels -> output variables
+         _target_: anemoi.models.layers.mapper.PointWiseBackwardMapper
+         num_channels: 256
+         # ... mapper configuration
+       nodes: target
 
 ******************************************
  Ensemble Encoder-Processor-Decoder Model

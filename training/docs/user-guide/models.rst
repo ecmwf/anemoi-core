@@ -112,6 +112,13 @@ or Transformers. This choice is independent of the processor, but
 currently the encoders and decoders must be the same model type otherwise
 the code will break.
 
+A decoder can also decode in stages with a ``StagedBackwardMapper``:
+processors and mappers in order, for example extra layers on the hidden
+mesh, a mesh without data between the hidden mesh and a fine target
+grid or observations, or a narrow processor on the output grid. See
+:ref:`anemoi-models:staged-decoders` for the rules and for example
+configurations, including the graph edges each stage needs.
+
 *******************
  Switchable Layers
 *******************
