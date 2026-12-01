@@ -40,7 +40,9 @@ class _SharedEncoder(nn.Module):
 
 
 class _CaptureAggregator(nn.Module):
-    def forward(self, hidden_latent: torch.Tensor, latents: dict[str, torch.Tensor]) -> torch.Tensor:
+    def forward(
+        self, hidden_latent: torch.Tensor, latents: dict[str, torch.Tensor], coverage: dict | None = None
+    ) -> torch.Tensor:
         self.latents = dict(latents)
         raise _AggregationReached
 

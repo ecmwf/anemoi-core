@@ -21,7 +21,8 @@ combined the way training combines them: the strategy's hooks multiply every gra
 except those of parameters named ``trainable`` or ``no_gradscaling``, and DDP then averages over the
 ranks.
 
-A further deterministic model reads and predicts the observations only. Observation windows can be
+A further deterministic model reads and predicts the observations only. Another one folds the observation
+latent into the grid latent with a gated fusion masked to the hidden nodes the observation edges reach. Observation windows can be
 empty, so every model also runs with empty input windows, an empty target window, or both, and with
 windows smaller than the group, where some ranks hold no rows. ``test_whole_model_with_empty_observations``
 runs those cases without a process group, so that they are also covered without ``--distributed``.
@@ -78,6 +79,8 @@ MODELS = {
     "edm_tendency_obs_input_only": {"model_class": AnemoiTransportTendModelEncProcDec, "obs_predicted": False},
     # One 'sequential' encoder fuses the grid and the observations, with different input channels, through a node embedder.
     "fused_sequential": {"model_class": AnemoiModelEncProcDec, "obs_predicted": True, "fused": True},
+    # The observation latent folded into the grid latent at the hidden nodes its encoder edges reach only.
+    "masked_gated_fusion": {"model_class": AnemoiModelEncProcDec, "obs_predicted": True, "masked": True},
 }
 # Observation rows per input window and in the target window.
 OBS_ROWS = {
@@ -169,7 +172,9 @@ def _graph_config(
     return config
 
 
-def _model_config(model_class: type, obs_predicted: bool, with_grid: bool = True, fused: bool = False) -> DictConfig:
+def _model_config(
+    model_class: type, obs_predicted: bool, with_grid: bool = True, fused: bool = False, masked: bool = False
+) -> DictConfig:
     transport = issubclass(model_class, AnemoiTransportModelEncProcDec)
     tendency = issubclass(model_class, AnemoiTransportTendModelEncProcDec)
     ensemble = issubclass(model_class, AnemoiEnsModelEncProcDec)
@@ -290,6 +295,12 @@ def _model_config(model_class: type, obs_predicted: bool, with_grid: bool = True
                 "autocast": False,
             },
         }
+    if masked:
+        config["latent_aggregator"] = {
+            "_target_": "anemoi.models.layers.aggregator.GatedFusionAggregator",
+            "principal_source": "grid",
+            "mask_uncovered": True,
+        }
     if fused:
         config["encoders"] = {
             "fused": {
@@ -339,7 +350,12 @@ def _statistics() -> dict[str, dict[str, np.ndarray]]:
 
 
 def _build_model(
-    model_class: type, obs_predicted: bool, max_obs_neighbours: int, with_grid: bool = True, fused: bool = False
+    model_class: type,
+    obs_predicted: bool,
+    max_obs_neighbours: int,
+    with_grid: bool = True,
+    fused: bool = False,
+    masked: bool = False,
 ) -> torch.nn.Module:
     generator = torch.Generator().manual_seed(0)
     latitudes, longitudes = _points_on_sphere(NUM_GRID_POINTS, generator)
@@ -351,7 +367,7 @@ def _build_model(
         hidden_nodes_name="hidden",
     )
     model = model_class(
-        model_config=_model_config(model_class, obs_predicted, with_grid, fused),
+        model_config=_model_config(model_class, obs_predicted, with_grid, fused, masked),
         static_graph_data=static_graph_data,
         dynamic_graph_config=dynamic_graph_config,
         data_indices={name: index for name, index in _data_indices().items() if name in datasets},
@@ -553,6 +569,7 @@ def _run_whole_model(model: dict, obs_rows: dict, max_obs_neighbours: int) -> tu
         max_obs_neighbours,
         model.get("with_grid", True),
         model.get("fused", False),
+        model.get("masked", False),
     )
     outputs = _forward(network, _synthetic_batches(network, **obs_rows), transport, group=None)
     generator = torch.Generator().manual_seed(3)
@@ -581,6 +598,7 @@ def _check_sharded_model(
         max_obs_neighbours,
         model.get("with_grid", True),
         model.get("fused", False),
+        model.get("masked", False),
     )
     sharded_model = deepcopy(reference_model)
     batches = _synthetic_batches(reference_model, **obs_rows)
@@ -795,6 +813,7 @@ def test_mixed_batch_matches_single_samples(model, batch_rows) -> None:
         NEIGHBOUR_SEARCH["pyg_all_neighbours"]["max_obs_neighbours"],
         spec.get("with_grid", True),
         spec.get("fused", False),
+        spec.get("masked", False),
     )
 
     def single_sample(obs_rows: dict, shift: float) -> dict[str, Batch]:
