@@ -23,6 +23,7 @@ from anemoi.utils.config import DotDict
 def _model_with_timedelta_attributes(dtype: str = "float32") -> AnemoiModelEncProcDec:
     model = AnemoiModelEncProcDec.__new__(AnemoiModelEncProcDec)
     torch.nn.Module.__init__(model)
+    model.dataset2encoder = {}  # no joint encoder: every dataset carries its coordinates
     model.dynamic_node_attributes = {}
     model.dynamic_node_attribute_dims = {}
     model._configure_dynamic_node_attributes(

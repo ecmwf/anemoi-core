@@ -55,6 +55,7 @@ def _transport_model_stub() -> AnemoiTransportModelEncProcDec:
     # Single hidden mesh: every dataset routes to "hidden".
     model.hidden_names = ["hidden"]
     model.dataset2hidden = defaultdict(lambda: "hidden")
+    model.dataset2encoder = {}  # no joint encoder: every dataset carries its coordinates
     return model
 
 
@@ -440,6 +441,7 @@ def test_second_blocks_recovers_the_rows_joined_second() -> None:
 
 def test_tendency_transport_assemble_input_uses_dense_source_views_with_residual_conditioning() -> None:
     model = AnemoiTransportTendModelEncProcDec.__new__(AnemoiTransportTendModelEncProcDec)
+    model.dataset2encoder = {}
     model.hidden_names = ["hidden"]
     model.dataset2hidden = defaultdict(lambda: "hidden")
     model.node_attributes = _EmptyNodeAttributes()

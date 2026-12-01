@@ -313,7 +313,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         """Input channels the encoder mapper takes for ``dataset_name``.
 
         The dataset's assembled input channels, or for a 'joint' encoder those of all its source
-        datasets together.
+        datasets together (with the coordinates only once, from the first source dataset).
         """
         encoder_name = self.dataset2encoder[dataset_name]
         if self.encoder_fusing_strategy[encoder_name] == "joint":
@@ -504,7 +504,9 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         else:
             x_skip = None
 
-        inputs = [x_flat.values, latlons_to_sincos(x_flat.coordinates)]
+        inputs = [x_flat.values]
+        if self._with_coordinates(dataset_name):
+            inputs.append(latlons_to_sincos(x_flat.coordinates))
         dynamic_node_attributes = self._encode_dynamic_node_attributes(dataset_name, x_flat)
         if dynamic_node_attributes is not None:
             inputs.append(dynamic_node_attributes.to(device=x_flat.values.device, dtype=x_flat.values.dtype))
@@ -921,7 +923,9 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         Their assembled inputs are joined along the features, node by node, in the order listed
         under ``source_datasets``, and encoded with the edges (and the extra mapper arguments) of
-        the first source dataset. The one latent is named after the first source dataset. Every
+        the first source dataset. The sources sit on the same nodes (``_check_joint_sources``), so only
+        the rows of the first source dataset carry the node coordinates (see ``_with_coordinates``).
+        The one latent is named after the first source dataset. Every
         source dataset gets the joined encoder input as its encoded data, so its decoder sees the
         other datasets at its nodes too.
         """

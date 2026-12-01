@@ -335,6 +335,18 @@ class BaseGraphModel(nn.Module):
             return False
         return self.encoder2datasets[encoder_name][0] != dataset_name
 
+    def _with_coordinates(self, dataset_name: str) -> bool:
+        """Whether the encoder rows of ``dataset_name`` carry its node coordinates.
+
+        A 'joint' follower sits on the same nodes as the first source dataset of its encoder, whose rows
+        already carry them.
+        """
+        return not self._joint_follower(dataset_name)
+
+    def _coordinates_dim(self, dataset_name: str) -> int:
+        """Number of coordinate columns in the encoder rows of ``dataset_name``."""
+        return COORDS_DIM if self._with_coordinates(dataset_name) else 0
+
     def _build_decoder_routing(self, decoders_config: DotDict) -> None:
         """Builds the dataset routing for decoders."""
         self.dataset2decoder: dict[str, str] = {}
@@ -426,7 +438,7 @@ class BaseGraphModel(nn.Module):
     def _calculate_input_dim(self, dataset_name: str) -> int:
         return (
             time_steps_per_node(self, dataset_name, self.n_step_input) * self.num_input_channels[dataset_name]
-            + COORDS_DIM
+            + self._coordinates_dim(dataset_name)
             + self.node_attributes.num_trainable_parameters.get(dataset_name, 0)
             + self.dynamic_node_attribute_dims.get(dataset_name, 0)
         )

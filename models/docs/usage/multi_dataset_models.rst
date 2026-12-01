@@ -108,7 +108,11 @@ choose stable, descriptive names.
      ``spatial_processor`` next to the high-resolution dataset. Their assembled
      inputs are joined along the features, node by node, in the order listed in
      ``source_datasets``, and encoded in one pass with the encoder edges of the
-     first source dataset. The mapper's input channels are the sum of the
+     first source dataset. Since the nodes are the same, only the first source
+     dataset adds its node coordinates (sin/cos of latitude and longitude); the
+     others leave them out. Trainable node parameters are not left out: set
+     ``node_trainable_parameters`` of the other source datasets to ``0`` if the
+     first one's are enough. The mapper's input channels are the sum of the
      datasets' assembled input channels, and the encoder gives one latent, named
      after the first source dataset in the latent aggregator. Only the first
      source dataset needs ``<dataset> -> hidden`` edges in the graph. The model

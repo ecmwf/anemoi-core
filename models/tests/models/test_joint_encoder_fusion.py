@@ -18,13 +18,16 @@ import torch
 
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
+from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
 from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
+from anemoi.models.utils.config import COORDS_DIM
 from anemoi.models.utils.graphs import build_graph
 from anemoi.utils.config import DotDict
 from tests.models.test_transport_input_only_datasets import _points_on_sphere
 from tests.models.test_transport_tendency_reference import NUM_GRID_POINTS
 from tests.models.test_transport_tendency_reference import STATISTICS
 from tests.models.test_transport_tendency_reference import TENDENCY_STATISTICS
+from tests.models.test_transport_tendency_reference import _build_model
 from tests.models.test_transport_tendency_reference import _data_indices
 from tests.models.test_transport_tendency_reference import _graph_config
 from tests.models.test_transport_tendency_reference import _model_config
@@ -38,11 +41,21 @@ def _graphs_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANEMOI_GRAPHS_FORCE_CPU", "1")
 
 
-def _joint_model(shift_hres_nodes: float = 0.0, hres_first: bool = False) -> AnemoiTransportTendModelEncProcDec:
+# Columns of each dataset's history and noisy target: lres reads a, b, c; hres reads f and predicts a, b, s.
+LRES_HISTORY, HRES_HISTORY, HRES_NOISY_TARGET = 3, 1, 3
+
+
+def _joint_model(
+    shift_hres_nodes: float = 0.0,
+    hres_first: bool = False,
+    source_datasets: tuple[str, ...] = ("lres", "hres"),
+    **overrides,
+) -> AnemoiTransportTendModelEncProcDec:
     """The downscaler model with one joint encoder over ``lres`` and ``hres``.
 
     ``shift_hres_nodes`` moves the ``hres`` nodes away from the ``lres`` ones (in radians).
     ``hres_first`` lists ``hres`` before ``lres`` in the data indices.
+    ``source_datasets`` is the order of the joint encoder's source datasets; ``overrides`` go to the model config.
     """
     latitudes, longitudes = _points_on_sphere(NUM_GRID_POINTS, torch.Generator().manual_seed(0))
     torch.manual_seed(1)
@@ -52,10 +65,10 @@ def _joint_model(shift_hres_nodes: float = 0.0, hres_first: bool = False) -> Ane
         hidden_nodes_name="hidden",
     )
     static_graph_data["hres"].x = static_graph_data["hres"].x + shift_hres_nodes
-    config = _model_config()
+    config = _model_config(**overrides)
     mapper = config.encoders.lres.mapper
     config.encoders = {
-        "joint": {"source_datasets": ["lres", "hres"], "dataset_fusing_strategy": "joint", "mapper": mapper}
+        "joint": {"source_datasets": list(source_datasets), "dataset_fusing_strategy": "joint", "mapper": mapper}
     }
     model = AnemoiTransportTendModelEncProcDec(
         model_config=config,
@@ -78,6 +91,37 @@ def test_joint_encoder_has_one_latent_on_the_edges_of_its_first_dataset(hres_fir
     assert model.latent_aggregator.source_names == ("lres",)
     assert model.encoded_input_dim("hres") == model.input_dim["lres"] + model.input_dim["hres"]
     assert model.encoded_input_dim("lres") == model.encoded_input_dim("hres")
+
+
+@pytest.mark.parametrize("source_datasets", [("lres", "hres"), ("hres", "lres")], ids=["lres_leads", "hres_leads"])
+def test_only_the_first_joint_source_has_coordinates(source_datasets: tuple[str, str]) -> None:
+    model = _joint_model(source_datasets=source_datasets)
+
+    widths = {"lres": LRES_HISTORY, "hres": HRES_HISTORY + HRES_NOISY_TARGET}
+    lead, follower = source_datasets
+    assert model.input_dim[lead] == widths[lead] + COORDS_DIM
+    assert model.input_dim[follower] == widths[follower]
+
+
+@pytest.mark.parametrize("strategy", ["none", "sequential"])
+def test_sources_of_other_strategies_keep_their_coordinates(strategy: str) -> None:
+    overrides = {}
+    if strategy == "sequential":
+        overrides["encoders"] = {
+            "inputs": {
+                "source_datasets": ["lres", "hres"],
+                "dataset_fusing_strategy": "sequential",
+                "node_embedder": {
+                    "_target_": "anemoi.models.layers.node_embedder.LinearNodeEmbedder",
+                    "num_channels": 8,
+                },
+                "mapper": _model_config().encoders.lres.mapper,
+            }
+        }
+    model = _build_model(**overrides)
+
+    assert model.input_dim["lres"] == LRES_HISTORY + COORDS_DIM
+    assert model.input_dim["hres"] == HRES_HISTORY + HRES_NOISY_TARGET + COORDS_DIM
 
 
 def test_joint_encoder_joins_the_assembled_inputs_node_by_node() -> None:
@@ -106,6 +150,10 @@ def test_joint_encoder_joins_the_assembled_inputs_node_by_node() -> None:
 
     assert torch.isfinite(out["hres"].values).all()
     assert list(assembled) == ["lres", "hres"]
+    # The coordinates appear once, in the rows of the first source dataset.
+    assert assembled["hres"].shape[-1] == HRES_HISTORY + HRES_NOISY_TARGET
+    sincos = latlons_to_sincos(batches["x"]["lres"].flatten().coordinates)
+    torch.testing.assert_close(assembled["lres"][:, LRES_HISTORY : LRES_HISTORY + COORDS_DIM], sincos)
     # One mapper pass per sampling evaluation, each on the lres rows followed by the hres rows.
     assert mapper_inputs
     expected_width = model.input_dim["lres"] + model.input_dim["hres"]

@@ -199,7 +199,8 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         A gridded dataset has the same nodes at input and target time, so each row holds both:
         ``[history | noisy target | coordinates | ...]``. A tabular dataset has different nodes, so
         each ``(sample, member)`` block holds its history rows, ``[history | 0 | ... | flag 0]``,
-        followed by its noisy-target rows, ``[0 | noisy target | ... | flag 1]``.
+        followed by its noisy-target rows, ``[0 | noisy target | ... | flag 1]``. The coordinates are
+        left out for a dataset that a 'joint' encoder joins to the rows of an earlier source dataset.
         """
         assert dataset_name is not None, "dataset_name must be provided when using multiple datasets."
 
@@ -215,7 +216,9 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             flag = None
 
         grid_shard_sizes = nodes.shard_sizes
-        inputs = [values, latlons_to_sincos(nodes.coordinates)]
+        inputs = [values]
+        if self._with_coordinates(dataset_name):
+            inputs.append(latlons_to_sincos(nodes.coordinates))
         dynamic_node_attributes = self._encode_dynamic_node_attributes(dataset_name, nodes)
         if dynamic_node_attributes is not None:
             inputs.append(dynamic_node_attributes.to(device=values.device, dtype=values.dtype))
