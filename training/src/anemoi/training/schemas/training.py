@@ -262,6 +262,7 @@ class ImplementedLossesUsingBaseLossSchema(StrEnum):
     mae = "anemoi.training.losses.MAELoss"
     logcosh = "anemoi.training.losses.LogCoshLoss"
     huber = "anemoi.training.losses.HuberLoss"
+    bce = "anemoi.training.losses.BinaryCrossEntropyLoss"
     fcl = "anemoi.training.losses.FourierCorrelationLoss"
     lsd = "anemoi.training.losses.LogSpectralDistance"
     logfft2d = "anemoi.training.losses.LogFFT2Distance"
@@ -549,6 +550,17 @@ class HuberLossSchema(BaseLossSchema):
     "Threshold for Huber loss."
 
 
+class BinaryCrossEntropyLossSchema(BaseLossSchema):
+    focal_gamma: float = Field(default=0.0, ge=0.0)
+    "Focusing parameter of the focal term, 0 gives the plain binary cross-entropy."
+    alpha: float | None = Field(default=None, ge=0.0, le=1.0)
+    "Weight alpha on positives and 1 - alpha on negatives, no class balancing if not set."
+    pos_weight: float = Field(default=1.0, gt=0.0)
+    "Extra factor on the positive term."
+    eps: float = Field(default=1e-6, gt=0.0, lt=0.5)
+    "Predictions are clamped to [eps, 1 - eps]."
+
+
 class SpectralProjectionConfigSchema(BaseModel):
     """Configuration for sparse projection applied before the spectral transform.
 
@@ -651,6 +663,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.PowerSpectrumLoss": "spectral",
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
     "anemoi.training.losses.HuberLoss": "huber",
+    "anemoi.training.losses.BinaryCrossEntropyLoss": "bce",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
 }
 
@@ -677,6 +690,7 @@ class CombinedLossSchema(BaseLossSchema):
         Annotated[
             Annotated[BaseLossSchema, Tag("base")]
             | Annotated[HuberLossSchema, Tag("huber")]
+            | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
             | Annotated[CRPSSchema, Tag("crps")]
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
             | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
@@ -768,6 +782,7 @@ class CombinedLossSchema(BaseLossSchema):
 LossSchemas = Annotated[
     Annotated[BaseLossSchema, Tag("base")]
     | Annotated[HuberLossSchema, Tag("huber")]
+    | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
     | Annotated[CombinedLossSchema, Tag("combined")]
     | Annotated[CRPSSchema, Tag("crps")]
     | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
@@ -871,6 +886,9 @@ class BaseTrainingSchema(BaseModel):
     "Precision"
     preferred_blas_backend: str | None = Field(default=None)
     "Optionally override PyTorch's default BLAS backend."
+    float32_matmul_precision: Literal["highest", "high", "medium"] = Field(default="high")
+    "Precision of float32 matrix products, passed to torch.set_float32_matmul_precision. With 'high', the products"
+    " may use TF32."
     accum_grad_batches: PositiveInt = Field(default=1)
     """Accumulates gradients over k batches before stepping the optimizer.
     K >= 1 (if K == 1 then no accumulation). The effective bacthsize becomes num-device * k."""
