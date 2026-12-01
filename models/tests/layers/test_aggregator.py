@@ -17,6 +17,7 @@ from anemoi.models.layers.aggregator import GatedFusionAggregator
 from anemoi.models.layers.aggregator import MeanAggregator
 from anemoi.models.layers.aggregator import PointwiseCrossAttentionAggregator
 from anemoi.models.layers.aggregator import SumAggregator
+from anemoi.models.layers.aggregator import hidden_coverage
 
 
 def test_sum_and_mean_aggregators_accept_active_source_subsets() -> None:
@@ -267,3 +268,88 @@ def test_gated_fusion_aggregator_validates_sources() -> None:
         _gated_aggregator()(torch.randn(6, 3), {"aux_a": torch.randn(6, 4)})
     with pytest.raises(ValueError, match="must be non-negative"):
         _gated_aggregator(value_init_scale=-1.0)
+
+
+@pytest.mark.parametrize("gradient_checkpointing", [False, True])
+def test_gated_fusion_aggregator_masks_uncovered_nodes(gradient_checkpointing: bool) -> None:
+    torch.manual_seed(0)
+    source_channels = {"principal": 4, "aux_a": 4, "aux_b": 4}
+    unmasked = GatedFusionAggregator(input_channels=3, source_channels=source_channels).eval()
+    masked = GatedFusionAggregator(
+        input_channels=3,
+        source_channels=source_channels,
+        mask_uncovered=True,
+        gradient_checkpointing=gradient_checkpointing,
+    ).eval()
+    masked.load_state_dict(unmasked.state_dict())
+    hidden = torch.randn(8, 3)
+    inputs = {name: torch.randn(8, 4) for name in source_channels}
+    coverage = {
+        "principal": torch.zeros(8, dtype=torch.bool),  # the principal source is never masked
+        "aux_a": torch.tensor([True, True, True, False, False, False, False, False]),
+        "aux_b": torch.tensor([False, False, True, True, False, False, False, False]),
+    }
+    covered_by_none = ~(coverage["aux_a"] | coverage["aux_b"])
+
+    latents = {name: tensor.clone().requires_grad_() for name, tensor in inputs.items()}
+    output = masked(hidden, latents, coverage=coverage)
+    reference = unmasked(hidden, inputs)
+
+    # Uncovered nodes keep the principal latent bit for bit, although the blocks are not at zero.
+    assert torch.equal(output[covered_by_none], inputs["principal"][covered_by_none])
+    assert (reference[covered_by_none] != inputs["principal"][covered_by_none]).any(dim=-1).all()
+    # Nodes covered by every source get the unmasked result; aux_a alone covers 0-1, aux_b alone covers 3.
+    assert torch.equal(output[2], reference[2])
+    a_only = masked.fusion["aux_a"](inputs["principal"], inputs["aux_a"])
+    b_only = masked.fusion["aux_b"](inputs["principal"], inputs["aux_b"])
+    assert torch.equal(output[:2], a_only[:2])
+    assert torch.equal(output[3], b_only[3])
+
+    # An auxiliary latent gets no gradient where it is masked out; the principal one passes straight through.
+    output.square().sum().backward()
+    for name in ("aux_a", "aux_b"):
+        assert not latents[name].grad[~coverage[name]].any()
+        assert latents[name].grad[coverage[name]].abs().sum(dim=-1).gt(0).all()
+    assert torch.equal(latents["principal"].grad[covered_by_none], 2 * inputs["principal"][covered_by_none])
+
+
+def test_gated_fusion_aggregator_masked_at_zero_init_is_an_identity_with_a_gradient() -> None:
+    aggregator = _gated_aggregator(value_init_scale=0.0, mask_uncovered=True).train()
+    principal = torch.randn(6, 4)
+    latents = {"principal": principal, "aux_a": torch.randn(6, 4), "aux_b": torch.randn(6, 4)}
+    covered = torch.tensor([True, False, True, False, False, False])
+    coverage = {"principal": torch.ones(6, dtype=torch.bool), "aux_a": covered, "aux_b": covered}
+
+    output = aggregator(torch.randn(6, 3), latents, coverage=coverage)
+    assert torch.equal(output, principal)
+    output.sum().backward()
+    for block in aggregator.fusion.values():
+        assert torch.count_nonzero(block.to_value[-1].weight.grad) > 0
+
+
+def test_gated_fusion_aggregator_validates_coverage() -> None:
+    hidden = torch.randn(6, 3)
+    latents = {"principal": torch.randn(6, 4), "aux_a": torch.randn(6, 4)}
+    full = {"principal": torch.ones(6, dtype=torch.bool), "aux_a": torch.ones(6, dtype=torch.bool)}
+    masked = _gated_aggregator(mask_uncovered=True)
+    with pytest.raises(ValueError, match="needs a coverage mask per source"):
+        masked(hidden, latents)
+    with pytest.raises(ValueError, match=r"Missing coverage masks for latent sources \['aux_a'\]"):
+        masked(hidden, latents, coverage={"principal": full["principal"]})
+    with pytest.raises(ValueError, match="must be boolean with shape"):
+        masked(hidden, latents, coverage={**full, "aux_a": torch.ones(6)})
+    with pytest.raises(ValueError, match="must be boolean with shape"):
+        masked(hidden, latents, coverage={**full, "aux_a": torch.ones(5, dtype=torch.bool)})
+    # Without mask_uncovered (the default, and every other aggregator) a coverage mask is refused, not ignored.
+    with pytest.raises(ValueError, match="mask_uncovered is off"):
+        _gated_aggregator()(hidden, latents, coverage=full)
+    with pytest.raises(ValueError, match="mask_uncovered is off"):
+        SumAggregator(input_channels=3, source_channels={"principal": 4})(
+            hidden, {"principal": latents["principal"]}, coverage={"principal": full["principal"]}
+        )
+
+
+def test_hidden_coverage_marks_rows_with_incoming_edges() -> None:
+    edge_index = torch.tensor([[0, 4, 2, 2, 1], [1, 1, 3, 6, 6]])
+    assert hidden_coverage(edge_index, 8).tolist() == [False, True, False, True, False, False, True, False]
+    assert not hidden_coverage(torch.empty(2, 0, dtype=torch.long), 4).any()
