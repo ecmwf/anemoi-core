@@ -192,7 +192,8 @@ def _patch(n: int, seed: int, size_deg: float = 0.03) -> torch.Tensor:
 @pytest.mark.parametrize("max_km", [1.0, 0.27, 0.1, 0.01])
 def test_small_max_distance(method, max_km):
     """Regression: the cell keys of neighbouring columns overflowed int32 once the grid had 46341+ cells per axis
-    (max distance below ~275 m), silently returning wrong neighbours. 0.01 km uses the auto fallback."""
+    (max distance below ~275 m), silently returning wrong neighbours. 0.01 km uses the auto fallback.
+    """
     x = _patch(2500, seed=11)
     mx = sk.km_to_chord(max_km)
     m = "auto" if (method == "cells" and max_km == 0.01) else method
@@ -204,7 +205,8 @@ def test_small_max_distance(method, max_km):
 @pytest.mark.parametrize("method", METHODS)
 def test_no_maximum_keeps_antipodal_pairs(method):
     """Regression: with the default max_chord=2 (no maximum), rounding made the chord of near-antipodal pairs exceed 2
-    and they were dropped. Here every segment holds a point and its antipode (rounded through float32 lat/lon)."""
+    and they were dropped. Here every segment holds a point and its antipode (rounded through float32 lat/lon).
+    """
     g = torch.Generator().manual_seed(12)
     lat, lon = torch.rand(500, generator=g) * 160 - 80, torch.rand(500, generator=g) * 360 - 180
     p, q = _latlon(lat, lon), _latlon(-lat, lon + 180)
