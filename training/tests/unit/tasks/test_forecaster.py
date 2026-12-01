@@ -1027,5 +1027,9 @@ def test_rollout_keeps_inputs_predictions_and_targets_in_step() -> None:
         assert y_pred["forecast"].time == targets["forecast"].time
         if rollout_step == 0:
             x = task.advance_input(
-                x, y_pred, targets, data_indices=data_indices, output_mask={"forecast": NoOutputMask()}
+                x,
+                y_pred,
+                targets,
+                data_indices=data_indices,
+                output_mask={"forecast": NoOutputMask()},
             )
