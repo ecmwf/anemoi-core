@@ -366,12 +366,6 @@ def test_sources_differ_only_in_what_the_mapper_reads(models):
     assert shapes["decoded"].keys() == shapes["latent"].keys()
     differ = {key for key, shape in shapes["latent"].items() if shapes["decoded"][key] != shape}
     assert differ and all(key.startswith("coarse_to_fine.emb_nodes_src.") for key in differ), differ
-    for source, model in nested.items():
-        counts = {
-            prefix: sum(p.numel() for n, p in model.named_parameters() if n.startswith(prefix))
-            for prefix in ("", "coarse_to_fine.")
-        }
-        print(f"{source}: {counts['']:,} parameters, coarse_to_fine {counts['coarse_to_fine.']:,}")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -488,6 +482,32 @@ def test_shuffled_source_reads_the_previous_sample(graph, models):
         lam = _forecast(shuffled, x.replace("data", x["data"].clone(values=values)), prime=x_other)[0][0]["lam"].values
         assert torch.equal(lam[0], reference[0]), f"global input of sample {sample} changed the first sample"
         assert torch.equal(lam[1], reference[1]) == (sample == 1), f"global input of sample {sample}"
+
+    # What the mapper reads: the next call reads the last sample's latent; a latent set for a call is read at any step.
+    sources = []
+    hooks = [
+        m.coarse_to_fine.register_forward_pre_hook(lambda m, a, k: sources.append(a[0][0]), with_kwargs=True)
+        for m in (latent, shuffled)
+    ]
+    try:
+        _forecast(latent, x)
+        latent_rows = sources[0].reshape(2, -1, sources[0].shape[-1])
+        sources.clear()
+        _forecast(shuffled, _inputs(graph[0], seed=3), prime=x)
+        assert torch.equal(sources[1], latent_rows[1]), "the next call does not read the last sample's latent"
+
+        sources.clear()
+        reference = _forecast(latent, x_other)[0]
+        donors = list(sources)
+        setter = shuffled.register_forward_pre_hook(lambda m, a: m.set_shuffled_latent(donors.pop(0)))
+        try:
+            outputs = _forecast(shuffled, x_other)[0]
+        finally:
+            setter.remove()
+        assert all(torch.equal(y["lam"].values, y_ref["lam"].values) for y, y_ref in zip(outputs, reference))
+    finally:
+        for hook in hooks:
+            hook.remove()
 
     # The kept latents are not pickled (torch.save of the model); a model pickled before the switch reads the latent.
     restored = pickle.loads(pickle.dumps(shuffled))
