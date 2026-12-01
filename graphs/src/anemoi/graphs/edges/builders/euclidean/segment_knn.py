@@ -22,8 +22,13 @@ Distances are chord (Euclidean) distances between unit vectors, which order poin
 - ``cells`` (CUDA, finite ``max_chord``): a uniform 3D grid with cell edge ``max_chord``; a query only scans the 27
   cells around its own. Cost about n x (points within ``max_chord``), for large segments.
 - ``torch``: chunked float64 distance matrices and ``topk``. The reference, and the CPU path.
-- ``auto``: ``torch`` without CUDA/Triton; else ``cells`` when the largest segment has at least
-  ``CELLS_MIN_SEGMENT`` points and ``max_chord <= CELLS_MAX_CHORD``, else ``tiled``.
+- ``auto``: ``torch`` without CUDA/Triton. Else ``cells`` when the largest segment has at least ``CELLS_MIN_SEGMENT``
+  points, ``max_chord <= CELLS_MAX_CHORD``, the cell grid fits its int64 keys (a maximum of a few metres does not) and
+  the cell list's per-candidate cost, which grows with k, is not outweighed: k <= 8, or a short maximum
+  (``max_chord <= CELLS_NEAR_CHORD``), or a large segment (``CELLS_LARGE_SEGMENT`` points, k <= 64). Else ``tiled``.
+
+``max_chord >= 2`` (the diameter of the unit sphere, the default) means no maximum: rounding can make the chord of a
+near-antipodal pair slightly larger than 2, and such pairs are still neighbours.
 
 The kernels compute squared distances in float32 from coordinate differences, accurate to about 1e-7 in chord
 (under a metre on the Earth): pairs within that of ``min_chord``, ``max_chord`` or of a tie may be decided differently
@@ -45,6 +50,13 @@ EARTH_RADIUS_KM = 6371.0
 # still at 5000 km for 30k points (10 vs 21 ms); see plans/triton-knn.md
 CELLS_MIN_SEGMENT = 2_000
 CELLS_MAX_CHORD = 0.5
+# auto, beyond k = 8: the cell list scans its candidates one at a time with the (32, k) best in registers, so its cost
+# grows with k and with the candidates within max_chord, the tiled kernel's with the segment size. On an A100 (tiled /
+# cells, ms): 5k points, 1000 km: k=16 1.5 / 1.9, k=64 4.1 / 5.8; 150 km: k=64 1.4 / 1.1; 30k points, 1500 km: k=64
+# 48 / 28, k=128 90 / 71; 3000 km: k=128 97 / 119. See plans/triton-knn.md.
+CELLS_NEAR_CHORD = 0.05  # about 320 km: cells for any k
+CELLS_LARGE_SEGMENT = 20_000  # and from this segment size, cells up to k = 64
+UNBOUNDED_CHORD = 2.0  # max_chord at or above this: no maximum
 
 Offsets = Sequence[int] | torch.Tensor | None
 Method = Literal["auto", "tiled", "cells", "torch"]
@@ -125,18 +137,24 @@ def segment_knn(
     if len(xo) != len(yo):
         raise ValueError(f"x_offsets and y_offsets give {len(xo) - 1} and {len(yo) - 1} segments")
 
+    if x.shape[0] == 0 or y.shape[0] == 0:
+        return (
+            torch.full((y.shape[0], k), -1, dtype=torch.int64, device=x.device),
+            torch.full((y.shape[0], k), float("inf"), dtype=torch.float32, device=x.device),
+        )
+    if max_chord >= UNBOUNDED_CHORD:
+        max_chord = math.inf
     if method == "auto":
-        method = _choose(x, xo, max_chord)
+        method = _choose(x, xo, k, max_chord)
     if method != "torch" and not (x.is_cuda and HAS_TRITON):
         raise ValueError(f"method={method!r} needs CUDA tensors and Triton; use 'torch' or 'auto'")
     if method == "torch":
         return _torch(x, y, k, xo, yo, min_chord, max_chord, self_join)
     min2, max2 = min_chord * min_chord, max_chord * max_chord
     if method == "tiled":
-        y_segment = _segment_ids(yo, y.device)
-        out_i, out_d = kernels.tiled(
-            y, x, y_segment, torch.tensor(xo, dtype=torch.int64, device=x.device), k, min2, max2, self_join
-        )
+        x_off = _to_device(xo, x.device)
+        y_segment = _segment_ids(x_off if self_join else _to_device(yo, y.device), y.shape[0])
+        out_i, out_d = kernels.tiled(y, x, y_segment, x_off, k, min2, max2, self_join)
         return out_i.long(), out_d
     if method == "cells":
         return _cells(x, y, k, xo, yo, min2, max_chord, self_join)
@@ -155,23 +173,44 @@ def segment_knn_edges(
     """Self-join edges: (source_index, destination_index), int64, from each point (destination) to its neighbours
     (sources), see :func:`segment_knn`. Points with fewer than k neighbours get fewer edges."""
     idx, _ = segment_knn(x, None, k, x_offsets=offsets, min_chord=min_chord, max_chord=max_chord, method=method)
-    valid = idx >= 0
-    destination = torch.arange(idx.shape[0], device=idx.device).unsqueeze(1).expand_as(idx)
-    return idx[valid], destination[valid]
+    destination, slot = (idx >= 0).nonzero(as_tuple=True)  # the one synchronisation: the number of edges
+    return idx[destination, slot], destination
 
 
-def _choose(x: torch.Tensor, xo: list[int], max_chord: float) -> str:
+def _choose(x: torch.Tensor, xo: list[int], k: int, max_chord: float) -> str:
     if not (x.is_cuda and HAS_TRITON):
         return "torch"
     largest = max(b - a for a, b in zip(xo, xo[1:]))
-    if largest >= CELLS_MIN_SEGMENT and max_chord <= CELLS_MAX_CHORD:
-        return "cells"
-    return "tiled"
+    cells_ok = largest >= CELLS_MIN_SEGMENT and max_chord <= CELLS_MAX_CHORD and _cell_grid_fits(max_chord, len(xo) - 1)
+    k_ok = k <= 8 or max_chord <= CELLS_NEAR_CHORD or (largest >= CELLS_LARGE_SEGMENT and k <= 64)
+    return "cells" if cells_ok and k_ok else "tiled"
 
 
-def _segment_ids(offsets: list[int], device: torch.device) -> torch.Tensor:
-    counts = torch.tensor([b - a for a, b in zip(offsets, offsets[1:])], device=device)
-    return torch.repeat_interleave(torch.arange(len(counts), device=device, dtype=torch.int32), counts)
+def _cell_grid(max_chord: float) -> tuple[float, int]:
+    """Cell edge and number of cells per axis (with a border cell on each side) of the cell-list grid."""
+    # cells a little larger than max_chord: two points within max_chord then differ by at most one cell per axis
+    # also after float32 rounding of (p + 1) / h
+    h = max_chord * (1.0 + 1e-5)
+    return h, math.ceil(2.0 / h) + 3
+
+
+def _cell_grid_fits(max_chord: float, num_segments: int) -> bool:
+    """Whether the (segment, ix, iy, iz) keys of the grid fit in int64."""
+    return math.isfinite(max_chord) and num_segments * _cell_grid(max_chord)[1] ** 3 < 2**62
+
+
+def _to_device(offsets: list[int], device: torch.device) -> torch.Tensor:
+    """Host offsets to an int64 tensor on ``device``, without synchronising (a non-blocking copy from pinned memory)."""
+    host = torch.tensor(offsets, dtype=torch.int64)
+    if device.type != "cuda":
+        return host.to(device)
+    return host.pin_memory().to(device, non_blocking=True)
+
+
+def _segment_ids(offsets: torch.Tensor, n: int) -> torch.Tensor:
+    """Segment of each of the n points, int32, from device offsets, without synchronising."""
+    points = torch.arange(n, device=offsets.device)
+    return (torch.searchsorted(offsets, points, right=True) - 1).to(torch.int32)
 
 
 def _torch(
@@ -228,14 +267,14 @@ def _cells(
     self_join: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Cell-list search: sort the points by cell key, find the occupied cells, query in key order, map back."""
-    # cells a little larger than max_chord: two points within max_chord then differ by at most one cell per axis
-    # also after float32 rounding of (p + 1) / h
-    h = max_chord * (1.0 + 1e-5)
-    grid = math.ceil(2.0 / h) + 3
     num_segments = len(xo) - 1
-    if num_segments * grid**3 >= 2**62:
-        raise ValueError(f"max_chord={max_chord} is too small for the cell grid ({grid}^3 cells per segment)")
-    x_key = _cell_keys(x, _segment_ids(xo, x.device), h, grid)
+    if not _cell_grid_fits(max_chord, num_segments):
+        raise ValueError(
+            f"max_chord={max_chord} does not suit the cell grid (no maximum, or too small for int64 keys); use 'tiled'"
+        )
+    h, grid = _cell_grid(max_chord)
+    x_off = _to_device(xo, x.device)
+    x_key = _cell_keys(x, _segment_ids(x_off, x.shape[0]), h, grid)
     x_key, x_perm = torch.sort(x_key)
     xs = x[x_perm].contiguous()
     cell_keys, counts = torch.unique_consecutive(x_key, return_counts=True)
@@ -244,7 +283,7 @@ def _cells(
     if self_join:
         ys, y_key, y_perm = xs, x_key, x_perm
     else:
-        y_key, y_perm = torch.sort(_cell_keys(y, _segment_ids(yo, y.device), h, grid))
+        y_key, y_perm = torch.sort(_cell_keys(y, _segment_ids(_to_device(yo, y.device), y.shape[0]), h, grid))
         ys = y[y_perm].contiguous()
     out_i, out_d = kernels.cells(ys, y_key, xs, cell_keys, cell_start, grid, k, min2, max_chord * max_chord, self_join)
     # back to the caller's order: rows by the query permutation, indices through the point permutation

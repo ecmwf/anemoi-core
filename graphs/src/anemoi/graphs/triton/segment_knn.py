@@ -34,7 +34,9 @@ from anemoi.graphs.triton.topk import topk_init
 from anemoi.graphs.triton.topk import topk_insert
 
 
-@triton.jit
+# The sizes change from call to call: not specialised (on divisibility by 16, or == 1), so that new sizes do not
+# compile new variants of the kernels (each 0.5-3 s cold, more for large k).
+@triton.jit(do_not_specialize=["M"])
 def _tiled_kernel(
     y_ptr,
     x_ptr,
@@ -109,7 +111,7 @@ def _lower_bound(keys_ptr, num_keys, nsteps, target):
     return lo
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_cells", "nsteps", "G", "M"])
 def _cells_kernel(
     y_ptr,
     ykey_ptr,
@@ -137,8 +139,9 @@ def _cells_kernel(
     key = tl.load(ykey_ptr + offs, mask=m, other=0)
 
     col, best_d, best_i, worst, wpos = topk_init(BLOCK, K, KP)
-    for r in tl.static_range(9):
-        base = key + ((r // 3 - 1) * G + (r % 3 - 1)) * G  # the (ix, iy) neighbour, same iz
+    G64 = G.to(tl.int64)  # int64: (ix offset * G + iy offset) * G overflows int32 once G * G reaches 2^31
+    for r in range(9):  # a loop, not unrolled: the body holds the top-k update, and 9 copies compile slowly
+        base = key + ((r // 3 - 1) * G64 + (r % 3 - 1)) * G64  # the (ix, iy) neighbour, same iz
         a = _lower_bound(cell_keys_ptr, num_cells, nsteps, base - 1)
         b = _lower_bound(cell_keys_ptr, num_cells, nsteps, base + 2)
         lo = tl.load(cell_start_ptr + a, mask=m, other=0)
@@ -192,7 +195,7 @@ def tiled(
     out_i, out_d = _outputs(y.shape[0], k, y.device)
     if y.shape[0] > 0:
         _tiled_kernel[(triton.cdiv(y.shape[0], block_q),)](
-            y, x, y_segment, x_offsets, out_i, out_d, y.shape[0], min2, max2,
+            y, x, y_segment, x_offsets, out_i, out_d, y.shape[0], float(min2), float(max2),
             SELF=self_join, K=k, KP=triton.next_power_of_2(k), BLOCK_Q=block_q, BLOCK_S=block_s,
             num_warps=num_warps,
         )  # fmt: skip
@@ -223,7 +226,8 @@ def cells(
     if y.shape[0] > 0 and num_cells > 0:
         nsteps = max(1, int(num_cells).bit_length() + 1)
         _cells_kernel[(triton.cdiv(y.shape[0], block),)](
-            y, y_key, x, cell_keys, cell_start, num_cells, nsteps, grid_size, out_i, out_d, y.shape[0], min2, max2,
+            y, y_key, x, cell_keys, cell_start, num_cells, nsteps, grid_size, out_i, out_d, y.shape[0],
+            float(min2), float(max2),
             SELF=self_join, K=k, KP=triton.next_power_of_2(k), BLOCK=block, num_warps=num_warps,
         )  # fmt: skip
     elif y.shape[0] > 0:

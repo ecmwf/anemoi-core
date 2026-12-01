@@ -211,7 +211,9 @@ chosen automatically:
 
 - a tiled brute force, for small segments or an unbounded distance;
 - a cell list bounded by the maximum distance, for segments of 2,000
-  points or more: a query only scans the cells around its own.
+  points or more (and, for more than 8 neighbours, a short maximum
+  distance or a large segment): a query only scans the cells around its
+  own.
 
 On the CPU the search is a float64 brute force. The kernels compute
 distances in float32 from coordinate differences, exact to under a

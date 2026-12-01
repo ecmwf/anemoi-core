@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 import math
+import warnings
 
 import pytest
 import torch
@@ -57,7 +58,7 @@ def _reference(x, y, k, xo, yo, min_chord, max_chord):
     return torch.stack(out) if out else torch.zeros(0, k, dtype=torch.float64)
 
 
-def _check(idx, dist, x, y, k, xo, yo, min_chord, max_chord, tol=2e-6):
+def _check(idx, dist, x, y, k, xo, yo, min_chord, max_chord, tol=2e-6, strict=False):
     """Same sorted distances as the reference (ties may pick other points); indices consistent with distances."""
     ref = _reference(x.cpu(), None if y is None else y.cpu(), k, xo, yo, min_chord, max_chord)
     idx, dist = idx.cpu(), dist.cpu()
@@ -67,7 +68,7 @@ def _check(idx, dist, x, y, k, xo, yo, min_chord, max_chord, tol=2e-6):
     fin = torch.isfinite(ref)
     # a pair within float32 rounding of min/max_chord may be decided either way: allow a few such differences
     mismatch = (torch.isfinite(got) != fin).sum()
-    assert mismatch <= max(2, ref.numel() // 10_000), f"{int(mismatch)} neighbour slots differ"
+    assert mismatch <= (0 if strict else max(2, ref.numel() // 10_000)), f"{int(mismatch)} neighbour slots differ"
     both = fin & torch.isfinite(got)
     assert torch.allclose(got[both], ref[both], atol=tol, rtol=0)
     assert ((idx >= 0) == torch.isfinite(dist)).all()
@@ -89,7 +90,7 @@ def _dev(method):
 
 
 @pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("k", [1, 3, 8, 16])
+@pytest.mark.parametrize("k", [1, 3, 8, 16, 32])
 def test_self_join_segments(method, k):
     x = _reports(3000, seed=k)
     xo = [0, 0, 1, 5, 1200, 1200, 3000]  # empty, size 1, smaller than k + 1, large
@@ -167,12 +168,106 @@ def test_edges_match_semantics():
 def test_auto_choice():
     x = _reports(100, seed=8)
     if not CUDA:
-        assert sk._choose(x, [0, 100], 0.1) == "torch"
+        assert sk._choose(x, [0, 100], 8, 0.1) == "torch"
         return
     xc = x.cuda()
-    assert sk._choose(xc, [0, 100], 0.1) == "tiled"
-    assert sk._choose(xc, [0, sk.CELLS_MIN_SEGMENT], 0.1) == "cells"
-    assert sk._choose(xc, [0, sk.CELLS_MIN_SEGMENT], 2.0) == "tiled"
+    big = [0, sk.CELLS_MIN_SEGMENT]
+    assert sk._choose(xc, [0, 100], 8, 0.1) == "tiled"
+    assert sk._choose(xc, big, 8, 0.1) == "cells"
+    assert sk._choose(xc, big, 8, math.inf) == "tiled"
+    assert sk._choose(xc, big, 16, 0.1) == "tiled"  # larger k at a long range: the tiled kernel is faster
+    assert sk._choose(xc, big, 64, 0.03) == "cells"  # unless the range is short
+    assert sk._choose(xc, [0, sk.CELLS_LARGE_SEGMENT], 64, 0.1) == "cells"  # or the segment large
+    assert sk._choose(xc, [0, sk.CELLS_LARGE_SEGMENT], 128, 0.1) == "tiled"
+    assert sk._choose(xc, big, 8, sk.km_to_chord(0.005)) == "tiled"  # a few metres: the grid keys overflow
+
+
+def _patch(n: int, seed: int, size_deg: float = 0.03) -> torch.Tensor:
+    """Points packed in a small patch (about 3 x 3 km): many neighbours within a few hundred metres."""
+    g = torch.Generator().manual_seed(seed)
+    return _latlon(45 + torch.rand(n, generator=g) * size_deg, 7 + torch.rand(n, generator=g) * size_deg * 1.4)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("max_km", [1.0, 0.27, 0.1, 0.01])
+def test_small_max_distance(method, max_km):
+    """Regression: the cell keys of neighbouring columns overflowed int32 once the grid had 46341+ cells per axis
+    (max distance below ~275 m), silently returning wrong neighbours. 0.01 km uses the auto fallback."""
+    x = _patch(2500, seed=11)
+    mx = sk.km_to_chord(max_km)
+    m = "auto" if (method == "cells" and max_km == 0.01) else method
+    idx, dist = sk.segment_knn(x.to(_dev(method)), None, 16, max_chord=mx, method=m)
+    assert ((idx >= 0).sum() > 0) or max_km == 0.01
+    _check(idx, dist, x, None, 16, [0, 2500], [0, 2500], 0.0, mx, strict=True)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_no_maximum_keeps_antipodal_pairs(method):
+    """Regression: with the default max_chord=2 (no maximum), rounding made the chord of near-antipodal pairs exceed 2
+    and they were dropped. Here every segment holds a point and its antipode (rounded through float32 lat/lon)."""
+    g = torch.Generator().manual_seed(12)
+    lat, lon = torch.rand(500, generator=g) * 160 - 80, torch.rand(500, generator=g) * 360 - 180
+    p, q = _latlon(lat, lon), _latlon(-lat, lon + 180)
+    x = torch.stack([p, q], 1).reshape(-1, 3)
+    offsets = list(range(0, 1001, 2))
+    for max_chord in (2.0, 5.0):
+        m = "tiled" if method == "cells" else method  # the cell grid needs a finite maximum
+        idx, _ = sk.segment_knn(x.to(_dev(method)), None, 1, x_offsets=offsets, max_chord=max_chord, method=m)
+        assert torch.equal(idx.cpu()[:, 0], torch.arange(1000) ^ 1)  # each point's neighbour is its partner
+
+
+@pytest.mark.skipif(not CUDA, reason="kernels")
+def test_cells_rejects_unbounded_maximum():
+    with pytest.raises(ValueError, match="use 'tiled'"):
+        sk.segment_knn(_reports(100, seed=13).cuda(), None, 3, method="cells")
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_empty_inputs(method):
+    """Regression: the cell-list path raised IndexError for empty x with queries."""
+    x, y = _patch(50, seed=14), _patch(10, seed=15)
+    dev = _dev(method)
+    for xs, ys in ((x[:0], y), (x, y[:0]), (x[:0], y[:0])):
+        idx, dist = sk.segment_knn(xs.to(dev), ys.to(dev), 3, max_chord=0.1, method=method)
+        assert idx.shape == dist.shape == (ys.shape[0], 3)
+        assert (idx == -1).all() and torch.isinf(dist).all()
+    src, dst = sk.segment_knn_edges(x[:0].to(dev), 3, max_chord=0.1, method=method)
+    assert src.numel() == dst.numel() == 0
+
+
+@pytest.mark.skipif(not CUDA, reason="kernels")
+@pytest.mark.parametrize(("method", "allowed"), [("tiled", 1), ("cells", 2)])
+def test_few_synchronisations(method, allowed):
+    """One synchronisation for the edge count; the cell list adds one for the number of occupied cells."""
+    x = _reports(5000, seed=16).cuda()
+    kw = dict(offsets=[0, 2000, 5000], min_chord=sk.km_to_chord(2.0), max_chord=sk.km_to_chord(150.0), method=method)
+    sk.segment_knn_edges(x, 8, **kw)
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("warn")
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            sk.segment_knn_edges(x, 8, **kw)
+    finally:
+        torch.cuda.set_sync_debug_mode(0)
+    syncs = [w for w in caught if "synchroniz" in str(w.message)]
+    assert len(syncs) <= allowed, [f"{w.filename}:{w.lineno}" for w in syncs]
+
+
+@pytest.mark.skipif(not CUDA, reason="kernels")
+@pytest.mark.parametrize("method", KERNELS)
+def test_new_sizes_do_not_recompile(method):
+    """The sizes change every call (reports per window, occupied cells): they must not select new kernel variants."""
+    from anemoi.graphs.triton import segment_knn as kernels
+
+    kernel = kernels._tiled_kernel if method == "tiled" else kernels._cells_kernel
+    x = _reports(4000, seed=17).cuda()
+    kw = dict(min_chord=0, max_chord=sk.km_to_chord(300.0), method=method)  # an int min_chord, as callers may pass
+    sk.segment_knn(x[:3200], None, 8, **kw)
+    before = sum(len(c[0]) for c in kernel.device_caches.values())
+    for n in (3201, 3216, 3217, 3999, 4000):
+        sk.segment_knn(x[:n], None, 8, **kw)
+    assert sum(len(c[0]) for c in kernel.device_caches.values()) == before
 
 
 def test_km_to_chord():
