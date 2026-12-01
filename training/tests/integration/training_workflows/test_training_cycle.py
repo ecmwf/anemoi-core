@@ -79,6 +79,37 @@ def test_training_cycle_multidatasets(
 
 @skip_if_offline
 @pytest.mark.slow
+@pytest.mark.parametrize("multidatasets_config", ["mixed_frequency"], indirect=True)
+def test_training_cycle_mixed_frequency_datasets(
+    multidatasets_config: tuple[DictConfig, list[str]],
+    get_test_archive: GetTestArchive,
+) -> None:
+    cfg, urls = multidatasets_config
+    for url in urls:
+        get_test_archive(url)
+    cfg.task.rollout = {"start": 1, "epoch_increment": 1, "maximum": 2}
+    cfg.model.compile = []
+    cfg.graph.nodes.hidden.node_builder.resolution = 1
+    for stage in ("training", "validation"):
+        dataset_config = cfg.dataloader[stage].datasets.cerra.dataset_config
+        with open_dict(dataset_config):
+            dataset_config.thinning = 16
+    cfg.graph.nodes.cerra.node_builder.dataset = cfg.dataloader.training.datasets.cerra.dataset_config
+    for edge in cfg.graph.edges:
+        if edge.source_name == edge.target_name == "hidden":
+            edge.edge_builders[0].scale_resolutions = 1
+
+    trainer = AnemoiTrainer(cfg)
+    trainer.train()
+
+    assert trainer.model.n_step_input == {"era5": 2, "cerra": 3}
+    assert trainer.model.n_step_output == {"era5": 1, "cerra": 2}
+    assert trainer.task.rollout.step == 2
+    assert trainer.model.trainer.global_step > 0
+
+
+@skip_if_offline
+@pytest.mark.slow
 def test_training_cycle_multidomain(
     multidomain_config: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,

@@ -1,0 +1,28 @@
+defaults:
+- multi
+- _self_
+
+task:
+  multistep_input: 3
+  multistep_output: 2
+  timestep: 6h
+
+dataloader:
+  loading_policy:
+    _target_: anemoi.training.data.loading.MixedFrequencyLoadingPolicy
+    frequency: ${task.timestep}
+  training:
+    datasets:
+      era5:
+        dataset_config:
+          frequency: 12h
+  validation:
+    datasets:
+      era5:
+        dataset_config:
+          frequency: 12h
+  test:
+    datasets:
+      era5:
+        dataset_config:
+          frequency: 12h
