@@ -393,6 +393,22 @@ class FineLevelDecoderSchema(BaseModel):
     "Mapper from the fine mesh to the fine-level dataset."
 
 
+class CoarseToFineSchema(GraphTransformerDecoderSchema):
+    source: Literal["latent", "decoded", "latent_shuffled"] = Field(default="latent")
+    """What the fine mesh reads from the global model: its processed latent (edges from the global hidden mesh), the
+    same member's decoded forecast (edges from source_dataset's nodes), or the latent of the previous sample (a
+    control for latent)."""
+    source_dataset: Optional[str] = Field(default=None)
+    "Global dataset whose forecast is read with source decoded. Default: the only dataset the global model decodes."
+
+    @model_validator(mode="after")
+    def check_source_dataset(self) -> CoarseToFineSchema:
+        if self.source_dataset is not None and self.source != "decoded":
+            msg = f"coarse_to_fine.source_dataset is only read with source: decoded, got source: {self.source}."
+            raise ValueError(msg)
+        return self
+
+
 class FineLevelSchema(BaseModel):
     """A regional fine stream: its dataset is encoded on a regional mesh that reads the global latent."""
 
@@ -408,8 +424,8 @@ class FineLevelSchema(BaseModel):
     "Edge attribute weighting the projection of the global noise conditioning onto the fine mesh (uniform if None)."
     encoder: GraphTransformerEncoderSchema
     "Mapper from the dataset to the fine mesh."
-    coarse_to_fine: GraphTransformerDecoderSchema
-    "Mapper from the global to the fine mesh; its output is added to the fine latent."
+    coarse_to_fine: CoarseToFineSchema
+    "Mapper from the global model to the fine mesh; its output is added to the fine latent."
     processor: GraphTransformerProcessorSchema
     "Processor of the fine mesh."
     decoder: FineLevelDecoderSchema
@@ -429,6 +445,23 @@ class NestedEnsModelSchema(EnsModelSchema):
 
     fine_level: FineLevelSchema
     "Regional fine stream of AnemoiEnsModelEncProcDecNested."
+
+    @model_validator(mode="after")
+    def check_decoded_source(self) -> NestedEnsModelSchema:
+        """With source decoded, the fine level reads a dataset the global model decodes (the graph needs its edges)."""
+        coarse_to_fine = self.fine_level.coarse_to_fine
+        if coarse_to_fine.source != "decoded":
+            return self
+        decoded = {name for decoder in self.decoders.values() for name in decoder.target_datasets}
+        decoded.discard(self.fine_level.dataset)
+        source = coarse_to_fine.source_dataset
+        if (source is None and len(decoded) != 1) or (source is not None and source not in decoded):
+            msg = (
+                f"coarse_to_fine.source_dataset ({source}) must name one of the datasets the global model decodes, "
+                f"{sorted(decoded)}, and may be left out only when there is one."
+            )
+            raise ValueError(msg)
+        return self
 
 
 class TransportModelSchema(BaseModelSchema):

@@ -25,6 +25,7 @@ from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.graph import shard_tensor
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.distributed.shapes import GraphShardInfo
+from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
@@ -45,16 +46,31 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+COARSE_TO_FINE_SOURCES = ("latent", "decoded", "latent_shuffled")
+
 
 class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     """Ensemble model with a one-way fine stream over a regional dataset.
 
     The global path is the parent's, unchanged. The regional dataset (``fine_level.dataset``) is
     encoded onto a regional hidden mesh (``fine_level.hidden_nodes_name``). That fine latent receives
-    the detached global latent through a coarse-to-fine mapper, runs through its own processor,
+    the detached global state through a coarse-to-fine mapper, runs through its own processor,
     conditioned on the global noise projected onto the fine mesh, and is decoded onto the regional
     dataset. Nothing flows back to the global path, and no random numbers are drawn, so the global
     output and the RNG stream are those of the parent.
+
+    ``fine_level.coarse_to_fine.source`` sets what the coarse-to-fine mapper reads:
+
+    * ``latent`` (default): the global latent after the processor and the latent skip, on the hidden
+      mesh, through ``hidden -> <fine mesh>`` edges.
+    * ``decoded``: the same member's global forecast, normalised, on the nodes of a global dataset
+      (``source_dataset``, by default the only one the model decodes), through
+      ``<source_dataset> -> <fine mesh>`` edges.
+    * ``latent_shuffled``: the global latent of another sample, a control for ``latent``. At the first
+      forecast step (``fcstep`` 0), each sample reads the latent of the previous sample in the batch,
+      and the first sample the latent of the last sample of the previous call (zeros on the first
+      call); the later steps of the forecast read the same latent. Those latents are kept between
+      calls, are not in the state dict, and are not pickled.
 
     The fine modules are top-level attributes (``fine_*`` and ``coarse_to_fine*``), so the parent's
     parameter names are unchanged and a pretrained global checkpoint loads into it as is.
@@ -70,6 +86,13 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     step instead of adding an untrained offset from the second step on. Rollout training (step 1)
     gives them a gradient and learns them. The parent's columns are left as built or loaded.
     """
+
+    # Class-level defaults: a model pickled before the source switch reads the latent.
+    fine_source = "latent"
+    fine_source_dataset = None
+    # latent_shuffled: the latents read by the current forecast, and the one the next call reads first.
+    _fine_shuffled_latent: Optional[Tensor] = None
+    _fine_previous_latent: Optional[Tensor] = None
 
     def __init__(
         self,
@@ -89,6 +112,14 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         self.fine_enabled = fine_level.get("enabled", True)
         self.fine_dataset = fine_level.dataset
         self.fine_hidden_name = fine_level.hidden_nodes_name
+        self.fine_source = fine_level.coarse_to_fine.get("source", "latent")
+        self.fine_source_dataset = fine_level.coarse_to_fine.get("source_dataset")
+        assert self.fine_source in COARSE_TO_FINE_SOURCES, (
+            f"fine_level.coarse_to_fine.source must be one of {COARSE_TO_FINE_SOURCES}, got '{self.fine_source}'."
+        )
+        assert self.fine_source_dataset is None or self.fine_source == "decoded", (
+            "fine_level.coarse_to_fine.source_dataset is only read with source: decoded."
+        )
         super().__init__(
             model_config=model_config,
             static_graph_data=static_graph_data,
@@ -129,14 +160,23 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             f"node_trainable_parameters must be 0 for the fine level's node sets, got {trainables}: they would add keys "
             "to the parent's node_attributes, which must stay as pretrained."
         )
+        if self.fine_source == "decoded":
+            source = self.fine_source_dataset
+            assert source in self.target_datasets and source != name, (
+                f"fine_level.coarse_to_fine.source_dataset '{source}' must be a dataset the global model decodes, "
+                f"one of {sorted(self.target_datasets)}."
+            )
+            assert self.is_dataset_static[source], f"The decoded source dataset '{source}' must be gridded."
         for edge_type in self._fine_edge_types().values():
             assert edge_type in static_graph.edge_types, f"The graph has no '{edge_type}' edges for the fine level."
 
     def _fine_edge_types(self) -> dict[str, tuple[str, str, str]]:
         name, fine_hidden, hidden = self.fine_dataset, self.fine_hidden_name, self.hidden_names[0]
+        coarse = self.fine_source_dataset if self.fine_source == "decoded" else hidden
         return {
             "encoder": (name, "to", fine_hidden),
-            "coarse_to_fine": (hidden, "to", fine_hidden),
+            "coarse_to_fine": (coarse, "to", fine_hidden),
+            "noise": (hidden, "to", fine_hidden),
             "processor": (fine_hidden, "to", fine_hidden),
             "decoder": (fine_hidden, "to", name),
         }
@@ -148,9 +188,19 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         dynamic_graph_config: DotDict,
     ) -> None:
         super()._build_networks(model_config, static_graph, dynamic_graph_config)
+        if self.fine_source == "decoded" and self.fine_source_dataset is None:
+            decoded = sorted(set(self.target_datasets) - {self.fine_dataset})
+            assert len(decoded) == 1, (
+                f"The global model decodes {decoded}: name one in fine_level.coarse_to_fine.source_dataset."
+            )
+            self.fine_source_dataset = decoded[0]
         self._check_fine_routing(static_graph)
         LOGGER.info(
-            "Dataset %s is encoded and decoded by the fine level, on %s.", self.fine_dataset, self.fine_hidden_name
+            "Dataset %s is encoded and decoded by the fine level, on %s, which reads the global %s%s.",
+            self.fine_dataset,
+            self.fine_hidden_name,
+            self.fine_source,
+            f" forecast of {self.fine_source_dataset}" if self.fine_source == "decoded" else "",
         )
 
         fine_level = model_config.fine_level
@@ -176,11 +226,19 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             edge_dim=self.fine_encoder_graph_provider.edge_dim,
         )
 
-        self.coarse_to_fine_graph_provider = graph_provider("coarse_to_fine", fine_level.coarse_to_fine)
+        # source and source_dataset are read in __init__; the rest configures the mapper.
+        coarse_to_fine = DotDict(
+            {key: value for key, value in fine_level.coarse_to_fine.items() if key not in ("source", "source_dataset")}
+        )
+        if self.fine_source == "decoded":
+            coarse_channels = self.output_dim[self.fine_source_dataset]
+        else:
+            coarse_channels = self.latent_aggregator.hidden_dim
+        self.coarse_to_fine_graph_provider = graph_provider("coarse_to_fine", coarse_to_fine)
         self.coarse_to_fine = instantiate(
-            fine_level.coarse_to_fine,
+            coarse_to_fine,
             _recursive_=False,
-            in_channels_src=self.latent_aggregator.hidden_dim,
+            in_channels_src=coarse_channels,
             in_channels_dst=num_channels,
             out_channels_dst=num_channels,
             edge_dim=self.coarse_to_fine_graph_provider.edge_dim,
@@ -196,7 +254,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         # The global noise conditioning, projected onto the fine mesh: no second draw from the RNG.
         self.fine_noise_projection = ProjectionGraphProvider(
             graph=static_graph,
-            edges_name=edge_types["coarse_to_fine"],
+            edges_name=edge_types["noise"],
             edge_weight_attribute=fine_level.get("noise_edge_weight_attribute"),
             row_normalize=True,
         )
@@ -276,7 +334,12 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         latent = self._process_latent(batch, fcstep=fcstep, model_comm_group=model_comm_group)
         x_out_dict = self._decode_latent(latent, batch, target_forcings, target_template, model_comm_group)
         x_out_dict[name] = self._forward_fine(
-            latent, batch, target_forcings, target_template[name], model_comm_group=model_comm_group
+            latent,
+            batch,
+            target_forcings,
+            target_template[name],
+            model_comm_group=model_comm_group,
+            global_forecast=x_out_dict,
         )
         return Batch(x_out_dict)
 
@@ -287,8 +350,12 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         target_forcings: Batch,
         target_template: BaseTemplate,
         model_comm_group: Optional[ProcessGroup] = None,
+        global_forecast: Optional[dict[str, "Source"]] = None,
     ) -> "Source":
-        """Encode the regional dataset on the fine mesh, add the global latent, process and decode it."""
+        """Encode the regional dataset on the fine mesh, add the global state, process and decode it.
+
+        ``global_forecast`` holds the parent's output per dataset; only ``source: decoded`` reads it.
+        """
         name = self.fine_dataset
         batch_size = latent.batch_ens_size
 
@@ -328,21 +395,24 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             keep_x_dst_sharded=True,
         )
 
-        # Coarse to fine: the fine nodes attend to the global latent, detached so that the regional
+        # Coarse to fine: the fine nodes attend to the global state, detached so that the regional
         # loss does not train the global model.
+        x_coarse, coarse_coordinates, shard_sizes_coarse, edge_dtype = self._coarse_source(
+            latent, global_forecast, num_samples=batch.batch_size, model_comm_group=model_comm_group
+        )
         edge_attr, edge_index, edge_shard_sizes = self.coarse_to_fine_graph_provider.get_edges(
             batch_size=batch_size,
-            src_coords=latent.hidden_coordinates,
+            src_coords=coarse_coordinates,
             dst_coords=fine_coordinates,
             model_comm_group=model_comm_group,
         )
         x_fine = x_fine + self.coarse_to_fine(
-            (latent.x_latent.detach(), x_fine),
+            (x_coarse, x_fine),
             batch_size=batch_size,
             shard_info=BipartiteGraphShardInfo(
-                src_nodes=latent.shard_sizes_hidden, dst_nodes=shard_sizes_fine, edges=edge_shard_sizes
+                src_nodes=shard_sizes_coarse, dst_nodes=shard_sizes_fine, edges=edge_shard_sizes
             ),
-            edge_attr=edge_attr.to(dtype=latent.edge_dtype),
+            edge_attr=edge_attr.to(dtype=edge_dtype),
             edge_index=edge_index,
             model_comm_group=model_comm_group,
             keep_x_dst_sharded=True,
@@ -399,6 +469,54 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             keep_x_dst_sharded=latent.in_out_sharded[name],
         )
         return self._assemble_output(x_out, source.x_skip, target_template, dtype=x_out.dtype, dataset_name=name)
+
+    def _coarse_source(
+        self,
+        latent: ProcessedLatent,
+        global_forecast: Optional[dict[str, "Source"]],
+        num_samples: int,
+        model_comm_group: Optional[ProcessGroup] = None,
+    ) -> tuple[Tensor, Tensor, ShardSizes, torch.dtype]:
+        """What the coarse-to-fine mapper reads (see the class docstring), detached.
+
+        Returns the source rows, ``(batch ensemble grid, channels)``, their coordinates and shard sizes,
+        and the dtype of the edge attributes.
+        """
+        if self.fine_source == "decoded":
+            name = self.fine_source_dataset
+            if global_forecast is None or name not in global_forecast:
+                raise ValueError(f"The fine level reads the global forecast of '{name}': predict it in the same call.")
+            forecast = global_forecast[name]
+            x_coarse = forecast.flatten().values.detach()
+            return x_coarse, forecast.coordinates, get_shard_sizes(x_coarse, 0, model_comm_group), x_coarse.dtype
+
+        x_coarse = latent.x_latent.detach()
+        if self.fine_source == "latent_shuffled":
+            x_coarse = self._shuffled_latent(x_coarse, num_samples, first_step=latent.fcstep == 0)
+        return x_coarse, latent.hidden_coordinates, latent.shard_sizes_hidden, latent.edge_dtype
+
+    def _shuffled_latent(self, x_latent: Tensor, num_samples: int, first_step: bool) -> Tensor:
+        """The global latent of the previous sample at its first step, member by member."""
+        x_latent = x_latent.reshape(num_samples, -1, x_latent.shape[-1])
+        if first_step:
+            previous = self._fine_previous_latent
+            if previous is None or previous.shape[1:] != x_latent.shape[1:]:
+                LOGGER.warning("No global latent of a previous sample of this shape: the fine stream reads zeros.")
+                previous = torch.zeros_like(x_latent[:1])
+            # torch.cat makes new tensors, also from latents kept under torch.inference_mode.
+            self._fine_shuffled_latent = torch.cat([previous.to(x_latent), x_latent[:-1]])
+            self._fine_previous_latent = x_latent[-1:].clone()
+        shuffled = self._fine_shuffled_latent
+        if shuffled is None or shuffled.shape != x_latent.shape:
+            raise RuntimeError("source latent_shuffled: a forecast must start at fcstep 0.")
+        return shuffled.reshape(-1, x_latent.shape[-1])
+
+    def __getstate__(self) -> dict:
+        # The latents kept for latent_shuffled belong to this process's run, not to the model.
+        state = super().__getstate__()
+        state.pop("_fine_shuffled_latent", None)
+        state.pop("_fine_previous_latent", None)
+        return state
 
     def _fine_noise(self, latent_noise: Tensor, batch_size: int) -> Tensor:
         """The global noise conditioning, one row per global node, averaged onto the fine nodes."""
