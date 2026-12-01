@@ -189,7 +189,8 @@ def tiled(
     num_warps: int = 4,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Tiled kernel. ``y``/``x`` (M, 3)/(N, 3) float32 contiguous; ``y_segment`` (M,) int32 segment of each query;
-    ``x_offsets`` (S+1,) int64. ``y`` must be ordered by segment (consecutive queries share segments)."""
+    ``x_offsets`` (S+1,) int64. ``y`` must be ordered by segment (consecutive queries share segments).
+    """
     if block_q is None:
         block_q = 64 if k <= 8 else 32
     out_i, out_d = _outputs(y.shape[0], k, y.device)
@@ -218,7 +219,8 @@ def cells(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Cell-list kernel. ``x`` sorted by cell key; ``cell_keys`` (C,) the sorted occupied keys, ``cell_start``
     (C+1,) where their points start in ``x``; ``y``/``y_key`` the queries and their keys, best sorted by key. In a
-    self-join ``y`` is ``x``."""
+    self-join ``y`` is ``x``.
+    """
     if block is None:
         block = 64 if k <= 4 else 32
     out_i, out_d = _outputs(y.shape[0], k, y.device)
