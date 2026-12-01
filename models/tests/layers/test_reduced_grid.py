@@ -151,6 +151,15 @@ def test_layer_refuses_an_even_kernel_size(backend):
         ReducedGridAttentionWrapper(neighbourhood)
 
 
+@pytest.mark.parametrize("query_length", [32768, 20])
+def test_triton_layer_refuses_rows_of_32768_points(query_length):
+    key_grid = ReducedGrid((32768,) * 3, (0.5, 0.0, -0.5), rows_beyond=(10, 10))
+    query_grid = ReducedGrid((query_length,) * 3, (0.5, 0.0, -0.5), rows_beyond=(10, 10))
+    neighbourhood = ReducedGridNeighbourhood("octahedral", (3, 5), "triton", query_grid, key_grid)
+    with pytest.raises((ValueError, ImportError), match="at most 32767 points|Triton"):
+        ReducedGridAttentionWrapper(neighbourhood)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU as the default device")
 def test_mask_is_built_with_the_gpu_as_default_device():
     # anemoi-inference runs the model with the GPU as the default device, after the grids have

@@ -50,6 +50,10 @@ from anemoi.models.layers.reduced_grid import ReducedGridNeighbourhoodMask
 
 LOGGER = logging.getLogger(__name__)
 
+# The Triton kernels find the matching position of a point in another row as about
+# 2 * position * other row length in 32-bit integers, so rows must have fewer than 2**15 points.
+MAX_TRITON_ROW_LENGTH = 2**15 - 1
+
 
 def is_octahedral(grid: ReducedGrid) -> bool:
     n = grid.num_rows // 2
@@ -279,6 +283,14 @@ class ReducedGridAttentionWrapper(NeighbourhoodAttention):
         if self._reorder_keys:
             self.register_buffer("key_order", neighbourhood.key_order, persistent=False)
             self.register_buffer("key_inverse", torch.argsort(neighbourhood.key_order), persistent=False)
+
+        if neighbourhood.backend_spec.needs_triton:
+            longest = max(*neighbourhood.query_grid.row_lengths, *neighbourhood.key_grid.row_lengths)
+            if longest > MAX_TRITON_ROW_LENGTH:
+                raise ValueError(
+                    f"{self.describe()} handles rows of at most {MAX_TRITON_ROW_LENGTH} points; the longest row "
+                    f"here has {longest}."
+                )
 
         # Also checks the kernel size. The rule keeps tables per row only, so it is small on any grid.
         if neighbourhood.is_self_attention:
