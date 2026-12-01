@@ -23,6 +23,15 @@ from torch import Tensor
 
 # Coordinates are compared with this tolerance, in radians (about 0.006 degrees).
 _COORD_ATOL = 1e-4
+# Longitudes this close below 2 pi count as 0: wide enough for float32 rounding (about 5e-7 near
+# 2 pi), and far below the spacing of the points of any row of up to a few million points.
+_SEAM_ATOL = 1e-6
+
+
+def _eastward_longitudes(lon: Tensor) -> Tensor:
+    """Longitudes in radians within [0, 2 pi); those just below 2 pi count as 0."""
+    lon = torch.remainder(lon, 2 * math.pi)
+    return torch.where(lon > 2 * math.pi - _SEAM_ATOL, torch.zeros_like(lon), lon)
 
 
 @dataclass(frozen=True)
@@ -92,7 +101,7 @@ class ReducedGrid:
             If the points are not stored row by row as described in :class:`ReducedGrid`.
         """
         coords = coords.detach().to(dtype=torch.float64, device="cpu")
-        lat, lon = coords[:, 0], torch.remainder(coords[:, 1], 2 * math.pi)
+        lat, lon = coords[:, 0], _eastward_longitudes(coords[:, 1])
         new_row = torch.ones_like(lat, dtype=torch.bool)
         new_row[1:] = (lat[1:] - lat[:-1]).abs() > _COORD_ATOL
         starts = torch.nonzero(new_row).flatten().tolist() + [lat.numel()]
@@ -134,8 +143,7 @@ class ReducedGrid:
         """
         coords = coords.detach().to(dtype=torch.float64, device="cpu")
         lat_key = torch.round(coords[:, 0] / _COORD_ATOL)
-        lon = torch.remainder(coords[:, 1], 2 * math.pi)
-        order = torch.argsort(lon, stable=True)
+        order = torch.argsort(_eastward_longitudes(coords[:, 1]), stable=True)
         order = order[torch.argsort(-lat_key[order], stable=True)]
         return cls.from_coords(coords[order]), order
 
@@ -158,15 +166,17 @@ class ReducedGrid:
 
     @cached_property
     def row_starts(self) -> Tensor:
-        """Index of the first point of each row, plus the total number of points at the end."""
-        return torch.tensor([0, *self.row_lengths]).cumsum(0)
+        """Index of the first point of each row, plus the total number of points at the end; on the CPU."""
+        return torch.tensor([0, *self.row_lengths], device="cpu").cumsum(0)
 
-    @cached_property
-    def rows_and_positions(self) -> tuple[Tensor, Tensor]:
-        """Row of every point and its position within the row."""
-        lengths = torch.tensor(self.row_lengths)
-        rows = torch.repeat_interleave(torch.arange(self.num_rows), lengths)
-        positions = torch.arange(self.num_points) - self.row_starts[rows]
+    def rows_and_positions(self, device: torch.device | str = "cpu") -> tuple[Tensor, Tensor]:
+        """Row of every point and its position within the row, on ``device``.
+
+        Worked out on each call and not kept, as these tables grow with the number of points.
+        """
+        lengths = torch.tensor(self.row_lengths, device=device)
+        rows = torch.repeat_interleave(torch.arange(self.num_rows, device=device), lengths)
+        positions = torch.arange(self.num_points, device=device) - self.row_starts.to(device)[rows]
         return rows, positions
 
     @cached_property
@@ -174,7 +184,7 @@ class ReducedGrid:
         """Latitude and longitude of every point in radians, ``(num_points, 2)``."""
         if self.row_latitudes is None:
             raise ValueError("The coordinates of a grid need the latitudes of its rows.")
-        rows, positions = self.rows_and_positions
+        rows, positions = self.rows_and_positions()
         lat = torch.deg2rad(torch.tensor(self.row_latitudes, dtype=torch.float64))[rows]
         lengths = torch.tensor(self.row_lengths, dtype=torch.float64)[rows]
         shifts = torch.tensor(self.shifts, dtype=torch.float64)[rows]
@@ -227,6 +237,9 @@ class ReducedGridCrossNeighbourhoodMask:
     ``kernel_size[0] // 2`` rows away and, in each, to the points within ``kernel_size[1] // 2`` of
     the nearest longitude, going round the globe. A row no longer than ``kernel_size[1]``, or reached
     over the pole, is taken whole. Called with broadcasting query and key indices, it returns the mask.
+
+    It keeps only tables per row. The row and position of every point are worked out on each call, on
+    the device of the indices, and dropped afterwards.
     """
 
     def __init__(
@@ -242,28 +255,17 @@ class ReducedGridCrossNeighbourhoodMask:
         self.kernel_size = (kernel_h, kernel_w)
         self.num_k_rows = key_grid.num_rows
         self.rows_beyond = key_grid.rows_beyond
-        self.row_map = query_grid.nearest_rows(key_grid) if row_map is None else row_map
-        self.q_rows, self.q_positions = query_grid.rows_and_positions
-        self.q_lengths = torch.tensor(query_grid.row_lengths)
-        self.q_shifts = torch.tensor(query_grid.shifts)
-        self.k_rows, self.k_positions = key_grid.rows_and_positions
-        self.k_lengths = torch.tensor(key_grid.row_lengths)
-        self.k_shifts = torch.tensor(key_grid.shifts)
+        self.query_grid, self.key_grid = query_grid, key_grid
+        self.row_map = (query_grid.nearest_rows(key_grid) if row_map is None else row_map).cpu()
+        self.q_lengths = torch.tensor(query_grid.row_lengths, device="cpu")
+        self.q_shifts = torch.tensor(query_grid.shifts, device="cpu")
+        self.k_lengths = torch.tensor(key_grid.row_lengths, device="cpu")
+        self.k_shifts = torch.tensor(key_grid.shifts, device="cpu")
 
     def to(self, device: torch.device) -> ReducedGridCrossNeighbourhoodMask:
-        """Copy with the lookup tables on ``device``."""
+        """Copy with the row tables on ``device``."""
         moved = copy.copy(self)
-        for name in (
-            "row_map",
-            "q_rows",
-            "q_positions",
-            "q_lengths",
-            "q_shifts",
-            "k_rows",
-            "k_positions",
-            "k_lengths",
-            "k_shifts",
-        ):
+        for name in ("row_map", "q_lengths", "q_shifts", "k_lengths", "k_shifts"):
             setattr(moved, name, getattr(self, name).to(device))
         return moved
 
@@ -275,15 +277,17 @@ class ReducedGridCrossNeighbourhoodMask:
 
     def __call__(self, q_idx: Tensor, kv_idx: Tensor) -> Tensor:
         kernel_h, kernel_w = self.kernel_size
-        q_row, k_row = self.q_rows[q_idx], self.k_rows[kv_idx]
+        q_rows, q_positions = self.query_grid.rows_and_positions(q_idx.device)
+        k_rows, k_positions = self.key_grid.rows_and_positions(kv_idx.device)
+        q_row, k_row = q_rows[q_idx], k_rows[kv_idx]
         centre_row = self.row_map[q_row]
         in_rows = (k_row - centre_row).abs() <= kernel_h // 2
 
         k_length = self.k_lengths[k_row]
         centre = matching_position(
-            self.q_positions[q_idx], self.q_lengths[q_row], k_length, self.q_shifts[q_row], self.k_shifts[k_row]
+            q_positions[q_idx], self.q_lengths[q_row], k_length, self.q_shifts[q_row], self.k_shifts[k_row]
         )
-        offset = torch.remainder(self.k_positions[kv_idx] - centre, k_length)
+        offset = torch.remainder(k_positions[kv_idx] - centre, k_length)
         in_cols = torch.minimum(offset, k_length - offset) <= kernel_w // 2
         in_cols = in_cols | over_the_pole(centre_row, k_row, self.num_k_rows, self.rows_beyond, kernel_h // 2)
         return in_rows & in_cols
@@ -291,7 +295,7 @@ class ReducedGridCrossNeighbourhoodMask:
     def _key_rows(self, centre_rows: Tensor) -> tuple[Tensor, Tensor]:
         """The ``kernel_size[0]`` rows around each centre row, clamped to the grid, and which are inside it."""
         radius = self.kernel_size[0] // 2
-        k_rows = centre_rows[..., None] + torch.arange(-radius, radius + 1)
+        k_rows = centre_rows[..., None] + torch.arange(-radius, radius + 1, device=centre_rows.device)
         inside = (k_rows >= 0) & (k_rows < self.num_k_rows)
         return k_rows.clamp(0, self.num_k_rows - 1), inside
 
@@ -311,8 +315,9 @@ class ReducedGridCrossNeighbourhoodMask:
         """
         kernel_w = self.kernel_size[1]
         half_w = kernel_w // 2
-        k_starts = torch.cat([torch.zeros(1, dtype=torch.long), self.k_lengths.cumsum(0)])
-        changes = torch.zeros(int(k_starts[-1]) + 1, dtype=torch.long)
+        device = self.k_lengths.device
+        k_starts = torch.cat([torch.zeros(1, dtype=torch.long, device=device), self.k_lengths.cumsum(0)])
+        changes = torch.zeros(int(k_starts[-1]) + 1, dtype=torch.long, device=device)
         for q_row in range(len(self.q_lengths)):
             centre_row = self.row_map[q_row]
             k_rows, inside = self._key_rows(centre_row)
@@ -321,7 +326,11 @@ class ReducedGridCrossNeighbourhoodMask:
             row_start = k_starts[k_rows]
             q_length = self.q_lengths[q_row]
             centre = matching_position(
-                torch.arange(int(q_length))[None, :], q_length, k_length, self.q_shifts[q_row], self.k_shifts[k_rows]
+                torch.arange(int(q_length), device=device)[None, :],
+                q_length,
+                k_length,
+                self.q_shifts[q_row],
+                self.k_shifts[k_rows],
             )
             # A run starts at `first` and ends just before `first + kernel_w`, wrapping past the row's end.
             whole_row = self._whole_ring(centre_row, k_rows, k_length)
@@ -329,15 +338,11 @@ class ReducedGridCrossNeighbourhoodMask:
             end = torch.where(whole_row, k_length, first + kernel_w)
             end_in_row = torch.minimum(end, k_length)
             wrapped = end > k_length
-            changes.index_add_(0, (row_start + first).flatten(), torch.ones(first.numel(), dtype=torch.long))
-            changes.index_add_(
-                0, (row_start + end_in_row).flatten(), torch.full((first.numel(),), -1, dtype=torch.long)
-            )
+            changes.index_add_(0, (row_start + first).flatten(), torch.ones_like(first).flatten())
+            changes.index_add_(0, (row_start + end_in_row).flatten(), torch.full_like(first, -1).flatten())
             wrap_start = row_start.expand_as(wrapped)[wrapped]
-            changes.index_add_(0, wrap_start, torch.ones(wrap_start.numel(), dtype=torch.long))
-            changes.index_add_(
-                0, (row_start + end - k_length)[wrapped], torch.full((wrap_start.numel(),), -1, dtype=torch.long)
-            )
+            changes.index_add_(0, wrap_start, torch.ones_like(wrap_start))
+            changes.index_add_(0, (row_start + end - k_length)[wrapped], torch.full_like(wrap_start, -1))
         return changes.cumsum(0)[:-1]
 
 

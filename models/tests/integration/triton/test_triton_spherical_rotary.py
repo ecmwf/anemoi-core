@@ -20,6 +20,7 @@ from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
 from anemoi.models.layers.spherical_rotary import apply_rotary
 from anemoi.models.layers.spherical_rotary import rotary_angles
 from anemoi.models.layers.utils import load_layer_kernels
+from anemoi.models.triton import spherical_rotary as rotary_kernel
 from anemoi.models.triton.spherical_rotary import spherical_rotary
 
 pytestmark = [
@@ -112,6 +113,41 @@ def test_triton_accepts_lower_dimensional_inputs():
     torch.testing.assert_close(spherical_rotary(x, cos, sin), reference(x, cos, sin), **TOLERANCE[torch.float32])
     x3 = torch.randn(4, 20, 32, device="cuda")
     torch.testing.assert_close(spherical_rotary(x3, cos, sin), reference(x3, cos, sin), **TOLERANCE[torch.float32])
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "heads_moved"])
+def test_triton_64_bit_offsets_on_small_inputs(monkeypatch, layout):
+    """The 64-bit offset path, switched on for every input, gives the same results."""
+    monkeypatch.setattr(rotary_kernel, "_needs_wide", lambda *tensors: True)
+    cos, sin = tables(37, 64)
+    leaf, view = make_input(layout, 2, 3, 37, 64, torch.float32)
+    leaf_t, leaf_r = leaf.clone().requires_grad_(), leaf.clone().requires_grad_()
+    out_t, out_r = spherical_rotary(view(leaf_t), cos, sin), reference(view(leaf_r), cos, sin)
+    grad_out = torch.randn_like(out_r)
+    out_t.backward(grad_out)
+    out_r.backward(grad_out)
+    torch.testing.assert_close(out_t, out_r, **TOLERANCE[torch.float32])
+    torch.testing.assert_close(leaf_t.grad, leaf_r.grad, **TOLERANCE[torch.float32])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_properties(0).total_memory < 16 * 2**30,
+    reason="needs a GPU with 16 GB",
+)
+def test_triton_offsets_beyond_32_bits():
+    """Points so far apart in memory that the offset of the last one is beyond 2**31 elements."""
+    num_points, head_dim, stride = 2**20 + 37, 64, 2048
+    buffer = torch.empty(num_points, stride, device="cuda", dtype=torch.bfloat16)
+    x = buffer[:, :head_dim]
+    x.copy_(torch.randn(num_points, head_dim, device="cuda", dtype=torch.bfloat16))
+    assert (num_points - 1) * stride >= 2**31
+    cos, sin = tables(num_points, head_dim)
+
+    out = spherical_rotary(x, cos, sin)
+    last = slice(num_points - 1000, num_points)
+    torch.testing.assert_close(
+        out[last], reference(x[last].contiguous(), cos[last], sin[last]), **TOLERANCE[torch.bfloat16]
+    )
 
 
 def test_triton_gradient_passes_gradcheck():

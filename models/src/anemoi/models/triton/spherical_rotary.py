@@ -20,6 +20,9 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from anemoi.models.triton.neighbourhood_common import _needs_wide
+from anemoi.models.triton.neighbourhood_common import _rows
+
 
 @triton.jit
 def _turn(
@@ -41,30 +44,32 @@ def _turn(
     HALF_BLOCK: tl.constexpr,
     ODD: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    FLOAT64: tl.constexpr,
     WIDE: tl.constexpr,
 ):
-    # One program rotates BLOCK_N points of one (batch, head).
+    # One program rotates BLOCK_N points of one (batch, head). Point numbers and offsets from the first
+    # point of the batch entry and head are in 64 bits when WIDE; those of the batch entries always are.
     point_block = tl.program_id(0)
-    bh = tl.program_id(1)
+    bh = tl.program_id(1).to(tl.int64)
     b = bh // HEADS
     h = bh % HEADS
-    compute = tl.float64 if WIDE else tl.float32
+    compute = tl.float64 if FLOAT64 else tl.float32
 
-    n = point_block * BLOCK_N + tl.arange(0, BLOCK_N)
+    n = _rows(point_block, BLOCK_N, WIDE) + tl.arange(0, BLOCK_N)
     c = tl.arange(0, HALF_BLOCK)
     point_ok = n < NUM_POINTS
     in_half = point_ok[:, None] & (c < HALF)[None, :]
     turned = point_ok[:, None] & (c < NUM_TURNED)[None, :]
 
-    x_point = X + b * stride_xb + h * stride_xh + n * stride_xn
-    o_point = OUT + b * stride_ob + h * stride_oh + n * stride_on
+    x_point = X + b * stride_xb + h * stride_xh + _rows(n, stride_xn, WIDE)
+    o_point = OUT + b * stride_ob + h * stride_oh + _rows(n, stride_on, WIDE)
     x_row = x_point[:, None]
     o_row = o_point[:, None]
     first = tl.load(x_row + c[None, :], mask=in_half, other=0.0).to(compute)
     second = tl.load(x_row + HALF + c[None, :], mask=in_half, other=0.0).to(compute)
 
     # Pairs beyond NUM_TURNED keep angle zero: cosine 1, sine 0.
-    table = n[:, None] * NUM_TURNED + c[None, :]
+    table = _rows(n, NUM_TURNED, WIDE)[:, None] + c[None, :]
     cos = tl.load(COS + table, mask=turned, other=1.0).to(compute)
     sin = tl.load(SIN + table, mask=turned, other=0.0).to(compute)
     if SIGN < 0:
@@ -116,7 +121,8 @@ def _launch(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, sign: int) ->
         HALF_BLOCK=half_block,
         ODD=head_dim % 2 == 1,
         BLOCK_N=block_n,
-        WIDE=x.dtype == torch.float64,
+        FLOAT64=x.dtype == torch.float64,
+        WIDE=_needs_wide(x4, out4) or num_points * cos.shape[1] >= 2**31,
         num_warps=4,
     )
     return out

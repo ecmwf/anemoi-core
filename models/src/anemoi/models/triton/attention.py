@@ -22,6 +22,7 @@ import os
 import torch
 from packaging import version
 
+from anemoi.models.triton.utils import _dot_input_precision
 from anemoi.models.triton.utils import is_blackwell
 from anemoi.models.triton.utils import is_hip
 from anemoi.models.triton.utils import supports_host_descriptor
@@ -1437,20 +1438,6 @@ def _system_specific_settings(q, k, v, o, warp_specialize):
         desc_o = o
 
     return desc_q, desc_k, desc_v, desc_o, extra_kern_args
-
-
-def _dot_input_precision() -> str:
-    """Precision of the kernels' matrix products for float32 inputs, following PyTorch's float32 matmul setting.
-
-    "ieee" (full float32) unless PyTorch allows TF32 for matmuls, then "tf32". Inputs in 16 bits are
-    not affected. AMD GPUs run TF32 products only on some models, so there the products always run in
-    full float32.
-    """
-    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
-        allow_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
-    else:
-        allow_tf32 = torch.get_float32_matmul_precision() != "highest"
-    return "tf32" if allow_tf32 and not is_hip() else "ieee"
 
 
 def _rounded_lengths(n_q: int, n_kv: int) -> tuple[int, bool, bool]:

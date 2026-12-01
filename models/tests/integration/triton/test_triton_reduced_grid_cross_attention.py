@@ -13,6 +13,7 @@ import torch
 from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridAttentionWrapper
 from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
+from anemoi.models.triton.utils import is_hip
 
 pytestmark = [
     pytest.mark.gpu,
@@ -96,6 +97,8 @@ def test_triton_matches_dense_mask(query_name, key_name, kernel_size, head_dim, 
 @pytest.mark.parametrize(("query_name", "key_name"), [("O8", "O16"), ("H8", "O8")])
 def test_triton_float32_follows_torch_matmul_precision(query_name, key_name):
     """Float32 inputs multiply in full float32 at "highest" and in TF32 at "high", as PyTorch's matmuls do."""
+    if is_hip():
+        pytest.skip("AMD GPUs always multiply float32 in full precision")
     query_grid, key_grid, kernel_size = _grid(query_name), _grid(key_name), (5, 7)
     qkv = _tensors(query_grid, key_grid, 32, torch.float32)
     grad_out = torch.randn_like(qkv[0])

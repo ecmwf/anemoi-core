@@ -131,7 +131,8 @@ class _FetchPoints(torch.autograd.Function):
         recv = [grad_received.new_empty((len(idx), *grad_received.shape[1:])) for idx in ctx.send_indices]
         _alltoallwrapper(recv, send, group=ctx.group)
         if ctx.own_part == slice(0, ctx.shape[0]):
-            grad_x = grad_own.contiguous()
+            # A copy: autograd may share grad_own with other nodes, and the received gradients are added below.
+            grad_x = grad_own.clone(memory_format=torch.contiguous_format)
         else:
             grad_x = grad_own.new_zeros(ctx.shape)
             grad_x[ctx.own_part] = grad_own

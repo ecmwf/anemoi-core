@@ -28,11 +28,17 @@ import triton.language as tl
 
 from anemoi.models.layers.icosahedral_grid import IcosahedralShard
 from anemoi.models.layers.icosahedral_grid import hexagon_offsets
+from anemoi.models.triton.neighbourhood_common import _MASKED
+from anemoi.models.triton.neighbourhood_common import _RCP_LN2
+from anemoi.models.triton.neighbourhood_common import _base
+from anemoi.models.triton.neighbourhood_common import _check_dtype
+from anemoi.models.triton.neighbourhood_common import _dot_precision
+from anemoi.models.triton.neighbourhood_common import _needs_wide
+from anemoi.models.triton.neighbourhood_common import _point_major
+from anemoi.models.triton.neighbourhood_common import _rows
+from anemoi.models.triton.neighbourhood_common import _rows_readable
+from anemoi.models.triton.neighbourhood_common import _strides
 
-# Stands in for minus infinity on masked scores; finite so fully masked rows stay free of NaNs.
-_MASKED = tl.constexpr(-1.0e30)
-# 1 / ln(2), so the softmax can use exp2.
-_RCP_LN2 = tl.constexpr(1.4426950408889634)
 # (TILE_I, TILE_J) shapes the autotuner chooses from; the kernels read their part of the packed tables.
 _TILE_SHAPES = ((4, 4), (2, 8), (4, 8), (8, 4), (8, 8))
 
@@ -243,21 +249,6 @@ def _tile(TILES, TILE_OFFSETS, TILE_I: tl.constexpr, TILE_J: tl.constexpr):
     """Diamond, first row and first column of the tile handled by this program."""
     pid = tl.load(TILE_OFFSETS + _shape_index(TILE_I, TILE_J)) + tl.program_id(0)
     return tl.load(TILES + 3 * pid), tl.load(TILES + 3 * pid + 1), tl.load(TILES + 3 * pid + 2)
-
-
-@triton.jit
-def _base(bh, heads, stride_b, stride_h):
-    """Offset of the first point of program ``bh`` (= batch entry * heads + head) in a strided tensor."""
-    return (bh // heads) * stride_b + (bh % heads) * stride_h
-
-
-@triton.jit
-def _rows(tok, stride, WIDE: tl.constexpr):
-    """Offsets of the points ``tok``, ``stride`` elements apart; in 64 bits if ``WIDE``."""
-    if WIDE:
-        return tok.to(tl.int64) * stride
-    else:
-        return tok * stride
 
 
 @triton.jit
@@ -885,33 +876,6 @@ def _launch_grid(counts: dict, batch_heads: int):
     return grid
 
 
-def _strides(t: torch.Tensor) -> tuple[int, int, int]:
-    """Strides of a ``(batch, heads, points, head_dim)`` tensor over batch, head and point."""
-    return t.stride(0), t.stride(1), t.stride(2)
-
-
-def _rows_readable(t: torch.Tensor) -> torch.Tensor:
-    """``t`` as the kernels read it: any layout whose head_dim values of each point are contiguous."""
-    return t if t.stride(-1) == 1 else t.contiguous()
-
-
-def _point_major(batch: int, heads: int, points: int, head_dim: int, like: torch.Tensor) -> torch.Tensor:
-    """Empty ``(batch, heads, points, head_dim)`` tensor in the model's point-major layout, so no copy is needed later."""
-    return torch.empty((batch, points, heads, head_dim), dtype=like.dtype, device=like.device).transpose(1, 2)
-
-
-def _needs_wide(*tensors: torch.Tensor) -> bool:
-    """Whether the offset of some point from the first point of its batch entry and head reaches 2**31."""
-    return any((t.shape[2] - 1) * t.stride(2) + t.shape[3] >= 2**31 for t in tensors)
-
-
-def _dot_precision(dtype: torch.dtype) -> str:
-    """How the kernels' matrix products treat float32 inputs, following torch.set_float32_matmul_precision."""
-    if dtype == torch.float32 and torch.get_float32_matmul_precision() == "highest":
-        return "ieee"
-    return "tf32"
-
-
 class IcosahedralAttentionTriton(torch.autograd.Function):
     """Neighbourhood attention on the refined icosahedron, for the queries and keys of one shard.
 
@@ -921,6 +885,7 @@ class IcosahedralAttentionTriton(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, shard, sm_scale):
+        _check_dtype(q, k, v)
         batch, heads, num_queries, head_dim = q.shape
         assert num_queries == shard.num_queries, f"Expected {shard.num_queries} queries, got {num_queries}."
         assert k.shape[2] == shard.num_keys, f"Expected {shard.num_keys} keys, got {k.shape[2]}."

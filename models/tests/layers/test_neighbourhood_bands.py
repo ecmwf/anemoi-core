@@ -40,7 +40,7 @@ COND_CHANNELS = 3
 
 def grid_coords(grid: ReducedGrid) -> torch.Tensor:
     """Latitude and longitude in radians of the points of ``grid``, in grid order."""
-    rows, positions = grid.rows_and_positions
+    rows, positions = grid.rows_and_positions()
     lat = torch.deg2rad(torch.tensor(grid.row_latitudes, dtype=torch.float64))[rows]
     lengths = torch.tensor(grid.row_lengths, dtype=torch.float64)[rows]
     shifts = torch.tensor(grid.shifts, dtype=torch.float64)[rows]
@@ -50,8 +50,8 @@ def grid_coords(grid: ReducedGrid) -> torch.Tensor:
 
 def dense(rule) -> torch.Tensor:
     """The whole query x key mask of a neighbourhood rule."""
-    q_idx = torch.arange(len(rule.q_rows))[:, None]
-    k_idx = torch.arange(len(rule.k_rows))[None, :]
+    q_idx = torch.arange(rule.query_grid.num_points)[:, None]
+    k_idx = torch.arange(rule.key_grid.num_points)[None, :]
     return rule(q_idx, k_idx)
 
 

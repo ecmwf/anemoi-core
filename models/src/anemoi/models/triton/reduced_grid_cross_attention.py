@@ -22,29 +22,30 @@ import triton
 import triton.language as tl
 
 from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.triton.reduced_grid_attention import _MASKED
+from anemoi.models.triton.neighbourhood_common import _MASKED
+from anemoi.models.triton.neighbourhood_common import _RCP_LN2
+from anemoi.models.triton.neighbourhood_common import _base
+from anemoi.models.triton.neighbourhood_common import _check_dtype
+from anemoi.models.triton.neighbourhood_common import _dot_precision
+from anemoi.models.triton.neighbourhood_common import _needs_wide
+from anemoi.models.triton.neighbourhood_common import _point_major
+from anemoi.models.triton.neighbourhood_common import _rows
+from anemoi.models.triton.neighbourhood_common import _rows_readable
+from anemoi.models.triton.neighbourhood_common import _strides
 from anemoi.models.triton.reduced_grid_attention import _MAX_TILE_H
-from anemoi.models.triton.reduced_grid_attention import _RCP_LN2
 from anemoi.models.triton.reduced_grid_attention import _backward_configs
-from anemoi.models.triton.reduced_grid_attention import _base
 from anemoi.models.triton.reduced_grid_attention import _configs
-from anemoi.models.triton.reduced_grid_attention import _dot_precision
 from anemoi.models.triton.reduced_grid_attention import _grid_tables
 from anemoi.models.triton.reduced_grid_attention import _launch_grid
 from anemoi.models.triton.reduced_grid_attention import _matching
 from anemoi.models.triton.reduced_grid_attention import _matching_shifted
 from anemoi.models.triton.reduced_grid_attention import _near_in_row
-from anemoi.models.triton.reduced_grid_attention import _needs_wide
 from anemoi.models.triton.reduced_grid_attention import _over_the_pole
 from anemoi.models.triton.reduced_grid_attention import _packed_tiles
 from anemoi.models.triton.reduced_grid_attention import _pick
-from anemoi.models.triton.reduced_grid_attention import _point_major
-from anemoi.models.triton.reduced_grid_attention import _rows
 from anemoi.models.triton.reduced_grid_attention import _rows_info
-from anemoi.models.triton.reduced_grid_attention import _rows_readable
 from anemoi.models.triton.reduced_grid_attention import _shift_table
 from anemoi.models.triton.reduced_grid_attention import _spread
-from anemoi.models.triton.reduced_grid_attention import _strides
 from anemoi.models.triton.reduced_grid_attention import _tile_points
 from anemoi.models.triton.reduced_grid_attention import _tile_start
 from anemoi.models.triton.reduced_grid_attention import _union
@@ -591,7 +592,9 @@ def _xg_bwd_dkdv(
 
     # In each query row, the queries whose matching position in a tile row is within RADIUS_W of the
     # tile's points there: one stretch per tile row, or the whole row over the pole. Two turns are
-    # added so the divisions see positive numbers.
+    # added so the divisions see positive numbers, unless RADIUS_W is longer than two turns of the
+    # tile row (kernel_w >= 19 on the 4-point HEALPix polar rings). Then a division may round the
+    # wrong way by one, but the stretch covers more than a turn, and _union takes the whole row.
     nonempty = hi_h > lo_h
     n_k = tl.maximum(lengths_h, 1)
     if SHIFTED:
@@ -676,6 +679,7 @@ class ReducedGridCrossAttentionTriton(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, query_grid, key_grid, kernel_size, sm_scale):
+        _check_dtype(q, k, v)
         batch, heads, q_points, head_dim = q.shape
         assert q_points == query_grid.num_points, f"Expected {query_grid.num_points} queries, got {q_points}."
         assert k.shape == v.shape == (batch, heads, key_grid.num_points, head_dim), "k and v must match the key grid."

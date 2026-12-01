@@ -280,6 +280,7 @@ class ReducedGridAttentionWrapper(NeighbourhoodAttention):
             self.register_buffer("key_order", neighbourhood.key_order, persistent=False)
             self.register_buffer("key_inverse", torch.argsort(neighbourhood.key_order), persistent=False)
 
+        # Also checks the kernel size. The rule keeps tables per row only, so it is small on any grid.
         if neighbourhood.is_self_attention:
             self.mask_rule = ReducedGridNeighbourhoodMask(neighbourhood.key_grid, neighbourhood.kernel_size)
         else:

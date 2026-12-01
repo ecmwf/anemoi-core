@@ -20,6 +20,7 @@ from anemoi.models.layers.reduced_grid import ReducedGridNeighbourhoodMask
 from anemoi.models.layers.reduced_grid import matching_position
 from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridAttentionWrapper
 from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
+from anemoi.models.layers.reduced_grid_neighbourhood import check_every_key_attended
 
 KERNEL_SIZE = (5, 7)
 
@@ -83,7 +84,7 @@ def window(grid: ReducedGrid, row: int, pos: int, kernel_size: tuple[int, int]) 
 
 def reference_attention(query, key, value, grid, kernel_size):
     out = torch.empty_like(query)
-    rows, positions = grid.rows_and_positions
+    rows, positions = grid.rows_and_positions()
     for i in range(grid.num_points):
         keys = window(grid, int(rows[i]), int(positions[i]), kernel_size)
         scores = (query[..., i : i + 1, :] @ key[..., keys, :].transpose(-1, -2)) * query.shape[-1] ** -0.5
@@ -110,6 +111,28 @@ def test_from_coords_recovers_the_rows():
     assert ReducedGrid.from_coords(grid_coords(grid)) == grid
 
 
+@pytest.mark.parametrize("first_longitude", [-1e-7, 2 * math.pi - 1e-9])
+def test_from_coords_takes_a_longitude_just_west_of_zero_as_zero(first_longitude):
+    grid = ReducedGrid.healpix(4)
+    coords = grid.coords.clone()
+    # The first point of every unshifted row sits at longitude 0.
+    starts = grid.row_starts[:-1][torch.tensor([shift == 0 for shift in grid.shifts])]
+    coords[starts, 1] = first_longitude
+    assert ReducedGrid.from_coords(coords) == grid
+    _, order = ReducedGrid.from_unordered_coords(coords.flip(0))
+    torch.testing.assert_close(coords.flip(0)[order], coords)
+
+
+def test_from_coords_keeps_the_last_point_of_a_fine_shifted_ring():
+    # Half a spacing west of longitude 0, closer to 2 pi than the coordinate tolerance.
+    grid = ReducedGrid((32768,), (0.0,), (1,))
+    assert 2 * math.pi - float(grid.coords[-1, 1]) < 1e-4
+    assert ReducedGrid.from_coords(grid.coords) == grid
+    recognised, order = ReducedGrid.from_unordered_coords(grid.coords.flip(0))
+    assert recognised == grid
+    torch.testing.assert_close(grid.coords.flip(0)[order], grid.coords)
+
+
 def test_from_coords_rejects_other_layouts():
     coords = grid_coords(ReducedGrid.octahedral(8))
     with pytest.raises(ValueError):
@@ -120,11 +143,48 @@ def test_from_coords_rejects_other_layouts():
         ReducedGrid.from_coords(shifted)
 
 
+@pytest.mark.parametrize("backend", ["sdpa", "triton"])
+def test_layer_refuses_an_even_kernel_size(backend):
+    grid = ReducedGrid.octahedral(8)
+    neighbourhood = ReducedGridNeighbourhood("octahedral", (3, 4), backend, grid, grid, is_self_attention=True)
+    with pytest.raises((ValueError, ImportError), match="odd|Triton"):
+        ReducedGridAttentionWrapper(neighbourhood)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU as the default device")
+def test_mask_is_built_with_the_gpu_as_default_device():
+    # anemoi-inference runs the model with the GPU as the default device, after the grids have
+    # worked out their row starts on the CPU.
+    grid = ReducedGrid.healpix(4)
+    grid.row_starts
+    attention = self_attention(grid, (3, 5), backend="sdpa")
+    expected = attention.build_mask(torch.device("cpu"))
+    with torch.device("cuda"):
+        mask = self_attention(grid, (3, 5), backend="sdpa").build_mask(torch.device("cuda"))
+    assert torch.equal(mask.cpu(), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU as the default device")
+def test_cross_attention_is_built_with_the_gpu_as_default_device():
+    query_grid, key_grid = ReducedGrid.octahedral(4), ReducedGrid.octahedral(8)
+    key_grid.row_starts
+    rule = ReducedGridCrossNeighbourhoodMask(query_grid, key_grid, (5, 5))
+    expected_counts = (rule.times_attended(), rule.keys_per_query())
+    expected = cross_attention(query_grid, key_grid, (5, 5), backend="sdpa").build_mask(torch.device("cpu"))
+    with torch.device("cuda"):
+        check_every_key_attended(query_grid, key_grid, (5, 5))
+        rule = ReducedGridCrossNeighbourhoodMask(query_grid, key_grid, (5, 5))
+        counts = (rule.times_attended(), rule.keys_per_query())
+        mask = cross_attention(query_grid, key_grid, (5, 5), backend="sdpa").build_mask(torch.device("cuda"))
+    assert all(torch.equal(got, want) for got, want in zip(counts, expected_counts))
+    assert torch.equal(mask.cpu(), expected)
+
+
 def test_mask_matches_the_definition():
     grid = ReducedGrid.octahedral(8)
     attention = self_attention(grid, KERNEL_SIZE, backend="sdpa")
     mask = attention.build_mask(torch.device("cpu"))
-    rows, positions = grid.rows_and_positions
+    rows, positions = grid.rows_and_positions()
 
     away_from_poles = (rows >= KERNEL_SIZE[0] // 2) & (rows < grid.num_rows - KERNEL_SIZE[0] // 2)
     assert (mask.sum(dim=1)[away_from_poles] == KERNEL_SIZE[0] * KERNEL_SIZE[1]).all()
@@ -194,7 +254,7 @@ def test_window_wider_than_short_rows_takes_their_whole_ring():
     mask = self_attention(grid, kernel_size, backend="sdpa").build_mask(torch.device("cpu"))
     # A point of the first row sees rows 0-2 of 20, 24 and 28 points: the two shortest whole.
     assert mask[0].sum() == 20 + 24 + 27
-    rows, positions = grid.rows_and_positions
+    rows, positions = grid.rows_and_positions()
     for i in range(grid.num_points):
         expected = torch.zeros(grid.num_points, dtype=torch.bool)
         expected[window(grid, int(rows[i]), int(positions[i]), kernel_size)] = True
@@ -210,7 +270,7 @@ def cross_window(query_grid, key_grid, row, pos, kernel_size):
 
 def reference_cross_attention(query, key, value, query_grid, key_grid, kernel_size):
     out = torch.empty_like(query)
-    rows, positions = query_grid.rows_and_positions
+    rows, positions = query_grid.rows_and_positions()
     for i in range(query_grid.num_points):
         keys = cross_window(query_grid, key_grid, int(rows[i]), int(positions[i]), kernel_size)
         scores = (query[..., i : i + 1, :] @ key[..., keys, :].transpose(-1, -2)) * query.shape[-1] ** -0.5
@@ -232,7 +292,7 @@ def test_cross_mask_matches_the_definition(n_query, n_key, kernel_size):
 
     query_grid, key_grid = ReducedGrid.octahedral(n_query), ReducedGrid.octahedral(n_key)
     mask = cross_attention(query_grid, key_grid, kernel_size, backend="sdpa").build_mask(torch.device("cpu"))
-    rows, positions = query_grid.rows_and_positions
+    rows, positions = query_grid.rows_and_positions()
     for i in range(query_grid.num_points):
         expected = torch.zeros(key_grid.num_points, dtype=torch.bool)
         expected[cross_window(query_grid, key_grid, int(rows[i]), int(positions[i]), kernel_size)] = True
@@ -289,7 +349,7 @@ def test_unordered_coords_are_sorted_into_rings():
 def test_healpix_mask_matches_the_definition(kernel_size):
     grid = ReducedGrid.healpix(4)
     mask = self_attention(grid, kernel_size, backend="sdpa").build_mask(torch.device("cpu"))
-    rows, positions = grid.rows_and_positions
+    rows, positions = grid.rows_and_positions()
     for i in range(grid.num_points):
         expected = torch.zeros(grid.num_points, dtype=torch.bool)
         expected[window(grid, int(rows[i]), int(positions[i]), kernel_size)] = True
@@ -328,7 +388,7 @@ def test_cross_between_healpix_and_octahedral_matches_the_definition(query_grid,
 
     kernel_size = (3, 5)
     mask = cross_attention(query_grid, key_grid, kernel_size, backend="sdpa").build_mask(torch.device("cpu"))
-    rows, positions = query_grid.rows_and_positions
+    rows, positions = query_grid.rows_and_positions()
     for i in range(query_grid.num_points):
         expected = torch.zeros(key_grid.num_points, dtype=torch.bool)
         expected[cross_window(query_grid, key_grid, int(rows[i]), int(positions[i]), kernel_size)] = True
@@ -389,6 +449,6 @@ def test_keys_left_between_the_queries_of_a_coarser_grid(n_key, kernel_size, eve
 @pytest.mark.parametrize("grid", [ReducedGrid.octahedral(8), ReducedGrid.healpix(4)], ids=["octahedral", "healpix"])
 def test_coords_are_the_positions_the_grid_is_recognised_from(grid):
     assert ReducedGrid.from_coords(grid.coords) == grid
-    rows, _ = grid.rows_and_positions
+    rows, _ = grid.rows_and_positions()
     expected_lat = torch.tensor(grid.row_latitudes, dtype=torch.float64)[rows]
     torch.testing.assert_close(torch.rad2deg(grid.coords[:, 0]), expected_lat)

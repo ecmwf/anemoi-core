@@ -14,6 +14,7 @@ from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.layers.reduced_grid import matching_position
 from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridAttentionWrapper
 from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
+from anemoi.models.triton.utils import is_hip
 
 pytestmark = [
     pytest.mark.gpu,
@@ -93,6 +94,8 @@ def test_triton_matches_dense_mask(grid_name, kernel_size, head_dim, dtype, tole
 @pytest.mark.parametrize("grid_name", ["O16", "H8"])
 def test_triton_float32_follows_torch_matmul_precision(grid_name):
     """Float32 inputs multiply in full float32 at "highest" and in TF32 at "high", as PyTorch's matmuls do."""
+    if is_hip():
+        pytest.skip("AMD GPUs always multiply float32 in full precision")
     grid, kernel_size = _grid(grid_name), (5, 7)
     qkv = _qkv(grid.num_points, 32, torch.float32)
     grad_out = torch.randn_like(qkv[0])
@@ -109,6 +112,13 @@ def test_triton_float32_follows_torch_matmul_precision(grid_name):
         torch.testing.assert_close(a.double() / scale, reference / scale, rtol=1e-4, atol=1e-4, msg=name)
         torch.testing.assert_close(b.double() / scale, reference / scale, rtol=1e-2, atol=1e-2, msg=name)
         assert ((a - b).abs().max() / scale).item() > 1e-5, f"{name}: TF32 gave the full float32 result"
+
+
+def test_triton_refuses_float64():
+    grid = _grid("O8")
+    qkv = _qkv(grid.num_points, 32, torch.float64)
+    with pytest.raises(ValueError, match="sdpa"):
+        self_attention(grid, (3, 5), backend="triton")(*qkv, qkv[0].shape[0])
 
 
 def _relative_error(result, reference):
@@ -191,7 +201,7 @@ def test_triton_on_o96_matches_brute_force():
     q, k, v = _qkv(grid.num_points, 64, torch.bfloat16, batch=1, heads=4)
     out = self_attention(grid, kernel_size, backend="triton")(q, k, v, q.shape[0])
 
-    rows, positions = (t.cuda() for t in grid.rows_and_positions)
+    rows, positions = (t.cuda() for t in grid.rows_and_positions())
     lengths = torch.tensor(grid.row_lengths, device="cuda")
     starts = grid.row_starts.cuda()
     points = torch.cat(

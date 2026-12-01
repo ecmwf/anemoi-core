@@ -42,7 +42,7 @@ NEIGHBOURHOOD = {"grid": "octahedral", "kernel_size": [3, 5], "backend": "sdpa"}
 
 def grid_coords(grid: ReducedGrid) -> torch.Tensor:
     """Latitude and longitude in radians of the points of ``grid``, in grid order."""
-    rows, positions = grid.rows_and_positions
+    rows, positions = grid.rows_and_positions()
     lat = torch.deg2rad(torch.tensor(grid.row_latitudes, dtype=torch.float64))[rows]
     lengths = torch.tensor(grid.row_lengths, dtype=torch.float64)[rows]
     shifts = torch.tensor(grid.shifts, dtype=torch.float64)[rows]

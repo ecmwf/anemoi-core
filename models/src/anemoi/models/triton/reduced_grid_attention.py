@@ -27,11 +27,17 @@ import triton
 import triton.language as tl
 
 from anemoi.models.layers.reduced_grid import ReducedGrid
+from anemoi.models.triton.neighbourhood_common import _MASKED
+from anemoi.models.triton.neighbourhood_common import _RCP_LN2
+from anemoi.models.triton.neighbourhood_common import _base
+from anemoi.models.triton.neighbourhood_common import _check_dtype
+from anemoi.models.triton.neighbourhood_common import _dot_precision
+from anemoi.models.triton.neighbourhood_common import _needs_wide
+from anemoi.models.triton.neighbourhood_common import _point_major
+from anemoi.models.triton.neighbourhood_common import _rows
+from anemoi.models.triton.neighbourhood_common import _rows_readable
+from anemoi.models.triton.neighbourhood_common import _strides
 
-# Stands in for minus infinity on masked scores; finite so fully masked rows stay free of NaNs.
-_MASKED = tl.constexpr(-1.0e30)
-# 1 / ln(2), so the softmax can use exp2.
-_RCP_LN2 = tl.constexpr(1.4426950408889634)
 # Larger than any position in any row, for taking minima and maxima over rows.
 _FAR = tl.constexpr(1 << 30)
 # (TILE_H, TILE_W) shapes the autotuner chooses from; the kernels read their part of the packed tile table.
@@ -89,7 +95,8 @@ def _shift_table(row_shifts: tuple[int, ...], device: torch.device) -> torch.Ten
     return torch.tensor(row_shifts, dtype=torch.int32, device=device)
 
 
-@lru_cache(maxsize=32)
+# As many as _grid_tables, so bands of rows do not push each other out.
+@lru_cache(maxsize=512)
 def _packed_tiles(row_lengths: tuple[int, ...], device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     """The tile tables of all shapes one after the other, and where each shape's table starts."""
     _, tiles = _grid_tables(row_lengths, device)
@@ -117,21 +124,6 @@ def _tile_start(TILES, TILE_OFFSETS, TILE_H: tl.constexpr, TILE_W: tl.constexpr)
         shape = 5
     pid = tl.load(TILE_OFFSETS + shape) + tl.program_id(0)
     return tl.load(TILES + 2 * pid), tl.load(TILES + 2 * pid + 1)
-
-
-@triton.jit
-def _base(bh, heads, stride_b, stride_h):
-    """Offset of the first point of program ``bh`` (= batch entry * heads + head) in a strided tensor."""
-    return (bh // heads) * stride_b + (bh % heads) * stride_h
-
-
-@triton.jit
-def _rows(tok, stride, WIDE: tl.constexpr):
-    """Offsets of the points ``tok``, ``stride`` elements apart; in 64 bits if ``WIDE``."""
-    if WIDE:
-        return tok.to(tl.int64) * stride
-    else:
-        return tok * stride
 
 
 @triton.jit
@@ -660,7 +652,9 @@ def _rg_bwd_dkdv(
     idx, row_valid, q_starts, q_lengths = _rows_info(ROW_START, q_first_row, num_q_rows, QUERY_ROWS)
     # In each query row, the queries whose matching position in a tile row is within RADIUS_W of the
     # tile's points there: one stretch per tile row, or the whole row over the pole. Two turns are
-    # added so the divisions see positive numbers.
+    # added so the divisions see positive numbers, unless RADIUS_W is longer than two turns of the
+    # tile row (kernel_w >= 19 on the 4-point HEALPix polar rings). Then a division may round the
+    # wrong way by one, but the stretch covers more than a turn, and _union takes the whole row.
     nonempty = hi_h > lo_h
     n_k = tl.maximum(lengths_h, 1)
     if SHIFTED:
@@ -747,37 +741,6 @@ def _launch_grid(tiles: dict, batch_heads: int):
     return grid
 
 
-def _strides(t: torch.Tensor) -> tuple[int, int, int]:
-    """Strides of a ``(batch, heads, points, head_dim)`` tensor over batch, head and point."""
-    return t.stride(0), t.stride(1), t.stride(2)
-
-
-def _rows_readable(t: torch.Tensor) -> torch.Tensor:
-    """``t`` as the kernels read it: any layout whose head_dim values of each point are contiguous."""
-    return t if t.stride(-1) == 1 else t.contiguous()
-
-
-def _point_major(batch: int, heads: int, points: int, head_dim: int, like: torch.Tensor) -> torch.Tensor:
-    """Empty ``(batch, heads, points, head_dim)`` tensor in the model's point-major layout, so no copy is needed later."""
-    return torch.empty((batch, points, heads, head_dim), dtype=like.dtype, device=like.device).transpose(1, 2)
-
-
-def _needs_wide(*tensors: torch.Tensor) -> bool:
-    """Whether the offset of some point from the first point of its batch entry and head reaches 2**31."""
-    return any((t.shape[2] - 1) * t.stride(2) + t.shape[3] >= 2**31 for t in tensors)
-
-
-def _dot_precision(dtype: torch.dtype) -> str:
-    """Precision of float32 matrix products, following torch.set_float32_matmul_precision.
-
-    "highest" (the PyTorch default) keeps full float32; "high" and "medium" use TF32, as PyTorch
-    does. 16-bit inputs are not affected.
-    """
-    if dtype == torch.float32 and torch.get_float32_matmul_precision() == "highest":
-        return "ieee"
-    return "tf32"
-
-
 class ReducedGridAttentionTriton(torch.autograd.Function):
     """Neighbourhood attention on a reduced grid with Triton kernels.
 
@@ -788,6 +751,7 @@ class ReducedGridAttentionTriton(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, grid, kernel_size, sm_scale):
+        _check_dtype(q, k, v)
         row_lengths = grid.row_lengths
         batch, heads, num_points, head_dim = q.shape
         assert num_points == sum(row_lengths), f"Expected {sum(row_lengths)} points, got {num_points}."
