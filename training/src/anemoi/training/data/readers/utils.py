@@ -62,13 +62,43 @@ def _tendency_statistics(dataset: object, timestep: str) -> dict | None:
         return None
 
 
-def _tendency_statistics_by_variable(dataset: object, timestep: str) -> dict[str, dict]:
-    """Map variable name to its tendency statistics, querying each source separately.
+class _UnsupportedDatasetError(Exception):
+    """The dataset tree has a wrapper whose tendency statistics cannot be rebuilt per variable."""
 
-    ``Join.statistics_tendencies`` concatenates the statistics of every source, so
-    a single source without tendency statistics (typically a static auxiliary
-    dataset) makes the whole lookup fail. Descend into the sources so the
-    variables that do have tendency statistics can still be used.
+
+#: Classes whose ``statistics_tendencies`` leaves the values and the variable names of the
+#: wrapped dataset untouched: the pass-through default of ``Forwards`` and the index-only
+#: transforms of ``select`` / ``subset``. Any other wrapper (``rescale``, ``statistics``, ...)
+#: transforms or replaces the statistics, which the per-variable fallback would skip.
+_TRANSPARENT_WRAPPERS = frozenset({"Forwards", "SelectBase", "Subset"})
+
+_WARNED: set[str] = set()
+
+
+def _warn_once(message: str, *args: object) -> None:
+    """Log a warning once per distinct message (the lookup runs for every lead time)."""
+    key = message % args
+    if key not in _WARNED:
+        _WARNED.add(key)
+        LOGGER.warning(key)
+
+
+def _defining_class(dataset: object) -> str | None:
+    """Name of the class in the MRO of `dataset` that defines ``statistics_tendencies``."""
+    for cls in type(dataset).__mro__:
+        if "statistics_tendencies" in vars(cls):
+            return cls.__name__
+    return None
+
+
+def _collect_tendency_statistics(dataset: object, timestep: str) -> dict[str, dict]:
+    """Collect the tendency statistics of every variable that has some, by name.
+
+    Raises
+    ------
+    _UnsupportedDatasetError
+        If a wrapper on the way down would change the statistics, so that the values
+        of the sources below it no longer describe the variables of `dataset`.
     """
     statistics = _tendency_statistics(dataset, timestep)
     variables = list(getattr(dataset, "variables", None) or [])
@@ -78,17 +108,55 @@ def _tendency_statistics_by_variable(dataset: object, timestep: str) -> dict[str
             name: {key: values[index] for key, values in statistics.items()} for index, name in enumerate(variables)
         }
 
-    collected: dict[str, dict] = {}
-    for source in getattr(dataset, "datasets", None) or []:
-        collected.update(_tendency_statistics_by_variable(source, timestep))
-
-    # Wrappers such as select/subset expose the dataset they wrap as `forward`.
+    definer = _defining_class(dataset)
+    sources = getattr(dataset, "datasets", None)
     forward = getattr(dataset, "forward", None)
-    if forward is not None:
-        for name, entry in _tendency_statistics_by_variable(forward, timestep).items():
-            collected.setdefault(name, entry)
 
-    return collected
+    if sources:
+        # Only a join keeps every source's variables side by side. Other combinations
+        # (cutout, grids, concat, ensemble, ...) take their statistics from one source.
+        if not any(cls.__name__ == "Join" for cls in type(dataset).__mro__):
+            msg = f"{type(dataset).__name__} combines its sources without concatenating their variables"
+            raise _UnsupportedDatasetError(msg)
+        collected: dict[str, dict] = {}
+        for source in sources:
+            collected.update(_collect_tendency_statistics(source, timestep))
+        return collected
+
+    if forward is None:
+        return {}  # a source without tendency statistics
+
+    if definer not in _TRANSPARENT_WRAPPERS:
+        msg = f"{type(dataset).__name__} transforms or replaces the statistics"
+        raise _UnsupportedDatasetError(msg)
+    if definer == "Forwards" and list(getattr(forward, "variables", None) or []) != variables:
+        msg = f"{type(dataset).__name__} renames the variables"
+        raise _UnsupportedDatasetError(msg)
+
+    return _collect_tendency_statistics(forward, timestep)
+
+
+def _tendency_statistics_by_variable(dataset: object, timestep: str) -> dict[str, dict]:
+    """Map variable name to its tendency statistics, querying each source separately.
+
+    ``Join.statistics_tendencies`` concatenates the statistics of every source, so
+    a single source without tendency statistics (typically a static auxiliary
+    dataset) makes the whole lookup fail. Descend into the sources so the
+    variables that do have tendency statistics can still be used.
+
+    The descent only goes through wrappers that leave the statistics alone. If it meets
+    one that transforms or replaces them (e.g. ``rescale``, ``statistics``), nothing is
+    collected, so that the caller treats the dataset as having no tendency statistics,
+    as it did before the fallback existed.
+    """
+    try:
+        return _collect_tendency_statistics(dataset, timestep)
+    except _UnsupportedDatasetError as error:
+        _warn_once(
+            "Tendency statistics are not available for this dataset and cannot be recovered per source: %s.",
+            error,
+        )
+        return {}
 
 
 def _merge_tendency_statistics(
@@ -113,7 +181,7 @@ def _merge_tendency_statistics(
     missing = [name for name in variables if name not in by_variable]
     if missing:
         shown = ", ".join(missing[:5])
-        LOGGER.warning(
+        _warn_once(
             "No tendency statistics for %d of %d variables (%s%s). "
             "Falling back to their plain statistics, leaving them unscaled by the tendency scalers.",
             len(missing),
