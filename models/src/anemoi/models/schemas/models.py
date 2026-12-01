@@ -13,6 +13,7 @@ import logging
 from enum import Enum
 from typing import Annotated
 from typing import Any
+from typing import ClassVar
 from typing import Literal
 from typing import Optional
 from typing import Union
@@ -227,6 +228,8 @@ class DecodersSchema(BaseModel):
 
 
 class BaseModelSchema(PydanticBaseModel):
+    validates_fine_level: ClassVar[bool] = False
+
     keep_batch_sharded: bool = Field(default=True)
     "Keep the input batch and the output of the model sharded"
     sparse_projector: SparseProjectorSchema = Field(default_factory=SparseProjectorSchema)
@@ -292,6 +295,10 @@ class BaseModelSchema(PydanticBaseModel):
             msg = (
                 f"model.fine_level must be set exactly when the model is AnemoiEnsModelEncProcDecNested, got {target}."
             )
+            raise ValueError(msg)
+        # Other members ignore fine_level, so they would accept a config whose fine_level is invalid.
+        if has_fine_level and not cls.validates_fine_level:
+            msg = "A model with fine_level is validated as NestedEnsModelSchema only."
             raise ValueError(msg)
         return data
 
@@ -418,6 +425,8 @@ class FineLevelSchema(BaseModel):
 
 
 class NestedEnsModelSchema(EnsModelSchema):
+    validates_fine_level: ClassVar[bool] = True
+
     fine_level: FineLevelSchema
     "Regional fine stream of AnemoiEnsModelEncProcDecNested."
 
