@@ -215,6 +215,8 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group)
         x_hidden_latent = shard_tensor(x_hidden_latent, 0, shard_sizes_hidden, model_comm_group)
 
+        # Hidden rows each dataset's encoder edges reach, for an aggregator that masks the rest
+        coverage = self._new_coverage()
         # Encoders, in config order, over their source datasets in listed order
         for encoder_name, source_datasets in self.encoder2datasets.items():
             sources = []
@@ -247,10 +249,11 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                     x_data_latent_dict=x_data_latent_dict,
                     batch_size=batch_ens_size,
                     model_comm_group=model_comm_group,
+                    coverage=coverage,
                 )
             )
 
-        x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents)
+        x_latent = self._aggregate_latents(x_hidden_latent, dataset_latents, coverage)
 
         x_latent_noised, latent_noise = self.noise_injector(
             x=x_latent,

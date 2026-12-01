@@ -13,17 +13,65 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 from torch import nn
+from torch.distributed.distributed_c10d import ProcessGroup
 
+from anemoi.models.distributed.shapes import ShardSizes
+from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.attention import PointwiseMultiHeadCrossAttention
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.models.layers.utils import maybe_checkpoint
 from anemoi.utils.config import DotDict
 
 
+def hidden_coverage(
+    edge_index: Tensor,
+    num_rows: int,
+    shard_sizes: ShardSizes = None,
+    model_comm_group: ProcessGroup | None = None,
+) -> Tensor:
+    """Which latent rows of this rank have at least one incoming edge.
+
+    Parameters
+    ----------
+    edge_index : Tensor
+        Encoder edges into the hidden mesh, ``(2, num_edges)``. Destination indices count rows of the whole
+        latent (all ranks, batch and ensemble members included). They may be all the edges or only those
+        into this rank's rows, as the graph providers return them under model sharding.
+    num_rows : int
+        Number of latent rows on this rank.
+    shard_sizes : ShardSizes, optional
+        Rows per rank the latent is sharded with; ``None`` when it is not sharded.
+    model_comm_group : ProcessGroup, optional
+        Model communication group the latent is sharded over.
+
+    Returns
+    -------
+    Tensor
+        Boolean mask of shape ``(num_rows,)``, sharded like the latent.
+    """
+    offset = 0
+    if shard_sizes is not None and model_is_distributed(model_comm_group):
+        rank = dist.get_rank(group=model_comm_group)
+        assert shard_sizes[rank] == num_rows, f"Rank {rank} holds {num_rows} latent rows, shard sizes {shard_sizes}."
+        offset = sum(shard_sizes[:rank])
+    rows = edge_index[1] - offset
+    # Edges into other ranks' rows go to a spare row that is dropped: a boolean index would sync with the host.
+    rows = torch.where((rows >= 0) & (rows < num_rows), rows, num_rows)
+    covered = torch.zeros(num_rows + 1, dtype=torch.bool, device=edge_index.device)
+    covered[rows] = True
+    return covered[:num_rows]
+
+
 class BaseLatentAggregator(nn.Module, ABC):
     """Combine named dataset latents for the processor."""
+
+    #: Whether the aggregator restricts each source to the hidden nodes its encoder edges reach. It then needs a
+    #: coverage mask per source in ``forward`` (see :func:`hidden_coverage`). Only aggregators that implement it
+    #: set it.
+    mask_uncovered: bool = False
 
     def __init__(
         self,
@@ -50,8 +98,17 @@ class BaseLatentAggregator(nn.Module, ABC):
     def hidden_dim(self) -> int:
         """Return the channel dimension of the aggregated latent tensor."""
 
-    def forward(self, hidden_latent: Tensor, latents: Mapping[str, Tensor]) -> Tensor:
-        """Aggregate dataset latents in configured source order."""
+    def forward(
+        self,
+        hidden_latent: Tensor,
+        latents: Mapping[str, Tensor],
+        coverage: Mapping[str, Tensor] | None = None,
+    ) -> Tensor:
+        """Aggregate dataset latents in configured source order.
+
+        ``coverage`` maps each source to a boolean mask over the latent's leading dimensions: the hidden nodes
+        the source's encoder edges reach. It is required when ``mask_uncovered`` is set and refused otherwise.
+        """
         if hidden_latent.shape[-1] != self.input_channels:
             raise ValueError(
                 f"Hidden latent must have {self.input_channels} channels, got {hidden_latent.shape[-1]}.",
@@ -77,13 +134,39 @@ class BaseLatentAggregator(nn.Module, ABC):
                     f"got {latent.shape[:-1]} and {hidden_latent.shape[:-1]}.",
                 )
 
-        return maybe_checkpoint(
-            self._forward,
-            self.gradient_checkpointing,
-            hidden_latent,
-            source_names,
-            source_latents,
-        )
+        args = (hidden_latent, source_names, source_latents)
+        source_coverage = self._source_coverage(hidden_latent, source_names, coverage)
+        if source_coverage is not None:
+            args += (source_coverage,)
+        return maybe_checkpoint(self._forward, self.gradient_checkpointing, *args)
+
+    def _source_coverage(
+        self,
+        hidden_latent: Tensor,
+        source_names: Sequence[str],
+        coverage: Mapping[str, Tensor] | None,
+    ) -> tuple[Tensor, ...] | None:
+        """The coverage masks of the active sources, in source order, checked; ``None`` without masking."""
+        if not self.mask_uncovered:
+            if coverage is not None:
+                raise ValueError(f"{self.__class__.__name__} got coverage masks, but mask_uncovered is off.")
+            return None
+        if coverage is None:
+            raise ValueError(
+                f"{self.__class__.__name__} has mask_uncovered set and needs a coverage mask per source, "
+                "which this model does not provide."
+            )
+        missing = [name for name in source_names if name not in coverage]
+        if missing:
+            raise ValueError(f"Missing coverage masks for latent sources {missing}.")
+        for name in source_names:
+            mask = coverage[name]
+            if mask.dtype != torch.bool or mask.shape != hidden_latent.shape[:-1]:
+                raise ValueError(
+                    f"Coverage mask of '{name}' must be boolean with shape {tuple(hidden_latent.shape[:-1])}, "
+                    f"got {mask.dtype} {tuple(mask.shape)}."
+                )
+        return tuple(coverage[name] for name in source_names)
 
     @abstractmethod
     def _forward(
@@ -259,6 +342,9 @@ class GatedLatentFusion(nn.Module):
         Scale the initial weights of the value MLP's output layer and zero its
         bias. ``0.0`` starts the block as an exact identity; the encoder then
         gets no gradient at first.
+
+    ``forward`` takes an optional boolean ``covered`` mask over the nodes:
+    nodes outside it keep ``latent`` exactly.
     """
 
     def __init__(self, hidden_dim: int, input_dim: int | None = None, value_init_scale: float | None = None) -> None:
@@ -284,12 +370,17 @@ class GatedLatentFusion(nn.Module):
                 self.to_value[-1].weight.mul_(value_init_scale)
                 self.to_value[-1].bias.zero_()
 
-    def forward(self, latent: Tensor, encoder_output: Tensor) -> Tensor:
-        """Fold ``encoder_output`` (nodes, input_dim) into ``latent`` (nodes, hidden_dim)."""
+    def forward(self, latent: Tensor, encoder_output: Tensor, covered: Tensor | None = None) -> Tensor:
+        """Fold ``encoder_output`` (nodes, input_dim) into ``latent`` (nodes, hidden_dim), at ``covered`` nodes only."""
         combined = torch.cat([self.norm_latent(latent), self.norm_input(encoder_output)], dim=-1)
         gate = self.to_gate(combined)
         value = self.to_value(combined)
-        return latent + gate * value
+        if covered is None:
+            return latent + gate * value
+        # The update reads the running latent too, so zeroing the encoder output would not leave a node alone.
+        # ``where`` keeps uncovered rows exactly (no -0.0, no NaN from a non-finite update) and passes them no
+        # gradient through the update.
+        return torch.where(covered.unsqueeze(-1), latent + gate * value, latent)
 
 
 class GatedFusionAggregator(BaseLatentAggregator):
@@ -298,6 +389,10 @@ class GatedFusionAggregator(BaseLatentAggregator):
     Auxiliary sources may be absent at call time and may differ in width; the
     output width is the principal source's. The merge order is shuffled in
     training and follows the configured order in eval.
+
+    With ``mask_uncovered``, each auxiliary source changes only the hidden
+    nodes its encoder edges reach (its coverage mask); every other node keeps
+    the running latent exactly. The principal source is not masked.
     """
 
     def __init__(
@@ -307,6 +402,7 @@ class GatedFusionAggregator(BaseLatentAggregator):
         source_channels: Mapping[str, int],
         principal_source: str | None = None,
         value_init_scale: float | None = None,
+        mask_uncovered: bool = False,
         gradient_checkpointing: bool = False,
     ) -> None:
         super().__init__(
@@ -314,6 +410,7 @@ class GatedFusionAggregator(BaseLatentAggregator):
             source_channels=source_channels,
             gradient_checkpointing=gradient_checkpointing,
         )
+        self.mask_uncovered = mask_uncovered
         self.principal_source = principal_source if principal_source is not None else self.source_names[0]
         if self.principal_source not in self.source_channels:
             raise ValueError(
@@ -343,8 +440,10 @@ class GatedFusionAggregator(BaseLatentAggregator):
         hidden_latent: Tensor,
         source_names: Sequence[str],
         source_latents: Sequence[Tensor],
+        source_coverage: Sequence[Tensor] | None = None,
     ) -> Tensor:
         latents = dict(zip(source_names, source_latents, strict=True))
+        coverage = dict(zip(source_names, source_coverage, strict=True)) if source_coverage is not None else {}
         if self.principal_source not in latents:
             raise ValueError(
                 f"{self.__class__.__name__} requires the principal source {self.principal_source!r}; "
@@ -355,8 +454,9 @@ class GatedFusionAggregator(BaseLatentAggregator):
         remaining = [name for name in source_names if name != self.principal_source]
         if self.training:
             # torch RNG, not Python's ``random``: checkpointing restores the torch RNG state for the
-            # recompute in backward, so the merge order matches the forward pass.
+            # recompute in backward, so the merge order matches the forward pass. The CPU generator,
+            # which draws nothing for a single auxiliary source.
             remaining = [remaining[i] for i in torch.randperm(len(remaining)).tolist()]
         for name in remaining:
-            x_latent = self.fusion[name](x_latent, latents[name])
+            x_latent = self.fusion[name](x_latent, latents[name], covered=coverage.get(name))
         return x_latent

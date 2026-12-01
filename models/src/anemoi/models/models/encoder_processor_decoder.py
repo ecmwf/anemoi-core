@@ -31,6 +31,7 @@ from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.distributed.utils import model_is_distributed
+from anemoi.models.layers.aggregator import hidden_coverage
 from anemoi.models.layers.graph_provider import create_graph_provider
 from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET
 from anemoi.models.layers.node_embedder import NoOpNodeEmbedder
@@ -774,6 +775,18 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             **(mapper_kwargs or {}),
         )
 
+    def _new_coverage(self) -> dict[str, Tensor] | None:
+        """An empty dict for ``_encode_sources`` to collect coverage masks in, if the aggregator masks uncovered nodes."""
+        return {} if getattr(self.latent_aggregator, "mask_uncovered", False) else None
+
+    def _aggregate_latents(
+        self, x_hidden_latent: Tensor, dataset_latents: dict[str, Tensor], coverage: dict[str, Tensor] | None
+    ) -> Tensor:
+        """Combine the dataset latents, passing the coverage masks only to an aggregator that masks."""
+        if coverage is None:
+            return self.latent_aggregator(x_hidden_latent, dataset_latents)
+        return self.latent_aggregator(x_hidden_latent, dataset_latents, coverage=coverage)
+
     def _encode_sources(
         self,
         encoder_name: str,
@@ -784,6 +797,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         batch_size: int,
         model_comm_group: ProcessGroup | None = None,
         mapper_kwargs: dict[str, dict] | None = None,
+        coverage: dict[str, Tensor] | None = None,
     ) -> dict[str, Tensor]:
         """Encode one encoder's source datasets, returning its latents keyed by dataset name.
 
@@ -792,6 +806,8 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         its own latent; the latent aggregator combines them. With ``none`` the batch may hold only
         one of the encoder's source datasets, which is encoded unprojected. ``mapper_kwargs`` holds
         extra mapper arguments per dataset (e.g. the noise conditioning of a transport model).
+        If ``coverage`` is given, each dataset's coverage mask (hidden rows with incoming encoder edges,
+        sharded like the latent) is added to it, for an aggregator with ``mask_uncovered``.
         """
         if self.encoder_fusing_strategy[encoder_name] == "none" and len(sources) > 1:
             raise ValueError(_several_sources_message(encoder_name, [source.dataset_name for source in sources]))
@@ -821,6 +837,13 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             # projecting encoder reports its input rather than the mapper's src passthrough.
             x_data_latent_dict[source.dataset_name] = source.x_data_latent if projects else x_data_latent
             latents[source.dataset_name] = x_latent
+            if coverage is not None:
+                coverage[source.dataset_name] = hidden_coverage(
+                    source.edge_index,
+                    x_latent.shape[0],
+                    source.shard_info.dst_nodes,
+                    model_comm_group,
+                )
 
         return latents
 
@@ -894,6 +917,8 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group)
         x_hidden_latent = shard_tensor(x_hidden_latent, 0, shard_sizes_hidden, model_comm_group)
 
+        # Hidden rows each dataset's encoder edges reach, for an aggregator that masks the rest
+        coverage = self._new_coverage()
         # Encoders are iterated in config order, and their source datasets in the order listed
         # under `source_datasets`, so the fusing order is the one the user wrote down.
         for encoder_name, source_datasets in self.encoder2datasets.items():
@@ -926,11 +951,12 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                     x_data_latent_dict=x_data_latent_dict,
                     batch_size=batch_size,
                     model_comm_group=model_comm_group,
+                    coverage=coverage,
                 )
             )
 
         # Combine all encoded latents
-        x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents)
+        x_latent = self._aggregate_latents(x_hidden_latent, dataset_latents, coverage)
 
         # Processor
         processor_edge_attr, processor_edge_index, proc_edge_shard_sizes = self.processor_graph_provider[
