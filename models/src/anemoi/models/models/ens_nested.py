@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+# Also listed in CoarseToFineSchema.source (anemoi.models.schemas.models): add a new source to both.
 COARSE_TO_FINE_SOURCES = ("latent", "decoded", "latent_shuffled")
 
 
@@ -65,12 +66,26 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
       mesh, through ``hidden -> <fine mesh>`` edges.
     * ``decoded``: the same member's global forecast, normalised, on the nodes of a global dataset
       (``source_dataset``, by default the only one the model decodes), through
-      ``<source_dataset> -> <fine mesh>`` edges.
+      ``<source_dataset> -> <fine mesh>`` edges. With several output steps, all of them are read, as
+      channels.
     * ``latent_shuffled``: the global latent of another sample, a control for ``latent``. At the first
       forecast step (``fcstep`` 0), each sample reads the latent of the previous sample in the batch,
-      and the first sample the latent of the last sample of the previous call (zeros on the first
-      call); the later steps of the forecast read the same latent. Those latents are kept between
-      calls, are not in the state dict, and are not pickled.
+      and the first sample the latent of the last sample of the previous fcstep-0 call (zeros on the
+      first call of the process); the later steps of the forecast read the same latents. Those latents
+      are kept between calls, are not in the state dict, and are not pickled.
+
+    The ``latent_shuffled`` donor therefore depends on the order of the calls:
+
+    * Training: the previous sample of the rank, a random date (the sampler shuffles), at every rollout
+      step.
+    * Validation: the sampler does not shuffle, so after the first validation batch of a rank the donor
+      is the previous validation sample of that rank, a nearby date (the number of ranks times the
+      sample frequency earlier). With one validation batch per rank it is the last training sample.
+    * Any other forward in between (a callback, a plot, a weight-averaged copy) becomes the next donor;
+      one that reruns the current batch before its training step hands the step its own latent.
+    * Inference: the previous fcstep-0 call of the process. Members run in lockstep on one model read
+      each other's latent of the same date, and a process per forecast reads zeros. Evaluation must
+      therefore choose the donor itself, with :meth:`set_shuffled_latent` before every call.
 
     The fine modules are top-level attributes (``fine_*`` and ``coarse_to_fine*``), so the parent's
     parameter names are unchanged and a pretrained global checkpoint loads into it as is.
@@ -90,9 +105,11 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
     # Class-level defaults: a model pickled before the source switch reads the latent.
     fine_source = "latent"
     fine_source_dataset = None
-    # latent_shuffled: the latents read by the current forecast, and the one the next call reads first.
+    # latent_shuffled: the latents read by the current forecast, the one the next call reads first, and
+    # the one set for the next call only (set_shuffled_latent).
     _fine_shuffled_latent: Optional[Tensor] = None
     _fine_previous_latent: Optional[Tensor] = None
+    _fine_set_latent: Optional[Tensor] = None
 
     def __init__(
         self,
@@ -495,8 +512,29 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             x_coarse = self._shuffled_latent(x_coarse, num_samples, first_step=latent.fcstep == 0)
         return x_coarse, latent.hidden_coordinates, latent.shard_sizes_hidden, latent.edge_dtype
 
+    def set_shuffled_latent(self, latent: Tensor) -> None:
+        """Make the next call of a ``latent_shuffled`` model read ``latent``, whatever its forecast step.
+
+        ``latent`` has the rows of that call's global latent, ``(batch ensemble grid, channels)``. The
+        call still keeps its own first-step latent for the next one. Evaluation sets the donor this way
+        before every call (see the class docstring).
+        """
+        assert self.fine_source == "latent_shuffled", (
+            f"The fine level reads the {self.fine_source}, not a shuffled one."
+        )
+        self._fine_set_latent = latent.detach()
+
     def _shuffled_latent(self, x_latent: Tensor, num_samples: int, first_step: bool) -> Tensor:
         """The global latent of the previous sample at its first step, member by member."""
+        if self._fine_set_latent is not None:
+            latent, self._fine_set_latent = self._fine_set_latent, None
+            if latent.shape != x_latent.shape:
+                raise ValueError(
+                    f"The latent set to read has shape {tuple(latent.shape)}, the call's {tuple(x_latent.shape)}."
+                )
+            if first_step:
+                self._fine_previous_latent = x_latent.reshape(num_samples, -1, x_latent.shape[-1])[-1:].clone()
+            return latent.to(x_latent)
         x_latent = x_latent.reshape(num_samples, -1, x_latent.shape[-1])
         if first_step:
             previous = self._fine_previous_latent
@@ -516,6 +554,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         state = super().__getstate__()
         state.pop("_fine_shuffled_latent", None)
         state.pop("_fine_previous_latent", None)
+        state.pop("_fine_set_latent", None)
         return state
 
     def _fine_noise(self, latent_noise: Tensor, batch_size: int) -> Tensor:

@@ -394,6 +394,7 @@ class FineLevelDecoderSchema(BaseModel):
 
 
 class CoarseToFineSchema(GraphTransformerDecoderSchema):
+    # Also listed in COARSE_TO_FINE_SOURCES (anemoi.models.models.ens_nested): add a new source to both.
     source: Literal["latent", "decoded", "latent_shuffled"] = Field(default="latent")
     """What the fine mesh reads from the global model: its processed latent (edges from the global hidden mesh), the
     same member's decoded forecast (edges from source_dataset's nodes), or the latent of the previous sample (a
@@ -410,7 +411,7 @@ class CoarseToFineSchema(GraphTransformerDecoderSchema):
 
 
 class FineLevelSchema(BaseModel):
-    """A regional fine stream: its dataset is encoded on a regional mesh that reads the global latent."""
+    """A regional fine stream: its dataset is encoded on a regional mesh that reads the global model."""
 
     enabled: bool = Field(default=True)
     "Run the fine stream. When off, the forward is the parent's; the fine graph and modules are still built."
