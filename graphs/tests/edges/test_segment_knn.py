@@ -43,15 +43,15 @@ def _reports(n: int, seed: int) -> torch.Tensor:
 
 def _reference(x, y, k, xo, yo, min_chord, max_chord):
     """Plain float64 brute force per query."""
-    self_join = y is None
-    y = x if self_join else y
+    skip_self = y is None
+    y = x if skip_self else y
     out = []
     for s in range(len(xo) - 1):
         xs = x[xo[s] : xo[s + 1]].double()
         for q in range(yo[s], yo[s + 1]):
             d = (xs - y[q].double()).norm(dim=1)
-            ok = (d > min_chord) & (d <= max_chord)
-            if self_join:
+            ok = (d >= 0 if min_chord is None else d > min_chord) & (d <= max_chord)
+            if skip_self:
                 ok[q - xo[s]] = False
             dd = torch.sort(d[ok]).values[:k]
             out.append(torch.cat([dd, torch.full((k - dd.numel(),), math.inf, dtype=torch.float64)]))
@@ -72,6 +72,9 @@ def _check(idx, dist, x, y, k, xo, yo, min_chord, max_chord, tol=2e-6, strict=Fa
     both = fin & torch.isfinite(got)
     assert torch.allclose(got[both], ref[both], atol=tol, rtol=0)
     assert ((idx >= 0) == torch.isfinite(dist)).all()
+    # no query gets the same point twice
+    s = torch.sort(idx, dim=1).values
+    assert not ((s[:, 1:] == s[:, :-1]) & (s[:, 1:] >= 0)).any()
     # every returned index is in the query's own segment, and its distance is the returned one
     yy = (x if y is None else y).cpu().double()
     seg_of_y = torch.repeat_interleave(torch.arange(len(yo) - 1), torch.tensor([b - a for a, b in zip(yo, yo[1:])]))
@@ -91,7 +94,7 @@ def _dev(method):
 
 @pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("k", [1, 3, 8, 16, 32])
-def test_self_join_segments(method, k):
+def test_segments(method, k):
     x = _reports(3000, seed=k)
     xo = [0, 0, 1, 5, 1200, 1200, 3000]  # empty, size 1, smaller than k + 1, large
     mn, mx = sk.km_to_chord(2.0), sk.km_to_chord(500.0)
@@ -105,7 +108,7 @@ def test_max_distance(method, max_km):
     x = _reports(2000, seed=1)
     mx = sk.km_to_chord(max_km)
     idx, dist = sk.segment_knn(x.to(_dev(method)), None, 8, max_chord=mx, method=method)
-    _check(idx, dist, x, None, 8, [0, 2000], [0, 2000], 0.0, mx)
+    _check(idx, dist, x, None, 8, [0, 2000], [0, 2000], None, mx)
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -121,13 +124,40 @@ def test_separate_queries(method):
 
 
 @pytest.mark.parametrize("method", METHODS)
-def test_min_distance_excludes_duplicates(method):
-    """Coincident reports are never neighbours, even with min_chord=0; the next ones are."""
+def test_co_located_reports(method):
+    """Without a minimum distance a report's copy at the same position is a neighbour at distance 0, but the report
+    itself is not; min_chord=0 drops the copy.
+    """
     base = _reports(200, seed=4)
     x = torch.cat([base, base])  # every report twice
     idx, dist = sk.segment_knn(x.to(_dev(method)), None, 3, max_chord=1.0, method=method)
+    assert (dist.cpu().min(dim=1).values == 0).all()  # every report has a copy at distance 0
+    _check(idx, dist, x, None, 3, [0, 400], [0, 400], None, 1.0)
+    idx, dist = sk.segment_knn(x.to(_dev(method)), None, 3, min_chord=0.0, max_chord=1.0, method=method)
     assert (dist > 0).all()
     _check(idx, dist, x, None, 3, [0, 400], [0, 400], 0.0, 1.0)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_co_located_source_of_another_set(method):
+    """A query on top of a source of the other point set gets it at distance 0, unless min_chord=0."""
+    x = _latlon(torch.tensor([10.0, 10.0, 11.0]), torch.tensor([20.0, 20.5, 20.0]))
+    y = x[:1].clone()
+    dev = _dev(method)
+    max_chord = 0.1  # the cell grid needs a finite maximum
+    idx, dist = sk.segment_knn(x.to(dev), y.to(dev), 2, max_chord=max_chord, method=method)
+    assert sorted(idx.cpu()[0].tolist()) == [0, 1] and dist.cpu().min() == 0
+    idx, _ = sk.segment_knn(x.to(dev), y.to(dev), 2, min_chord=0.0, max_chord=max_chord, method=method)
+    assert sorted(idx.cpu()[0].tolist()) == [1, 2]
+
+
+def test_torch_keeps_float64_precision():
+    """Points 6 mm apart in float64 (the same in float32) stay distinct in the torch path."""
+    a = torch.tensor([0.75, 0.750000001], dtype=torch.float64)
+    x = torch.stack([a.cos(), a.sin(), torch.zeros(2, dtype=torch.float64)], dim=1)
+    idx, dist = sk.segment_knn(x, None, 1, min_chord=0.0, method="torch")
+    assert idx[:, 0].tolist() == [1, 0]
+    assert torch.allclose(dist[:, 0].double(), torch.full((2,), 1e-9, dtype=torch.float64), rtol=1e-3)
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -155,7 +185,7 @@ def test_kernels_agree_on_large_clustered_set():
 
 
 def test_edges_match_semantics():
-    """segment_knn_edges: (source, destination) with the destination the query, like tabular_neighbour_edges."""
+    """segment_knn_edges: (source, destination) with the destination the query."""
     x = _reports(800, seed=7)
     src, dst = sk.segment_knn_edges(x, 4, offsets=[0, 300, 800], max_chord=0.5, method="torch")
     idx, _ = sk.segment_knn(x, None, 4, x_offsets=[0, 300, 800], max_chord=0.5, method="torch")
@@ -199,7 +229,19 @@ def test_small_max_distance(method, max_km):
     m = "auto" if (method == "cells" and max_km == 0.01) else method
     idx, dist = sk.segment_knn(x.to(_dev(method)), None, 16, max_chord=mx, method=m)
     assert ((idx >= 0).sum() > 0) or max_km == 0.01
-    _check(idx, dist, x, None, 16, [0, 2500], [0, 2500], 0.0, mx, strict=True)
+    _check(idx, dist, x, None, 16, [0, 2500], [0, 2500], None, mx, strict=True)
+
+
+@pytest.mark.skipif(not CUDA, reason="kernels")
+def test_cells_pair_near_a_cell_boundary():
+    """Regression: with the cell coordinates in float32, rounding p + 1 put this pair (chord 1.94e-6) two cells apart
+    for max_chord 2e-6, and the cell list never compared them.
+    """
+    a = torch.tensor([0.000006, 0.00000794], dtype=torch.float64)
+    x = torch.stack([a.sin(), torch.zeros(2, dtype=torch.float64), a.cos()], dim=1).float().cuda()
+    for method in ("tiled", "cells"):
+        idx, _ = sk.segment_knn(x, None, 1, max_chord=2e-6, method=method)
+        assert idx[:, 0].tolist() == [1, 0], method
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -284,9 +326,10 @@ def test_km_to_chord():
     [
         (dict(k=0), "k must"),
         (dict(min_chord=0.5, max_chord=0.5), "min_chord"),
+        (dict(min_chord=-0.1), "min_chord"),
         (dict(x_offsets=[0, 5]), "x_offsets must"),
         (dict(x_offsets=[0, 60, 40, 100]), "x_offsets must"),
-        (dict(y_offsets=[0, 100]), "self-join"),
+        (dict(y_offsets=[0, 100]), "y=None"),
     ],
 )
 def test_invalid_arguments(kwargs, match):

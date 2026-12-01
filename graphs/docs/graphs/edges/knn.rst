@@ -188,9 +188,12 @@ The lookup table pays off for a fixed node set. Observations change
 every batch and need not cover the globe. For them,
 ``anemoi.graphs.edges.builders.euclidean.segment_knn`` finds, for each
 point, the k nearest points of the same segment (a time window, a
-sample) within a distance range. The lower bound is exclusive, so
-coincident points are never neighbours. Points with fewer neighbours in
-range get fewer edges.
+sample) within a distance range. A point is never its own neighbour.
+Without a minimum distance (the default), distinct reports at the same
+position, such as a station's repeated reports in one window, are
+neighbours at distance 0; a minimum distance is exclusive, so
+``min_chord=0`` drops them. Points with fewer neighbours in range get
+fewer edges.
 
 .. code:: python
 

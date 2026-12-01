@@ -10,10 +10,10 @@
 """Kernels of the segmented, constrained k-nearest-neighbour search (``segment_knn``).
 
 Both kernels find, for each query, the k nearest searched points of the query's segment whose squared chord distance
-d2 satisfies ``min2 < d2 <= max2`` (and, in a self-join, that are not the query itself). They keep the k best in
-registers (``anemoi.graphs.triton.topk``) and write ``(M, k)`` indices (int32, -1 padded) and chord distances
-(float32, +inf padded), unsorted. Offsets are int64 throughout. The Python side, which prepares the inputs, is
-``anemoi.graphs.edges.builders.euclidean.segment_knn``.
+d2 satisfies ``min2 < d2 <= max2`` (a negative ``min2`` lets in points at distance 0) and, with ``SKIP_SELF``, that
+are not the query itself. They keep the k best in registers (``anemoi.graphs.triton.topk``) and write ``(M, k)``
+indices (int32, -1 padded) and chord distances (float32, +inf padded), unsorted. Offsets are int64 throughout. The
+Python side, which prepares the inputs, is ``anemoi.graphs.edges.builders.euclidean.segment_knn``.
 
 ``tiled`` compares a tile of consecutive queries with every point of their segments, ``BLOCK_S`` points at a time. Per
 source tile it offers each query its nearest remaining candidates, smallest first, and stops as soon as no query of the
@@ -47,7 +47,7 @@ def _tiled_kernel(
     M,
     min2,
     max2,
-    SELF: tl.constexpr,
+    SKIP_SELF: tl.constexpr,
     K: tl.constexpr,
     KP: tl.constexpr,
     BLOCK_Q: tl.constexpr,
@@ -78,7 +78,7 @@ def _tiled_kernel(
         dz = pz[None, :] - qz[:, None]
         d = dx * dx + dy * dy + dz * dz
         ok = m[:, None] & (j[None, :] >= lo[:, None]) & (j[None, :] < hi[:, None]) & (d > min2) & (d <= max2)
-        if SELF:
+        if SKIP_SELF:
             ok = ok & (j[None, :] != offs[:, None])
         d = tl.where(ok, d, float("inf"))
         # offer each query its nearest remaining candidates of the tile, smallest first: a candidate that is not among
@@ -126,7 +126,7 @@ def _cells_kernel(
     M,
     min2,
     max2,
-    SELF: tl.constexpr,
+    SKIP_SELF: tl.constexpr,
     K: tl.constexpr,
     KP: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -157,7 +157,7 @@ def _cells_kernel(
             dz = pz - qz
             d = dx * dx + dy * dy + dz * dz
             ok = valid & (d > min2) & (d <= max2)
-            if SELF:
+            if SKIP_SELF:
                 ok = ok & (c != offs)
             d = tl.where(ok, d, float("inf"))
             best_d, best_i, worst, wpos = topk_insert(best_d, best_i, worst, wpos, col, d, c.to(tl.int32))
@@ -183,7 +183,7 @@ def tiled(
     k: int,
     min2: float,
     max2: float,
-    self_join: bool,
+    skip_self: bool,
     block_q: int | None = None,
     block_s: int = 64,
     num_warps: int = 4,
@@ -197,7 +197,7 @@ def tiled(
     if y.shape[0] > 0:
         _tiled_kernel[(triton.cdiv(y.shape[0], block_q),)](
             y, x, y_segment, x_offsets, out_i, out_d, y.shape[0], float(min2), float(max2),
-            SELF=self_join, K=k, KP=triton.next_power_of_2(k), BLOCK_Q=block_q, BLOCK_S=block_s,
+            SKIP_SELF=skip_self, K=k, KP=triton.next_power_of_2(k), BLOCK_Q=block_q, BLOCK_S=block_s,
             num_warps=num_warps,
         )  # fmt: skip
     return out_i, out_d
@@ -213,13 +213,13 @@ def cells(
     k: int,
     min2: float,
     max2: float,
-    self_join: bool,
+    skip_self: bool,
     block: int | None = None,
     num_warps: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Cell-list kernel. ``x`` sorted by cell key; ``cell_keys`` (C,) the sorted occupied keys, ``cell_start``
-    (C+1,) where their points start in ``x``; ``y``/``y_key`` the queries and their keys, best sorted by key. In a
-    self-join ``y`` is ``x``.
+    (C+1,) where their points start in ``x``; ``y``/``y_key`` the queries and their keys, best sorted by key. With
+    ``skip_self``, ``y`` is ``x`` and no query gets itself.
     """
     if block is None:
         block = 64 if k <= 4 else 32
@@ -230,7 +230,7 @@ def cells(
         _cells_kernel[(triton.cdiv(y.shape[0], block),)](
             y, y_key, x, cell_keys, cell_start, num_cells, nsteps, grid_size, out_i, out_d, y.shape[0],
             float(min2), float(max2),
-            SELF=self_join, K=k, KP=triton.next_power_of_2(k), BLOCK=block, num_warps=num_warps,
+            SKIP_SELF=skip_self, K=k, KP=triton.next_power_of_2(k), BLOCK=block, num_warps=num_warps,
         )  # fmt: skip
     elif y.shape[0] > 0:
         out_i.fill_(-1)

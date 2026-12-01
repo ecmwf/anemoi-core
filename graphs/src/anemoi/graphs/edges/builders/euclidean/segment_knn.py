@@ -9,10 +9,15 @@
 
 """Exact k-nearest neighbours within segments and a distance range, for point sets that change every call.
 
-Made for observations ("tabular" data): for each report, its k nearest other reports of the same time window, farther
-than a minimum distance (co-located reports differ by observation error only) and at most a maximum distance. The
-reports change from batch to batch and need not cover the globe, so nothing is precomputed (unlike
-``lookup_knn``). Segments (time windows, samples) are given as CSR offsets, and edges never join two segments.
+Made for observations ("tabular" data): for each report, its k nearest reports of the same time window within a
+distance range. The reports change from batch to batch and need not cover the globe, so nothing is precomputed
+(unlike ``lookup_knn``). Segments (time windows, samples) are given as CSR offsets, and edges never join two segments.
+
+The queries are either the searched points themselves (``y=None``), and then no point is its own neighbour (no self
+edges), or a second point set, such as the reports of another dataset; passing ``x`` again as that second set keeps
+each point as its own neighbour, at distance 0. Distinct reports at the same position (a station's repeated reports in
+one time window, a report of another dataset at the same site) are neighbours at distance 0 too, unless a minimum
+distance excludes them: ``min_chord=0`` drops everything at distance 0.
 
 Distances are chord (Euclidean) distances between unit vectors, which order points like great-circle distances
 (``km_to_chord`` converts). Methods:
@@ -21,7 +26,8 @@ Distances are chord (Euclidean) distances between unit vectors, which order poin
   for any range; cost O(n^2) per segment, memory O(output).
 - ``cells`` (CUDA, finite ``max_chord``): a uniform 3D grid with cell edge ``max_chord``; a query only scans the 27
   cells around its own. Cost about n x (points within ``max_chord``), for large segments.
-- ``torch``: chunked float64 distance matrices and ``topk``. The reference, and the CPU path.
+- ``torch``: chunked float64 distance matrices and ``topk``, on the points at their given precision. The reference,
+  and the CPU path.
 - ``auto``: ``torch`` without CUDA/Triton. Else ``cells`` when the largest segment has at least ``CELLS_MIN_SEGMENT``
   points, ``max_chord <= CELLS_MAX_CHORD``, the cell grid fits its int64 keys (a maximum of a few metres does not) and
   the cell list's per-candidate cost, which grows with k, is not outweighed: k <= 8, or a short maximum
@@ -30,9 +36,10 @@ Distances are chord (Euclidean) distances between unit vectors, which order poin
 ``max_chord >= 2`` (the diameter of the unit sphere, the default) means no maximum: rounding can make the chord of a
 near-antipodal pair slightly larger than 2, and such pairs are still neighbours.
 
-The kernels compute squared distances in float32 from coordinate differences, accurate to about 1e-7 in chord
-(under a metre on the Earth): pairs within that of ``min_chord``, ``max_chord`` or of a tie may be decided differently
-from the float64 reference. Points with non-finite coordinates are never neighbours, and get none.
+The kernels round the points to float32 and compute squared distances in float32 from coordinate differences,
+accurate to about 1e-7 in chord (under a metre on the Earth): pairs within that of ``min_chord``, ``max_chord`` or of a
+tie may be decided differently from the float64 reference. The kernels index the searched points with int32, so they
+take fewer than 2^31 of them. Points with non-finite coordinates are never neighbours, and get none.
 """
 
 import math
@@ -47,16 +54,19 @@ from anemoi.graphs.triton._compat import HAS_TRITON
 EARTH_RADIUS_KM = 6371.0
 # auto: the cell-list kernel from this segment size on, for a max chord up to this (about 3200 km). On an A100 it is
 # faster than the tiled kernel above both (1.1 vs 25 ms at 30k points and 150 km; 0.84 vs 1.04 ms at 2k points), and
-# still at 5000 km for 30k points (10 vs 21 ms); see plans/triton-knn.md
+# still at 5000 km for 30k points (10 vs 21 ms).
 CELLS_MIN_SEGMENT = 2_000
 CELLS_MAX_CHORD = 0.5
 # auto, beyond k = 8: the cell list scans its candidates one at a time with the (32, k) best in registers, so its cost
 # grows with k and with the candidates within max_chord, the tiled kernel's with the segment size. On an A100 (tiled /
 # cells, ms): 5k points, 1000 km: k=16 1.5 / 1.9, k=64 4.1 / 5.8; 150 km: k=64 1.4 / 1.1; 30k points, 1500 km: k=64
-# 48 / 28, k=128 90 / 71; 3000 km: k=128 97 / 119. See plans/triton-knn.md.
+# 48 / 28, k=128 90 / 71; 3000 km: k=128 97 / 119.
 CELLS_NEAR_CHORD = 0.05  # about 320 km: cells for any k
 CELLS_LARGE_SEGMENT = 20_000  # and from this segment size, cells up to k = 64
 UNBOUNDED_CHORD = 2.0  # max_chord at or above this: no maximum
+# The lower bound used without a minimum distance: below every distance, so points at distance 0 are neighbours.
+NO_MINIMUM = -1.0
+KERNEL_MAX_POINTS = 2**31 - 1
 
 Offsets = Sequence[int] | torch.Tensor | None
 Method = Literal["auto", "tiled", "cells", "torch"]
@@ -77,10 +87,9 @@ def _offsets(offsets: Offsets, n: int, name: str) -> list[int]:
     return off
 
 
-def _unit_float32(p: torch.Tensor, name: str) -> torch.Tensor:
+def _check_points(p: torch.Tensor, name: str) -> None:
     if p.ndim != 2 or p.shape[1] != 3:
         raise ValueError(f"{name} must be (N, 3) unit vectors, got shape {tuple(p.shape)}")
-    return p.to(torch.float32).contiguous()
 
 
 def segment_knn(
@@ -90,25 +99,30 @@ def segment_knn(
     *,
     x_offsets: Offsets = None,
     y_offsets: Offsets = None,
-    min_chord: float = 0.0,
+    min_chord: float | None = None,
     max_chord: float = 2.0,
     method: Method = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The k nearest points of ``x`` for each query, within its segment and chord range ``(min_chord, max_chord]``.
+    """The k nearest points of ``x`` for each query, within its segment and chord range.
 
     Parameters
     ----------
     x : torch.Tensor
         (N, 3) unit vectors, the searched points.
     y : torch.Tensor, optional
-        (M, 3) unit vectors, the queries. None: a self-join (the queries are ``x``, a point is not its own neighbour).
+        (M, 3) unit vectors, the queries: a second point set. None: the queries are the points of ``x`` themselves,
+        and no point is its own neighbour (no self edges). Passing ``x`` itself as ``y`` gives each point itself as a
+        neighbour at distance 0, unless ``min_chord`` excludes it.
     k : int
         Number of neighbours.
     x_offsets, y_offsets : sequence of int or torch.Tensor, optional
         Segment offsets (S+1 values from 0 to N, resp. M): segment s is ``x[x_offsets[s]:x_offsets[s+1]]``, searched
-        by the queries ``y[y_offsets[s]:y_offsets[s+1]]``. None: one segment. A self-join uses ``x_offsets``.
-    min_chord, max_chord : float
-        Neighbours have ``min_chord < chord <= max_chord``; so even ``min_chord=0`` excludes coincident points.
+        by the queries ``y[y_offsets[s]:y_offsets[s+1]]``. None: one segment. With ``y=None`` only ``x_offsets``.
+    min_chord : float, optional
+        None: no minimum distance, so distinct points at the same position are neighbours (at distance 0). A number:
+        neighbours are farther than it, so ``min_chord=0`` drops points at the same position.
+    max_chord : float
+        Neighbours are at most this far.
     method : {"auto", "tiled", "cells", "torch"}
         See the module docstring.
 
@@ -120,15 +134,22 @@ def segment_knn(
     """
     if k < 1:
         raise ValueError(f"k must be at least 1, got {k}")
-    if not 0.0 <= min_chord < max_chord:
-        raise ValueError(f"need 0 <= min_chord < max_chord, got {min_chord} and {max_chord}")
-    self_join = y is None
-    x = _unit_float32(x, "x")
-    y = x if self_join else _unit_float32(y, "y").to(x.device)
-    if self_join and y_offsets is not None:
-        raise ValueError("a self-join takes x_offsets only")
+    if min_chord is not None and min_chord < 0.0:
+        raise ValueError(f"min_chord must be None or at least 0, got {min_chord}")
+    lower = NO_MINIMUM if min_chord is None else min_chord
+    if not lower < max_chord:
+        raise ValueError(f"need min_chord < max_chord, got {min_chord} and {max_chord}")
+    skip_self = y is None
+    _check_points(x, "x")
+    if skip_self:
+        if y_offsets is not None:
+            raise ValueError("with y=None, give x_offsets only")
+        y = x
+    else:
+        _check_points(y, "y")
+        y = y.to(x.device)
     xo = _offsets(x_offsets, x.shape[0], "x_offsets")
-    if self_join:
+    if skip_self:
         yo = xo
     elif (x_offsets is None) != (y_offsets is None):
         raise ValueError("x_offsets and y_offsets go together")
@@ -146,19 +167,24 @@ def segment_knn(
         max_chord = math.inf
     if method == "auto":
         method = _choose(x, xo, k, max_chord)
-    if method != "torch" and not (x.is_cuda and HAS_TRITON):
-        raise ValueError(f"method={method!r} needs CUDA tensors and Triton; use 'torch' or 'auto'")
     if method == "torch":
-        return _torch(x, y, k, xo, yo, min_chord, max_chord, self_join)
-    min2, max2 = min_chord * min_chord, max_chord * max_chord
+        return _torch(x, y, k, xo, yo, lower, max_chord, skip_self)
+    if method not in ("tiled", "cells"):
+        raise ValueError(f"unknown method {method!r}")
+    if not (x.is_cuda and HAS_TRITON):
+        raise ValueError(f"method={method!r} needs CUDA tensors and Triton; use 'torch' or 'auto'")
+    if x.shape[0] > KERNEL_MAX_POINTS:
+        raise ValueError(f"method={method!r} takes fewer than 2^31 searched points, got {x.shape[0]}; use 'torch'")
+
+    x = x.to(torch.float32).contiguous()
+    y = x if skip_self else y.to(torch.float32).contiguous()
+    min2 = NO_MINIMUM if min_chord is None else min_chord * min_chord
     if method == "tiled":
         x_off = _to_device(xo, x.device)
-        y_segment = _segment_ids(x_off if self_join else _to_device(yo, y.device), y.shape[0])
-        out_i, out_d = kernels.tiled(y, x, y_segment, x_off, k, min2, max2, self_join)
+        y_segment = _segment_ids(x_off if skip_self else _to_device(yo, y.device), y.shape[0])
+        out_i, out_d = kernels.tiled(y, x, y_segment, x_off, k, min2, max_chord * max_chord, skip_self)
         return out_i.long(), out_d
-    if method == "cells":
-        return _cells(x, y, k, xo, yo, min2, max_chord, self_join)
-    raise ValueError(f"unknown method {method!r}")
+    return _cells(x, y, k, xo, yo, min2, max_chord, skip_self)
 
 
 def segment_knn_edges(
@@ -166,12 +192,13 @@ def segment_knn_edges(
     k: int,
     *,
     offsets: Offsets = None,
-    min_chord: float = 0.0,
+    min_chord: float | None = None,
     max_chord: float = 2.0,
     method: Method = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Self-join edges: (source_index, destination_index), int64, from each point (destination) to its neighbours
-    (sources), see :func:`segment_knn`. Points with fewer than k neighbours get fewer edges.
+    """Edges among the points of ``x``, without self edges: (source_index, destination_index), int64, from each point
+    (destination) to its neighbours (sources), see :func:`segment_knn`. Points with fewer than k neighbours get fewer
+    edges.
     """
     idx, _ = segment_knn(x, None, k, x_offsets=offsets, min_chord=min_chord, max_chord=max_chord, method=method)
     destination, slot = (idx >= 0).nonzero(as_tuple=True)  # the one synchronisation: the number of edges
@@ -189,8 +216,9 @@ def _choose(x: torch.Tensor, xo: list[int], k: int, max_chord: float) -> str:
 
 def _cell_grid(max_chord: float) -> tuple[float, int]:
     """Cell edge and number of cells per axis (with a border cell on each side) of the cell-list grid."""
-    # cells a little larger than max_chord: two points within max_chord then differ by at most one cell per axis
-    # also after float32 rounding of (p + 1) / h
+    # Cells a little larger than max_chord: two points that the kernel's float32 distance puts within max_chord are
+    # then at most one cell apart along each axis. The cell coordinates are worked out in float64 (``_cell_keys``),
+    # whose rounding is far below this margin.
     h = max_chord * (1.0 + 1e-5)
     return h, math.ceil(2.0 / h) + 3
 
@@ -220,12 +248,15 @@ def _torch(
     k: int,
     xo: list[int],
     yo: list[int],
-    min_chord: float,
+    lower: float,
     max_chord: float,
-    self_join: bool,
+    skip_self: bool,
     budget_bytes: int = 1 << 28,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reference: per segment, float64 distance matrices of row chunks (``budget_bytes`` each) and ``topk``."""
+    """Reference: per segment, float64 distance matrices of row chunks (``budget_bytes`` each) and ``topk``.
+
+    Neighbours have ``lower < chord <= max_chord``; with ``skip_self`` (``y`` is ``x``) a point is not its own.
+    """
     out_i = torch.full((y.shape[0], k), -1, dtype=torch.int64, device=x.device)
     out_d = torch.full((y.shape[0], k), float("inf"), dtype=torch.float32, device=x.device)
     for s in range(len(xo) - 1):
@@ -237,10 +268,10 @@ def _torch(
         chunk = max(1, budget_bytes // (8 * (x1 - x0)))
         for r0 in range(y0, y1, chunk):
             r1 = min(r0 + chunk, y1)
-            # not the matmul form, whose cancellation leaves ~1e-8 for coincident points (then not excluded)
+            # the difference form: the matmul form leaves ~1e-8 for coincident points, which then pass min_chord=0
             chord = torch.cdist(y[r0:r1].double(), xs, compute_mode="donot_use_mm_for_euclid_dist")
-            ok = (chord > min_chord) & (chord <= max_chord)  # False for NaN
-            if self_join:
+            ok = (chord > lower) & (chord <= max_chord)  # False for NaN
+            if skip_self:
                 rows = torch.arange(r1 - r0, device=x.device)
                 ok[rows, rows + (r0 - x0)] = False
             chord = chord.masked_fill(~ok, float("inf"))
@@ -252,8 +283,12 @@ def _torch(
 
 
 def _cell_keys(p: torch.Tensor, segment: torch.Tensor, h: float, grid: int) -> torch.Tensor:
-    """int64 key (segment, ix, iy, iz) of each point's cell; indices from 1 to grid - 2, so neighbours stay in range."""
-    ijk = (torch.floor((p + 1.0) / h).long() + 1).clamp_(1, grid - 2)
+    """int64 key (segment, ix, iy, iz) of each point's cell; indices from 1 to grid - 2, so neighbours stay in range.
+
+    The cell coordinates are worked out in float64: in float32, rounding ``p + 1`` can move a point by a sizeable
+    part of a small cell, and two points within ``max_chord`` would then land two cells apart and never be compared.
+    """
+    ijk = (torch.floor((p.double() + 1.0) / h).long() + 1).clamp_(1, grid - 2)
     return ((segment.long() * grid + ijk[:, 0]) * grid + ijk[:, 1]) * grid + ijk[:, 2]
 
 
@@ -265,7 +300,7 @@ def _cells(
     yo: list[int],
     min2: float,
     max_chord: float,
-    self_join: bool,
+    skip_self: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Cell-list search: sort the points by cell key, find the occupied cells, query in key order, map back."""
     num_segments = len(xo) - 1
@@ -281,12 +316,12 @@ def _cells(
     cell_keys, counts = torch.unique_consecutive(x_key, return_counts=True)
     cell_start = torch.zeros(cell_keys.shape[0] + 1, dtype=torch.int64, device=x.device)
     torch.cumsum(counts, 0, out=cell_start[1:])
-    if self_join:
+    if skip_self:
         ys, y_key, y_perm = xs, x_key, x_perm
     else:
         y_key, y_perm = torch.sort(_cell_keys(y, _segment_ids(_to_device(yo, y.device), y.shape[0]), h, grid))
         ys = y[y_perm].contiguous()
-    out_i, out_d = kernels.cells(ys, y_key, xs, cell_keys, cell_start, grid, k, min2, max_chord * max_chord, self_join)
+    out_i, out_d = kernels.cells(ys, y_key, xs, cell_keys, cell_start, grid, k, min2, max_chord * max_chord, skip_self)
     # back to the caller's order: rows by the query permutation, indices through the point permutation
     found = out_i >= 0
     idx = torch.where(found, x_perm[out_i.clamp(min=0).long()], -1)
