@@ -10,9 +10,10 @@
 """The nested ensemble model leaves the global path of its parent untouched and feeds a fine regional stream.
 
 A small global model (``data`` on ``hidden``) with a regional dataset (``lam``) on a regional fine mesh
-(``hidden_fine``), on CPU.
+(``hidden_fine``), on CPU, for each source of the coarse-to-fine mapper.
 """
 
+import pickle
 from dataclasses import replace
 
 import numpy as np
@@ -37,6 +38,7 @@ from anemoi.utils.config import DotDict
 VARIABLES = {"data": ["a", "b"], "lam": ["c", "d", "e"]}
 LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
 ENSEMBLE_SIZE = 2
+SOURCES = ("latent", "decoded", "latent_shuffled")
 FINE_MODULES = {
     "fine_encoder",
     "fine_encoder_graph_provider",
@@ -109,6 +111,7 @@ def _graph():
             edges("hidden_fine", "hidden_fine", {"_target_": "anemoi.graphs.edges.MultiScaleEdges", "x_hops": 1}),
             edges("hidden_fine", "lam", knn(3)),
             edges("hidden", "hidden_fine", knn(3)),
+            edges("data", "hidden_fine", knn(3)),
         ],
     }
     graph, dynamic_graph_config = build_graph(
@@ -117,7 +120,7 @@ def _graph():
     return graph, dynamic_graph_config
 
 
-def _model_config(num_channels: int = 16, fine_channels: int = 8) -> DictConfig:
+def _model_config(num_channels: int = 16, fine_channels: int = 8, source: str = "latent") -> DictConfig:
     layer_kernels = {
         "LayerNorm": {"_target_": "torch.nn.LayerNorm"},
         "Linear": {"_target_": "torch.nn.Linear"},
@@ -193,7 +196,7 @@ def _model_config(num_channels: int = 16, fine_channels: int = 8) -> DictConfig:
                 "hidden_nodes_name": "hidden_fine",
                 "num_channels": fine_channels,
                 "encoder": {**encoder, "num_channels": fine_channels},
-                "coarse_to_fine": {**decoder, "num_channels": fine_channels},
+                "coarse_to_fine": {**decoder, "num_channels": fine_channels, "source": source},
                 "processor": {**processor, "num_channels": fine_channels},
                 "decoder": {
                     "target_node_features": ["encoded_data"],
@@ -273,6 +276,20 @@ def _advance(x: Batch, y: Batch) -> Batch:
     )
 
 
+def _forecast(model, x: Batch, prime: Batch | None = None) -> tuple[list[Batch], torch.Tensor]:
+    """A 2-step rollout from seed 7, after one first step on ``prime`` from the same seed; and the RNG state after."""
+    outputs = []
+    with torch.no_grad():
+        if prime is not None:
+            torch.manual_seed(7)
+            _step(model, prime, fcstep=0)
+        torch.manual_seed(7)
+        for fcstep in (0, 1):
+            outputs.append(_step(model, x, fcstep))
+            x = _advance(x, outputs[-1])
+    return outputs, torch.get_rng_state()
+
+
 @pytest.fixture(scope="module")
 def graph():
     return _graph()
@@ -280,14 +297,20 @@ def graph():
 
 @pytest.fixture(scope="module")
 def models(graph):
+    """A nested model per source, all with the same weights except the mapper's source side, and the parent."""
+    nested = {}
+    for source in SOURCES:
+        torch.manual_seed(0)
+        nested[source] = _build(AnemoiEnsModelEncProcDecNested, *graph, _model_config(source=source))
     torch.manual_seed(0)
-    nested = _build(AnemoiEnsModelEncProcDecNested, *graph)
     parent = _build(AnemoiEnsModelEncProcDec, *graph)
     return nested, parent
 
 
-def test_parameters_and_global_rollout_match_the_parent(graph, models):
+@pytest.mark.parametrize("source", SOURCES)
+def test_parameters_and_global_rollout_match_the_parent(graph, models, source):
     nested, parent = models
+    nested = nested[source]
     nested_state, parent_state = nested.state_dict(), parent.state_dict()
 
     # Every parent key is in the nested model, with the same shape; the others belong to the fine level.
@@ -333,9 +356,32 @@ def test_parameters_and_global_rollout_match_the_parent(graph, models):
     assert nested.fine_noise_projection.projection_matrix.dtype == torch.float32
 
 
-def test_regional_loss_trains_only_the_fine_level(graph, models):
+def test_sources_differ_only_in_what_the_mapper_reads(models):
+    """C and C-shuffled have the same parameters; B differs in the width of the mapper's source embedding only."""
+    nested, _ = models
+    shapes = {
+        source: {key: value.shape for key, value in model.state_dict().items()} for source, model in nested.items()
+    }
+    assert shapes["latent_shuffled"] == shapes["latent"]
+    assert shapes["decoded"].keys() == shapes["latent"].keys()
+    differ = {key for key, shape in shapes["latent"].items() if shapes["decoded"][key] != shape}
+    assert differ and all(key.startswith("coarse_to_fine.emb_nodes_src.") for key in differ), differ
+    for source, model in nested.items():
+        counts = {
+            prefix: sum(p.numel() for n, p in model.named_parameters() if n.startswith(prefix))
+            for prefix in ("", "coarse_to_fine.")
+        }
+        print(f"{source}: {counts['']:,} parameters, coarse_to_fine {counts['coarse_to_fine.']:,}")
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_regional_loss_trains_only_the_fine_level(graph, models, source):
     nested, parent = models
+    nested = nested[source]
     parent_parameters = {name for name, _ in parent.named_parameters()}
+    if source == "latent_shuffled":  # a latent kept under inference mode, as after a validation step
+        with torch.inference_mode():
+            _step(nested, _inputs(graph[0], seed=2), fcstep=0)
     nested.zero_grad(set_to_none=True)
 
     y = _step(nested, _inputs(graph[0]), fcstep=0)
@@ -350,9 +396,11 @@ def test_regional_loss_trains_only_the_fine_level(graph, models):
     nested.zero_grad(set_to_none=True)
 
 
-def test_fine_level_reads_the_global_latent(graph, models):
+@pytest.mark.parametrize("source", ["latent", "decoded"])
+def test_fine_level_reads_the_global_state(graph, models, source):
     """Changing only the global input changes the fine latent, on the margin nodes too, and the fine output."""
     nested, _ = models
+    nested = nested[source]
     static_graph = graph[0]
     covered = static_graph["lam", "to", "hidden_fine"].edge_index[1].unique()
     margin = torch.ones(static_graph["hidden_fine"].num_nodes, dtype=torch.bool)
@@ -364,7 +412,9 @@ def test_fine_level_reads_the_global_latent(graph, models):
         nested.fine_encoder.register_forward_hook(
             lambda m, a, k, out: captured.update(encoded=out[1]), with_kwargs=True
         ),
-        nested.coarse_to_fine.register_forward_hook(lambda m, a, k, out: captured.update(update=out), with_kwargs=True),
+        nested.coarse_to_fine.register_forward_hook(
+            lambda m, a, k, out: captured.update(update=out, source=a[0][0]), with_kwargs=True
+        ),
         nested.fine_processor.register_forward_pre_hook(
             lambda m, a, kwargs: captured.update(fine=kwargs["x"]), with_kwargs=True
         ),
@@ -376,6 +426,9 @@ def test_fine_level_reads_the_global_latent(graph, models):
         for inputs in (x, x_changed):
             torch.manual_seed(7)
             y = _step(nested, inputs, fcstep=0)
+            # B reads the same member's global forecast, as the model returns it (normalised).
+            assert source != "decoded" or torch.equal(captured.pop("source"), y["data"].flatten().values)
+            captured.pop("source", None)
             runs.append({key: value.reshape(ENSEMBLE_SIZE, margin.numel(), -1) for key, value in captured.items()})
             runs[-1]["lam"] = y["lam"].values
     for hook in hooks:
@@ -400,9 +453,56 @@ def test_fine_level_reads_the_global_latent(graph, models):
     assert not torch.equal(outputs[0][1], outputs[1][1])
 
 
+def test_shuffled_source_reads_the_previous_sample(graph, models):
+    """C-shuffled reads the global latent of the previous sample's first step, and never changes the global output."""
+    nested, _ = models
+    latent, shuffled = nested["latent"], nested["latent_shuffled"]
+    x, x_other = _inputs(graph[0], seed=1), _inputs(graph[0], seed=2)
+    x_changed = x.replace("data", x["data"].clone(values=x["data"].values + 1.0))
+
+    reference, rng = _forecast(latent, x)
+    runs = {
+        "own": _forecast(shuffled, x, prime=x),
+        "other": _forecast(shuffled, x, prime=x_other),
+        "other, changed global": _forecast(shuffled, x_changed, prime=x_other),
+    }
+    for name in ("own", "other"):
+        outputs, rng_shuffled = runs[name]
+        assert torch.equal(rng_shuffled, rng), name
+        assert all(torch.equal(y["data"].values, y_ref["data"].values) for y, y_ref in zip(outputs, reference)), name
+    # Primed with the same sample, it reads C's latent at the first step, and the first step's latent at the second.
+    assert torch.equal(runs["own"][0][0]["lam"].values, reference[0]["lam"].values)
+    assert not torch.equal(runs["own"][0][1]["lam"].values, reference[1]["lam"].values)
+    # Primed with another date: another regional forecast, which does not depend on its own global input.
+    assert not torch.equal(runs["other"][0][0]["lam"].values, reference[0]["lam"].values)
+    for y, y_changed in zip(runs["other"][0], runs["other, changed global"][0]):
+        assert torch.equal(y["lam"].values, y_changed["lam"].values)
+        assert not torch.equal(y["data"].values, y_changed["data"].values)
+
+    # Two samples: the second reads the first's latent, the first the one kept from the previous call.
+    x = _inputs(graph[0], batch_size=2)
+    reference = _forecast(shuffled, x, prime=x_other)[0][0]["lam"].values
+    for sample in (0, 1):
+        values = x["data"].values.clone()
+        values[sample] += 1.0
+        lam = _forecast(shuffled, x.replace("data", x["data"].clone(values=values)), prime=x_other)[0][0]["lam"].values
+        assert torch.equal(lam[0], reference[0]), f"global input of sample {sample} changed the first sample"
+        assert torch.equal(lam[1], reference[1]) == (sample == 1), f"global input of sample {sample}"
+
+    # The kept latents are not pickled (torch.save of the model); a model pickled before the switch reads the latent.
+    restored = pickle.loads(pickle.dumps(shuffled))
+    assert restored._fine_previous_latent is None and restored.fine_source == "latent_shuffled"
+    state = latent.__getstate__()
+    del state["fine_source"], state["fine_source_dataset"]
+    old = AnemoiEnsModelEncProcDecNested.__new__(AnemoiEnsModelEncProcDecNested)
+    old.__setstate__(state)
+    assert old.fine_source == "latent"
+    assert torch.equal(_forecast(old, x)[0][0]["lam"].values, _forecast(latent, x)[0][0]["lam"].values)
+
+
 def test_fine_stream_ignores_the_forecast_step_at_init(graph, models):
     """The fine weights that read the forecast step start at zero, and still learn from step 1 on."""
-    nested, _ = models
+    nested = models[0]["latent"]
     column = nested.input_dim["lam"] - 1  # the forecast step; no residual conditioning here
     weights = (nested.fine_encoder.emb_nodes_src.weight, nested.fine_decoder.emb_nodes_dst.weight)
     assert all(not weight[:, column].any() for weight in weights)
@@ -459,3 +559,18 @@ def test_misconfigured_fine_level_is_refused(graph):
     trainables.node_trainable_parameters = {"hidden_fine": 2}
     with pytest.raises(AssertionError, match="node_trainable_parameters must be 0"):
         _build(AnemoiEnsModelEncProcDecNested, *graph, trainables)
+
+    # source_dataset goes with source decoded, and names a dataset the global model decodes, with its edges.
+    for source, source_dataset, match in (
+        ("latent", "data", "only read with source: decoded"),
+        ("decoded", "lam", "must name one of the datasets the global model decodes"),
+    ):
+        invalid = OmegaConf.to_container(_model_config(source=source))
+        invalid["output_mask"] = {"datasets": {}}
+        invalid["fine_level"]["coarse_to_fine"]["source_dataset"] = source_dataset
+        with pytest.raises(ValidationError, match=match):
+            schema.validate_python(invalid)
+    static_graph = graph[0].clone()
+    del static_graph["data", "to", "hidden_fine"]
+    with pytest.raises(AssertionError, match="no '\\('data', 'to', 'hidden_fine'\\)' edges"):
+        _build(AnemoiEnsModelEncProcDecNested, static_graph, graph[1], _model_config(source="decoded"))
