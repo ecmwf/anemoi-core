@@ -779,14 +779,6 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         """An empty dict for ``_encode_sources`` to collect coverage masks in, if the aggregator masks uncovered nodes."""
         return {} if getattr(self.latent_aggregator, "mask_uncovered", False) else None
 
-    def _aggregate_latents(
-        self, x_hidden_latent: Tensor, dataset_latents: dict[str, Tensor], coverage: dict[str, Tensor] | None
-    ) -> Tensor:
-        """Combine the dataset latents, passing the coverage masks only to an aggregator that masks."""
-        if coverage is None:
-            return self.latent_aggregator(x_hidden_latent, dataset_latents)
-        return self.latent_aggregator(x_hidden_latent, dataset_latents, coverage=coverage)
-
     def _encode_sources(
         self,
         encoder_name: str,
@@ -956,7 +948,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             )
 
         # Combine all encoded latents
-        x_latent = self._aggregate_latents(x_hidden_latent, dataset_latents, coverage)
+        x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents, coverage=coverage)
 
         # Processor
         processor_edge_attr, processor_edge_index, proc_edge_shard_sizes = self.processor_graph_provider[

@@ -304,8 +304,9 @@ Available aggregators (in ``anemoi.models.layers.aggregator``):
    An encoder outputs a latent at every hidden node, also at nodes it has
    no edges to, and the block then changes those nodes too. With
    ``mask_uncovered: true`` each auxiliary dataset changes only the hidden
-   nodes with incoming edges from that dataset; every other node keeps the
-   principal latent exactly. Use it for a regional dataset on a global mesh.
+   nodes with incoming edges from that dataset; nodes no auxiliary dataset
+   reaches keep the principal latent exactly. Use it for a regional dataset
+   on a global mesh.
 
    .. code:: yaml
 

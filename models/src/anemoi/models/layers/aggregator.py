@@ -68,9 +68,7 @@ def hidden_coverage(
 class BaseLatentAggregator(nn.Module, ABC):
     """Combine named dataset latents for the processor."""
 
-    #: Whether the aggregator restricts each source to the hidden nodes its encoder edges reach. It then needs a
-    #: coverage mask per source in ``forward`` (see :func:`hidden_coverage`). Only aggregators that implement it
-    #: set it.
+    #: Restrict each source to its covered nodes; ``forward`` then needs ``coverage``.
     mask_uncovered: bool = False
 
     def __init__(
@@ -377,9 +375,7 @@ class GatedLatentFusion(nn.Module):
         value = self.to_value(combined)
         if covered is None:
             return latent + gate * value
-        # The update reads the running latent too, so zeroing the encoder output would not leave a node alone.
-        # ``where`` keeps uncovered rows exactly (no -0.0, no NaN from a non-finite update) and passes them no
-        # gradient through the update.
+        # Mask the update, not the input: it reads the running latent too. In forward, uncovered rows are exact.
         return torch.where(covered.unsqueeze(-1), latent + gate * value, latent)
 
 
@@ -454,8 +450,7 @@ class GatedFusionAggregator(BaseLatentAggregator):
         remaining = [name for name in source_names if name != self.principal_source]
         if self.training:
             # torch RNG, not Python's ``random``: checkpointing restores the torch RNG state for the
-            # recompute in backward, so the merge order matches the forward pass. The CPU generator,
-            # which draws nothing for a single auxiliary source.
+            # recompute in backward, so the merge order matches the forward pass. One auxiliary source draws nothing.
             remaining = [remaining[i] for i in torch.randperm(len(remaining)).tolist()]
         for name in remaining:
             x_latent = self.fusion[name](x_latent, latents[name], covered=coverage.get(name))

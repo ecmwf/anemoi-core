@@ -57,8 +57,8 @@ class GatedFusionAggregatorSchema(BaseModel):
     mask_uncovered: bool = Field(
         default=False,
         description=(
-            "Each auxiliary source changes only the hidden nodes its encoder edges reach; every other node keeps "
-            "the principal latent exactly."
+            "Each auxiliary source changes only the hidden nodes its encoder edges reach; nodes no auxiliary "
+            "source reaches keep the principal latent exactly."
         ),
     )
     gradient_checkpointing: bool = False

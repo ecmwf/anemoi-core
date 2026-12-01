@@ -253,7 +253,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                 )
             )
 
-        x_latent = self._aggregate_latents(x_hidden_latent, dataset_latents, coverage)
+        x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents, coverage=coverage)
 
         x_latent_noised, latent_noise = self.noise_injector(
             x=x_latent,
