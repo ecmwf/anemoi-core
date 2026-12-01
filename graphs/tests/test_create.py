@@ -16,11 +16,13 @@ from torch_geometric.data import HeteroData
 
 from anemoi.graphs.create import GraphCreator
 from anemoi.graphs.edges import CutOffEdges
+from anemoi.graphs.edges import EdgeSubgraph
 from anemoi.graphs.edges.attributes import EdgeDirection
 from anemoi.graphs.edges.attributes import EdgeLength
 from anemoi.graphs.nodes import LatLonNodes
 from anemoi.graphs.nodes.attributes import UniformWeights
 from anemoi.graphs.utils import load_graph_from_file
+from anemoi.utils.config import DotDict
 
 
 def assert_graph_tensors(graph: HeteroData) -> None:
@@ -89,11 +91,11 @@ class TestGraphCreatorFromFile:
 
         graph = GraphCreator(
             node_builders=[data_nodes, hidden_nodes],
-            edge_builders=[
-                CutOffEdges(
+            edges=[
+                EdgeSubgraph(
                     source_name="data",
                     target_name="hidden",
-                    cutoff_distance_km=20000,
+                    edge_builders=[CutOffEdges(source_name="data", target_name="hidden", cutoff_distance_km=20000)],
                     attributes=[EdgeLength(norm="unit-std"), EdgeDirection(norm="unit-std")],
                 ),
             ],
@@ -140,3 +142,36 @@ class TestGraphCreatorFromFile:
 
         assert "processed" in graph["data"]
         assert torch.equal(graph["data"].processed, torch.ones((2, 1), dtype=torch.float32))
+
+
+def test_parse_edges_keeps_builder_masks():
+    """Source/target masks defined on each edge builder are not overridden by the subgraph config."""
+    config = DotDict(
+        {
+            "edges": [
+                {
+                    "source_name": "data",
+                    "target_name": "hidden",
+                    "edge_builders": [
+                        {
+                            "_target_": "anemoi.graphs.edges.CutOffEdges",
+                            "cutoff_factor": 0.6,
+                            "source_mask_attr_name": "mask_a",
+                        },
+                        {
+                            "_target_": "anemoi.graphs.edges.KNNEdges",
+                            "num_nearest_neighbours": 3,
+                            "target_mask_attr_name": "mask_b",
+                        },
+                    ],
+                    "attributes": {"edge_length": {"_target_": "anemoi.graphs.edges.attributes.EdgeLength"}},
+                }
+            ]
+        }
+    )
+    (edges,) = GraphCreator.initialize_from_config(config).edges
+    cutoff, knn = edges.edge_builders
+
+    assert (cutoff.source_mask_attr_name, cutoff.target_mask_attr_name) == ("mask_a", None)
+    assert (knn.source_mask_attr_name, knn.target_mask_attr_name) == (None, "mask_b")
+    assert [attribute.name for attribute in edges.attributes] == ["edge_length"]

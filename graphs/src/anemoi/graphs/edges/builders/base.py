@@ -17,7 +17,6 @@ import torch
 from torch_geometric.data import HeteroData
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.attributes import BaseEdgeAttributeBuilder
 from anemoi.graphs.utils import concat_edges
 from anemoi.graphs.utils import get_distributed_device
 
@@ -33,13 +32,11 @@ class BaseEdgeBuilder(ABC):
         target_name: str,
         source_mask_attr_name: str | None = None,
         target_mask_attr_name: str | None = None,
-        attributes: list[BaseEdgeAttributeBuilder] | None = None,
     ):
         self.source_name = source_name
         self.target_name = target_name
         self.source_mask_attr_name = source_mask_attr_name
         self.target_mask_attr_name = target_mask_attr_name
-        self.attributes = attributes or []
         self.device = get_distributed_device()
 
     @property
@@ -88,35 +85,16 @@ class BaseEdgeBuilder(ABC):
         graph[self.name].edge_index = edge_index
         graph[self.name].edge_type = edge_type
 
-    def register_attributes(self, graph: HeteroData, attributes: list[BaseEdgeAttributeBuilder]) -> None:
-        """Register attributes in the edges of the graph specified (in-place).
-
-        Parameters
-        ----------
-        graph : HeteroData
-            The graph to register the attributes.
-        attributes : list
-            List of instantiated attribute objects.
-        """
-        for attr_obj in attributes:
-            edge_index = graph[self.name].edge_index
-            graph[self.name][attr_obj.name] = attr_obj(
-                x=(graph[self.source_name], graph[self.target_name]), edge_index=edge_index
-            )
-
-    def update_graph(
-        self,
-        graph: HeteroData,
-        attributes: list[BaseEdgeAttributeBuilder] | None = None,
-    ) -> None:
+    def update_graph(self, graph: HeteroData) -> HeteroData:
         """Update the graph with the edges in-place.
+
+        Edge attributes are not computed here: they belong to the subgraph, which may combine
+        several edge builders (see ``anemoi.graphs.edges.EdgeSubgraph``).
 
         Parameters
         ----------
         graph : HeteroData
             The graph.
-        attributes : list[BaseEdgeAttributeBuilder], optional
-            Attributes to register instead of the attributes stored on the builder.
 
         Returns
         -------
@@ -127,13 +105,4 @@ class BaseEdgeBuilder(ABC):
         self.register_edges(graph)
         t1 = time.time()
         LOGGER.debug("Time to register edge indices (%s): %.2f s", self.__class__.__name__, t1 - t0)
-
-        attributes = self.attributes if attributes is None else attributes
-
-        if attributes:
-            t0 = time.time()
-            self.register_attributes(graph, attributes)
-            t1 = time.time()
-            LOGGER.debug("Time to register edge attribute (%s): %.2f s", self.__class__.__name__, t1 - t0)
-
         return graph

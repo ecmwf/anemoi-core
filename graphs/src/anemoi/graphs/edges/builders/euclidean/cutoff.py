@@ -35,7 +35,6 @@ class BaseCutOffEdges(BaseDistanceEdgeBuilders):
         source_mask_attr_name: str | None = None,
         target_mask_attr_name: str | None = None,
         max_num_neighbours: int = 64,
-        attributes: list | None = None,
         backend: Literal["auto", "sklearn"] = "auto",
     ) -> None:
         super().__init__(
@@ -43,7 +42,6 @@ class BaseCutOffEdges(BaseDistanceEdgeBuilders):
             target_name,
             source_mask_attr_name,
             target_mask_attr_name,
-            attributes=attributes,
             backend=backend,
         )
 
@@ -230,9 +228,7 @@ class CutOffEdges(BaseCutOffEdges):
     -------
     register_edges(graph)
         Register the edges in the graph.
-    register_attributes(graph, attributes)
-        Register attributes in the edges of the graph.
-    update_graph(graph, attributes)
+    update_graph(graph)
         Update the graph with the edges.
     """
 
@@ -269,9 +265,7 @@ class ReversedCutOffEdges(BaseCutOffEdges):
     -------
     register_edges(graph)
         Register the edges in the graph.
-    register_attributes(graph, attributes)
-        Register attributes in the edges of the graph.
-    update_graph(graph, attributes)
+    update_graph(graph)
         Update the graph with the edges.
     """
 
