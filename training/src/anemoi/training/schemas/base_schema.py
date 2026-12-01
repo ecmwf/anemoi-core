@@ -374,6 +374,26 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
         return self
 
     @model_validator(mode="after")
+    def check_tendency_reference(self) -> Self:
+        """Check model.tendency_reference against data.datasets."""
+        tendency_reference = getattr(self.model, "tendency_reference", None)
+        if not tendency_reference:
+            return self
+        from anemoi.training.data.tendency_statistics import check_tendency_reference
+
+        datasets = self.data.datasets or {}
+        try:
+            check_tendency_reference(
+                tendency_reference,
+                {name: dataset.tendency_statistics_file for name, dataset in datasets.items()},
+            )
+        except ValueError as error:
+            # The message goes in the context: braces in a message template would be read as placeholders.
+            error_type, template = "invalid_tendency_reference", "{message}"
+            raise PydanticCustomError(error_type, template, {"message": str(error)}) from error
+        return self
+
+    @model_validator(mode="after")
     def check_bounding_not_used_with_data_extractor_zero(self) -> Self:
         """Check that bounding is not used with zero data extractor."""
         bounding = self.model.bounding

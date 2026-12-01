@@ -81,6 +81,24 @@ def _second_blocks(joined: torch.Tensor, first_sizes: Sequence[int], second_size
     return torch.cat(joined.split(sizes)[1::2], dim=0)
 
 
+def _same_points(first: torch.Tensor, second: torch.Tensor, atol: float = 1e-5) -> bool:
+    """Whether two ``(num_nodes, 2)`` sets of (latitude, longitude) radians are the same points, node by node.
+
+    The points are compared as unit vectors, so longitudes that differ by a full turn, and any longitude
+    at a pole, are the same point.
+    """
+    if first.shape != second.shape:
+        return False
+
+    def unit_vectors(coordinates: torch.Tensor) -> torch.Tensor:
+        latitudes, longitudes = coordinates.double().unbind(-1)
+        return torch.stack(
+            [latitudes.cos() * longitudes.cos(), latitudes.cos() * longitudes.sin(), latitudes.sin()], dim=-1
+        )
+
+    return torch.allclose(unit_vectors(first), unit_vectors(second), rtol=0, atol=atol)
+
+
 class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
     """Encoder-processor-decoder model conditioned on diffusion noise level or flow-matching time."""
 
@@ -889,6 +907,13 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
                 f"tendency references from other datasets ({other_references})."
             )
             raise ValueError(msg)
+        objective = model_config.model.transport.objective
+        if objective == "flow_matching" and other_references:
+            msg = (
+                "model.model.transport.objective 'flow_matching' is not supported with tendency references from "
+                f"other datasets ({other_references}) until it is tested; use 'edm_diffusion'."
+            )
+            raise ValueError(msg)
 
         super().__init__(
             model_config=model_config,
@@ -1003,7 +1028,51 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
                     f"is learned as a tendency against '{reference}'."
                 )
             self._check_reference_steps(target, reference)
+            self._check_reference_grid(target, reference)
         return references
+
+    def _check_reference_grid(self, target: str, reference: str) -> None:
+        """Check that the graph nodes of ``target`` and its reference ``reference`` are the same points.
+
+        The tendency is taken node by node, so the reference must sit on the target grid, e.g. on the
+        output grid of its spatial processor. Checked for every encoder fusing strategy.
+        """
+        if not (self.is_dataset_static.get(target, True) and self.is_dataset_static.get(reference, True)):
+            return
+        target_coordinates = self.graph_geometry.coordinates(target)
+        reference_coordinates = self.graph_geometry.coordinates(reference)
+        prefix = f"Dataset '{target}' takes its tendency reference from '{reference}'"
+        if reference_coordinates.shape[0] != target_coordinates.shape[0]:
+            raise ValueError(
+                f"{prefix}, but the graph has {reference_coordinates.shape[0]} nodes for '{reference}' and "
+                f"{target_coordinates.shape[0]} nodes for '{target}'. Build the '{reference}' node set on the "
+                f"grid of '{target}', e.g. on the output grid of its spatial processor."
+            )
+        if not _same_points(reference_coordinates, target_coordinates):
+            raise ValueError(
+                f"{prefix}, but the graph nodes of '{reference}' and '{target}' are not the same points. Build "
+                f"the '{reference}' node set on the grid of '{target}', in the same order, e.g. on the output "
+                "grid of its spatial processor."
+            )
+
+    def check_reference_alignment(self, dataset_name: str, state: "Source", reference: "Source") -> None:
+        """Check that ``reference`` lines up with ``state`` node by node before one is taken from the other.
+
+        Equal shard sizes matter most: a projector and a reader splitting the same grid differently across
+        ranks would misalign the grid points without any shape error.
+        """
+        if state.is_tabular or reference.is_tabular:
+            return
+        prefix = f"The tendency reference of dataset '{dataset_name}' (from '{self.tendency_reference[dataset_name]}')"
+        if reference.grid_size != state.grid_size:
+            raise ValueError(f"{prefix} has {reference.grid_size} grid points, but the target has {state.grid_size}.")
+        reference_shards = None if reference.shard_sizes is None else list(reference.shard_sizes)
+        state_shards = None if state.shard_sizes is None else list(state.shard_sizes)
+        if reference_shards != state_shards:
+            raise ValueError(
+                f"{prefix} is split across ranks with shard sizes {reference_shards}, but the target with "
+                f"{state_shards}, so their grid points do not line up."
+            )
 
     def _check_reference_steps(self, target: str, reference: str) -> None:
         """Check that each output step of ``target`` has a step of the reference from another dataset.
@@ -1415,6 +1484,7 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         )
 
         def to_physical(dataset_name: str, tendency: "Source") -> "Source":
+            self.check_reference_alignment(dataset_name, tendency, references[dataset_name])
             post = post_processors[dataset_name]
             add_kwargs = {
                 "dataset_name": dataset_name,

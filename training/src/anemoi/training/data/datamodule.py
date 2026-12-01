@@ -25,6 +25,7 @@ from anemoi.training.data.loading import DataLoadingPolicy
 from anemoi.training.data.multidataset import MultiDataset
 from anemoi.training.data.readers import create_reader
 from anemoi.training.data.relative_time_indices import compute_relative_date_indices
+from anemoi.training.data.tendency_statistics import check_tendency_reference
 from anemoi.training.data.tendency_statistics import load_tendency_statistics
 from anemoi.training.schemas.base_schema import BaseSchema
 from anemoi.training.tasks.base import BaseTask
@@ -90,17 +91,10 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
         data_config = get_multiple_datasets_config(self.config.data)
 
         references = self.config.model.get("tendency_reference") or {}
-        without_file = sorted(
-            target
-            for target, reference in references.items()
-            if reference != target and data_config[target].get("tendency_statistics_file") is None
+        check_tendency_reference(
+            references,
+            {name: dataset_config.get("tendency_statistics_file") for name, dataset_config in data_config.items()},
         )
-        if without_file:
-            msg = (
-                f"Datasets {without_file} take their tendency reference from another dataset "
-                "(model.tendency_reference) and need data.datasets.<name>.tendency_statistics_file."
-            )
-            raise ValueError(msg)
 
         stats_by_dataset: dict[str, dict | None] = {}
         for dataset_name, reader in self.ds_train.data_readers.items():

@@ -135,10 +135,28 @@ class TendencyPredictionMode(PredictionMode):
         if statistics is None:
             msg = "Tendency statistics are required for tendency-based transport models."
             raise ValueError(msg)
-        return {
-            dataset_name: self._tendency_model.tendency_statistics(dataset_name, statistics.get(dataset_name))
-            for dataset_name in self._tendency_model.target_datasets
-        }
+        resolved = {}
+        for dataset_name in self._tendency_model.target_datasets:
+            try:
+                resolved[dataset_name] = self._tendency_model.tendency_statistics(
+                    dataset_name,
+                    statistics.get(dataset_name),
+                )
+            except ValueError as error:
+                path = self._tendency_statistics_file(dataset_name)
+                if path is None:
+                    raise
+                msg = (
+                    f"{error} They come from data.datasets.{dataset_name}.tendency_statistics_file ({path}): add "
+                    "the variables learned as tendencies to it."
+                )
+                raise ValueError(msg) from error
+        return resolved
+
+    def _tendency_statistics_file(self, dataset_name: str) -> str | None:
+        """The configured tendency statistics file of ``dataset_name``, if any."""
+        datasets = (getattr(self.module, "config", None) or {}).get("data", {}).get("datasets") or {}
+        return (datasets.get(dataset_name) or {}).get("tendency_statistics_file")
 
     def prepare_target(
         self,
@@ -161,6 +179,12 @@ class TendencyPredictionMode(PredictionMode):
             self.module.model_comm_group,
             self.module.model.post_processors,
         )
+        for dataset_name, state in raw_state_target.items():
+            self._tendency_model.check_reference_alignment(
+                dataset_name,
+                state,
+                reference[dataset_name],
+            )
 
         def tendencies(states: Batch) -> Batch:
             data_output = self.module.get_data_output_target(states)

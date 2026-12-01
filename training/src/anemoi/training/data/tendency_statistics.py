@@ -9,7 +9,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 TENDENCY_STATISTICS_KEYS = ("mean", "minimum", "maximum", "stdev")
 
@@ -47,3 +52,27 @@ def load_tendency_statistics(path: str, variables: list[str]) -> dict[str, np.nd
         key: np.array([stats_by_name[key].get(variable, np.nan) for variable in variables], dtype=np.float64)
         for key in TENDENCY_STATISTICS_KEYS
     }
+
+
+def check_tendency_reference(
+    tendency_reference: Mapping[str, str],
+    tendency_statistics_files: Mapping[str, str | None],
+) -> None:
+    """Check ``model.tendency_reference`` against the configured datasets.
+
+    This ensures that all referenced datasets exist and that datasets with a reference from another
+    dataset have a corresponding tendency statistics file. The model checks the rest at construction.
+    """
+    datasets = list(tendency_statistics_files)
+    unknown = sorted({*tendency_reference, *tendency_reference.values()} - set(datasets))
+    if unknown:
+        msg = f"model.tendency_reference names {unknown}, which are not datasets of data.datasets ({datasets})."
+        raise ValueError(msg)
+    other_references = {target: reference for target, reference in tendency_reference.items() if reference != target}
+    without_file = sorted(target for target in other_references if tendency_statistics_files[target] is None)
+    if without_file:
+        msg = (
+            f"Datasets {without_file} take their tendency reference from another dataset "
+            "(model.tendency_reference) and need data.datasets.<name>.tendency_statistics_file."
+        )
+        raise ValueError(msg)

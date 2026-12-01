@@ -2900,6 +2900,9 @@ def test_tendency_prediction_mode_reads_input_only_sparse_obs() -> None:
         def compute_tendency(self, _dataset_name: str, state: Source, *_args: Any) -> Source:
             return state.map_data(lambda data: data - 1.0)
 
+        def check_reference_alignment(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
     mode = TendencyPredictionMode.__new__(TendencyPredictionMode)
     mode._tendency_statistics = {"data": [{"mean": 1.0}]}
     mode.module = SimpleNamespace(
@@ -2937,6 +2940,9 @@ def test_tendency_prediction_mode_only_the_network_target_is_imputed() -> None:
 
         def compute_tendency(self, _dataset_name: str, state: Source, *_args: Any) -> Source:
             return state.map_data(lambda data: data - 1.0)
+
+        def check_reference_alignment(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
 
     mode = TendencyPredictionMode.__new__(TendencyPredictionMode)
     mode._tendency_statistics = {"data": [{"mean": 1.0}]}

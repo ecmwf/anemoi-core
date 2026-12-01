@@ -53,7 +53,11 @@ def _graphs_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANEMOI_GRAPHS_FORCE_CPU", "1")
 
 
-def _graph_config(latitudes: np.ndarray, longitudes: np.ndarray) -> DictConfig:
+def _graph_config(
+    latitudes: np.ndarray,
+    longitudes: np.ndarray,
+    lres_points: tuple[np.ndarray, np.ndarray] | None = None,
+) -> DictConfig:
     edge_attributes = {
         "edge_length": {"_target_": "anemoi.graphs.edges.attributes.EdgeLength", "norm": "unit-std"},
         "edge_dirs": {"_target_": "anemoi.graphs.edges.attributes.EdgeDirection", "norm": "unit-std"},
@@ -62,12 +66,12 @@ def _graph_config(latitudes: np.ndarray, longitudes: np.ndarray) -> DictConfig:
     def edges(source, target, builder):
         return {"source_name": source, "target_name": target, "edge_builders": [builder], "attributes": edge_attributes}
 
-    def grid_nodes():
+    def grid_nodes(lats: np.ndarray, lons: np.ndarray):
         return {
             "node_builder": {
                 "_target_": "anemoi.graphs.nodes.LatLonNodes",
-                "latitudes": latitudes.tolist(),
-                "longitudes": longitudes.tolist(),
+                "latitudes": lats.tolist(),
+                "longitudes": lons.tolist(),
             },
         }
 
@@ -75,8 +79,8 @@ def _graph_config(latitudes: np.ndarray, longitudes: np.ndarray) -> DictConfig:
     return OmegaConf.create(
         {
             "nodes": {
-                "lres": grid_nodes(),
-                "hres": grid_nodes(),
+                "lres": grid_nodes(*(lres_points or (latitudes, longitudes))),
+                "hres": grid_nodes(latitudes, longitudes),
                 "hidden": {"node_builder": {"_target_": "anemoi.graphs.nodes.TriNodes", "resolution": 1}},
             },
             "edges": [
@@ -127,12 +131,16 @@ def _data_indices() -> dict[str, IndexCollection]:
 
 
 def _build_model(
-    n_step_input: dict[str, int] | None = None, n_step_output: dict[str, int] | None = None, **overrides
+    n_step_input: dict[str, int] | None = None,
+    n_step_output: dict[str, int] | None = None,
+    lres_points=None,
+    **overrides,
 ) -> AnemoiTransportTendModelEncProcDec:
+    """Build the model; ``lres_points(latitudes, longitudes)`` moves the ``lres`` nodes off the ``hres`` grid."""
     latitudes, longitudes = _points_on_sphere(NUM_GRID_POINTS, torch.Generator().manual_seed(0))
     torch.manual_seed(1)
     static_graph_data, dynamic_graph_config = build_graph(
-        DotDict(_graph_config(latitudes, longitudes)),
+        DotDict(_graph_config(latitudes, longitudes, lres_points and lres_points(latitudes, longitudes))),
         is_dataset_static={"lres": True, "hres": True},
         hidden_nodes_name="hidden",
     )
@@ -461,6 +469,13 @@ def test_invalid_references_are_rejected(overrides: dict, message: str) -> None:
         _build_model(**overrides)
 
 
+def test_flow_matching_with_a_reference_from_another_dataset_is_rejected() -> None:
+    model = OmegaConf.merge(_model_config().model, {"transport": {"objective": "flow_matching"}})
+
+    with pytest.raises(ValueError, match="'flow_matching' is not supported with tendency references"):
+        _build_model(model=model)
+
+
 def test_dataset_with_a_reference_from_another_dataset_has_no_prognostics(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(HRES_ROLES, "diagnostic", ["b", "s"])
 
@@ -475,3 +490,77 @@ def test_reference_dataset_without_shared_variables_is_rejected(monkeypatch: pyt
 
     with pytest.raises(ValueError, match="none of its outputs is learned as a tendency against 'lres'"):
         _build_model(state_variables={"hres": ["a", "b", "s"]})
+
+
+def _reference_and_state(model: AnemoiTransportTendModelEncProcDec) -> tuple[GriddedSource, GriddedSource]:
+    batches = _synthetic_batches(model)
+    _, post_processors = _processors()
+    reference = model.reference_state(batches["x"], None, None, post_processors)["hres"]
+    return reference, batches["state"]["hres"]
+
+
+@pytest.mark.parametrize(
+    ("misalign", "message"),
+    [
+        (
+            lambda source: source.clone(values=source.values[..., :-1, :], coordinates=source.coordinates[:-1]),
+            f"{NUM_GRID_POINTS - 1} grid points",
+        ),
+        (lambda source: source.clone(shard_sizes=[NUM_GRID_POINTS, NUM_GRID_POINTS + 1]), "shard sizes"),
+    ],
+    ids=["grid", "shards"],
+)
+def test_misaligned_reference_is_rejected(misalign, message: str) -> None:
+    model = _build_model()
+    reference, state = _reference_and_state(model)
+
+    with pytest.raises(ValueError, match=f"tendency reference of dataset 'hres'.*{message}"):
+        model.check_reference_alignment("hres", state, misalign(reference))
+
+
+def _one_encoder(strategy: str, **extra) -> dict:
+    """One encoder for both ``lres`` and ``hres`` with the fusing ``strategy``."""
+    mapper = _model_config().encoders.lres.mapper
+    return {
+        "inputs": {"source_datasets": ["lres", "hres"], "dataset_fusing_strategy": strategy, "mapper": mapper, **extra}
+    }
+
+
+def test_sequential_encoder_predicts_against_the_reference_dataset() -> None:
+    node_embedder = {"_target_": "anemoi.models.layers.node_embedder.LinearNodeEmbedder", "num_channels": 16}
+    model = _build_model(encoders=_one_encoder("sequential", node_embedder=node_embedder))
+    batches = _synthetic_batches(model)
+    pre_processors, post_processors = _processors()
+
+    out = model.predict_step(
+        batches["x"],
+        target_template={"hres": batches["state"]["hres"].template()},
+        pre_processors=pre_processors,
+        post_processors=post_processors,
+        target_forcing=batches["target_forcing"],
+        statistics_tendencies=TENDENCY_STATISTICS,
+    )
+
+    assert out["hres"].variables == ["a", "b", "s"]
+    assert torch.isfinite(out["hres"].values).all()
+
+
+def _sequential_encoder() -> dict:
+    node_embedder = {"_target_": "anemoi.models.layers.node_embedder.LinearNodeEmbedder", "num_channels": 16}
+    return _one_encoder("sequential", node_embedder=node_embedder)
+
+
+@pytest.mark.parametrize(
+    ("lres_points", "message"),
+    [
+        (lambda lats, lons: (lats[:-1], lons[:-1]), f"{NUM_GRID_POINTS - 1} nodes.*{NUM_GRID_POINTS} nodes"),
+        (lambda lats, lons: (np.clip(lats + 1.0, -90, 90), lons), "are not the same points"),
+    ],
+    ids=["count", "coordinates"],
+)
+@pytest.mark.parametrize("encoders", [None, _sequential_encoder()], ids=["none", "sequential"])
+def test_reference_on_another_grid_is_rejected(lres_points, message: str, encoders: dict | None) -> None:
+    overrides = {} if encoders is None else {"encoders": encoders}
+
+    with pytest.raises(ValueError, match=f"'hres' takes its tendency reference from 'lres'.*{message}"):
+        _build_model(lres_points=lres_points, **overrides)

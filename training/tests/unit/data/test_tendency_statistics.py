@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from anemoi.training.data.tendency_statistics import TENDENCY_STATISTICS_KEYS
+from anemoi.training.data.tendency_statistics import check_tendency_reference
 from anemoi.training.data.tendency_statistics import load_tendency_statistics
 
 
@@ -46,3 +47,29 @@ def test_a_file_without_a_statistic_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(KeyError, match=r"lack the entries \['minimum', 'maximum'\]"):
         load_tendency_statistics(path, variables=["a"])
+
+
+FILES = {"lres": None, "hres": "hres_minus_lres.npz"}
+
+
+@pytest.mark.parametrize(
+    "tendency_reference",
+    [{}, {"hres": "lres"}, {"hres": "hres"}, {"lres": "lres"}],
+    ids=["none", "other_dataset", "itself", "itself_without_file"],
+)
+def test_valid_tendency_references_pass(tendency_reference: dict[str, str]) -> None:
+    check_tendency_reference(tendency_reference, FILES)
+
+
+@pytest.mark.parametrize(
+    ("tendency_reference", "message"),
+    [
+        ({"other": "lres"}, r"names \['other'\], which are not datasets"),
+        ({"hres": "other"}, r"names \['other'\], which are not datasets"),
+        ({"lres": "hres"}, r"Datasets \['lres'\] take their tendency reference from another dataset"),
+    ],
+    ids=["unknown_target", "unknown_reference", "without_file"],
+)
+def test_invalid_tendency_references_are_rejected(tendency_reference: dict[str, str], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        check_tendency_reference(tendency_reference, FILES)
