@@ -37,6 +37,7 @@ from anemoi.models.triton.reduced_grid_attention import _backward_configs
 from anemoi.models.triton.reduced_grid_attention import _configs
 from anemoi.models.triton.reduced_grid_attention import _grid_tables
 from anemoi.models.triton.reduced_grid_attention import _launch_grid
+from anemoi.models.triton.reduced_grid_attention import _long_rows
 from anemoi.models.triton.reduced_grid_attention import _matching
 from anemoi.models.triton.reduced_grid_attention import _matching_shifted
 from anemoi.models.triton.reduced_grid_attention import _near_in_row
@@ -546,6 +547,7 @@ def _xg_bwd_dkdv(
     DOT_PRECISION: tl.constexpr,
     SHIFTED: tl.constexpr,
     WIDE: tl.constexpr,
+    LONG_ROWS: tl.constexpr,  # rows long enough that the tile setup needs 64 bits
     KEY_ROWS: tl.constexpr,
     QUERY_ROWS: tl.constexpr,
     TILE_H: tl.constexpr,
@@ -605,8 +607,15 @@ def _xg_bwd_dkdv(
     low = 2 * (lo_h - RADIUS_W + 2 * n_k) - 1 + shift_h
     high = 2 * (hi_h - 1 + RADIUS_W + 2 * n_k) + 1 + shift_h
     q_offset = two_n_k[None, :] - 1 - q_shifts[:, None] * n_k[None, :]
-    firsts_h = (low[None, :] * q_lengths[:, None] + q_offset) // two_n_k[None, :]
-    lasts_h = (high[None, :] * q_lengths[:, None] + q_offset) // two_n_k[None, :] - 1
+    if LONG_ROWS:
+        # The products reach 2**31 (see _long_rows), so they are formed in 64 bits. The positions that
+        # come out are within a few turns and fit in 32 bits.
+        q_lengths_wide = q_lengths.to(tl.int64)[:, None]
+        firsts_h = ((low.to(tl.int64)[None, :] * q_lengths_wide + q_offset) // two_n_k[None, :]).to(tl.int32)
+        lasts_h = ((high.to(tl.int64)[None, :] * q_lengths_wide + q_offset) // two_n_k[None, :]).to(tl.int32) - 1
+    else:
+        firsts_h = (low[None, :] * q_lengths[:, None] + q_offset) // two_n_k[None, :]
+        lasts_h = (high[None, :] * q_lengths[:, None] + q_offset) // two_n_k[None, :] - 1
     tile_rows = first_row + tl.arange(0, TILE_H)
     sees = nonempty[None, :] & (tl.abs(tile_rows[None, :] - q_centres[:, None]) <= RADIUS_H)
     over = sees & _over_the_pole(q_centres[:, None], tile_rows[None, :], K_ROWS, beyond_north, beyond_south, RADIUS_H)
@@ -795,6 +804,7 @@ class ReducedGridCrossAttentionTriton(torch.autograd.Function):
             *inputs,
             *_strides(dk),
             WIDE=wide,
+            LONG_ROWS=_long_rows(ctx.grids[0].row_lengths, ctx.grids[1].row_lengths, ctx.sizes["KERNEL_W"]),
             **ctx.sizes,
         )
         return dq, dk, dv, None, None, None, None

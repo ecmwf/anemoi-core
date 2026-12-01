@@ -12,7 +12,9 @@
 The autotuner picks one tile configuration per problem size, so the other tile shapes would otherwise
 never run in the tests. Each configuration is run here on its own. The kernels also switch to 64-bit
 point offsets for tensors whose offsets reach 2**31; that path runs here on small inputs, and once on
-a view whose offsets really are that large.
+a view whose offsets really are that large. Rows of tens of thousands of points, as on very fine
+grids, run on a narrow band of rows; the dK/dV kernels switch to a 64-bit tile setup for them, and
+that setup also runs here on small inputs.
 """
 
 import pytest
@@ -21,6 +23,7 @@ import torch
 pytest.importorskip("triton")
 
 from anemoi.models.layers.icosahedral_grid import IcosahedralNeighbourhood
+from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.triton import icosahedral_attention as ico
 from anemoi.models.triton import reduced_grid_attention as rg
 from anemoi.models.triton import reduced_grid_cross_attention as xg
@@ -176,3 +179,70 @@ def test_offsets_beyond_32_bits():
     references = _run_self("O8", kernel_size, [t.double() for t in qkv], grad_out.double(), "sdpa")
     for name, result, reference in zip(("out", "dq", "dk", "dv"), results, references):
         _assert_close(result, reference, 3e-2, name)
+
+
+def _band_of_long_rows(length: int) -> ReducedGrid:
+    """Three rows of ``length`` points from the middle of a grid, far from the poles."""
+    return ReducedGrid((length,) * 3, (0.5, 0.0, -0.5), rows_beyond=(10, 10))
+
+
+def _gathered_reference(attention, qkv, grad_out):
+    """Output and gradients in float64, attending to each query's keys gathered from the mask rule."""
+    q, k, v = (t.detach().double().requires_grad_(True) for t in qkv)
+    rule = attention.mask_rule.to(q.device)
+    keys = torch.arange(k.shape[2], device=q.device)
+    most = attention.neighbourhood.kernel_size[0] * attention.neighbourhood.kernel_size[1]
+    indices, valid = [], []
+    for start in range(0, q.shape[2], 128):
+        queries = torch.arange(start, min(start + 128, q.shape[2]), device=q.device)
+        mask = rule(queries[:, None], keys[None, :])
+        assert int(mask.sum(1).max()) <= most
+        chosen = torch.argsort(mask.to(torch.int8), dim=1, descending=True, stable=True)[:, :most].clone()
+        indices.append(chosen)
+        valid.append(torch.gather(mask, 1, chosen))
+    indices, valid = torch.cat(indices), torch.cat(valid)
+    scores = (q[:, :, :, None, :] * k[:, :, indices]).sum(-1) / q.shape[-1] ** 0.5
+    weights = torch.softmax(scores.masked_fill(~valid, float("-inf")), dim=-1)
+    out = (weights[..., None] * v[:, :, indices]).sum(-2)
+    out.backward(grad_out.double())
+    return [out.detach(), q.grad, k.grad, v.grad]
+
+
+@pytest.mark.parametrize(("query_length", "key_length"), [(24000, 24000), (24000, 20000)], ids=["self", "cross"])
+def test_rows_longer_than_18000_points(query_length, key_length):
+    """Rows long enough that a row length times a position in half spacings passes 2**31."""
+    key_grid = _band_of_long_rows(key_length)
+    if query_length == key_length:
+        attention = self_attention(key_grid, (3, 5), backend="triton")
+        query_grid = key_grid
+    else:
+        query_grid = _band_of_long_rows(query_length)
+        attention = cross_attention(query_grid, key_grid, (3, 5), "triton")
+    assert rg._long_rows(query_grid.row_lengths, key_grid.row_lengths, 5)
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    q = torch.randn(1, 1, query_grid.num_points, 16, generator=generator, device="cuda")
+    k, v = (torch.randn(1, 1, key_grid.num_points, 16, generator=generator, device="cuda") for _ in range(2))
+    grad_out = torch.randn_like(q)
+
+    leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
+    out = attention(*leaves, 1)
+    out.backward(grad_out)
+    results = [out.detach()] + [t.grad for t in leaves]
+    references = _gathered_reference(attention, (q, k, v), grad_out)
+    for name, result, reference in zip(("out", "dq", "dk", "dv"), results, references):
+        _assert_close(result, reference, 1e-4, name)
+
+
+def test_64_bit_tile_setup_on_small_inputs(monkeypatch):
+    """The dK/dV kernels' 64-bit tile setup, switched on for every grid, gives the same results."""
+    for module in (rg, xg):
+        monkeypatch.setattr(module, "_long_rows", lambda *args: True)
+    for grid_name, kernel_size in SELF_CASES:
+        _check_self(grid_name, kernel_size)
+    for case in CROSS_CASES:
+        _check_cross(*case)
+
+
+def test_grids_up_to_o1280_keep_the_32_bit_tile_setup():
+    o1280 = _grid("O1280").row_lengths
+    assert not rg._long_rows(o1280, o1280, 45)

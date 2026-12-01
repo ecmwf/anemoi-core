@@ -74,6 +74,16 @@ def _backward_configs() -> list[triton.Config]:
 _AUTOTUNE_KEY = ["SIZE_CLASS", "HEAD_DIM", "KERNEL_H", "KERNEL_W", "DOT_PRECISION", "SHIFTED", "WIDE"]
 
 
+def _long_rows(query_lengths, key_lengths, kernel_w: int) -> bool:
+    """Whether the dK/dV kernel needs 64 bits to find the queries that see a tile.
+
+    It multiplies a query row's length by a position in a key row counted in half spacings plus two
+    turns, up to about ``6 * key length + kernel_w``. That reaches 2**31 for rows of about 18,000 points.
+    """
+    longest_q, longest_k = max(query_lengths), max(key_lengths)
+    return (6 * longest_k + kernel_w) * longest_q + 2 * longest_k >= 2**31
+
+
 # Room for the tables of many grids at once, as when attention runs over bands of rows.
 @lru_cache(maxsize=512)
 def _grid_tables(row_lengths: tuple[int, ...], device: torch.device) -> tuple[torch.Tensor, dict]:
@@ -612,6 +622,7 @@ def _rg_bwd_dkdv(
     DOT_PRECISION: tl.constexpr,
     SHIFTED: tl.constexpr,
     WIDE: tl.constexpr,
+    LONG_ROWS: tl.constexpr,  # rows long enough that the tile setup needs 64 bits
     KEY_ROWS: tl.constexpr,
     QUERY_ROWS: tl.constexpr,
     TILE_H: tl.constexpr,
@@ -665,8 +676,15 @@ def _rg_bwd_dkdv(
     low = 2 * (lo_h - RADIUS_W + 2 * n_k) - 1 + shift_h
     high = 2 * (hi_h - 1 + RADIUS_W + 2 * n_k) + 1 + shift_h
     q_offset = two_n_k[None, :] - 1 - q_shifts[:, None] * n_k[None, :]
-    firsts_h = (low[None, :] * q_lengths[:, None] + q_offset) // two_n_k[None, :]
-    lasts_h = (high[None, :] * q_lengths[:, None] + q_offset) // two_n_k[None, :] - 1
+    if LONG_ROWS:
+        # The products reach 2**31 (see _long_rows), so they are formed in 64 bits. The positions that
+        # come out are within a few turns and fit in 32 bits.
+        q_lengths_wide = q_lengths.to(tl.int64)[:, None]
+        firsts_h = ((low.to(tl.int64)[None, :] * q_lengths_wide + q_offset) // two_n_k[None, :]).to(tl.int32)
+        lasts_h = ((high.to(tl.int64)[None, :] * q_lengths_wide + q_offset) // two_n_k[None, :]).to(tl.int32) - 1
+    else:
+        firsts_h = (low[None, :] * q_lengths[:, None] + q_offset) // two_n_k[None, :]
+        lasts_h = (high[None, :] * q_lengths[:, None] + q_offset) // two_n_k[None, :] - 1
     q_rows_v = q_first_row + idx
     tile_rows = first_row + tl.arange(0, TILE_H)
     sees = nonempty[None, :] & (tl.abs(tile_rows[None, :] - q_rows_v[:, None]) <= RADIUS_H)
@@ -860,6 +878,7 @@ class ReducedGridAttentionTriton(torch.autograd.Function):
             *inputs,
             *_strides(dk),
             WIDE=wide,
+            LONG_ROWS=_long_rows(ctx.grid.row_lengths, ctx.grid.row_lengths, ctx.sizes["KERNEL_W"]),
             **ctx.sizes,
         )
         return dq, dk, dv, None, None, None
