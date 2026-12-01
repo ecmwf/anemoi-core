@@ -10,7 +10,7 @@
 import numpy as np
 import pytest
 
-from anemoi.training.data.data_reader import BaseAnemoiReader
+from anemoi.training.data.readers.gridded import GriddedDataReader
 
 
 class _Store:
@@ -66,7 +66,7 @@ class _Join:
         }
 
 
-class _Reader(BaseAnemoiReader):
+class _Reader(GriddedDataReader):
     """Minimal reader exposing only the dataset under test."""
 
     def __init__(self, data: object) -> None:
