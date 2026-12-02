@@ -220,9 +220,9 @@ variable, such as precipitation type. The categorical variable is stored
 in the dataset as one variable per class, and the loss sees exactly these
 class variables:
 
--  the predictions are unnormalised logits, one per class (and per member,
-   for an ensemble). A softmax over the classes turns them into
-   probabilities;
+-  the predictions are class probabilities, one per class (and per member,
+   for an ensemble), from a ``SoftmaxBounding`` on the class variables
+   (see below);
 -  the targets are a one-hot or soft (fractional) class distribution, so
    the class variables must not be normalised;
 -  the class order is the order of the class variables in the dataset.
@@ -231,12 +231,37 @@ Select the class variables with ``predicted_variables``, normally as one
 child of a ``CombinedLoss`` next to the loss for the other variables, as in
 the example at the end of this section.
 
+The model itself turns its outputs for the class variables into
+probabilities with a ``SoftmaxBounding`` in the model config, so a trained
+model outputs probabilities at inference too. The bounding lists the
+classes of one categorical variable; a model with several categorical
+variables needs one bounding for each:
+
+.. code:: yaml
+
+   model:
+     bounding:
+       datasets:
+         your_dataset_name:
+           # precipitation type
+           - _target_: anemoi.models.layers.bounding.SoftmaxBounding
+             variables: [ptype_rain, ptype_snow, ptype_sleet]
+           # a second categorical variable gets its own bounding
+           - _target_: anemoi.models.layers.bounding.SoftmaxBounding
+             variables: [flash_count_0, flash_count_1_10, flash_count_gt10]
+
+On its first call, the loss checks that the predictions are non-negative
+and sum to one over the classes, and raises an error otherwise, for example
+when the bounding is missing. As in ``BinaryCrossEntropyLoss``, the
+probabilities are clamped to at least ``eps`` (default ``1e-6``) inside the
+logarithm, with a straight-through gradient.
+
 For a single 0/1 field whose prediction is already a probability, for
 example from a sigmoid bounding, see ``BinaryCrossEntropyLoss`` above.
 
 For a single prediction the loss is the usual cross-entropy,
-``-sum_c q(c) log p(c)``, where ``q`` is the target distribution and ``p`` the predicted
-probabilities. For an ensemble of M members, each member is scored on its
+``-sum_c q(c) log p(c)``, where ``q`` is the target distribution and ``p``
+the predicted probabilities. For an ensemble of M members, each member is scored on its
 own and the losses are averaged: ``-(1/M) sum_m sum_c q(c) log p_m(c)``.
 Every member is then trained to predict calibrated class probabilities, and
 the forecast probability is the mean of the members' probabilities, over any
@@ -244,7 +269,7 @@ number of members (for example two members in training and 50 at
 inference).
 
 With ``ignore_nans: true`` a grid point where any class of the target, or of
-the predicted logits (of any member), is NaN does not contribute to the loss.
+the prediction (of any member), is NaN does not contribute to the loss.
 
 The loss returns one term ``-q(c) log p(c)`` per class, so scalers on the
 variable dimension and the usual reduction apply. With the default

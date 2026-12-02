@@ -105,6 +105,40 @@ class SigmoidBounding(BaseBounding):
         return data
 
 
+class SoftmaxBounding(BaseBounding):
+    """Bounding with a softmax over a group of variables, turning them into class probabilities.
+
+    The listed variables are the classes of one categorical variable, stored as one variable per class.
+    After the bounding they are positive and sum to one at every point.
+
+    The softmax is computed in float32. If none of the variables is in the source, the bounding does
+    nothing, as the other boundings do for missing variables. If only some of them are, it raises a
+    ``KeyError``, since a softmax over part of the classes would give wrong probabilities.
+
+    Parameters
+    ----------
+    variables : list[str]
+        The class variables, at least two.
+    """
+
+    def __init__(self, *, variables: list[str], **kwargs) -> None:
+        if len(variables) < 2:
+            msg = f"SoftmaxBounding needs at least two class variables, got {variables}."
+            raise ValueError(msg)
+        super().__init__(variables=variables)
+
+    def _get_indices(self, name_to_index: dict[str, int]) -> torch.Tensor:
+        missing = [name for name in self.variables if name not in name_to_index]
+        if missing and len(missing) < len(self.variables):
+            msg = f"SoftmaxBounding over {self.variables}: the classes {missing} are not in the output."
+            raise KeyError(msg)
+        return super()._get_indices(name_to_index)
+
+    def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
+        data[..., indices] = torch.softmax(data[..., indices].float(), dim=-1).to(data.dtype)
+        return data
+
+
 class LeakyReluBounding(BaseBounding):
     """Bounding with a Leaky ReLU activation / zero clamping."""
 

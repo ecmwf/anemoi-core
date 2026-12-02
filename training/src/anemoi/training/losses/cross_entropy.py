@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch.distributed.distributed_c10d import ProcessGroup
-from torch.nn import functional
 
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.base import Squash_mode
@@ -24,13 +23,17 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
+# Largest deviation from a probability distribution accepted by the first-call check.
+PROBABILITY_TOLERANCE = 1e-2
+
 
 class CrossEntropyLoss(BaseLoss):
     """Cross-entropy loss for a categorical variable.
 
     The variables passed to the loss are the classes of one categorical variable: the predictions
-    are unnormalised logits, one per class, and the target is a one-hot or soft class distribution.
-    With an ensemble, each member is scored on its own and the members' losses are averaged.
+    are class probabilities, for example from a ``SoftmaxBounding`` on the class variables, and the
+    target is a one-hot or soft class distribution. With an ensemble, each member is scored on its
+    own and the members' losses are averaged.
 
     The loss is returned per class, ``-q(c) log p(c)``, so that scalers and the reduction work as for
     any other loss. With the default ``squash_mode="avg"`` the variable dimension is averaged, so the
@@ -39,18 +42,66 @@ class CrossEntropyLoss(BaseLoss):
 
     name: str = "cross_entropy"
 
-    def __init__(self, ignore_nans: bool = False, **kwargs) -> None:
-        """Cross-entropy loss for a categorical variable.
+    def __init__(self, eps: float = 1e-6, ignore_nans: bool = False, **kwargs) -> None:
+        r"""Cross-entropy loss for a categorical variable.
 
-        The softmax and the cross-entropy are computed in float32 with autocast disabled.
+        The prediction holds class probabilities, not logits: configure a ``SoftmaxBounding``
+        (``anemoi.models.layers.bounding``) on the class variables, so that the model itself outputs
+        probabilities. On its first forward call only, the loss checks that the predicted probabilities
+        are non-negative and sum to one over the classes, and raises a ``ValueError`` otherwise, for
+        example when the bounding is missing. Later batches are not checked.
+
+        The cross-entropy is computed in float32 with autocast disabled. As in ``BinaryCrossEntropyLoss``,
+        the loss value uses the probabilities clamped to at least :math:`\epsilon`, so a probability of
+        exactly 0 gives a finite loss, and below :math:`\epsilon` the gradient is the one at :math:`\epsilon`
+        (a straight-through clamp). With a softmax output the gradient is exact for probabilities above
+        :math:`\epsilon`; below it, it keeps the right sign and shrinks roughly as :math:`p / \epsilon`.
 
         Parameters
         ----------
+        eps : float, optional
+            Lower clamp of the predicted probabilities, by default 1e-6.
         ignore_nans : bool, optional
             Ignore grid points where the target (any class) or the prediction (any class or member) is NaN,
             by default False.
         """
         super().__init__(ignore_nans=ignore_nans, **kwargs)
+        if not 0.0 < eps < 1.0:
+            msg = f"eps must be in (0, 1), got {eps}."
+            raise ValueError(msg)
+        self.eps = float(eps)
+        # Plain attributes, not buffers: they must not appear in the state_dict.
+        self._probabilities_checked = False
+        self._probability_error: torch.Tensor | None = None
+
+    def _accumulate_probability_error(self, pred: torch.Tensor, variables: int) -> None:
+        """Accumulate, without a host sync, the largest deviation of ``pred`` from a probability distribution.
+
+        Points with a NaN prediction are left out. Called by ``_forward_impl`` for every tensor evaluated
+        (a tabular source has one per sample) until ``forward`` has checked the result. Empty samples are safe.
+        """
+        with torch.no_grad():
+            sum_error = (pred.sum(dim=variables) - 1.0).abs()
+            negative = pred.clamp_max(0.0).neg().sum(dim=variables)
+            error = (sum_error + negative).nan_to_num(nan=0.0)
+            error = torch.cat([error.reshape(-1), error.new_zeros(1)]).amax()
+            if self._probability_error is not None:
+                error = torch.maximum(self._probability_error, error)
+            self._probability_error = error
+
+    def _raise_if_not_probabilities(self) -> None:
+        """Check the accumulated deviation with one host sync, then mark the check as done."""
+        error, self._probability_error = self._probability_error, None
+        if error is None:
+            return
+        if not error.item() <= PROBABILITY_TOLERANCE:
+            msg = (
+                "CrossEntropyLoss predictions must be class probabilities that sum to one, but in the first batch "
+                f"they deviate from a probability distribution by up to {error.item():.4g}. "
+                "Configure a SoftmaxBounding on the class variables in model.bounding."
+            )
+            raise ValueError(msg)
+        self._probabilities_checked = True
 
     def forward(
         self,
@@ -65,18 +116,30 @@ class CrossEntropyLoss(BaseLoss):
         squash_mode: Squash_mode = "avg",
         **kwargs,
     ) -> torch.Tensor:
-        return self._apply_pairwise(
-            pred,
-            target,
-            self._evaluate_loss_tensor,
-            squash=squash,
-            scaler_indices=scaler_indices,
-            without_scalers=without_scalers,
-            grid_shard_slice=grid_shard_slice,
-            group=group,
-            squash_mode=squash_mode,
-            **kwargs,
-        )
+        def apply() -> torch.Tensor:
+            return self._apply_pairwise(
+                pred,
+                target,
+                self._evaluate_loss_tensor,
+                squash=squash,
+                scaler_indices=scaler_indices,
+                without_scalers=without_scalers,
+                grid_shard_slice=grid_shard_slice,
+                group=group,
+                squash_mode=squash_mode,
+                **kwargs,
+            )
+
+        if self._probabilities_checked:
+            return apply()
+        # First call: every tensor of the call (one per sample for tabular sources) is accumulated, then checked.
+        self._probability_error = None
+        try:
+            loss = apply()
+            self._raise_if_not_probabilities()
+        finally:
+            self._probability_error = None
+        return loss
 
     def _forward_impl(
         self,
@@ -94,8 +157,8 @@ class CrossEntropyLoss(BaseLoss):
     ) -> torch.Tensor:
         """Per-class term ``-q(c) log p(c)``, averaged over any ensemble members, then scaled and reduced.
 
-        ``pred`` holds the logits (of every member, with an ensemble) and ``target`` the class distribution, with the
-        classes along the variables axis of ``layout``.
+        ``pred`` holds the probabilities (of every member, with an ensemble) and ``target`` the class distribution,
+        with the classes along the variables axis of ``layout``.
         """
         is_sharded = grid_shard_slice is not None
         variables = layout.axis("variables", ndim=pred.ndim)
@@ -108,8 +171,11 @@ class CrossEntropyLoss(BaseLoss):
             )
             raise ValueError(msg)
 
+        if not self._probabilities_checked:
+            self._accumulate_probability_error(pred, variables)
+
         if self.ignore_nans:
-            # A grid point with a NaN in any class of the target, or of any member's logits, does not
+            # A grid point with a NaN in any class of the target, or of any member's prediction, does not
             # contribute: its target is set to zero for all classes.
             nan_dims = (variables,) if ensemble is None else (variables, ensemble)
             nan_point = torch.isnan(target).any(dim=nan_dims, keepdim=True) | torch.isnan(pred).any(
@@ -117,9 +183,11 @@ class CrossEntropyLoss(BaseLoss):
                 keepdim=True,
             )
             target = target.masked_fill(nan_point, 0.0)
-            pred = pred.masked_fill(nan_point, 0.0)
+            pred = pred.masked_fill(nan_point, 1.0)
 
-        log_probs = functional.log_softmax(pred, dim=variables)
+        # Straight-through clamp: the forward value is clamped to [eps, inf), the gradient passes through unchanged.
+        pred = pred + (pred.clamp_min(self.eps) - pred).detach()
+        log_probs = torch.log(pred)
         if ensemble is not None:
             # Mean of the members' own cross-entropies (the cross-entropy is linear in log p)
             log_probs = log_probs.mean(dim=ensemble, keepdim=True)

@@ -17,6 +17,7 @@ from omegaconf import DictConfig
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data.sources import TabularSource
+from anemoi.models.layers.bounding import SoftmaxBounding
 from anemoi.training.losses import CombinedLoss
 from anemoi.training.losses import CrossEntropyLoss
 from anemoi.training.losses import get_loss_function
@@ -40,7 +41,10 @@ def _src(data: torch.Tensor) -> GriddedSource:
 
 
 def _random_inputs(ens: int, num_classes: int = 4, soft: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-    """Random logits (bs=2, t=1, ens, grid, C) and targets (bs=2, t=1, 1, grid, C)."""
+    """Random logits (bs=2, t=1, ens, grid, C) and targets (bs=2, t=1, 1, grid, C).
+
+    The loss takes probabilities: pass it ``pred.softmax(-1)``. The logits are what torch's cross-entropy takes.
+    """
     gen = torch.Generator().manual_seed(0)
     pred = torch.randn(2, 1, ens, GRID, num_classes, generator=gen)
     if soft:
@@ -58,7 +62,7 @@ def _expected_ce(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 
 def test_worked_example() -> None:
     # class 1 observed; member 1 gave it 10 %, member 2 gave it 0.1 %
-    pred = torch.log(torch.tensor([[0.90, 0.10], [0.999, 0.001]]))[None, None, :, None, :]
+    pred = torch.tensor([[0.90, 0.10], [0.999, 0.001]])[None, None, :, None, :]
     target = torch.tensor([0.0, 1.0])[None, None, None, None, :]
     loss = CrossEntropyLoss()(_src(pred), _src(target), squash_mode="sum")
     assert loss.item() == pytest.approx((-math.log(0.10) - math.log(0.001)) / 2, rel=1e-5)
@@ -68,30 +72,68 @@ def test_worked_example() -> None:
 @pytest.mark.parametrize("soft", [False, True], ids=["one_hot", "soft"])
 def test_equals_torch_cross_entropy(ens: int, soft: bool) -> None:
     pred, target = _random_inputs(ens=ens, soft=soft)
-    loss = CrossEntropyLoss()(_src(pred), _src(target), squash_mode="sum")
+    loss = CrossEntropyLoss()(_src(pred.softmax(-1)), _src(target), squash_mode="sum")
     torch.testing.assert_close(loss, _expected_ce(pred, target))
+
+
+def test_softmax_bounding_gives_torch_cross_entropy_gradient() -> None:
+    """With a SoftmaxBounding in front, loss and gradient equal torch's cross-entropy on the logits."""
+    pred, target = _random_inputs(ens=3, soft=True)
+    logits = pred.clone().requires_grad_()
+    reference = pred.clone().requires_grad_()
+    bounding = SoftmaxBounding(variables=[f"class_{index}" for index in range(pred.shape[-1])])
+
+    loss = CrossEntropyLoss()(bounding(_src(logits)), _src(target), squash_mode="sum")
+    expected = _expected_ce(reference, target)
+    loss.backward()
+    expected.backward()
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(logits.grad, reference.grad)
+
+
+def test_rejects_predictions_that_are_not_probabilities() -> None:
+    pred, target = _random_inputs(ens=2)
+    loss = CrossEntropyLoss()
+    with pytest.raises(ValueError, match="SoftmaxBounding"):
+        loss(_src(pred), _src(target))
+    # the check runs again until it passes once
+    with pytest.raises(ValueError, match="SoftmaxBounding"):
+        loss(_src(pred), _src(target))
+    loss(_src(pred.softmax(-1)), _src(target))
+    assert loss._probabilities_checked
+
+
+def test_zero_probability_gives_finite_loss_and_gradient() -> None:
+    pred = torch.tensor([1.0, 0.0])[None, None, None, None, :].requires_grad_()
+    target = torch.tensor([0.0, 1.0])[None, None, None, None, :]
+    loss = CrossEntropyLoss(eps=1e-6)(_src(pred), _src(target), squash_mode="sum")
+    assert loss.item() == pytest.approx(-math.log(1e-6))
+    loss.backward()
+    assert pred.grad[..., 1].item() == pytest.approx(-1e6)
 
 
 def test_avg_squash_reports_ce_over_num_classes() -> None:
     pred, target = _random_inputs(ens=3, num_classes=5)
+    probs = pred.softmax(-1)
     loss = CrossEntropyLoss()
     loss.add_scaler(TensorDim.GRID, torch.ones(GRID), name="grid")
     loss.add_scaler(TensorDim.VARIABLE, torch.ones(5), name="variable")
     expected = _expected_ce(pred, target)
-    torch.testing.assert_close(loss(_src(pred), _src(target), squash_mode="sum"), expected)
-    torch.testing.assert_close(loss(_src(pred), _src(target)), expected / 5)
-    assert loss(_src(pred), _src(target), squash=False).shape == (5,)
+    torch.testing.assert_close(loss(_src(probs), _src(target), squash_mode="sum"), expected)
+    torch.testing.assert_close(loss(_src(probs), _src(target)), expected / 5)
+    assert loss(_src(probs), _src(target), squash=False).shape == (5,)
 
 
 def test_rejects_class_count_mismatch() -> None:
     pred, target = _random_inputs(ens=2)
     with pytest.raises(ValueError, match="classes"):
-        CrossEntropyLoss()(_src(pred), _src(target[..., :3]))
+        CrossEntropyLoss()(_src(pred.softmax(-1)), _src(target[..., :3]))
 
 
 @pytest.mark.parametrize("nan_in", ["target", "pred"])
 def test_ignore_nans_drops_the_grid_point(nan_in: str) -> None:
     pred, target = _random_inputs(ens=3)
+    pred = pred.softmax(-1)
     loss = CrossEntropyLoss(ignore_nans=True)
     dropped = target.clone()
     dropped[0, 0, 0, 2] = 0.0
@@ -122,7 +164,7 @@ def test_tabular_source_without_ensemble_axis() -> None:
             timedeltas=[torch.zeros(data.shape[0])],
         )
 
-    loss = CrossEntropyLoss()(view(pred), view(target), squash_mode="sum")
+    loss = CrossEntropyLoss()(view(pred.softmax(-1)), view(target), squash_mode="sum")
     torch.testing.assert_close(loss, F.cross_entropy(pred, target))
 
 
