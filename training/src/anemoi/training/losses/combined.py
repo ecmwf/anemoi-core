@@ -103,7 +103,11 @@ def _resolve_remaining_variables(
     for i, cfg in enumerate(configs):
         if i == idx:
             continue
-        explicit = _variable_holder(cfg).get("predicted_variables") if isinstance(cfg, dict) else None
+        explicit = (
+            _variable_holder(cfg).get("predicted_variables")
+            if isinstance(cfg, dict)
+            else getattr(cfg, "predicted_variables", None)
+        )
         if explicit is None:
             msg = (
                 f"Child loss {i} of a CombinedLoss has no `predicted_variables`, so it covers all variables, "
