@@ -201,15 +201,18 @@ def test_auto_choice():
         assert sk._choose(x, [0, 100], 8, 0.1) == "torch"
         return
     xc = x.cuda()
-    big = [0, sk.CELLS_MIN_SEGMENT]
-    assert sk._choose(xc, [0, 100], 8, 0.1) == "tiled"
-    assert sk._choose(xc, big, 8, 0.1) == "cells"
-    assert sk._choose(xc, big, 8, math.inf) == "tiled"
-    assert sk._choose(xc, big, 16, 0.1) == "tiled"  # larger k at a long range: the tiled kernel is faster
-    assert sk._choose(xc, big, 64, 0.03) == "cells"  # unless the range is short
-    assert sk._choose(xc, [0, sk.CELLS_LARGE_SEGMENT], 64, 0.1) == "cells"  # or the segment large
-    assert sk._choose(xc, [0, sk.CELLS_LARGE_SEGMENT], 128, 0.1) == "tiled"
-    assert sk._choose(xc, big, 8, sk.km_to_chord(0.005)) == "tiled"  # a few metres: the grid keys overflow
+    surface = [0, 27_000]  # one window of surface reports
+    km = sk.km_to_chord
+    assert sk._choose(xc, [0, 100], 8, km(150)) == "tiled"
+    assert sk._choose(xc, [0, sk.CELLS_MIN_SEGMENT - 1, 2 * sk.CELLS_MIN_SEGMENT - 2], 8, km(150)) == "tiled"
+    assert sk._choose(xc, surface, 8, km(150)) == "cells"
+    assert sk._choose(xc, surface, 64, km(150)) == "cells"
+    assert sk._choose(xc, surface, 1, km(500)) == "tiled"  # the cell list scans too many candidates
+    assert sk._choose(xc, [0, 100_000], 16, km(500)) == "cells"  # unless the segment is large
+    assert sk._choose(xc, [0, 100_000], 8, km(1000)) == "tiled"
+    assert sk._choose(xc, [0, 10**8], 1, km(4000)) == "tiled"  # beyond CELLS_MAX_CHORD
+    assert sk._choose(xc, surface, 8, math.inf) == "tiled"
+    assert sk._choose(xc, surface, 8, km(0.005)) == "tiled"  # a few metres: the grid keys overflow
 
 
 def _patch(n: int, seed: int, size_deg: float = 0.03) -> torch.Tensor:

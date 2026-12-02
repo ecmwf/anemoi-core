@@ -184,15 +184,18 @@ def tiled(
     min2: float,
     max2: float,
     skip_self: bool,
-    block_q: int | None = None,
-    block_s: int = 64,
-    num_warps: int = 4,
+    block_q: int = 4,
+    block_s: int = 256,
+    num_warps: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Tiled kernel. ``y``/``x`` (M, 3)/(N, 3) float32 contiguous; ``y_segment`` (M,) int32 segment of each query;
     ``x_offsets`` (S+1,) int64. ``y`` must be ordered by segment (consecutive queries share segments).
+
+    Few queries per tile: the early exit ends a source block once none of the tile's queries improves, which happens
+    sooner the fewer queries share it, and small tiles give more programs. On an A100 (2k-30k points, 150-3000 km,
+    k = 4-128) 4 queries, 256 points, 1 warp was the best or within 6% of it, 3-7x faster than 32-64 queries, 64
+    points, 4 warps.
     """
-    if block_q is None:
-        block_q = 64 if k <= 8 else 32
     out_i, out_d = _outputs(y.shape[0], k, y.device)
     if y.shape[0] > 0:
         _tiled_kernel[(triton.cdiv(y.shape[0], block_q),)](
@@ -222,7 +225,11 @@ def cells(
     ``skip_self``, ``y`` is ``x`` and no query gets itself.
     """
     if block is None:
-        block = 64 if k <= 4 else 32
+        # Narrow blocks: a block loops until its query with the most candidates is done, and holds (block, k) best in
+        # registers. On an A100 with surface reports (27k per window, 2-500 km, k = 4-32), 16 (k <= 8) or 8 queries
+        # and 1 warp were the best or within ~10-25% of it, up to 2.4x faster than 32-64 queries. From ~1M queries
+        # at k <= 8, 32 is faster (1M station-like points, 150 km: 39 vs 61 ms).
+        block = (32 if y.shape[0] >= 500_000 else 16) if k <= 8 else 8
     out_i, out_d = _outputs(y.shape[0], k, y.device)
     num_cells = cell_keys.shape[0]
     if y.shape[0] > 0 and num_cells > 0:

@@ -29,9 +29,9 @@ Distances are chord (Euclidean) distances between unit vectors, which order poin
 - ``torch``: chunked float64 distance matrices and ``topk``, on the points at their given precision. The reference,
   and the CPU path.
 - ``auto``: ``torch`` without CUDA/Triton. Else ``cells`` when the largest segment has at least ``CELLS_MIN_SEGMENT``
-  points, ``max_chord <= CELLS_MAX_CHORD``, the cell grid fits its int64 keys (a maximum of a few metres does not) and
-  the cell list's per-candidate cost, which grows with k, is not outweighed: k <= 8, or a short maximum
-  (``max_chord <= CELLS_NEAR_CHORD``), or a large segment (``CELLS_LARGE_SEGMENT`` points, k <= 64). Else ``tiled``.
+  points, the cell list's work is small enough for its size (``(k + CELLS_K_OFFSET) * max_chord**2 <=
+  CELLS_WORK_PER_POINT * largest``: e.g. 27k surface reports, k = 8, up to about 350 km), ``max_chord <=
+  CELLS_MAX_CHORD`` and the cell grid fits its int64 keys (a maximum of a few metres does not). Else ``tiled``.
 
 ``max_chord >= 2`` (the diameter of the unit sphere, the default) means no maximum: rounding can make the chord of a
 near-antipodal pair slightly larger than 2, and such pairs are still neighbours.
@@ -52,17 +52,27 @@ from anemoi.graphs.triton import segment_knn as kernels
 from anemoi.graphs.triton._compat import HAS_TRITON
 
 EARTH_RADIUS_KM = 6371.0
-# auto: the cell-list kernel from this segment size on, for a max chord up to this (about 3200 km). On an A100 it is
-# faster than the tiled kernel above both (1.1 vs 25 ms at 30k points and 150 km; 0.84 vs 1.04 ms at 2k points), and
-# still at 5000 km for 30k points (10 vs 21 ms).
-CELLS_MIN_SEGMENT = 2_000
+# auto: when the cell list beats the tiled kernel. Measured on an A100 with surface reports (ERA5 feedback, v8, the 30
+# windows of 00 UTC +-15 min in June 2026: 23k-28k reports each) and with synthetic station-like sets (10k-100k).
+#
+# Below CELLS_MIN_SEGMENT points the cell list's fixed cost (sort, cell table, 2 synchronisations: ~0.7 ms) is not
+# recovered: at 10k points the tiled kernel was faster for every k (1-128) and distance (150-3000 km).
+CELLS_MIN_SEGMENT = 15_000
+# Above it, per query the cell list scans the points of its 27 cells one at a time, keeping the k best: work about
+# (k + CELLS_K_OFFSET) * (points within ~max_chord), and the points within max_chord grow as max_chord^2. The tiled
+# kernel compares the query with the whole segment in blocks, nearly independently of max_chord and k. So the cell
+# list is chosen while (k + CELLS_K_OFFSET) * max_chord^2 <= CELLS_WORK_PER_POINT * (largest segment size):
+# - CELLS_K_OFFSET = 8: the cost of scanning a candidate at all, which dominates for small k (the cell list was about
+#   as fast at k = 1 as at k = 8, and twice as slow at k = 32).
+# - CELLS_WORK_PER_POINT: from the surface windows (27k reports; tiled / cells, ms): 150 km: k=8 2.4 / 1.7, k=64
+#   4.3 / 3.4 (cells, (64 + 8) * chord^2 = 0.040); 500 km: k=1 1.75 / 2.65 (tiled, 0.055). The bound grows with the
+#   segment size, as the crossover did (synthetic 100k points: cells faster up to 500 km at k = 16, 34 vs 30 ms at
+#   1000 km). Clustered reports have more candidates than uniform ones, so this is conservative for sparser data:
+#   the largest miss measured is synthetic 50k points at 500 km, k = 8 (tiled 7.4 ms, cells 2.7 ms).
+CELLS_K_OFFSET = 8
+CELLS_WORK_PER_POINT = 1.8e-6
+# Never cells above this max chord (about 3200 km): the 27 cells would cover much of the sphere.
 CELLS_MAX_CHORD = 0.5
-# auto, beyond k = 8: the cell list scans its candidates one at a time with the (32, k) best in registers, so its cost
-# grows with k and with the candidates within max_chord, the tiled kernel's with the segment size. On an A100 (tiled /
-# cells, ms): 5k points, 1000 km: k=16 1.5 / 1.9, k=64 4.1 / 5.8; 150 km: k=64 1.4 / 1.1; 30k points, 1500 km: k=64
-# 48 / 28, k=128 90 / 71; 3000 km: k=128 97 / 119.
-CELLS_NEAR_CHORD = 0.05  # about 320 km: cells for any k
-CELLS_LARGE_SEGMENT = 20_000  # and from this segment size, cells up to k = 64
 UNBOUNDED_CHORD = 2.0  # max_chord at or above this: no maximum
 # The lower bound used without a minimum distance: below every distance, so points at distance 0 are neighbours.
 NO_MINIMUM = -1.0
@@ -209,9 +219,13 @@ def _choose(x: torch.Tensor, xo: list[int], k: int, max_chord: float) -> str:
     if not (x.is_cuda and HAS_TRITON):
         return "torch"
     largest = max(b - a for a, b in zip(xo, xo[1:]))
-    cells_ok = largest >= CELLS_MIN_SEGMENT and max_chord <= CELLS_MAX_CHORD and _cell_grid_fits(max_chord, len(xo) - 1)
-    k_ok = k <= 8 or max_chord <= CELLS_NEAR_CHORD or (largest >= CELLS_LARGE_SEGMENT and k <= 64)
-    return "cells" if cells_ok and k_ok else "tiled"
+    cells_ok = (
+        largest >= CELLS_MIN_SEGMENT
+        and max_chord <= CELLS_MAX_CHORD
+        and (k + CELLS_K_OFFSET) * max_chord**2 <= CELLS_WORK_PER_POINT * largest
+        and _cell_grid_fits(max_chord, len(xo) - 1)
+    )
+    return "cells" if cells_ok else "tiled"
 
 
 def _cell_grid(max_chord: float) -> tuple[float, int]:
