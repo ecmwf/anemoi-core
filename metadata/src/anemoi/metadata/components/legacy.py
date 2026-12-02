@@ -7,13 +7,13 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Legacy component adapters (component version ``0.1``).
+"""Legacy component adapters (component version ``1``).
 
 Checkpoints written before ``metadata_inference`` existed (formats F0, the
 ai-models era, and F1, the first anemoi-training layout) carry no
 ``metadata_inference`` block.  They are read through the same data and task
 component adapters as every other format: each side is a version reader
-subclassing the ``0.2`` one, combined with the data types by
+subclassing the ``2`` one, combined with the data types by
 ``register_data_version`` (gridded only) and with the task names by
 ``register_task_version``.  Each overrides only what differs:
 
@@ -47,12 +47,15 @@ import warnings
 from collections.abc import Mapping
 from typing import Any
 
+from anemoi.metadata.formats import LEGACY
+
 from .base import ComponentAdapter
+from .base import _as_dict
 from .data import GRIDDED
-from .data import DataReaderV0_2
-from .data import _as_dict
+from .data import DataReaderV2
 from .data import register_data_version
-from .task import TaskReaderV0_2
+from .task import DEFAULT_TASK_NAME
+from .task import TaskReaderV2
 from .task import register_task_version
 
 LOG = logging.getLogger(__name__)
@@ -133,16 +136,12 @@ class _LegacyMixin(ComponentAdapter):
 # --------------------------------------------------------------------------
 
 
-class DataReaderV0_1(DataReaderV0_2):
+class DataReaderV1(_LegacyMixin, DataReaderV2):
     """Version reader of legacy checkpoints (no ``metadata_inference``): always one gridded dataset."""
 
     def __init__(self, raw: Mapping[str, Any], dataset_name: str) -> None:
         super().__init__(raw, dataset_name)
         self._repaired_variables_metadata: dict[str, dict[str, Any]] | None = None
-
-    def dataset_names(self) -> list[str]:
-        """Return ``["data"]``: legacy checkpoints are always single-dataset."""
-        return [LEGACY_DATASET_NAME]
 
     # ------------------------------------------------------------------
     # Variables and indices, from data_indices and dataset.variables
@@ -216,7 +215,7 @@ class DataReaderV0_1(DataReaderV0_2):
     def _recorded_grid_size(self) -> int | None:
         """Return the number of grid points.
 
-        As :meth:`DataReaderV0_2._recorded_grid_size` (``dataset.shape``), and
+        As :meth:`DataReaderV2._recorded_grid_size` (``dataset.shape``), and
         when there is no recorded shape the point count of the grid named in the
         data request (``O96`` or ``N320``).  ``None`` for any other grid.
         """
@@ -307,7 +306,7 @@ class DataReaderV0_1(DataReaderV0_2):
 # --------------------------------------------------------------------------
 
 
-class TaskReaderV0_1(_LegacyMixin, TaskReaderV0_2):
+class TaskReaderV1(_LegacyMixin, TaskReaderV2):
     """Version reader of legacy checkpoints: no recorded timesteps, one input step by default."""
 
     def _default_n_step_input(self) -> int | None:
@@ -321,12 +320,7 @@ class TaskReaderV0_1(_LegacyMixin, TaskReaderV0_2):
 
 
 # Legacy checkpoints are all gridded.
-_DATA_V0_1 = register_data_version("0.1", DataReaderV0_1, names=[GRIDDED])
-
-GriddedV0_1 = _DATA_V0_1[GRIDDED]
+register_data_version(LEGACY, DataReaderV1, names=[GRIDDED])
 
 # Legacy checkpoints were all trained for the forecaster task; the generic adapter covers any other name.
-_V0_1 = register_task_version("0.1", TaskReaderV0_1, names=[None, "forecaster"])
-
-TaskV0_1 = _V0_1[None]
-ForecasterV0_1 = _V0_1["forecaster"]
+register_task_version(LEGACY, TaskReaderV1, names=[None, DEFAULT_TASK_NAME])

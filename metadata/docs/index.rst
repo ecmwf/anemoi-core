@@ -45,7 +45,7 @@ Open a checkpoint and read the task, the datasets and the supporting arrays:
 
    # Checkpoint level
    print(metadata.version)             # '2.0'
-   print(metadata.component_versions)  # {'data': '0.2', 'task': '0.2', 'lineage': '1.0'}
+   print(metadata.component_versions)  # {'data': 2, 'task': 2, 'lineage': 3}
    print(metadata.dataset_names)       # ['data']
    print(metadata.task.task_name)      # 'forecaster'
    print(metadata.task.timestep())     # '6h'
@@ -84,8 +84,8 @@ The interface
 
 ``component_versions``
    The version of each structured component (``data``, ``task`` and
-   ``lineage``).  The values are stamped in the metadata when present,
-   otherwise inferred.
+   ``lineage``), each a plain integer such as ``3``.  The values are stamped in
+   the metadata when present, otherwise inferred.
 
 ``dataset_names``
    The dataset names, in order.
@@ -276,6 +276,7 @@ Contents
    :caption: Documentation
 
    versions
+   structure
    api
    cli
 

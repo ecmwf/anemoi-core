@@ -123,8 +123,8 @@ class DatasetArrays:
         The arrays of the dataset by name; ``None`` or empty when it has none.
         They are held as given (the caller passes copies); the view hands out
         a new copy on every access.
-    version : str | None, optional
-        Version of the dataset's data component (for example ``"0.2"``), as
+    version : int | None, optional
+        Version of the dataset's data component (for example ``2``), as
         read by :func:`~anemoi.metadata.components.base.requires` to gate
         members on it.  ``None`` (the default) when unknown: a gated member
         then always raises :class:`~anemoi.metadata.exceptions.VersionError`.
@@ -134,7 +134,7 @@ class DatasetArrays:
     ----------
     component : str
         Name of the component the arrays belong to: ``"data"``.
-    version : str | None
+    version : int | None
         The data component version that ``@requires`` checks.
 
     Notes
@@ -146,7 +146,7 @@ class DatasetArrays:
 
     component: ClassVar[str] = "data"
 
-    def __init__(self, arrays: Mapping[str, np.ndarray] | None = None, *, version: str | None = None) -> None:
+    def __init__(self, arrays: Mapping[str, np.ndarray] | None = None, *, version: int | None = None) -> None:
         self._arrays: dict[str, np.ndarray] = dict(arrays or {})
         self.version = version
 

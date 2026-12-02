@@ -161,10 +161,8 @@ lint.ignore = [
   "TD003",
   "UP007",
 ]
-# CLI output is printed on purpose; version-suffixed class names (DataReaderV0_2, ...) follow the component/version convention.
+# CLI output is printed on purpose.
 lint.per-file-ignores."src/anemoi/metadata/commands/**" = [ "T201" ]
-lint.per-file-ignores."src/anemoi/metadata/components/**" = [ "N801" ]
-lint.per-file-ignores."src/anemoi/metadata/write_schema.py" = [ "N801" ]
 lint.per-file-ignores."tests/data/build_fixtures.py" = [ "T201" ]
 lint.flake8-import-conventions.extend-aliases.pytorch_lightning = "pl"
 lint.isort.force-single-line = true

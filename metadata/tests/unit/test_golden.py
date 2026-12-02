@@ -6,7 +6,8 @@
 """Golden-fixture tests: the public interface on every checkpoint format.
 
 The golden files in ``tests/data`` (see ``tests/data/README.md``) are trimmed
-real or synthetic metadata, one per format F0 to F8.  Here:
+real or synthetic metadata, one per format F0 to F7 (F8 is F7 plus the stamps,
+built in the tests; it has no file).  Here:
 
 * every file opens through ``Metadata.from_dict`` and through
   ``Metadata.from_checkpoint`` on a checkpoint written with the low-level
@@ -14,7 +15,7 @@ real or synthetic metadata, one per format F0 to F8.  Here:
 * ``EXPECTED`` pins the values that matter per format;
 * the ``TestG*`` classes give one named assertion per known gap (G1 to G8) of
   the adapter plan;
-* an F9 dict (F8 plus ``component_versions``) round-trips through the strict
+* an F8 dict (F7 plus ``component_versions``) round-trips through the strict
   ``save_metadata``.  Rejections of invalid dicts, unknown stamps and F0-F8
   are covered in ``test_write_schema.py``.
 """
@@ -37,6 +38,7 @@ from anemoi.metadata import CURRENT_VERSION
 from anemoi.metadata import DatasetSelectionError
 from anemoi.metadata import Metadata
 from anemoi.metadata import save_metadata
+from anemoi.metadata.write_schema import COMPONENT_VERSIONS
 from anemoi.utils.checkpoints import save_metadata as save_metadata_low_level
 
 if TYPE_CHECKING:
@@ -62,49 +64,49 @@ def load_golden(name: str) -> dict:
 EXPECTED: dict[str, dict] = {
     "f0_ai_models": {
         "version": None,
-        "components": {"data": "0.1", "task": "0.1", "lineage": "0.1"},
+        "components": {"data": 1, "task": 1, "lineage": 1},
         "task": ("forecaster", "6h", 2, 1),
         "datasets": {"data": ("gridded", 40320, 10, ["2t", "10u"])},
     },
     "f0_no_variables_metadata": {
         "version": None,
-        "components": {"data": "0.1", "task": "0.1", "lineage": "0.1"},
+        "components": {"data": 1, "task": 1, "lineage": 1},
         "task": ("forecaster", "6h", 2, 1),
         "datasets": {"data": ("gridded", 40320, 10, ["2t", "10u"])},
     },
     "f1_ensemble": {
         "version": "1.0",
-        "components": {"data": "0.1", "task": "0.1", "lineage": "0.2"},
+        "components": {"data": 1, "task": 1, "lineage": 2},
         "task": ("forecaster", "6h", 2, 1),
         "datasets": {"data": ("gridded", 542080, 134, ["10u", "10v"])},
     },
     "f1_null_diagnostic": {
         "version": "1.0",
-        "components": {"data": "0.1", "task": "0.1", "lineage": "0.1"},
+        "components": {"data": 1, "task": 1, "lineage": 1},
         "task": ("forecaster", "24h", 2, 1),
         "datasets": {"data": ("gridded", 40320, 30, ["avg_svn", "avg_sve"])},
     },
     "f1_single_dataset": {
         "version": "1.0",
-        "components": {"data": "0.1", "task": "0.1", "lineage": "0.2"},
+        "components": {"data": 1, "task": 1, "lineage": 2},
         "task": ("forecaster", "24h", 2, 1),
         "datasets": {"data": ("gridded", 40320, 131, ["10u", "10v"])},
     },
     "f2_dev_scalar_index": {
         "version": "2.0",
-        "components": {"data": "0.2", "task": "0.2", "lineage": "0.2"},
+        "components": {"data": 2, "task": 2, "lineage": 2},
         "task": ("forecaster", "6h", 2, 1),
         "datasets": {"data": ("gridded", 40320, 101, ["10u", "10v"])},
     },
     "f2_early": {
         "version": "2.0",
-        "components": {"data": "0.2", "task": "0.2", "lineage": "0.2"},
+        "components": {"data": 2, "task": 2, "lineage": 2},
         "task": ("forecaster", "6h", 2, 2),
         "datasets": {"data": ("gridded", 10944, 43, ["10u", "10v"])},
     },
     "f3_multi_dataset": {
         "version": "2.0",
-        "components": {"data": "0.2", "task": "0.2", "lineage": "0.2"},
+        "components": {"data": 2, "task": 2, "lineage": 2},
         "task": ("forecaster", "6h", 2, 1),
         "datasets": {
             "era5": ("gridded", 10944, 43, ["10u", "10v"]),
@@ -113,43 +115,43 @@ EXPECTED: dict[str, dict] = {
     },
     "f3_single_dataset": {
         "version": "2.0",
-        "components": {"data": "0.2", "task": "0.2", "lineage": "0.2"},
+        "components": {"data": 2, "task": 2, "lineage": 2},
         "task": ("forecaster", "6h", 2, 2),
         "datasets": {"data": ("gridded", 10944, 43, ["10u", "10v"])},
     },
     "f3_temporal_downscaler": {
         "version": "2.0",
-        "components": {"data": "0.2", "task": "0.2", "lineage": "0.2"},
+        "components": {"data": 2, "task": 2, "lineage": 2},
         "task": ("time-interpolator", "6h", 2, 2),
         "datasets": {"data": ("gridded", 10944, 43, ["10u", "10v"])},
     },
     "f4_task_top_level": {
         "version": "2.0",
-        "components": {"data": "0.2", "task": "0.2", "lineage": "0.2"},
+        "components": {"data": 2, "task": 2, "lineage": 2},
         "task": ("forecaster", "6h", 2, 1),
         "datasets": {"data": ("gridded", 40320, 101, ["10u", "10v"])},
     },
     "f5_offsets": {
         "version": "2.0",
-        "components": {"data": "0.2", "task": "0.2", "lineage": "0.2"},
+        "components": {"data": 2, "task": 2, "lineage": 2},
         "task": ("offset-forecaster", "6h", 2, 1),
         "datasets": {"data": ("gridded", 1748, 40, ["10u", "10v"])},
     },
     "f6_main": {
         "version": "2.0",
-        "components": {"data": "0.2", "task": "0.2", "lineage": "1.0"},
+        "components": {"data": 2, "task": 2, "lineage": 3},
         "task": ("forecaster", "6h", 2, 1),
         "datasets": {"data": ("gridded", 40320, 101, ["10u", "10v"])},
     },
     "f6_warm_start": {
         "version": "2.0",
-        "components": {"data": "0.2", "task": "0.2", "lineage": "1.0"},
+        "components": {"data": 2, "task": 2, "lineage": 3},
         "task": ("forecaster", "6h", 2, 1),
         "datasets": {"data": ("gridded", 40320, 101, ["10u", "10v"])},
     },
-    "f8_richer_batch": {
+    "f7_richer_batch": {
         "version": "3.0",
-        "components": {"data": "1.0", "task": "1.0", "lineage": "1.0"},
+        "components": {"data": 3, "task": 3, "lineage": 3},
         "task": ("forecaster", "6h", 2, 1),
         "datasets": {
             "data": ("gridded", 40320, 101, ["10u", "10v"]),
@@ -159,7 +161,7 @@ EXPECTED: dict[str, dict] = {
 }
 
 #: Files whose checkpoint has a flat (unkeyed) ``supporting_arrays_paths``: the single-dataset legacy ones.
-_FLAT_ARRAYS = {name for name, expected in EXPECTED.items() if expected["components"]["data"] == "0.1"}
+_FLAT_ARRAYS = {name for name, expected in EXPECTED.items() if expected["components"]["data"] == 1}
 
 
 # ---------------------------------------------------------------------------
@@ -408,7 +410,7 @@ class TestG5GridSize:
         assert Metadata.from_dict(raw).dataset("data").data.grid_size() == 40320
 
     def test_grid_size_in_3_0(self) -> None:
-        meta = Metadata.from_dict(load_golden("f8_richer_batch"))
+        meta = Metadata.from_dict(load_golden("f7_richer_batch"))
         assert meta.dataset("data").data.grid_size() == 40320
         assert meta.dataset("obs").data.grid_size() is None
 
@@ -475,8 +477,8 @@ class TestG7NewInterfaceValues:
         assert seeds == {"seed": 2102982546, "base_seed": 567166687}
         assert "base_seed" not in Metadata.from_dict(load_golden("f1_ensemble")).sections.seeds
 
-    def test_data_type_and_grid_size_on_f8(self) -> None:
-        meta = Metadata.from_dict(load_golden("f8_richer_batch"))
+    def test_data_type_and_grid_size_on_f7(self) -> None:
+        meta = Metadata.from_dict(load_golden("f7_richer_batch"))
         assert [meta.dataset(name).data.data_type() for name in meta.dataset_names] == ["gridded", "tabular"]
         assert meta.dataset("data").data.grid_size() == 40320
         # Before 3.0 every dataset is gridded and the grid size comes from ``dataset.shape``.
@@ -484,19 +486,19 @@ class TestG7NewInterfaceValues:
 
     def test_component_versions(self) -> None:
         assert Metadata.from_dict(load_golden("f1_single_dataset")).component_versions == {
-            "data": "0.1",
-            "task": "0.1",
-            "lineage": "0.2",
+            "data": 1,
+            "task": 1,
+            "lineage": 2,
         }
         assert Metadata.from_dict(load_golden("f6_main")).component_versions == {
-            "data": "0.2",
-            "task": "0.2",
-            "lineage": "1.0",
+            "data": 2,
+            "task": 2,
+            "lineage": 3,
         }
-        assert Metadata.from_dict(load_golden("f8_richer_batch")).component_versions == {
-            "data": "1.0",
-            "task": "1.0",
-            "lineage": "1.0",
+        assert Metadata.from_dict(load_golden("f7_richer_batch")).component_versions == {
+            "data": 3,
+            "task": 3,
+            "lineage": 3,
         }
 
 
@@ -504,9 +506,9 @@ class TestG8InputOnlyAndTabular:
     """Tabular datasets have no grid; input-only datasets have no outputs."""
 
     def test_tabular_obs_values(self, empty_ckpt: Callable[..., Path]) -> None:
-        raw = load_golden("f8_richer_batch")
+        raw = load_golden("f7_richer_batch")
         arrays = {"data": _lat_lon(40320)}
-        meta = Metadata.from_checkpoint(_write_checkpoint(empty_ckpt, "f8", raw, arrays))
+        meta = Metadata.from_checkpoint(_write_checkpoint(empty_ckpt, "f7", raw, arrays))
         obs = meta.dataset("obs")
         assert obs.data.is_tabular() and not obs.data.is_gridded()
         assert obs.data.grid_size() is None
@@ -520,7 +522,7 @@ class TestG8InputOnlyAndTabular:
         assert meta.dataset("data").arrays.latitudes.shape == (40320,)
 
     def test_input_only_dataset(self) -> None:
-        raw = load_golden("f8_richer_batch")
+        raw = load_golden("f7_richer_batch")
         assert not Metadata.from_dict(raw).dataset("obs").data.is_input_only()
         raw["metadata_inference"]["obs"]["data_indices"]["output"] = {}
         obs = Metadata.from_dict(raw).dataset("obs").data
@@ -535,7 +537,7 @@ class TestG8InputOnlyAndTabular:
         """Datasets with different timing: global access raises, ``for_dataset`` works."""
         from anemoi.metadata.components.task import TaskTimingError
 
-        raw = load_golden("f8_richer_batch")
+        raw = load_golden("f7_richer_batch")
         _timesteps(raw, "obs")["timestep"] = "3h"
         task = Metadata.from_dict(raw).task
         with pytest.raises(TaskTimingError):
@@ -545,26 +547,30 @@ class TestG8InputOnlyAndTabular:
 
 
 # ---------------------------------------------------------------------------
-# F9: strict write round trip
+# F8: strict write round trip
 # ---------------------------------------------------------------------------
 
 
-def test_f9_round_trips_through_strict_save(empty_ckpt: Callable[..., Path]) -> None:
-    """F9 is F8 plus ``component_versions`` and version 3.1; it is the only format the strict writer accepts."""
-    f9 = load_golden("f8_richer_batch")
-    f9["version"] = CURRENT_VERSION
-    f9["component_versions"] = {"data": "1.0", "task": "1.0", "lineage": "1.0"}
-    original = copy.deepcopy(f9)
+def test_f8_round_trips_through_strict_save(empty_ckpt: Callable[..., Path]) -> None:
+    """F8 is F7 plus the stamps (version 3.1 and ``component_versions``); the strict writer accepts only it.
 
-    path = empty_ckpt("f9.ckpt")
+    There is no F8 file: the ``f7_richer_batch`` golden file is stamped here.
+    """
+    f8 = load_golden("f7_richer_batch")
+    f8["version"] = CURRENT_VERSION
+    f8["component_versions"] = dict(COMPONENT_VERSIONS)
+    original = copy.deepcopy(f8)
+
+    path = empty_ckpt("f8.ckpt")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        save_metadata(path, f9, supporting_arrays={"data": _lat_lon(40320)})
-    assert f9 == original
+        save_metadata(path, f8, supporting_arrays={"data": _lat_lon(40320)})
+    assert f8 == original
 
     meta = Metadata.from_checkpoint(path)
-    assert meta.version == "3.1"
-    assert meta.component_versions == {"data": "1.0", "task": "1.0", "lineage": "1.0"}
+    assert meta.version == CURRENT_VERSION
+    assert meta.component_versions == COMPONENT_VERSIONS
+    assert all(type(version) is int for version in meta.component_versions.values())
     assert meta.dataset_names == ["data", "obs"]
     assert meta.dataset("obs").data.grid_size() is None
     assert meta.dataset("data").arrays.latitudes.shape == (40320,)

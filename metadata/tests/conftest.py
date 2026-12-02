@@ -46,13 +46,37 @@ def registry_state() -> Iterator[None]:
     Yields
     ------
     None
-        The fixture yields nothing; it saves the registry state with
-        ``ComponentRegistry.snapshot`` and restores it afterwards.
+        The fixture yields nothing; it saves the adapters registered in
+        ``ComponentRegistry`` and restores them afterwards.
     """
     from anemoi.metadata.registry import ComponentRegistry
 
-    state = ComponentRegistry.snapshot()
+    saved = dict(ComponentRegistry._adapters)
 
     yield
 
-    ComponentRegistry.restore(state)
+    ComponentRegistry._adapters.clear()
+    ComponentRegistry._adapters.update(saved)
+
+
+@pytest.fixture
+def schemas_state() -> Iterator[None]:
+    """Isolate the write schema registry.
+
+    Use this fixture when tests register write schemas, to prevent leakage
+    between tests.
+
+    Yields
+    ------
+    None
+        The fixture yields nothing; it saves the registered write schemas and
+        restores them afterwards.
+    """
+    from anemoi.metadata import write_schema
+
+    saved = dict(write_schema._SCHEMAS)
+
+    yield
+
+    write_schema._SCHEMAS.clear()
+    write_schema._SCHEMAS.update(saved)

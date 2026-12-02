@@ -43,22 +43,30 @@ The task name is read from ``metadata_inference.task``, else the top-level
 
 Component versions:
 
-* ``0.2``: layout of metadata format ``2.0``.
-* ``1.0``: layout of metadata format ``3.0`` (same task layout; the stamp
+* ``2``: layout of metadata format ``2.0``.
+* ``3``: layout of metadata format ``3.0`` (same task layout; the stamp
   versions the task block independently of the data component).
 """
 
 import datetime
 from collections.abc import Iterable
 from collections.abc import Mapping
+from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import fields
 from typing import Any
 from typing import cast
 
 from anemoi.metadata.exceptions import MetadataError
+from anemoi.metadata.formats import LAYOUT_2
+from anemoi.metadata.formats import LAYOUT_3
 from anemoi.metadata.registry import ComponentRegistry
 from anemoi.utils.dates import as_timedelta
 
 from .base import ComponentAdapter
+from .base import _as_int
+from .base import data_frequency
+from .base import register_component_version
 
 #: Task assumed when the metadata records none (as inference does).
 DEFAULT_TASK_NAME = "forecaster"
@@ -115,15 +123,60 @@ def _int_list(value: Any) -> list[int]:
     return []
 
 
-def _as_int(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+def _copy_container(value: Any) -> Any:
+    """Return a copy of a list (or any iterable), or of a dict of lists; ``None`` stays ``None``."""
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        return {k: list(v) for k, v in value.items()}
+    return list(value)
 
 
+#: Metadata of a dataclass field holding a list or a dict, which :func:`_copy_containers` copies in and out.
+_COPIED = {"copied": True}
+
+
+class _Copied:
+    """Attribute of a frozen dataclass holding a list or a dict: stores a copy and returns a copy.
+
+    The caller's object is never kept and the stored one is never handed out,
+    so no one can change the instance through either.  Installed by
+    :func:`_copy_containers`.
+    """
+
+    def __init__(self, name: str) -> None:
+        self._slot = f"_{name}"
+
+    def __get__(self, instance: Any, owner: type | None = None) -> Any:
+        if instance is None:
+            return self
+        return _copy_container(instance.__dict__[self._slot])
+
+    def __set__(self, instance: Any, value: Any) -> None:
+        instance.__dict__[self._slot] = _copy_container(value)
+
+
+def _copy_containers(cls: type) -> type:
+    """Class decorator, applied over ``@dataclass``: fields declared with ``metadata=_COPIED`` are copied in and out."""
+    for f in fields(cls):  # type: ignore[arg-type]
+        if f.metadata.get("copied"):
+            setattr(cls, f.name, _Copied(f.name))
+    return cls
+
+
+@_copy_containers
+@dataclass(frozen=True, kw_only=True, repr=False)
 class TaskTiming:
     """Timing of the task for one dataset.
 
     Values the task does not define, or that cannot be derived from what the
-    metadata records, are ``None``.  Lists and dicts are returned as copies.
+    metadata records, are ``None``.  Lists and dicts are copied on the way in
+    and returned as copies.  Instances are read-only, compare by value and are
+    not hashable.  A new timing value is one more field below (declared with
+    ``metadata=_COPIED`` when it is a list or a dict, so that it is copied), a line in this docstring, an
+    accessor on :class:`TaskAdapter` and one on ``TaskView`` in
+    ``anemoi.metadata.interface``.  Whatever computes it (``_build_timing`` or a
+    behaviour's ``_extend``) returns it under the field's name.
 
     Attributes
     ----------
@@ -157,135 +210,35 @@ class TaskTiming:
         derived from the input times.
     """
 
-    def __init__(
-        self,
-        *,
-        timestep: str | None,
-        relative_date_indices_training: list[int],
-        input_relative_date_indices: list[int],
-        output_relative_date_indices: list[int],
-        n_step_input: int | None,
-        n_step_output: int | None,
-        lagged: list[datetime.timedelta] | None,
-        input_offsets: list[datetime.timedelta] | None = None,
-        output_offsets: list[datetime.timedelta] | None = None,
-        rollout_shift: datetime.timedelta | None = None,
-        advance_map: dict[str, list[tuple[int, int]]] | None = None,
-        input_explicit_times: list[int] | None = None,
-        target_explicit_times: list[int] | None = None,
-    ) -> None:
-        self._timestep = timestep
-        self._training = list(relative_date_indices_training)
-        self._input = list(input_relative_date_indices)
-        self._output = list(output_relative_date_indices)
-        self._n_input = n_step_input
-        self._n_output = n_step_output
-        self._lagged = None if lagged is None else list(lagged)
-        self._input_offsets = None if input_offsets is None else list(input_offsets)
-        self._output_offsets = None if output_offsets is None else list(output_offsets)
-        self._rollout_shift = rollout_shift
-        self._advance_map = None if advance_map is None else {k: list(v) for k, v in advance_map.items()}
-        self._input_explicit_times = None if input_explicit_times is None else list(input_explicit_times)
-        self._target_explicit_times = None if target_explicit_times is None else list(target_explicit_times)
+    timestep: str | None
+    relative_date_indices_training: list[int] = field(metadata=_COPIED)
+    input_relative_date_indices: list[int] = field(metadata=_COPIED)
+    output_relative_date_indices: list[int] = field(metadata=_COPIED)
+    n_step_input: int | None
+    n_step_output: int | None
+    lagged: list[datetime.timedelta] | None = field(metadata=_COPIED)
+    input_offsets: list[datetime.timedelta] | None = field(default=None, metadata=_COPIED)
+    output_offsets: list[datetime.timedelta] | None = field(default=None, metadata=_COPIED)
+    rollout_shift: datetime.timedelta | None = None
+    advance_map: dict[str, list[tuple[int, int]]] | None = field(default=None, metadata=_COPIED)
+    input_explicit_times: list[int] | None = field(default=None, metadata=_COPIED)
+    target_explicit_times: list[int] | None = field(default=None, metadata=_COPIED)
 
-    def _key(self) -> tuple[Any, ...]:
-        advance = (
-            None if self._advance_map is None else tuple(sorted((k, tuple(v)) for k, v in self._advance_map.items()))
-        )
-        return (
-            self._timestep,
-            tuple(self._training),
-            tuple(self._input),
-            tuple(self._output),
-            self._n_input,
-            self._n_output,
-            None if self._lagged is None else tuple(self._lagged),
-            None if self._input_offsets is None else tuple(self._input_offsets),
-            None if self._output_offsets is None else tuple(self._output_offsets),
-            self._rollout_shift,
-            advance,
-            None if self._input_explicit_times is None else tuple(self._input_explicit_times),
-            None if self._target_explicit_times is None else tuple(self._target_explicit_times),
-        )
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, TaskTiming) and self._key() == other._key()
+    # Equal by value but holding lists: not hashable (``dataclass`` would otherwise add a ``__hash__``).
+    __hash__ = None  # type: ignore[assignment]
 
     def __repr__(self) -> str:
         return (
-            f"TaskTiming(timestep={self._timestep!r}, n_step_input={self._n_input}, n_step_output={self._n_output}, "
-            f"input_relative_date_indices={self._input}, output_relative_date_indices={self._output})"
+            f"TaskTiming(timestep={self.timestep!r}, n_step_input={self.n_step_input}, "
+            f"n_step_output={self.n_step_output}, "
+            f"input_relative_date_indices={self.input_relative_date_indices}, "
+            f"output_relative_date_indices={self.output_relative_date_indices})"
         )
-
-    @property
-    def timestep(self) -> str | None:
-        """Model timestep as recorded."""
-        return self._timestep
 
     @property
     def timestep_delta(self) -> datetime.timedelta | None:
         """Model timestep as a timedelta."""
-        return _timedelta(self._timestep)
-
-    @property
-    def relative_date_indices_training(self) -> list[int]:
-        """Relative date indices of the training batch."""
-        return list(self._training)
-
-    @property
-    def input_relative_date_indices(self) -> list[int]:
-        """Relative date indices of the model input."""
-        return list(self._input)
-
-    @property
-    def output_relative_date_indices(self) -> list[int]:
-        """Relative date indices of the model output."""
-        return list(self._output)
-
-    @property
-    def n_step_input(self) -> int | None:
-        """Number of input steps."""
-        return self._n_input
-
-    @property
-    def n_step_output(self) -> int | None:
-        """Number of output steps."""
-        return self._n_output
-
-    @property
-    def lagged(self) -> list[datetime.timedelta] | None:
-        """Input times relative to the last input (ascending, not positive)."""
-        return None if self._lagged is None else list(self._lagged)
-
-    @property
-    def input_offsets(self) -> list[datetime.timedelta] | None:
-        """Input times relative to the last input."""
-        return None if self._input_offsets is None else list(self._input_offsets)
-
-    @property
-    def output_offsets(self) -> list[datetime.timedelta] | None:
-        """Output times relative to the last input."""
-        return None if self._output_offsets is None else list(self._output_offsets)
-
-    @property
-    def rollout_shift(self) -> datetime.timedelta | None:
-        """Time by which each rollout step advances."""
-        return self._rollout_shift
-
-    @property
-    def advance_map(self) -> dict[str, list[tuple[int, int]]] | None:
-        """Index mapping that advances input and output into the next input."""
-        return None if self._advance_map is None else {k: list(v) for k, v in self._advance_map.items()}
-
-    @property
-    def input_explicit_times(self) -> list[int] | None:
-        """Explicit times of the input steps, in timesteps of the data (see :meth:`TaskReaderV0_2._explicit_times`)."""
-        return None if self._input_explicit_times is None else list(self._input_explicit_times)
-
-    @property
-    def target_explicit_times(self) -> list[int] | None:
-        """Explicit times of the target steps, in timesteps of the data."""
-        return None if self._target_explicit_times is None else list(self._target_explicit_times)
+        return _timedelta(self.timestep)
 
 
 class TaskAdapter(ComponentAdapter):
@@ -298,7 +251,7 @@ class TaskAdapter(ComponentAdapter):
     component *version*) and the task *name*.  Each axis is a mixin placed in
     front of this class:
 
-    * a *version reader* (:class:`TaskReaderV0_2` and its subclasses) knows
+    * a *version reader* (:class:`TaskReaderV2` and its subclasses) knows
       where and how the metadata is stored: :meth:`_timesteps`,
       :meth:`_config_timestep` and the ``_default_n_step_*`` fallbacks;
     * a *task behaviour* (:class:`ForecasterBehaviour`, ...) adds what the task
@@ -451,11 +404,6 @@ class TaskAdapter(ComponentAdapter):
         msg = f"{type(self).__name__} has no version reader"
         raise NotImplementedError(msg)
 
-    def _data_frequency(self, dataset_name: str | None) -> str | None:
-        """The frequency of the data of one dataset, as recorded, or ``None``."""
-        msg = f"{type(self).__name__} has no version reader"
-        raise NotImplementedError(msg)
-
     def _default_n_step_input(self) -> int | None:
         """Number of input steps when no input indices are recorded."""
         msg = f"{type(self).__name__} has no version reader"
@@ -469,6 +417,13 @@ class TaskAdapter(ComponentAdapter):
     # ------------------------------------------------------------------
     # Building the timing
     # ------------------------------------------------------------------
+
+    def _data_frequency(self, dataset_name: str | None) -> str | None:
+        """The frequency of the data of one dataset, as recorded, or ``None``.
+
+        Read as the data adapter reads it (:func:`~anemoi.metadata.components.base.data_frequency`).
+        """
+        return data_frequency(self._section("config"), self._dataset_dump(dataset_name))
 
     def _build_timing(self, timesteps: dict[str, Any], dataset_name: str | None = None) -> TaskTiming:
         training = _int_list(timesteps.get("relative_date_indices_training"))
@@ -516,8 +471,8 @@ class TaskAdapter(ComponentAdapter):
 # --------------------------------------------------------------------------
 
 
-class TaskReaderV0_2(TaskAdapter):
-    """Version reader for the component version ``0.2`` (metadata format ``2.0``).
+class TaskReaderV2(TaskAdapter):
+    """Version reader for the component version ``2`` (metadata format ``2.0``).
 
     Knows where the task values are stored: the per dataset ``timesteps``
     block and the ``config`` fallbacks for the oldest files.  A reader for
@@ -566,18 +521,6 @@ class TaskReaderV0_2(TaskAdapter):
                     return _int_list(explicit_times[which])
         return list(indices)
 
-    def _data_frequency(self, dataset_name: str | None) -> str | None:
-        """The data frequency: ``config.task.output_timestep``, else ``dataset.frequency``, else ``config.data``."""
-        config = self._section("config")
-        dataset = self._section("dataset")
-        nested = dataset.get(dataset_name) if dataset_name is not None else None
-        sources = (config.get("task"), nested if isinstance(nested, dict) else dataset, config.get("data"))
-        for source, key in zip(sources, ("output_timestep", "frequency", "frequency"), strict=True):
-            value = source.get(key) if isinstance(source, dict) else None
-            if value is not None:
-                return value if isinstance(value, str) else None
-        return None
-
     def _default_n_step_input(self) -> int | None:
         """Number of input steps when no input indices are recorded: ``config.task`` or ``config.training``."""
         return _as_int(self._config_value("multistep_input"))
@@ -595,8 +538,8 @@ class TaskReaderV0_2(TaskAdapter):
         return n
 
 
-class TaskReaderV1_0(TaskReaderV0_2):
-    """Version reader for the component version ``1.0`` (metadata format ``3.0``): the same task layout."""
+class TaskReaderV3(TaskReaderV2):
+    """Version reader for the component version ``3`` (metadata format ``3.0``): the same task layout."""
 
 
 # --------------------------------------------------------------------------
@@ -769,7 +712,7 @@ TASK_BEHAVIOURS: dict[str | None, type[TaskAdapter] | None] = {
 }
 
 #: Task names read as another task name: older checkpoints record temporal downscalers
-#: under ``time-interpolator``.  The recorded name is kept by :func:`task_name`.
+#: under ``time-interpolator``.  The recorded name is kept by :attr:`TaskAdapter.task_name`.
 TASK_NAME_ALIASES: dict[str, str] = {"time-interpolator": "temporal-downscaler"}
 
 
@@ -779,7 +722,7 @@ TASK_NAME_ALIASES: dict[str, str] = {"time-interpolator": "temporal-downscaler"}
 
 
 def register_task_version(
-    version: str,
+    version: int,
     reader: type[TaskAdapter],
     *,
     names: Iterable[str | None] | None = None,
@@ -789,12 +732,13 @@ def register_task_version(
     For every task name (``None`` is the generic adapter) a class
     ``<Name>V<version>`` is built from the name's behaviour, *reader* and
     :class:`TaskAdapter`, and registered under ``("task", version, name)``.
-    A change made in *reader* therefore reaches every named task.
+    A change made in *reader* therefore reaches every named task.  The classes
+    are reached with ``ComponentRegistry.get("task", version, name)``.
 
     Parameters
     ----------
-    version : str
-        Component version the reader reads (e.g. ``"1.1"``).
+    version : int
+        Component version the reader reads (e.g. ``4``).
     reader : type[TaskAdapter]
         Version reader, usually a subclass of the nearest older reader.
     names : Iterable[str | None] | None, optional
@@ -807,33 +751,16 @@ def register_task_version(
 
     Examples
     --------
-    >>> class TaskReaderV1_1(TaskReaderV1_0):
+    >>> class TaskReaderV4(TaskReaderV3):
     ...     def _timesteps(self, dataset_name): ...
-    >>> classes = register_task_version("1.1", TaskReaderV1_1)
+    >>> classes = register_task_version(4, TaskReaderV4)
     >>> classes["forecaster"].version
-    '1.1'
+    4
     """
-    registered: dict[str | None, type[TaskAdapter]] = {}
-    for name in TASK_BEHAVIOURS if names is None else names:
-        behaviour = TASK_BEHAVIOURS[name]
-        label = "".join(part.title() for part in name.split("-")) if name else "Task"
-        bases = (reader, TaskAdapter) if behaviour is None else (behaviour, reader, TaskAdapter)
-        adapter_cls = cast(
-            "type[TaskAdapter]",
-            type(
-                f"{label}V{version.replace('.', '_')}",
-                bases,
-                {
-                    "__module__": __name__,
-                    "__doc__": f"Task adapter for {name or 'the generic task'}, version {version}.",
-                },
-            ),
-        )
-        registered[name] = ComponentRegistry.register("task", version, name=name)(adapter_cls)
-    return registered
+    return register_component_version("task", version, reader, TaskAdapter, TASK_BEHAVIOURS, names, module=__name__)
 
 
-def build_task_adapter(raw: Mapping[str, object], version: str) -> TaskAdapter:
+def build_task_adapter(raw: Mapping[str, object], version: int) -> TaskAdapter:
     """Build the task adapter of a checkpoint: the version reader of *version* and the task's behaviour.
 
     The task is chosen with :func:`effective_task_name`, read through
@@ -844,7 +771,7 @@ def build_task_adapter(raw: Mapping[str, object], version: str) -> TaskAdapter:
     ----------
     raw : Mapping[str, Any]
         The raw metadata dictionary of the checkpoint.
-    version : str
+    version : int
         The task component version (stamped or inferred).
     """
     name = effective_task_name(raw)
@@ -853,20 +780,5 @@ def build_task_adapter(raw: Mapping[str, object], version: str) -> TaskAdapter:
     return adapter_cls(raw)
 
 
-# Component version 0.2 (format 2.0) and 1.0 (format 3.0).
-_V0_2 = register_task_version("0.2", TaskReaderV0_2)
-_V1_0 = register_task_version("1.0", TaskReaderV1_0)
-
-TaskV0_2 = _V0_2[None]
-ForecasterV0_2 = _V0_2["forecaster"]
-OffsetForecasterV0_2 = _V0_2["offset-forecaster"]
-TemporalDownscalerV0_2 = _V0_2["temporal-downscaler"]
-TimelessV0_2 = _V0_2["timeless"]
-AutoencoderV0_2 = _V0_2["autoencoder"]
-
-TaskV1_0 = _V1_0[None]
-ForecasterV1_0 = _V1_0["forecaster"]
-OffsetForecasterV1_0 = _V1_0["offset-forecaster"]
-TemporalDownscalerV1_0 = _V1_0["temporal-downscaler"]
-TimelessV1_0 = _V1_0["timeless"]
-AutoencoderV1_0 = _V1_0["autoencoder"]
+register_task_version(LAYOUT_2, TaskReaderV2)
+register_task_version(LAYOUT_3, TaskReaderV3)

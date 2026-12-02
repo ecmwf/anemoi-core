@@ -21,21 +21,21 @@ The format is the richer-batch ``3.0`` layout plus a top-level
 ``component_versions`` map that stamps the version of each structured
 component::
 
-    {"version": "3.1", "component_versions": {"data": "1.0", "task": "1.0", "lineage": "1.0"}, ...}
+    {"version": "3.1", "component_versions": {"data": 3, "task": 3, "lineage": 3}, ...}
 
 Every structured component has one strict schema per component version,
 registered under ``(component, version)`` with :func:`register_write_schema`.
 A future version of one component adds a schema for that version only; the
 other components and the older schemas are untouched.
 
-* ``data`` ``1.0``: ``metadata_inference.dataset_names`` and, per dataset,
+* ``data`` ``3``: ``metadata_inference.dataset_names`` and, per dataset,
   ``data_type`` (``"gridded"`` or ``"tabular"``), ``grid_size`` (a positive int
   for gridded, ``null`` for tabular), ``data_indices`` and ``variable_types``.
-* ``task`` ``1.0``: ``metadata_inference.task`` and, per dataset, the
+* ``task`` ``3``: ``metadata_inference.task`` and, per dataset, the
   ``timesteps`` block; the offset forecaster also stores offsets, rollout
   shift and advance map.  The task is checkpoint level, so every dataset
   must carry the same ``timesteps``.
-* ``lineage`` ``1.0``: the top-level ``uuid`` (a non-empty string),
+* ``lineage`` ``3``: the top-level ``uuid`` (a non-empty string),
   ``checkpoint_lineage`` (a list, empty for a fresh run, of
   ``{"loading_strategy", "parent_uuid"}`` entries) and, when present,
   ``parent_uuid`` (it must be the ``parent_uuid`` of the last entry; absent or ``None`` only
@@ -66,20 +66,43 @@ from pydantic import model_validator
 
 from anemoi.utils.dates import as_timedelta
 
+from . import components  # noqa: F401  (importing the package registers every read adapter)
 from .exceptions import MetadataError
 from .formats import COMPONENTS
 from .formats import DATA
+from .formats import LAYOUT_3
 from .formats import LINEAGE
+from .formats import LINEAGE_ENTRIES
 from .formats import TASK
+from .registry import ComponentRegistry
+from .registry import check_component_version
+
+# ---------------------------------------------------------------------------
+# Written versions: the one block to edit when the written format changes
+#
+# To write a new version of a component (say task 4):
+#   1. register its read adapter (``register_task_version``, ``register_data_version``
+#      or ``ComponentRegistry.register`` for lineage);
+#   2. register its write schema with a plain ``register_write_schema(TASK, 4, ...)``
+#      call at the bottom of this module, passing model subclasses;
+#   3. set ``COMPONENT_VERSIONS[TASK] = 4`` here.
+# To write a new format version (say 3.2), also set ``CURRENT_VERSION`` and add
+# the previous value to ``_RELABELLED_VERSIONS`` only if it should stay writable.
+# Every entry of ``COMPONENT_VERSIONS`` is checked at import
+# (``check_component_versions``), so a version without a schema or an adapter
+# fails at once.
+# ---------------------------------------------------------------------------
 
 #: The ``version`` written by this package.
 CURRENT_VERSION = "3.1"
 
 #: The component versions written by this package, stamped in ``component_versions``.
-COMPONENT_VERSIONS: dict[str, str] = {DATA: "1.0", TASK: "1.0", LINEAGE: "1.0"}
+COMPONENT_VERSIONS: dict[str, int] = {DATA: LAYOUT_3, TASK: LAYOUT_3, LINEAGE: LINEAGE_ENTRIES}
 
 #: Values of ``version`` that are accepted and relabelled :data:`CURRENT_VERSION`.
 _RELABELLED_VERSIONS = (None, "3.0")
+
+# ---------------------------------------------------------------------------
 
 #: Task names that store offsets, rollout shift and advance map in ``timesteps``.
 _OFFSET_TASKS = ("offset-forecaster",)
@@ -109,30 +132,104 @@ class WriteValidationError(MetadataError):
 #: A schema checks one component of a metadata dict and appends problems to the list.
 _Schema = Callable[[Mapping[str, Any], list[str]], None]
 
-_SCHEMAS: dict[tuple[str, str], _Schema] = {}
+_SCHEMAS: dict[tuple[str, int], _Schema] = {}
+
+#: Builds the schema of one component from its models; filled once the builders exist (see below).
+_SCHEMA_BUILDERS: dict[str, Callable[..., _Schema]] = {}
 
 
-def register_write_schema(component: str, version: str) -> Callable[[_Schema], _Schema]:
-    """Return a decorator registering the strict write schema of ``(component, version)``.
+def register_write_schema(component: str, version: int, **models: type[BaseModel]) -> None:
+    """Register the strict write schema of ``(component, version)`` from pydantic models.
+
+    The models say what is valid; the checks around them (where in the
+    metadata they apply, how errors are labelled) are the same for every
+    version of a component.  A new component version therefore registers a
+    model, usually a subclass of the previous version's model.  The model
+    arguments depend on the component:
+
+    ``data``
+        ``block``: the model of each ``metadata_inference.<dataset>`` block.
+    ``task``
+        ``timesteps``: the model of the ``timesteps`` block of each dataset;
+        ``offset_timesteps`` (optional): the same for the offset forecaster,
+        which is rejected when the version gives none.
+    ``lineage``
+        ``top_level``: the model of the top-level keys it owns (its fields).
+
+    Parameters
+    ----------
+    component : str
+        One of :data:`~anemoi.metadata.formats.COMPONENTS`.
+    version : int
+        Component version the schema checks.
+    **models : type[BaseModel]
+        The models, named as above.
 
     Raises
     ------
     ValueError
-        If a schema is already registered under that key.
+        If *component* or *version* is invalid, or a schema is already
+        registered under that key.
+    TypeError
+        If a model argument is missing or unknown for the component.
     """
+    check_component_version(version)
+    if component not in _SCHEMA_BUILDERS:
+        msg = f"Unknown component {component!r}; known components are {list(_SCHEMA_BUILDERS)}"
+        raise ValueError(msg)
+    key = (component, version)
+    if key in _SCHEMAS:
+        msg = f"Write schema {component} {version} already registered"
+        raise ValueError(msg)
+    _SCHEMAS[key] = _SCHEMA_BUILDERS[component](**models)
 
-    def decorator(schema: _Schema) -> _Schema:
-        key = (component, version)
-        if key in _SCHEMAS:
-            msg = f"Write schema {component} {version} already registered"
-            raise ValueError(msg)
-        _SCHEMAS[key] = schema
-        return schema
 
-    return decorator
+def check_component_versions(versions: Mapping[str, int]) -> None:
+    """Check that every written component version can be validated and read back.
+
+    Each entry must have a registered write schema and a registered read
+    adapter (of any name), so a bad bump of :data:`COMPONENT_VERSIONS` fails
+    at import rather than when the first checkpoint is written.
+
+    Parameters
+    ----------
+    versions : Mapping[str, int]
+        Component name to written version; must name every component.
+
+    Raises
+    ------
+    ValueError
+        With one line per problem found.
+    """
+    problems = [
+        f"{component!r} is not a component; known components are {list(COMPONENTS)}"
+        for component in sorted(versions.keys() - set(COMPONENTS))
+    ]
+    for component in COMPONENTS:
+        if component not in versions:
+            problems.append(f"{component}: no version")
+            continue
+        version = versions[component]
+        try:
+            check_component_version(version)
+        except ValueError as exc:
+            # ``3.0 == 3`` would otherwise pass the lookups below.
+            problems.append(f"{component} {version!r}: {exc}")
+            continue
+        if version not in write_schema_versions(component):
+            problems.append(
+                f"{component} {version!r}: no write schema registered (has {write_schema_versions(component)})",
+            )
+        names = (None, *ComponentRegistry.names(component))
+        if not any(version in ComponentRegistry.versions(component, name) for name in names):
+            problems.append(f"{component} {version!r}: no read adapter registered")
+    if problems:
+        listing = "\n".join(f"  - {problem}" for problem in problems)
+        msg = f"COMPONENT_VERSIONS is not consistent with the registered schemas and adapters:\n{listing}"
+        raise ValueError(msg)
 
 
-def write_schema_versions(component: str) -> list[str]:
+def write_schema_versions(component: str) -> list[int]:
     """Return the component versions that have a write schema, sorted."""
     return sorted(version for (name, version) in _SCHEMAS if name == component)
 
@@ -146,7 +243,7 @@ def _format_errors(prefix: str, error: ValidationError) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# data 1.0
+# data: models and builder (component version 3 is the one registered)
 # ---------------------------------------------------------------------------
 
 
@@ -180,7 +277,7 @@ class _VariableTypes(_Block):
     diagnostic: list[StrictStr]
 
 
-class _DatasetDataV1_0(_Block):
+class _DatasetDataV3(_Block):
     """The part of ``metadata_inference.<dataset>`` owned by the data component.
 
     ``timesteps`` belongs to the task component and is only declared here so
@@ -194,7 +291,7 @@ class _DatasetDataV1_0(_Block):
     timesteps: dict[str, Any]
 
     @model_validator(mode="after")
-    def _check_consistency(self) -> "_DatasetDataV1_0":
+    def _check_consistency(self) -> "_DatasetDataV3":
         if self.data_type == "gridded" and self.grid_size is None:
             msg = "grid_size is required for a gridded dataset"
             raise ValueError(msg)
@@ -238,24 +335,28 @@ def _check_dataset_names(metadata: Mapping[str, Any], errors: list[str]) -> list
     return names
 
 
-@register_write_schema(DATA, "1.0")
-def _validate_data_v1_0(metadata: Mapping[str, Any], errors: list[str]) -> None:
-    names = _check_dataset_names(metadata, errors)
-    inference = _inference_block(metadata) or {}
-    for name in names:
-        block = inference.get(name)
-        prefix = f"data: metadata_inference.{name}"
-        if not isinstance(block, dict):
-            errors.append(f"{prefix}: required and must be a dict")
-            continue
-        try:
-            _DatasetDataV1_0.model_validate(block)
-        except ValidationError as exc:
-            errors.extend(_format_errors(prefix, exc))
+def _data_schema(*, block: type[BaseModel]) -> _Schema:
+    """Build the data schema: *block* validates every ``metadata_inference.<dataset>`` block."""
+
+    def validate(metadata: Mapping[str, Any], errors: list[str]) -> None:
+        names = _check_dataset_names(metadata, errors)
+        inference = _inference_block(metadata) or {}
+        for name in names:
+            dataset = inference.get(name)
+            prefix = f"data: metadata_inference.{name}"
+            if not isinstance(dataset, dict):
+                errors.append(f"{prefix}: required and must be a dict")
+                continue
+            try:
+                block.model_validate(dataset)
+            except ValidationError as exc:
+                errors.extend(_format_errors(prefix, exc))
+
+    return validate
 
 
 # ---------------------------------------------------------------------------
-# task 1.0
+# task: models and builder (component version 3 is the one registered)
 # ---------------------------------------------------------------------------
 
 
@@ -268,7 +369,7 @@ def _check_timedelta(value: str) -> str:
     return value
 
 
-class _TimestepsV1_0(_Block):
+class _TimestepsV3(_Block):
     """``timesteps`` of the generic task."""
 
     timestep: StrictStr
@@ -277,12 +378,12 @@ class _TimestepsV1_0(_Block):
     output_relative_date_indices: Annotated[list[StrictInt], Field(min_length=1)]
 
     @model_validator(mode="after")
-    def _check_timestep(self) -> "_TimestepsV1_0":
+    def _check_timestep(self) -> "_TimestepsV3":
         _check_timedelta(self.timestep)
         return self
 
 
-class _OffsetTimestepsV1_0(_TimestepsV1_0):
+class _OffsetTimestepsV3(_TimestepsV3):
     """``timesteps`` of the offset forecaster: adds the stored offsets, rollout shift and advance map."""
 
     input_offsets: Annotated[list[StrictStr], Field(min_length=1)]
@@ -291,7 +392,7 @@ class _OffsetTimestepsV1_0(_TimestepsV1_0):
     advance_map: dict[StrictStr, list[Annotated[list[StrictInt], Field(min_length=2, max_length=2)]]]
 
     @model_validator(mode="after")
-    def _check_offsets(self) -> "_OffsetTimestepsV1_0":
+    def _check_offsets(self) -> "_OffsetTimestepsV3":
         for value in (*self.input_offsets, *self.output_offsets, self.rollout_shift):
             _check_timedelta(value)
         return self
@@ -325,11 +426,12 @@ def _check_timing_consistency(prefix: str, timesteps: Mapping[str, Any], *, offs
 def _validate_task_timesteps(
     inference: Mapping[str, Any],
     names: list[str],
-    task: str,
+    model: type[BaseModel],
     errors: list[str],
+    *,
+    offsets: bool,
 ) -> dict[str, dict[str, Any]]:
     """Validate the ``timesteps`` block of every dataset; return the valid ones by dataset name."""
-    model = _OffsetTimestepsV1_0 if task in _OFFSET_TASKS else _TimestepsV1_0
     validated: dict[str, dict[str, Any]] = {}
     for name in names:
         block = inference.get(name)
@@ -345,52 +447,69 @@ def _validate_task_timesteps(
             errors.extend(_format_errors(prefix, exc))
         else:
             validated[name] = timesteps
-            errors.extend(_check_timing_consistency(prefix, timesteps, offsets=task in _OFFSET_TASKS))
+            errors.extend(_check_timing_consistency(prefix, timesteps, offsets=offsets))
     return validated
 
 
-@register_write_schema(TASK, "1.0")
-def _validate_task_v1_0(metadata: Mapping[str, Any], errors: list[str]) -> None:
-    inference = _inference_block(metadata)
-    if inference is None:
-        errors.append("metadata_inference: required and must be a dict")
-        return
-    task = inference.get("task")
-    if not isinstance(task, str) or not task:
-        errors.append("task: metadata_inference.task is required and must be a non-empty string")
-        return
+def _task_schema(
+    *,
+    timesteps: type[BaseModel],
+    offset_timesteps: type[BaseModel] | None = None,
+) -> _Schema:
+    """Build the task schema: the models validate the ``timesteps`` block of every dataset.
 
-    validated = _validate_task_timesteps(inference, _dataset_names(metadata) or [], task, errors)
+    *offset_timesteps* is used for the tasks in ``_OFFSET_TASKS``; a version
+    that gives none rejects them.
+    """
 
-    first = next(iter(validated.items()), None)
-    if first is not None:
-        for name, timesteps in validated.items():
-            if timesteps != first[1]:
-                errors.append(
-                    f"task: metadata_inference.{name}.timesteps differs from {first[0]!r}; "
-                    "the task is checkpoint level, so all datasets need the same timesteps",
-                )
+    def validate(metadata: Mapping[str, Any], errors: list[str]) -> None:
+        inference = _inference_block(metadata)
+        if inference is None:
+            errors.append("metadata_inference: required and must be a dict")
+            return
+        task = inference.get("task")
+        if not isinstance(task, str) or not task:
+            errors.append("task: metadata_inference.task is required and must be a non-empty string")
+            return
+
+        offsets = task in _OFFSET_TASKS
+        model = offset_timesteps if offsets else timesteps
+        if model is None:
+            errors.append(f"task: metadata_inference.task: {task!r} has no timesteps schema in this task version")
+            return
+        validated = _validate_task_timesteps(inference, _dataset_names(metadata) or [], model, errors, offsets=offsets)
+
+        first = next(iter(validated.items()), None)
+        if first is not None:
+            for name, block in validated.items():
+                if block != first[1]:
+                    errors.append(
+                        f"task: metadata_inference.{name}.timesteps differs from {first[0]!r}; "
+                        "the task is checkpoint level, so all datasets need the same timesteps",
+                    )
+
+    return validate
 
 
 # ---------------------------------------------------------------------------
-# lineage 1.0
+# lineage: model and builder (component version 3 is the one registered)
 # ---------------------------------------------------------------------------
 
 
-class _LineageEntryV1_0(_Block):
+class _LineageEntryV3(_Block):
     loading_strategy: StrictStr
     parent_uuid: StrictStr | None
 
 
-class _LineageV1_0(_Block):
+class _LineageV3(_Block):
     """The top-level keys owned by the lineage component."""
 
     uuid: Annotated[StrictStr, Field(min_length=1)]
     parent_uuid: StrictStr | None = None
-    checkpoint_lineage: list[_LineageEntryV1_0]
+    checkpoint_lineage: list[_LineageEntryV3]
 
     @model_validator(mode="after")
-    def _check_parent(self) -> "_LineageV1_0":
+    def _check_parent(self) -> "_LineageV3":
         last = self.checkpoint_lineage[-1].parent_uuid if self.checkpoint_lineage else None
         if self.parent_uuid != last:
             msg = f"parent_uuid {self.parent_uuid!r} (absent is None) differs from the last entry's ({last!r})"
@@ -398,13 +517,30 @@ class _LineageV1_0(_Block):
         return self
 
 
-@register_write_schema(LINEAGE, "1.0")
-def _validate_lineage_v1_0(metadata: Mapping[str, Any], errors: list[str]) -> None:
-    owned = {key: metadata[key] for key in ("uuid", "parent_uuid", "checkpoint_lineage") if key in metadata}
-    try:
-        _LineageV1_0.model_validate(owned)
-    except ValidationError as exc:
-        errors.extend(_format_errors("lineage", exc))
+def _lineage_schema(*, top_level: type[BaseModel]) -> _Schema:
+    """Build the lineage schema: *top_level* validates the top-level keys it has fields for."""
+
+    def validate(metadata: Mapping[str, Any], errors: list[str]) -> None:
+        owned = {key: metadata[key] for key in top_level.model_fields if key in metadata}
+        try:
+            top_level.model_validate(owned)
+        except ValidationError as exc:
+            errors.extend(_format_errors("lineage", exc))
+
+    return validate
+
+
+# ---------------------------------------------------------------------------
+# Registrations: one line per component version
+# ---------------------------------------------------------------------------
+
+_SCHEMA_BUILDERS.update({DATA: _data_schema, TASK: _task_schema, LINEAGE: _lineage_schema})
+
+register_write_schema(DATA, LAYOUT_3, block=_DatasetDataV3)
+register_write_schema(TASK, LAYOUT_3, timesteps=_TimestepsV3, offset_timesteps=_OffsetTimestepsV3)
+register_write_schema(LINEAGE, LINEAGE_ENTRIES, top_level=_LineageV3)
+
+check_component_versions(COMPONENT_VERSIONS)
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +584,12 @@ def _check_stamps(metadata: Mapping[str, Any], errors: list[str]) -> bool:
         stamp = stamps.get(component)
         if stamp is None:
             errors.append(f"component_versions.{component}: required")
+            ok = False
+        elif type(stamp) is not int or stamp < 1:
+            errors.append(
+                f"component_versions.{component}: invalid version {stamp!r}; "
+                "it must be an integer of at least 1 (not a string, bool or float)",
+            )
             ok = False
         elif stamp not in write_schema_versions(component):
             errors.append(

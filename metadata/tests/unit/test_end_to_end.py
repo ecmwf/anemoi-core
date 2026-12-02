@@ -19,6 +19,11 @@ import numpy as np
 import pytest
 
 from anemoi.metadata.checkpoint import save_metadata
+from anemoi.metadata.formats import DATA
+from anemoi.metadata.formats import LAYOUT_2
+from anemoi.metadata.formats import LINEAGE
+from anemoi.metadata.formats import LINEAGE_ENTRIES
+from anemoi.metadata.formats import TASK
 from anemoi.metadata.interface import Metadata
 
 # ---------------------------------------------------------------------------
@@ -123,7 +128,7 @@ class TestPipeline:
     def test_loaded_values(self, loaded: Metadata) -> None:
         """Checkpoint-level, task, data and section values of the F6 file after a checkpoint round-trip."""
         assert loaded.version == "2.0"
-        assert loaded.component_versions == {"data": "0.2", "task": "0.2", "lineage": "1.0"}
+        assert loaded.component_versions == {DATA: LAYOUT_2, TASK: LAYOUT_2, LINEAGE: LINEAGE_ENTRIES}
         assert loaded.sections.seeds == {"seed": 2102982546, "base_seed": 567166687}
         assert loaded.sections.run_id == "cbe2a8e3-87a2-4bf5-83fd-6ca34970ec82"
         assert loaded.task.task_name == "forecaster"

@@ -75,7 +75,7 @@ datasets have different timings, the timing of each dataset is listed.
 .. code-block:: text
 
    Version:            3.1
-   Component versions: {'data': '1.0', 'task': '1.0'}
+   Component versions: {'data': 3, 'task': 3, 'lineage': 3}
    Created at:         2026-11-23 00:00:00+00:00
 
    Task:               forecaster

@@ -26,11 +26,11 @@ new component version is one reader that reaches every data type.
 
 Component versions:
 
-* ``0.1``: legacy checkpoints without ``metadata_inference`` (reader in
+* ``1``: legacy checkpoints without ``metadata_inference`` (reader in
   :mod:`anemoi.metadata.components.legacy`).  Always gridded.
-* ``0.2``: layout of metadata format ``2.0`` (multi-dataset ``metadata_inference``).
+* ``2``: layout of metadata format ``2.0`` (multi-dataset ``metadata_inference``).
   Every dataset is gridded.
-* ``1.0``: layout of metadata format ``3.0``; adds ``data_type`` (``"gridded"`` or
+* ``3``: layout of metadata format ``3.0``; adds ``data_type`` (``"gridded"`` or
   ``"tabular"``) and ``grid_size`` (``null`` for tabular datasets).
 
 Each reader subclasses the nearest older one and overrides only what differs.
@@ -67,9 +67,15 @@ from collections.abc import Mapping
 from typing import Any
 from typing import cast
 
+from anemoi.metadata.formats import LAYOUT_2
+from anemoi.metadata.formats import LAYOUT_3
 from anemoi.metadata.registry import ComponentRegistry
 
 from .base import ComponentAdapter
+from .base import _as_dict
+from .base import _as_int
+from .base import data_frequency
+from .base import register_component_version
 
 LOG = logging.getLogger(__name__)
 
@@ -83,16 +89,6 @@ VARIABLE_CATEGORIES = _VARIABLE_TYPE_KEYS | _DERIVED_CATEGORIES
 
 GRIDDED = "gridded"
 TABULAR = "tabular"
-
-
-def _as_dict(value: object) -> dict[str, Any]:
-    """Return *value* if it is a dict, otherwise an empty dict."""
-    return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
-
-
-def _as_int(value: object) -> int | None:
-    """Return *value* if it is an int (not a bool), otherwise ``None``."""
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _find_all(node: object, key: str) -> Iterator[object]:
@@ -113,7 +109,7 @@ class DataAdapter(ComponentAdapter):
     The adapter reads **one dataset** of the checkpoint.  It varies on two
     axes, each a mixin placed in front of this class:
 
-    * a *version reader* (:class:`DataReaderV0_2` and its subclasses) knows
+    * a *version reader* (:class:`DataReaderV2` and its subclasses) knows
       where and how the metadata is stored: :meth:`recorded_data_type`,
       :meth:`variable_indices`, :meth:`output_variable_indices`,
       :meth:`variable_types`, :meth:`variables_metadata`,
@@ -321,16 +317,10 @@ class DataAdapter(ComponentAdapter):
 
         ``config.task.output_timestep`` takes precedence, then
         ``dataset.frequency``, then ``config.data.frequency``; a ``null`` value
-        is skipped.  ``None`` if none is recorded.
+        is skipped.  ``None`` if none is recorded, or if the value found is not
+        a string (see :func:`~anemoi.metadata.components.base.data_frequency`).
         """
-        config = self._section("config")
-        output_timestep = _as_dict(config.get("task")).get("output_timestep")
-        if output_timestep is not None:
-            return output_timestep
-        frequency = self._dataset_section().get("frequency")
-        if frequency is not None:
-            return frequency
-        return _as_dict(config.get("data")).get("frequency")
+        return data_frequency(self._section("config"), self._dataset_section())
 
     # ------------------------------------------------------------------
     # Categories, selection and typed variables
@@ -499,8 +489,8 @@ class DataAdapter(ComponentAdapter):
 # --------------------------------------------------------------------------
 
 
-class DataReaderV0_2(DataAdapter):
-    """Version reader for the component version ``0.2`` (metadata format ``2.0``).
+class DataReaderV2(DataAdapter):
+    """Version reader for the component version ``2`` (metadata format ``2.0``).
 
     Knows where the data values are stored: the per dataset
     ``metadata_inference.<dataset>`` block and the raw ``dataset`` dump (keyed
@@ -535,9 +525,7 @@ class DataReaderV0_2(DataAdapter):
         The dump is keyed by dataset name from format 2.0.  A tabular dataset
         has an empty block under its name, which is returned as it is.
         """
-        section = self._section("dataset")
-        nested = section.get(self._name)
-        return nested if isinstance(nested, dict) else section
+        return self._dataset_dump(self._name)
 
     def variables_metadata(self) -> dict[str, dict[str, Any]]:
         """Return per-variable metadata, with ``constant_fields`` marked ``constant_in_time``."""
@@ -563,15 +551,15 @@ class DataReaderV0_2(DataAdapter):
         return None
 
 
-class DataReaderV1_0(DataReaderV0_2):
-    """Version reader for the component version ``1.0`` (metadata format ``3.0``): ``data_type`` and ``grid_size``."""
+class DataReaderV3(DataReaderV2):
+    """Version reader for the component version ``3`` (metadata format ``3.0``): ``data_type`` and ``grid_size``."""
 
     def recorded_data_type(self) -> str:
         """Return the stored ``data_type``; ``"gridded"`` when the key is absent."""
         return self._block().get("data_type") or GRIDDED
 
     def _recorded_grid_size(self) -> int | None:
-        """Return the stored ``grid_size``, else as :meth:`DataReaderV0_2._recorded_grid_size`."""
+        """Return the stored ``grid_size``, else as :meth:`DataReaderV2._recorded_grid_size`."""
         stored = _as_int(self._block().get("grid_size"))
         return stored if stored is not None else super()._recorded_grid_size()
 
@@ -650,7 +638,7 @@ DATA_BEHAVIOURS: dict[str, type[DataAdapter]] = {
 
 
 def register_data_version(
-    version: str,
+    version: int,
     reader: type[DataAdapter],
     *,
     names: Iterable[str] | None = None,
@@ -664,8 +652,8 @@ def register_data_version(
 
     Parameters
     ----------
-    version : str
-        Component version the reader reads (e.g. ``"1.1"``).
+    version : int
+        Component version the reader reads (e.g. ``4``).
     reader : type[DataAdapter]
         Version reader, usually a subclass of the nearest older reader.
     names : Iterable[str] | None, optional
@@ -676,35 +664,22 @@ def register_data_version(
     dict[str, type[DataAdapter]]
         The registered classes by data type.
 
+    The classes are reached with ``ComponentRegistry.get("data", version, data_type)``.
+
     Examples
     --------
-    >>> class DataReaderV1_1(DataReaderV1_0):
+    >>> class DataReaderV4(DataReaderV3):
     ...     def _recorded_grid_size(self): ...
-    >>> classes = register_data_version("1.1", DataReaderV1_1)
+    >>> classes = register_data_version(4, DataReaderV4)
     >>> classes["tabular"].version
-    '1.1'
+    4
     """
-    registered: dict[str, type[DataAdapter]] = {}
-    for name in DATA_BEHAVIOURS if names is None else names:
-        behaviour = DATA_BEHAVIOURS[name]
-        adapter_cls = cast(
-            "type[DataAdapter]",
-            type(
-                f"{name.title()}V{version.replace('.', '_')}",
-                (behaviour, reader, DataAdapter),
-                {
-                    "__module__": __name__,
-                    "__doc__": f"Data adapter for {name} datasets, version {version}.",
-                },
-            ),
-        )
-        registered[name] = ComponentRegistry.register("data", version, name=name)(adapter_cls)
-    return registered
+    return register_component_version("data", version, reader, DataAdapter, DATA_BEHAVIOURS, names, module=__name__)
 
 
 def build_data_adapters(
     raw: Mapping[str, object],
-    version: str,
+    version: int,
     dataset_names: Iterable[str],
 ) -> dict[str, DataAdapter]:
     """Build one data adapter per dataset: the version reader of *version* and the dataset's behaviour.
@@ -718,7 +693,7 @@ def build_data_adapters(
     ----------
     raw : Mapping[str, Any]
         The raw metadata dictionary of the checkpoint.
-    version : str
+    version : int
         The data component version (stamped or inferred).
     dataset_names : Iterable[str]
         The datasets to build an adapter for.
@@ -750,12 +725,6 @@ def build_data_adapters(
     return adapters
 
 
-# Component version 0.2 (format 2.0) and 1.0 (format 3.0).
-_V0_2 = register_data_version("0.2", DataReaderV0_2)
-_V1_0 = register_data_version("1.0", DataReaderV1_0)
-
-GriddedV0_2 = _V0_2[GRIDDED]
-TabularV0_2 = _V0_2[TABULAR]
-
-GriddedV1_0 = _V1_0[GRIDDED]
-TabularV1_0 = _V1_0[TABULAR]
+# Layout 2 reads every dataset as gridded (it ignores ``data_type``), so it has no tabular adapter.
+register_data_version(LAYOUT_2, DataReaderV2, names=[GRIDDED])
+register_data_version(LAYOUT_3, DataReaderV3)

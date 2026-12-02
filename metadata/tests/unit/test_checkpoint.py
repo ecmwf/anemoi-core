@@ -11,6 +11,9 @@ and error handling.
 """
 
 import json
+import os
+import stat
+import tempfile
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -19,6 +22,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+import anemoi.utils.checkpoints as checkpoints_utils
 from anemoi.metadata.base import CheckpointAdapter
 from anemoi.metadata.checkpoint import extract_metadata_dict
 from anemoi.metadata.checkpoint import has_metadata
@@ -225,6 +229,172 @@ class TestRemoveMetadata:
         with pytest.raises(CheckpointError):
             remove_metadata(tmp_path / "ghost.ckpt")
 
+    @staticmethod
+    def _entries(ckpt: Path) -> dict[str, bytes]:
+        with zipfile.ZipFile(ckpt, "r") as zf:
+            return {name: zf.read(name) for name in zf.namelist()}
+
+    def test_referenced_arrays_removed_canonical(self, empty_ckpt: Callable[..., Path], f6: dict[str, Any]) -> None:
+        """Referenced arrays go with the canonical metadata entry; other entries are byte-identical."""
+        ckpt = empty_ckpt()
+        save_metadata(
+            ckpt,
+            f6,
+            supporting_arrays={"latitudes": np.arange(3.0), "longitudes": np.arange(4.0)},
+            validate=False,
+        )
+        with zipfile.ZipFile(ckpt, "a") as zf:
+            zf.writestr(f"{ckpt.stem}/data/weights.bin", b"weights")
+            zf.writestr(f"{ckpt.stem}/data/unrelated.numpy", b"unrelated array")
+        before = self._entries(ckpt)
+        referenced = {n for n in before if n.endswith(("latitudes.numpy", "longitudes.numpy"))}
+        assert len(referenced) == 2
+
+        remove_metadata(ckpt)
+
+        after = self._entries(ckpt)
+        assert set(after) == set(before) - referenced - {f"{ckpt.stem}/{DEFAULT_FOLDER}/{DEFAULT_NAME}"}
+        assert all(after[name] == before[name] for name in after)
+        assert f"{ckpt.stem}/data/unrelated.numpy" in after
+        assert has_metadata(ckpt) is False
+
+    def test_referenced_arrays_removed_nested(self, empty_ckpt: Callable[..., Path], f6: dict[str, Any]) -> None:
+        """Arrays listed per dataset (nested ``supporting_arrays_paths``) are removed too."""
+        ckpt = empty_ckpt()
+        save_metadata(
+            ckpt,
+            f6,
+            supporting_arrays={"data": {"latitudes": np.arange(3.0), "longitudes": np.arange(3.0)}},
+            validate=False,
+        )
+        assert any(n.endswith("data/latitudes.numpy") for n in self._entries(ckpt))
+
+        remove_metadata(ckpt)
+
+        assert not any(n.endswith(".numpy") for n in self._entries(ckpt))
+
+    def test_referenced_arrays_removed_legacy(self, tmp_path: Path, f6: dict[str, Any]) -> None:
+        """A legacy ``ai-models.json`` entry and the arrays it references are removed; others are kept."""
+        ckpt = tmp_path / "legacy.ckpt"
+        metadata = {
+            **f6,
+            "supporting_arrays_paths": {
+                "latitudes": {"path": "archive/latitudes.numpy", "shape": [3], "dtype": "float64"},
+            },
+        }
+        with zipfile.ZipFile(ckpt, "w") as zf:
+            zf.writestr(f"archive/{DEPRECATED_NAME}", json.dumps(metadata))
+            zf.writestr("archive/latitudes.numpy", b"lat")
+            zf.writestr("archive/unrelated.numpy", b"unrelated array")
+            zf.writestr("archive/data/weights.bin", b"weights")
+
+        remove_metadata(ckpt)
+
+        assert self._entries(ckpt) == {
+            "archive/unrelated.numpy": b"unrelated array",
+            "archive/data/weights.bin": b"weights",
+        }
+
+    def test_no_metadata_raises_and_leaves_checkpoint(self, empty_ckpt: Callable[..., Path]) -> None:
+        """A checkpoint without metadata raises CheckpointError and is left unchanged."""
+        ckpt = empty_ckpt()
+        before = ckpt.read_bytes()
+        with pytest.raises(CheckpointError, match="No metadata"):
+            remove_metadata(ckpt)
+        assert ckpt.read_bytes() == before
+        assert list(ckpt.parent.glob("*.tmp")) == []
+
+    def test_invalid_zip_raises(self, tmp_path: Path) -> None:
+        """A file that is not a ZIP archive raises CheckpointError."""
+        bad = tmp_path / "bad.ckpt"
+        bad.write_bytes(b"not a zip")
+        with pytest.raises(CheckpointError, match="Invalid checkpoint"):
+            remove_metadata(bad)
+
+
+# ---------------------------------------------------------------------------
+# The temporary file used to rebuild the checkpoint
+# ---------------------------------------------------------------------------
+
+
+class TestWorkFile:
+    """replace_metadata() and remove_metadata() build the new archive in a unique, exclusive temporary file."""
+
+    @pytest.fixture(params=["replace", "remove"])
+    def operation(self, request: pytest.FixtureRequest, f6: dict[str, Any]) -> Callable[[Path], None]:
+        if request.param == "replace":
+            return lambda ckpt: replace_metadata(ckpt, f6, validate=False)
+        return remove_metadata
+
+    def test_planted_symlink_at_old_predictable_name_is_not_followed(
+        self,
+        f6_ckpt: Path,
+        tmp_path: Path,
+        operation: Callable[[Path], None],
+    ) -> None:
+        """A symlink at the former PID-only temporary name is neither followed nor truncated."""
+        victim = tmp_path / "victim.txt"
+        victim.write_text("precious")
+        link = f6_ckpt.with_name(f"{f6_ckpt.name}.anemoi-metadata-{os.getpid()}.tmp")
+        link.symlink_to(victim)
+
+        operation(f6_ckpt)
+
+        assert victim.read_text() == "precious"
+        assert link.is_symlink()
+        assert zipfile.is_zipfile(f6_ckpt)
+
+    def test_temporary_names_differ_between_calls_and_are_removed(
+        self,
+        f6_ckpt: Path,
+        f6: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two calls use two different temporary files, both in the checkpoint's directory and gone afterwards."""
+        used: list[Path] = []
+        real = tempfile.mkstemp
+
+        def recording(*args: Any, **kwargs: Any) -> tuple[int, str]:
+            fd, name = real(*args, **kwargs)
+            used.append(Path(name))
+            return fd, name
+
+        monkeypatch.setattr(tempfile, "mkstemp", recording)
+        replace_metadata(f6_ckpt, f6, validate=False)
+        replace_metadata(f6_ckpt, f6, validate=False)
+
+        assert len(used) == 2
+        assert used[0] != used[1]
+        assert all(path.parent == f6_ckpt.parent for path in used)
+        assert not any(path.exists() for path in used)
+        assert list(f6_ckpt.parent.iterdir()) == [f6_ckpt]
+
+    def test_failure_removes_only_the_temporary_file(
+        self,
+        f6_ckpt: Path,
+        f6: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A failure while writing leaves the checkpoint untouched and no temporary file behind."""
+        before = f6_ckpt.read_bytes()
+
+        def boom(*_args: Any, **_kwargs: Any) -> None:
+            msg = "disk full"
+            raise ValueError(msg)
+
+        monkeypatch.setattr(checkpoints_utils, "save_metadata", boom)
+        with pytest.raises(CheckpointError, match="disk full"):
+            replace_metadata(f6_ckpt, f6, validate=False)
+
+        assert f6_ckpt.read_bytes() == before
+        assert list(f6_ckpt.parent.iterdir()) == [f6_ckpt]
+
+    def test_checkpoint_permissions_are_kept(self, f6_ckpt: Path, operation: Callable[[Path], None]) -> None:
+        """The rebuilt checkpoint keeps the mode of the original, not the private mode of the temporary file."""
+        f6_ckpt.chmod(0o644)
+        operation(f6_ckpt)
+        assert stat.S_IMODE(f6_ckpt.stat().st_mode) == 0o644
+
 
 # ---------------------------------------------------------------------------
 # Supporting arrays
@@ -411,9 +581,13 @@ class TestWriteContent:
 
 
 @pytest.fixture
-def f9(golden_loader: Callable[[str], dict[str, Any]]) -> dict:
-    """An F9 dict: the F8 golden file stamped as written by this package."""
-    metadata = golden_loader("f8_richer_batch")
+def f8(golden_loader: Callable[[str], dict[str, Any]]) -> dict:
+    """An F8 dict, built here: there is no F8 file, F8 is the F7 golden file (``f7_richer_batch``) plus the stamps.
+
+    "Stamps" means ``version`` set to ``CURRENT_VERSION`` and ``component_versions``
+    set to ``COMPONENT_VERSIONS``, as this package writes it.
+    """
+    metadata = golden_loader("f7_richer_batch")
     metadata["version"] = CURRENT_VERSION
     metadata["component_versions"] = dict(COMPONENT_VERSIONS)
     return metadata
@@ -422,18 +596,18 @@ def f9(golden_loader: Callable[[str], dict[str, Any]]) -> dict:
 class TestStrictWrite:
     """save_metadata and replace_metadata validate by default."""
 
-    def test_save_accepts_adapter(self, empty_ckpt: Callable[..., Path], f9: dict[str, Any]) -> None:
-        """A CheckpointAdapter over valid F9 content is validated and written."""
+    def test_save_accepts_adapter(self, empty_ckpt: Callable[..., Path], f8: dict[str, Any]) -> None:
+        """A CheckpointAdapter over valid F8 content is validated and written."""
         ckpt = empty_ckpt()
-        save_metadata(ckpt, CheckpointAdapter(f9))
+        save_metadata(ckpt, CheckpointAdapter(f8))
         assert extract_metadata_dict(ckpt)["version"] == CURRENT_VERSION
 
-    def test_save_invalid_raises_and_writes_nothing(self, empty_ckpt: Callable[..., Path], f9: dict[str, Any]) -> None:
+    def test_save_invalid_raises_and_writes_nothing(self, empty_ckpt: Callable[..., Path], f8: dict[str, Any]) -> None:
         """An invalid dict raises WriteValidationError and leaves the checkpoint without metadata."""
-        del f9["metadata_inference"]["dataset_names"]
+        del f8["metadata_inference"]["dataset_names"]
         ckpt = empty_ckpt()
         with pytest.raises(WriteValidationError, match="dataset_names"):
-            save_metadata(ckpt, f9)
+            save_metadata(ckpt, f8)
         assert has_metadata(ckpt) is False
 
     def test_save_historical_dict_rejected(self, empty_ckpt: Callable[..., Path], f6: dict[str, Any]) -> None:
@@ -443,33 +617,33 @@ class TestStrictWrite:
             save_metadata(ckpt, f6)
         assert has_metadata(ckpt) is False
 
-    def test_save_validate_false_writes_unchanged(self, empty_ckpt: Callable[..., Path], f9: dict[str, Any]) -> None:
+    def test_save_validate_false_writes_unchanged(self, empty_ckpt: Callable[..., Path], f8: dict[str, Any]) -> None:
         """validate=False writes the dict as it is, even when invalid."""
-        del f9["component_versions"]
+        del f8["component_versions"]
         ckpt = empty_ckpt()
-        save_metadata(ckpt, f9, validate=False)
+        save_metadata(ckpt, f8, validate=False)
         stored = extract_metadata_dict(ckpt)
         assert "component_versions" not in stored
         assert stored["version"] == CURRENT_VERSION
 
-    def test_replace_valid_f9(self, f6_ckpt: Path, f9: dict[str, Any]) -> None:
-        """replace_metadata writes a valid F9 dict with the current version."""
-        replace_metadata(f6_ckpt, f9)
+    def test_replace_valid_f8(self, f6_ckpt: Path, f8: dict[str, Any]) -> None:
+        """replace_metadata writes a valid F8 dict with the current version."""
+        replace_metadata(f6_ckpt, f8)
         stored = extract_metadata_dict(f6_ckpt)
         assert stored["version"] == CURRENT_VERSION
         assert stored["component_versions"] == COMPONENT_VERSIONS
 
-    def test_replace_without_version_is_stamped(self, f6_ckpt: Path, f9: dict[str, Any]) -> None:
+    def test_replace_without_version_is_stamped(self, f6_ckpt: Path, f8: dict[str, Any]) -> None:
         """A missing version is set by the strict writer (the low-level writer would refuse)."""
-        del f9["version"]
-        replace_metadata(f6_ckpt, f9)
+        del f8["version"]
+        replace_metadata(f6_ckpt, f8)
         assert extract_metadata_dict(f6_ckpt)["version"] == CURRENT_VERSION
 
-    def test_replace_invalid_leaves_checkpoint_untouched(self, f6_ckpt: Path, f9: dict[str, Any]) -> None:
+    def test_replace_invalid_leaves_checkpoint_untouched(self, f6_ckpt: Path, f8: dict[str, Any]) -> None:
         """A rejected replace keeps the stored metadata."""
-        f9["metadata_inference"]["data"]["data_type"] = "image"
+        f8["metadata_inference"]["data"]["data_type"] = "image"
         with pytest.raises(WriteValidationError, match="data_type"):
-            replace_metadata(f6_ckpt, f9)
+            replace_metadata(f6_ckpt, f8)
         assert extract_metadata_dict(f6_ckpt)["version"] == "2.0"
 
 
@@ -621,6 +795,60 @@ class TestPrefixCollisionGuard:
         # The similarly-named directory's file should survive.
         with zipfile.ZipFile(ckpt, "r") as zf:
             assert "archive/anemoi-metadata-old/foo.numpy" in zf.namelist()
+
+
+class TestCopyPreservesEntries:
+    """Copied entries are streamed and keep their name, date_time and compression."""
+
+    DATE_TIME = (2020, 5, 17, 8, 30, 12)
+
+    @pytest.fixture
+    def deflated_ckpt(self, empty_ckpt: Callable[..., Path], f6: dict[str, Any]) -> tuple[Path, bytes]:
+        ckpt = empty_ckpt()
+        payload = b"weights " * 5000
+        info = zipfile.ZipInfo(f"{ckpt.stem}/data/weights.bin", self.DATE_TIME)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        with zipfile.ZipFile(ckpt, "a") as zf:
+            zf.writestr(info, payload)
+        save_metadata(ckpt, f6, validate=False)
+        return ckpt, payload
+
+    def _check(self, ckpt: Path, payload: bytes) -> None:
+        with zipfile.ZipFile(ckpt, "r") as zf:
+            info = zf.getinfo(f"{ckpt.stem}/data/weights.bin")
+            assert info.compress_type == zipfile.ZIP_DEFLATED
+            assert info.date_time == self.DATE_TIME
+            assert zf.read(info) == payload
+            assert zf.testzip() is None
+
+    def test_replace_keeps_deflated_entry(self, deflated_ckpt: tuple[Path, bytes], f6: dict[str, Any]) -> None:
+        ckpt, payload = deflated_ckpt
+        replace_metadata(ckpt, f6, validate=False)
+        self._check(ckpt, payload)
+
+    def test_remove_keeps_deflated_entry(self, deflated_ckpt: tuple[Path, bytes]) -> None:
+        ckpt, payload = deflated_ckpt
+        remove_metadata(ckpt)
+        self._check(ckpt, payload)
+
+    def test_entries_are_not_read_into_memory(
+        self,
+        deflated_ckpt: tuple[Path, bytes],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Only the metadata entry is read in full; other entries go through open()."""
+        ckpt, _ = deflated_ckpt
+        read_names: list[str] = []
+        original_read = zipfile.ZipFile.read
+
+        def recording_read(self: zipfile.ZipFile, name: str | zipfile.ZipInfo, pwd: bytes | None = None) -> bytes:
+            read_names.append(name.filename if isinstance(name, zipfile.ZipInfo) else name)
+            return original_read(self, name, pwd)
+
+        monkeypatch.setattr(zipfile.ZipFile, "read", recording_read)
+        remove_metadata(ckpt)
+
+        assert all(Path(name).name == DEFAULT_NAME for name in read_names)
 
 
 class TestEditCommandFailure:

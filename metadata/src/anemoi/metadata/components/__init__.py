@@ -17,14 +17,21 @@ Data and task adapters vary on two axes, the layout version and a name (the
 dataset's ``data_type``, the task name).  To add a component version of either:
 
 1. In the component's module, subclass the nearest existing version reader
-   (``DataReaderV1_0``, ``TaskReaderV1_0``) and override only what differs.
+   (``DataReaderV3``, ``TaskReaderV3``) and override only what differs.
 2. Register it with ``register_data_version(version, reader)`` or
    ``register_task_version(version, reader)``, which combines it with every
    behaviour.
-3. Add a golden fixture and bump the stamp written for the component.
+3. To write it, register its write schema with ``register_write_schema`` and
+   set ``COMPONENT_VERSIONS`` in :mod:`anemoi.metadata.write_schema`; to infer
+   it for unstamped files, edit ``INFERENCE_TABLE`` in
+   :mod:`anemoi.metadata.formats`.  Add a golden fixture.
+
+The classes are not module attributes: get one with
+``ComponentRegistry.get(component, version, name)``.
 
 The lineage component has one adapter per version, registered with
-``ComponentRegistry.register("lineage", version)``.  A value that older
+``ComponentRegistry.register("lineage", version)``; its inferred version is
+:func:`~anemoi.metadata.components.lineage.inferred_lineage_version`.  A value that older
 component versions do not record and cannot fall back on is gated with
 :func:`~anemoi.metadata.components.base.requires`.
 

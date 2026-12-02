@@ -13,21 +13,29 @@ from typing import Any
 
 import pytest
 
-from anemoi.metadata.components.task import AutoencoderV1_0
-from anemoi.metadata.components.task import ForecasterV0_2
-from anemoi.metadata.components.task import ForecasterV1_0
-from anemoi.metadata.components.task import OffsetForecasterV0_2
 from anemoi.metadata.components.task import TaskAdapter
-from anemoi.metadata.components.task import TaskReaderV1_0
+from anemoi.metadata.components.task import TaskReaderV3
 from anemoi.metadata.components.task import TaskTiming
 from anemoi.metadata.components.task import TaskTimingError
-from anemoi.metadata.components.task import TaskV0_2
-from anemoi.metadata.components.task import TemporalDownscalerV0_2
-from anemoi.metadata.components.task import TemporalDownscalerV1_0
 from anemoi.metadata.components.task import build_task_adapter
 from anemoi.metadata.components.task import register_task_version
+from anemoi.metadata.formats import LAYOUT_2
+from anemoi.metadata.formats import LAYOUT_3
+from anemoi.metadata.formats import TASK
 from anemoi.metadata.formats import component_versions
 from anemoi.metadata.registry import ComponentRegistry
+from anemoi.metadata.write_schema import COMPONENT_VERSIONS
+
+ForecasterV2 = ComponentRegistry.get(TASK, LAYOUT_2, "forecaster")
+OffsetForecasterV2 = ComponentRegistry.get(TASK, LAYOUT_2, "offset-forecaster")
+TaskV2 = ComponentRegistry.get(TASK, LAYOUT_2)
+TemporalDownscalerV2 = ComponentRegistry.get(TASK, LAYOUT_2, "temporal-downscaler")
+AutoencoderV3 = ComponentRegistry.get(TASK, LAYOUT_3, "autoencoder")
+ForecasterV3 = ComponentRegistry.get(TASK, LAYOUT_3, "forecaster")
+TemporalDownscalerV3 = ComponentRegistry.get(TASK, LAYOUT_3, "temporal-downscaler")
+
+#: Every task version that has a named adapter: from layout 2 to the one written.
+NAMED_TASK_VERSIONS = list(range(LAYOUT_2, COMPONENT_VERSIONS[TASK] + 1))
 
 H = datetime.timedelta(hours=1)
 ZERO = datetime.timedelta(0)
@@ -49,15 +57,15 @@ def timesteps_of(raw: dict[str, Any], dataset: str = "data") -> dict[str, Any]:
 
 
 class TestRegistration:
-    @pytest.mark.parametrize("version", ["0.2", "1.0"])
+    @pytest.mark.parametrize("version", NAMED_TASK_VERSIONS)
     @pytest.mark.parametrize(
         "name",
         ["forecaster", "offset-forecaster", "temporal-downscaler", "timeless", "autoencoder"],
     )
-    def test_named_adapters_exist_for_both_versions(
+    def test_named_adapters_exist_for_every_version(
         self,
         name: str,
-        version: str,
+        version: int,
         golden_loader: Callable[[str], dict[str, Any]],
     ) -> None:
         adapter = ComponentRegistry.get("task", version, name)
@@ -72,11 +80,12 @@ class TestRegistration:
     ) -> None:
         """A reader registered for a new component version is used by every task name."""
 
-        class NextTaskReader(TaskReaderV1_0):
+        class NextTaskReader(TaskReaderV3):
             def _timesteps(self, dataset_name: str) -> dict[str, Any]:
                 return {**super()._timesteps(dataset_name), "timestep": "3h"}
 
-        register_task_version("1.1", NextTaskReader)
+        new = ComponentRegistry.newest_version(TASK) + 1
+        register_task_version(new, NextTaskReader)
 
         for fixture, name in [
             ("f6_main", "forecaster"),
@@ -88,15 +97,15 @@ class TestRegistration:
         ]:
             raw = golden_loader(fixture)
             raw["metadata_inference"]["task"] = name
-            raw["component_versions"] = {"task": "1.1"}
+            raw["component_versions"] = {TASK: new}
             task = make_task(raw)
-            assert task.version == "1.1"
+            assert task.version == new
             assert task.timestep() == "3h", name
             assert task.task_name == name
 
         # The task names still behave as before on top of the new reader.
         raw = golden_loader("f6_main")
-        raw["component_versions"] = {"task": "1.1"}
+        raw["component_versions"] = {TASK: new}
         task = make_task(raw)
         assert task.output_offsets == [3 * H]
         raw["metadata_inference"]["task"] = "temporal-downscaler"
@@ -113,7 +122,7 @@ class TestRegistration:
         raw["metadata_inference"]["task"] = "brand-new-task"
         with pytest.warns(UserWarning, match="brand-new-task"):
             task = make_task(raw)
-        assert type(task) is TaskV0_2
+        assert type(task) is TaskV2
         # The base adapter still reads the generic timing.
         assert task.n_step_input == 2
         assert task.timestep() == "6h"
@@ -123,10 +132,10 @@ class TestRegistration:
     @pytest.mark.parametrize(
         ("fixture", "cls"),
         [
-            ("f3_single_dataset", "ForecasterV0_2"),
-            ("f5_offsets", "OffsetForecasterV0_2"),
-            ("f3_temporal_downscaler", "TemporalDownscalerV0_2"),
-            ("f8_richer_batch", "ForecasterV1_0"),
+            ("f3_single_dataset", "ForecasterV2"),
+            ("f5_offsets", "OffsetForecasterV2"),
+            ("f3_temporal_downscaler", "TemporalDownscalerV2"),
+            ("f7_richer_batch", "ForecasterV3"),
         ],
     )
     def test_golden_fixture_selects_adapter(
@@ -139,12 +148,12 @@ class TestRegistration:
 
     @pytest.mark.parametrize(
         ("version", "cls"),
-        [("0.2", TemporalDownscalerV0_2), ("1.0", TemporalDownscalerV1_0)],
+        [(2, TemporalDownscalerV2), (3, TemporalDownscalerV3)],
     )
     def test_time_interpolator_is_read_as_temporal_downscaler(
         self,
         golden_loader: Callable[[str], dict[str, Any]],
-        version: str,
+        version: int,
         cls: type[TaskAdapter],
     ) -> None:
         """``time-interpolator`` is an alias: same class, no warning, recorded name kept."""
@@ -174,7 +183,7 @@ class TestTaskName:
             ("f4_task_top_level", "forecaster"),  # top-level task, metadata_inference.task is null
             ("f5_offsets", "offset-forecaster"),
             ("f6_main", "forecaster"),
-            ("f8_richer_batch", "forecaster"),
+            ("f7_richer_batch", "forecaster"),
         ],
     )
     def test_name_on_golden(self, golden_loader: Callable[[str], dict[str, Any]], fixture: str, expected: str) -> None:
@@ -184,20 +193,20 @@ class TestTaskName:
         raw = golden_loader("f4_task_top_level")
         raw["metadata_inference"]["task"] = "offset-forecaster"
         raw["task"] = "forecaster"
-        assert TaskV0_2(raw).task_name == "offset-forecaster"
+        assert TaskV2(raw).task_name == "offset-forecaster"
 
     def test_top_level_used_when_inference_task_is_null(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
         raw = golden_loader("f4_task_top_level")
         assert raw["metadata_inference"]["task"] is None
         assert raw["task"] == "forecaster"
         raw["task"] = "autoencoder"
-        assert TaskV0_2(raw).task_name == "autoencoder"
+        assert TaskV2(raw).task_name == "autoencoder"
 
     def test_default_is_forecaster(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
         raw = golden_loader("f2_early")
         assert "task" not in raw
         assert make_task(raw).task_name == "forecaster"
-        assert type(make_task(raw)) is ForecasterV0_2
+        assert type(make_task(raw)) is ForecasterV2
 
 
 # ---------------------------------------------------------------------------
@@ -241,10 +250,10 @@ class TestForecasterTiming:
         assert task.rollout_shift == 6 * H
         assert task.advance_map == {"outin": [(0, 1)], "inin": [(1, 0)]}
 
-    def test_f8_richer_batch(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
-        raw = golden_loader("f8_richer_batch")
+    def test_f7_richer_batch(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
+        raw = golden_loader("f7_richer_batch")
         task = make_task(raw)
-        assert type(task) is ForecasterV1_0
+        assert type(task) is ForecasterV3
         assert task.dataset_names() == ["data", "obs"]
         assert task.n_step_input == 2
         assert task.n_step_output == 1
@@ -332,15 +341,15 @@ class TestOffsetForecasterTiming:
     def test_offsets_are_not_dropped_on_generic_adapter(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
         """G2: the generic adapter ignores them; only the offset forecaster adapter reads them."""
         raw = golden_loader("f5_offsets")
-        assert TaskV0_2(raw).input_offsets is None
-        assert OffsetForecasterV0_2(raw).input_offsets == [-6 * H, ZERO]
+        assert TaskV2(raw).input_offsets is None
+        assert OffsetForecasterV2(raw).input_offsets == [-6 * H, ZERO]
 
 
 class TestTemporalDownscalerTiming:
     def test_f3_temporal_downscaler(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
         raw = golden_loader("f3_temporal_downscaler")
         task = make_task(raw)
-        assert type(task) is TemporalDownscalerV0_2
+        assert type(task) is TemporalDownscalerV2
         assert task.timestep() == "6h"
         assert task.input_relative_date_indices() == [0, 2]
         assert task.output_relative_date_indices() == [1, 2]
@@ -360,10 +369,10 @@ class TestTemporalDownscalerTiming:
         assert task.lagged == [ZERO, 12 * H]
 
     @staticmethod
-    def single_dataset(raw: dict[str, Any]) -> TemporalDownscalerV0_2:
+    def single_dataset(raw: dict[str, Any]) -> TemporalDownscalerV2:
         """Without ``dataset_names`` the explicit times come from the config, not the relative indices."""
         del raw["metadata_inference"]["dataset_names"]
-        return TemporalDownscalerV0_2(raw)
+        return TemporalDownscalerV2(raw)
 
     def test_real_layout_with_task_config(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
         """Inputs 6h apart, outputs hourly: explicit times in ``config.task`` are in ``output_timestep`` units."""
@@ -459,7 +468,7 @@ class TestTemporalDownscalerTiming:
     def test_temporal_downscaler_name(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
         raw = golden_loader("f3_temporal_downscaler")
         raw["metadata_inference"]["task"] = "temporal-downscaler"
-        assert type(make_task(raw)) is TemporalDownscalerV0_2
+        assert type(make_task(raw)) is TemporalDownscalerV2
 
 
 class TestTimelessTiming:
@@ -478,7 +487,7 @@ class TestTimelessTiming:
 
     def test_timeless(self, raw: dict[str, Any]) -> None:
         task = make_task(raw)
-        assert type(task) is AutoencoderV1_0
+        assert type(task) is AutoencoderV3
         assert task.timestep() == "0H"
         assert task.n_step_input == 1
         assert task.n_step_output == 1
@@ -489,7 +498,7 @@ class TestTimelessTiming:
     def test_timeless_defaults_without_timesteps(self, raw: dict[str, Any]) -> None:
         del raw["metadata_inference"]["data"]["timesteps"]
         task = make_task(raw)
-        assert type(task) is AutoencoderV1_0
+        assert type(task) is AutoencoderV3
         assert task.timestep() == "0H"
         assert task.n_step_input == 1
         assert task.n_step_output == 1
@@ -712,12 +721,221 @@ class TestCopies:
         assert timing != "x"
 
 
+TIMING_REQUIRED = [
+    "timestep",
+    "relative_date_indices_training",
+    "input_relative_date_indices",
+    "output_relative_date_indices",
+    "n_step_input",
+    "n_step_output",
+    "lagged",
+]
+TIMING_OPTIONAL = [
+    "input_offsets",
+    "output_offsets",
+    "rollout_shift",
+    "advance_map",
+    "input_explicit_times",
+    "target_explicit_times",
+]
+#: Fields holding a list or a dict: copied in, copied out.
+TIMING_MUTABLE = [
+    "relative_date_indices_training",
+    "input_relative_date_indices",
+    "output_relative_date_indices",
+    "lagged",
+    "input_offsets",
+    "output_offsets",
+    "advance_map",
+    "input_explicit_times",
+    "target_explicit_times",
+]
+
+
+def timing_kwargs() -> dict[str, Any]:
+    """Every field of a TaskTiming, with fresh lists and dicts."""
+    return {
+        "timestep": "6h",
+        "relative_date_indices_training": [0, 1, 2],
+        "input_relative_date_indices": [0, 1],
+        "output_relative_date_indices": [2],
+        "n_step_input": 2,
+        "n_step_output": 1,
+        "lagged": [-6 * H, ZERO],
+        "input_offsets": [-6 * H, ZERO],
+        "output_offsets": [6 * H],
+        "rollout_shift": 6 * H,
+        "advance_map": {"inin": [(1, 0)], "outin": [(0, 1)]},
+        "input_explicit_times": [0, 1],
+        "target_explicit_times": [2],
+    }
+
+
+def mutate(value: Any) -> None:
+    """Change a list or a dict (and the lists in it) in place."""
+    if isinstance(value, dict):
+        for item in value.values():
+            item.append((9, 9))
+        value["extra"] = []
+    else:
+        value.append(value[0])
+
+
+class TestTaskTimingContract:
+    """The public behaviour of TaskTiming: arguments, copies, equality, repr and hashing."""
+
+    def test_constructor_arguments_and_defaults(self) -> None:
+        import inspect
+
+        parameters = inspect.signature(TaskTiming).parameters
+        assert list(parameters) == TIMING_REQUIRED + TIMING_OPTIONAL
+        assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in parameters.values())
+        assert [n for n, p in parameters.items() if p.default is inspect.Parameter.empty] == TIMING_REQUIRED
+        assert all(parameters[n].default is None for n in TIMING_OPTIONAL)
+
+    def test_positional_arguments_are_refused(self) -> None:
+        with pytest.raises(TypeError):
+            TaskTiming("6h", [], [], [], None, None, None)  # type: ignore[misc]
+
+    def test_required_arguments_are_required(self) -> None:
+        for name in TIMING_REQUIRED:
+            kwargs = timing_kwargs()
+            del kwargs[name]
+            with pytest.raises(TypeError):
+                TaskTiming(**kwargs)
+
+    def test_optional_arguments_default_to_none(self) -> None:
+        timing = TaskTiming(**{k: v for k, v in timing_kwargs().items() if k in TIMING_REQUIRED})
+        for name in TIMING_OPTIONAL:
+            assert getattr(timing, name) is None
+
+    def test_values_are_exposed_unchanged(self) -> None:
+        timing = TaskTiming(**timing_kwargs())
+        for name, value in timing_kwargs().items():
+            assert getattr(timing, name) == value
+        assert timing.timestep_delta == 6 * H
+
+    def test_none_values_are_kept(self) -> None:
+        timing = TaskTiming(**{**timing_kwargs(), "timestep": None, "lagged": None, "n_step_input": None})
+        assert timing.timestep is None
+        assert timing.timestep_delta is None
+        assert timing.lagged is None
+        assert timing.n_step_input is None
+
+    def test_tuples_are_read_as_lists(self) -> None:
+        timing = TaskTiming(**{**timing_kwargs(), "input_relative_date_indices": (0, 1), "lagged": (ZERO,)})
+        assert timing.input_relative_date_indices == [0, 1]
+        assert timing.lagged == [ZERO]
+
+    @pytest.mark.parametrize("name", TIMING_MUTABLE)
+    def test_constructor_inputs_are_copied(self, name: str) -> None:
+        kwargs = timing_kwargs()
+        timing = TaskTiming(**kwargs)
+        mutate(kwargs[name])
+        assert getattr(timing, name) == timing_kwargs()[name]
+        assert timing == TaskTiming(**timing_kwargs())
+
+    @pytest.mark.parametrize("name", TIMING_MUTABLE)
+    def test_returned_values_are_copies(self, name: str) -> None:
+        timing = TaskTiming(**timing_kwargs())
+        returned = getattr(timing, name)
+        mutate(returned)
+        assert getattr(timing, name) == timing_kwargs()[name]
+        assert getattr(timing, name) is not getattr(timing, name)
+        assert timing == TaskTiming(**timing_kwargs())
+
+    def test_every_list_or_dict_field_is_copied(self) -> None:
+        """A list or dict field declared without ``_copied`` would hand out its stored object."""
+        import dataclasses
+
+        timing = TaskTiming(**timing_kwargs())
+        container_fields = [
+            f.name for f in dataclasses.fields(TaskTiming) if isinstance(timing_kwargs()[f.name], list | dict)
+        ]
+        assert sorted(container_fields) == sorted(TIMING_MUTABLE)
+        for name in container_fields:
+            assert getattr(timing, name) is not getattr(timing, name)
+
+    def test_attributes_are_read_only(self) -> None:
+        timing = TaskTiming(**timing_kwargs())
+        for name in [*TIMING_REQUIRED, *TIMING_OPTIONAL, "timestep_delta"]:
+            with pytest.raises(AttributeError):
+                setattr(timing, name, None)
+
+    def test_equality(self) -> None:
+        assert TaskTiming(**timing_kwargs()) == TaskTiming(**timing_kwargs())
+        assert TaskTiming(**timing_kwargs()) != "x"
+        assert TaskTiming(**timing_kwargs()) != timing_kwargs()
+        assert TaskTiming(**timing_kwargs()) != None  # noqa: E711
+
+    def test_equality_ignores_the_order_of_advance_map_keys(self) -> None:
+        a = TaskTiming(**{**timing_kwargs(), "advance_map": {"inin": [(1, 0)], "outin": [(0, 1)]}})
+        b = TaskTiming(**{**timing_kwargs(), "advance_map": {"outin": [(0, 1)], "inin": [(1, 0)]}})
+        assert a == b
+
+    @pytest.mark.parametrize("name", [*TIMING_REQUIRED, *TIMING_OPTIONAL])
+    def test_equality_sees_every_field(self, name: str) -> None:
+        changed: dict[str, Any] = {
+            "timestep": "12h",
+            "relative_date_indices_training": [0, 1],
+            "input_relative_date_indices": [0],
+            "output_relative_date_indices": [1],
+            "n_step_input": 3,
+            "n_step_output": 2,
+            "lagged": [ZERO],
+            "input_offsets": [H],
+            "output_offsets": [12 * H],
+            "rollout_shift": 12 * H,
+            "advance_map": {"inin": [(1, 0)]},
+            "input_explicit_times": [0],
+            "target_explicit_times": [1],
+        }
+        assert set(changed) == set(TIMING_REQUIRED + TIMING_OPTIONAL)
+        assert TaskTiming(**{**timing_kwargs(), name: changed[name]}) != TaskTiming(**timing_kwargs())
+
+    def test_none_differs_from_empty(self) -> None:
+        assert TaskTiming(**{**timing_kwargs(), "lagged": None}) != TaskTiming(**{**timing_kwargs(), "lagged": []})
+        assert TaskTiming(**{**timing_kwargs(), "advance_map": None}) != TaskTiming(
+            **{**timing_kwargs(), "advance_map": {}},
+        )
+
+    def test_repr(self) -> None:
+        assert repr(TaskTiming(**timing_kwargs())) == (
+            "TaskTiming(timestep='6h', n_step_input=2, n_step_output=1, "
+            "input_relative_date_indices=[0, 1], output_relative_date_indices=[2])"
+        )
+
+    def test_repr_with_missing_values(self) -> None:
+        timing = TaskTiming(
+            timestep=None,
+            relative_date_indices_training=[],
+            input_relative_date_indices=[],
+            output_relative_date_indices=[],
+            n_step_input=None,
+            n_step_output=None,
+            lagged=None,
+        )
+        assert repr(timing) == (
+            "TaskTiming(timestep=None, n_step_input=None, n_step_output=None, "
+            "input_relative_date_indices=[], output_relative_date_indices=[])"
+        )
+
+    def test_not_hashable(self) -> None:
+        from collections.abc import Hashable
+
+        timing = TaskTiming(**timing_kwargs())
+        with pytest.raises(TypeError):
+            hash(timing)
+        assert not isinstance(timing, Hashable)
+        assert TaskTiming.__hash__ is None
+
+
 class TestLenientRead:
     def test_legacy_without_inference_block_reads_from_config(
         self,
         golden_loader: Callable[[str], dict[str, Any]],
     ) -> None:
-        task = TaskV0_2(golden_loader("f1_single_dataset"))
+        task = TaskV2(golden_loader("f1_single_dataset"))
         assert task.dataset_names() == []
         assert task.task_name == "forecaster"
         assert task.timestep() == "24h"
@@ -729,12 +947,12 @@ class TestLenientRead:
         raw = golden_loader("f0_ai_models")
         raw["config"].pop("training", None)
         raw["config"].pop("task", None)
-        task = TaskV0_2(raw)
+        task = TaskV2(raw)
         assert task.n_step_input is None
         assert task.input_relative_date_indices() == []
 
     def test_no_warning_for_known_names(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
-        for fixture in ("f3_single_dataset", "f5_offsets", "f6_main", "f8_richer_batch"):
+        for fixture in ("f3_single_dataset", "f5_offsets", "f6_main", "f7_richer_batch"):
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
                 make_task(golden_loader(fixture))

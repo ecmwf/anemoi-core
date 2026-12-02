@@ -57,13 +57,13 @@ class TestDataType:
             assert not data.is_tabular()
 
     def test_3_0_stored_data_type(self) -> None:
-        gridded, tabular = adapter("f8_richer_batch", "data"), adapter("f8_richer_batch", "obs")
+        gridded, tabular = adapter("f7_richer_batch", "data"), adapter("f7_richer_batch", "obs")
         assert (gridded.data_type(), tabular.data_type()) == ("gridded", "tabular")
         assert gridded.is_gridded() and not gridded.is_tabular()
         assert tabular.is_tabular() and not tabular.is_gridded()
 
     def test_3_0_missing_data_type_defaults_to_gridded(self) -> None:
-        raw = load_golden("f8_richer_batch")
+        raw = load_golden("f7_richer_batch")
         del raw["metadata_inference"]["data"]["data_type"]
         assert data_of(raw, "data").data_type() == "gridded"
 
@@ -101,7 +101,7 @@ class TestIndices:
         assert variables[-2:] == ["cp", "tp"]
         assert variables[: len(data.variable_indices())] == list(data.input_index_to_variable().values())
 
-    @pytest.mark.parametrize("name", ["f3_single_dataset", "f4_task_top_level", "f6_main", "f8_richer_batch"])
+    @pytest.mark.parametrize("name", ["f3_single_dataset", "f4_task_top_level", "f6_main", "f7_richer_batch"])
     def test_prognostic_masks_match_stored_model_indices(self, name: str) -> None:
         """The masks equal the full index collection written by training (``model.*.prognostic``)."""
         data = adapter(name, "data")
@@ -121,7 +121,7 @@ class TestIndices:
         assert set(cerra.variables()) >= set(cerra.variable_types()["prognostic"])
 
     def test_input_only_dataset_has_empty_outputs(self) -> None:
-        raw = load_golden("f8_richer_batch")
+        raw = load_golden("f7_richer_batch")
         raw["metadata_inference"]["obs"]["data_indices"]["output"] = {}
         data = data_of(raw, "obs")
         assert data.is_input_only()
@@ -130,7 +130,7 @@ class TestIndices:
         assert data.prognostic_output_mask() == []
         assert data.prognostic_input_mask() == []
         assert data.variables() == list(data.variable_indices())
-        assert not adapter("f8_richer_batch", "obs").is_input_only()
+        assert not adapter("f7_richer_batch", "obs").is_input_only()
 
     def test_missing_data_indices_gives_empty_values(self) -> None:
         raw = load_golden("f6_main")
@@ -149,11 +149,11 @@ class TestIndices:
 
 class TestGridSize:
     def test_stored_grid_size_3_0(self) -> None:
-        data = adapter("f8_richer_batch", "data")
+        data = adapter("f7_richer_batch", "data")
         assert data.grid_size() == 40320
 
     def test_stored_wins_over_derived(self) -> None:
-        raw = load_golden("f8_richer_batch")
+        raw = load_golden("f7_richer_batch")
         raw["metadata_inference"]["data"]["grid_size"] = 7
         assert data_of(raw, "data").grid_size() == 7
 
@@ -178,15 +178,15 @@ class TestGridSize:
         assert data_of(raw).grid_size() is None
 
     def test_3_0_null_grid_size_falls_back_for_gridded(self) -> None:
-        raw = load_golden("f8_richer_batch")
+        raw = load_golden("f7_richer_batch")
         raw["metadata_inference"]["data"]["grid_size"] = None
         assert data_of(raw, "data").grid_size() == 40320
 
     def test_tabular_is_none(self) -> None:
-        assert adapter("f8_richer_batch", "obs").grid_size() is None
+        assert adapter("f7_richer_batch", "obs").grid_size() is None
 
     def test_tabular_ignores_stray_shape_values(self) -> None:
-        raw = load_golden("f8_richer_batch")
+        raw = load_golden("f7_richer_batch")
         raw["metadata_inference"]["obs"]["shapes"] = {"grid": 5}
         assert data_of(raw, "obs").grid_size() is None
 
@@ -262,17 +262,17 @@ class TestDataRequest:
         assert data.is_gridded()
 
     def test_tabular_is_not_applicable(self) -> None:
-        obs = adapter("f8_richer_batch", "obs")
+        obs = adapter("f7_richer_batch", "obs")
         assert obs.data_request() is None
         assert obs.grid() is None
         assert obs.area() is None
         assert obs.grid_size() is None
         # Gridded dataset in the same checkpoint is unaffected.
-        assert adapter("f8_richer_batch", "data").grid() == "O96"
+        assert adapter("f7_richer_batch", "data").grid() == "O96"
 
     def test_not_applicable_is_distinct_from_not_recorded(self) -> None:
-        tabular = adapter("f8_richer_batch", "obs")
-        raw = load_golden("f8_richer_batch")
+        tabular = adapter("f7_richer_batch", "obs")
+        raw = load_golden("f7_richer_batch")
         del raw["dataset"]["data"]["specific"]
         recorded_nothing = data_of(raw, "data")
         assert tabular.data_request() is None
@@ -302,7 +302,7 @@ class TestRawValues:
         assert "not-a-variable" not in metadata
 
     def test_tabular_has_no_variables_metadata(self) -> None:
-        data = adapter("f8_richer_batch", "obs")
+        data = adapter("f7_richer_batch", "obs")
         assert data.variables_metadata() == {}
         assert data.accumulations() == []
         assert data.computed_forcings() == []
@@ -342,7 +342,7 @@ class TestRawValues:
         assert data_of(raw).data_frequency() == "3h"
 
     def test_data_frequency_handles_missing_config(self) -> None:
-        raw = load_golden("f8_richer_batch")
+        raw = load_golden("f7_richer_batch")
         del raw["config"]
         assert data_of(raw, "data").data_frequency() == "6h"
         assert data_of(raw, "obs").data_frequency() is None
@@ -377,7 +377,7 @@ class TestCategories:
         assert categories["target"] == []
 
     def test_empty_derived_categories_are_dropped(self) -> None:
-        categories = adapter("f8_richer_batch", "obs").variable_categories()
+        categories = adapter("f7_richer_batch", "obs").variable_categories()
         assert set(categories) == {"forcing", "prognostic", "diagnostic", "target"}
 
     def test_per_variable(self) -> None:
@@ -430,7 +430,7 @@ class TestSelectVariables:
 
     def test_known_but_empty_category_is_fine(self) -> None:
         assert adapter("f6_main").select_variables(include=["target"]) == []
-        assert adapter("f8_richer_batch", "obs").select_variables(include=["constant"]) == []
+        assert adapter("f7_richer_batch", "obs").select_variables(include=["constant"]) == []
 
     @pytest.mark.parametrize("bad", ["progn", "2t", "prognostic+typo", "prognostic+", ""])
     def test_unknown_names_raise_in_include(self, bad: str) -> None:
@@ -452,8 +452,8 @@ class TestSelectVariables:
         assert all(category in str(error.value) for category in VARIABLE_CATEGORIES)
 
     def test_per_dataset(self) -> None:
-        assert adapter("f8_richer_batch", "obs").select_variables(include=["diagnostic"]) == ["tp"]
-        assert adapter("f8_richer_batch", "data").select_variables(include=["diagnostic"]) == ["cp", "tp"]
+        assert adapter("f7_richer_batch", "obs").select_variables(include=["diagnostic"]) == ["tp"]
+        assert adapter("f7_richer_batch", "data").select_variables(include=["diagnostic"]) == ["cp", "tp"]
 
 
 class TestTypedVariables:

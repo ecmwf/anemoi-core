@@ -652,7 +652,7 @@ class Metadata:
         return self._raw.version
 
     @property
-    def component_versions(self) -> dict[str, str]:
+    def component_versions(self) -> dict[str, int]:
         """Version of each structured component (``data``, ``task``, ``lineage``): stamped, else inferred."""
         return self._raw.component_versions
 

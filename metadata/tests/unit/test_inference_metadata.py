@@ -51,7 +51,7 @@ class TestDataAdapter:
         self,
         golden_loader: Callable[[str], dict[str, Any]],
     ) -> None:
-        raw = golden_loader("f8_richer_batch")
+        raw = golden_loader("f7_richer_batch")
         raw["metadata_inference"]["data"]["grid_size"] = None
         del raw["dataset"]["data"]["shape"]
         assert data_of(raw).grid_size() is None

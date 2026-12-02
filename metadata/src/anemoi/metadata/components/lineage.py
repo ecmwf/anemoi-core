@@ -16,28 +16,28 @@ and the ``uuid`` of the file loaded).  The checkpoint callback writes ``uuid``
 when it saves; the loading code writes the other two.  It is a checkpoint
 level component with one adapter per version.
 
-Component versions, inferred from the content of an unstamped file
-(:func:`anemoi.metadata.formats.inferred_version`):
+Component versions, named in :mod:`anemoi.metadata.formats`, inferred from the
+content of an unstamped file (:func:`inferred_lineage_version`):
 
-* ``0.1``: nothing recorded (formats F0 and some F1).  Every value raises
+* ``1``: nothing recorded (formats F0 and some F1).  Every value raises
   :class:`~anemoi.metadata.exceptions.VersionError`.
-* ``0.2``: ``uuid`` recorded, and ``parent_uuid`` when the run was warm started
+* ``2``: ``uuid`` recorded, and ``parent_uuid`` when the run was warm started
   from a checkpoint (formats F1 to F5, and the later ones until the lineage
   list).  There is no ``checkpoint_lineage``: :attr:`LineageAdapter.entries` raises.
-* ``1.0``: ``checkpoint_lineage`` recorded (the list exists even when it is
+* ``3``: ``checkpoint_lineage`` recorded (the list exists even when it is
   empty), as written by training since the lineage list was introduced (format
   F6, also the ``3.x`` formats).
 
 ``parent_uuid`` and "no parent"
 -------------------------------
 
-From ``0.2`` an absent ``parent_uuid`` means *no parent* and reads as ``None``,
-not as *unknown*: ``0.2`` writers store the key only for a warm start, and a
-fresh run of a ``1.0`` writer records ``checkpoint_lineage == []`` and no
+From ``2`` an absent ``parent_uuid`` means *no parent* and reads as ``None``,
+not as *unknown*: ``2`` writers store the key only for a warm start, and a
+fresh run of a ``3`` writer records ``checkpoint_lineage == []`` and no
 ``parent_uuid``.  (A stored ``None`` is a run loaded from a file that had no
-``uuid``.)  *Not recorded* is the ``0.1`` case, which raises.
+``uuid``.)  *Not recorded* is the ``1`` case, which raises.
 
-In ``1.0`` the entries are authoritative when the scalar is missing: if
+In ``3`` the entries are authoritative when the scalar is missing: if
 ``parent_uuid`` is absent (or ``None``) but the last ``checkpoint_lineage``
 entry records a parent, :attr:`LineageAdapter.parent_uuid` returns that
 parent.  The strict write schema rejects such a file, but reading stays
@@ -54,34 +54,54 @@ from typing import Any
 from typing import cast
 
 from anemoi.metadata.exceptions import VersionError
+from anemoi.metadata.formats import LINEAGE
+from anemoi.metadata.formats import LINEAGE_ENTRIES
+from anemoi.metadata.formats import LINEAGE_NOT_RECORDED
+from anemoi.metadata.formats import LINEAGE_UUID
 from anemoi.metadata.registry import ComponentRegistry
 
 from .base import ComponentAdapter
 from .base import requires
 
 
+def inferred_lineage_version(raw: Mapping[str, Any]) -> int:
+    """Infer the lineage version from what *raw* records, whatever its ``version``.
+
+    ``checkpoint_lineage`` a list gives :data:`~anemoi.metadata.formats.LINEAGE_ENTRIES`,
+    else ``uuid`` or ``parent_uuid`` not ``None`` gives
+    :data:`~anemoi.metadata.formats.LINEAGE_UUID`, else
+    :data:`~anemoi.metadata.formats.LINEAGE_NOT_RECORDED`.  A new lineage
+    version adds its rule here, before the older ones.
+    """
+    if isinstance(raw.get("checkpoint_lineage"), list):
+        return LINEAGE_ENTRIES
+    if raw.get("uuid") is not None or raw.get("parent_uuid") is not None:
+        return LINEAGE_UUID
+    return LINEAGE_NOT_RECORDED
+
+
 class LineageAdapter(ComponentAdapter):
     """Reads ``uuid``, ``parent_uuid`` and ``checkpoint_lineage``, each gated on the version that records it."""
 
     @property
-    @requires("0.2")
+    @requires(LINEAGE_UUID)
     def uuid(self) -> str | None:
         """The ``uuid`` of this checkpoint (``None`` when a stamped file lacks it)."""
         return self._raw.get("uuid")
 
     @property
-    @requires("0.2")
+    @requires(LINEAGE_UUID)
     def parent_uuid(self) -> str | None:
         """The ``uuid`` of the checkpoint this one was loaded from; ``None`` when it has no parent.
 
-        From ``1.0``, when the scalar ``parent_uuid`` is absent the parent of
+        From ``3``, when the scalar ``parent_uuid`` is absent the parent of
         the last ``checkpoint_lineage`` entry is returned if it records one.
         """
         parent = self._raw.get("parent_uuid")
         if parent is None:
             try:
                 entries = self.entries
-            except VersionError:  # before 1.0 there are no entries to fall back on
+            except VersionError:  # before 3 there are no entries to fall back on
                 return None
             last = entries[-1] if entries else None
             if isinstance(last, dict):
@@ -89,7 +109,7 @@ class LineageAdapter(ComponentAdapter):
         return parent
 
     @property
-    @requires("1.0")
+    @requires(LINEAGE_ENTRIES)
     def entries(self) -> list[dict[str, Any]]:
         """The ``checkpoint_lineage`` entries, oldest first: ``{"loading_strategy": ..., "parent_uuid": ...}``.
 
@@ -99,21 +119,21 @@ class LineageAdapter(ComponentAdapter):
         return copy.deepcopy(value) if isinstance(value, list) else []
 
 
-def build_lineage_adapter(raw: Mapping[str, object], version: str) -> LineageAdapter:
+def build_lineage_adapter(raw: Mapping[str, object], version: int) -> LineageAdapter:
     """Build the lineage adapter of a checkpoint for the lineage component *version* (stamped or inferred)."""
-    return cast("type[LineageAdapter]", ComponentRegistry.resolve("lineage", version))(raw)
+    return cast("type[LineageAdapter]", ComponentRegistry.resolve(LINEAGE, version))(raw)
 
 
-@ComponentRegistry.register("lineage", "0.1")
-class LineageV0_1(LineageAdapter):
-    """Lineage ``0.1``: nothing is recorded, every value raises ``VersionError``."""
+@ComponentRegistry.register(LINEAGE, LINEAGE_NOT_RECORDED)
+class LineageV1(LineageAdapter):
+    """Lineage ``1``: nothing is recorded, every value raises ``VersionError``."""
 
 
-@ComponentRegistry.register("lineage", "0.2")
-class LineageV0_2(LineageV0_1):
-    """Lineage ``0.2``: ``uuid`` and, for a warm start, ``parent_uuid``."""
+@ComponentRegistry.register(LINEAGE, LINEAGE_UUID)
+class LineageV2(LineageV1):
+    """Lineage ``2``: ``uuid`` and, for a warm start, ``parent_uuid``."""
 
 
-@ComponentRegistry.register("lineage", "1.0")
-class LineageV1_0(LineageV0_2):
-    """Lineage ``1.0``: adds the ``checkpoint_lineage`` entries."""
+@ComponentRegistry.register(LINEAGE, LINEAGE_ENTRIES)
+class LineageV3(LineageV2):
+    """Lineage ``3``: adds the ``checkpoint_lineage`` entries."""

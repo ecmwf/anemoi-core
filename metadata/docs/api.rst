@@ -133,15 +133,21 @@ Validation of the metadata this package writes (format 3.1).  See
 
 .. autofunction:: anemoi.metadata.write_schema.register_write_schema
 
+.. autofunction:: anemoi.metadata.write_schema.check_component_versions
+
 
 Adapters
 --------
 
 The layered adapters that read every format.  The decorator
 :func:`~anemoi.metadata.components.base.requires` gates an adapter method on
-the version of its component (see :ref:`version-gate`).
+the version of its component (see :ref:`version-gate`).  Classes are looked up
+with :meth:`~anemoi.metadata.registry.ComponentRegistry.get`; the generated
+class names (``GriddedV3``, ``ForecasterV2``, ...) are not module attributes.
 
 .. autofunction:: anemoi.metadata.components.base.requires
+
+.. autofunction:: anemoi.metadata.components.base.register_component_version
 
 CheckpointAdapter
 ^^^^^^^^^^^^^^^^^

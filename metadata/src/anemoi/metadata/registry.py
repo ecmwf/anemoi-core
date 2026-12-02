@@ -11,35 +11,40 @@
 
 Checkpoint metadata is read through small, layered *component adapters*.  A
 component is a structured part of the metadata that is versioned on its own
-(``data`` and ``task``).  Every adapter registers itself with
+(``data``, ``task`` and ``lineage``).  Every adapter registers itself with
 :meth:`ComponentRegistry.register` under ``(component, version)`` plus a
 *name*: the task name for ``task`` adapters (``"forecaster"``, ...; an unnamed
 adapter is the generic one) and the ``data_type`` for ``data`` adapters
-(``"gridded"``, ``"tabular"``).  In practice the adapters of both components are
-built and registered per version by ``register_task_version`` and
-``register_data_version``.
+(``"gridded"``, ``"tabular"``); ``lineage`` adapters have no name.  The
+adapters of ``data`` and ``task`` are built and registered per version by
+``register_data_version`` and ``register_task_version`` (both call
+``register_component_version``); the lineage adapters are registered with the
+decorator.
 
 An adapter for a newer or older layout subclasses the nearest registered
 adapter and overrides only what differs, so a new component version needs only
-the code that changed.
+the code that changed.  The classes are reached through the registry, not as
+module attributes.
 
 Examples
 --------
->>> @ComponentRegistry.register("task", "1.1", name="forecaster")
-... class Forecaster1_1(ForecasterV1_0):
+>>> from anemoi.metadata.components.task import TaskReaderV3, register_task_version
+>>> class TaskReaderV4(TaskReaderV3):
 ...     def _timesteps(self, dataset_name): ...
->>> ComponentRegistry.resolve("task", "1.1", name="forecaster") is Forecaster1_1
+>>> classes = register_task_version(4, TaskReaderV4)
+>>> ComponentRegistry.get("task", 4, "forecaster") is classes["forecaster"]
 True
+
+Component versions are plain integers (``type(v) is int``): booleans, floats
+and strings are rejected.
 """
 
 import warnings
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import ClassVar
 from typing import TypeVar
-
-from packaging.version import InvalidVersion
-from packaging.version import Version
 
 from .exceptions import UnknownVersionError
 
@@ -47,7 +52,37 @@ if TYPE_CHECKING:
     from .components.base import ComponentAdapter
 
 _AdapterT = TypeVar("_AdapterT", bound="ComponentAdapter")
-_Key = tuple[str, str | None, str]
+_Key = tuple[str, str | None, int]
+
+
+def check_component_version(version: Any, label: str = "component version") -> int:
+    """Return *version* if it is a plain integer of at least 1.
+
+    Parameters
+    ----------
+    version : Any
+        Value to check.
+    label : str, optional
+        What the value is, for the error message.
+
+    Returns
+    -------
+    int
+        *version* unchanged.
+
+    Raises
+    ------
+    ValueError
+        If *version* is not an ``int`` (``bool``, ``float`` such as ``3.0`` and
+        strings are rejected), or is below 1, the first component version.
+    """
+    if type(version) is not int:
+        msg = f"Invalid {label} {version!r}: it must be an integer"
+        raise ValueError(msg)
+    if version < 1:
+        msg = f"Invalid {label} {version!r}: component versions start at 1"
+        raise ValueError(msg)
+    return version
 
 
 class ComponentRegistry:
@@ -58,8 +93,7 @@ class ComponentRegistry:
     adapter used for task names that have no adapter of their own.
 
     The class uses class methods and class state only and is not meant to be
-    instantiated.  Tests that register adapters should isolate the state with
-    :meth:`snapshot` and :meth:`restore`.
+    instantiated.
     """
 
     _adapters: ClassVar[dict[_Key, type["ComponentAdapter"]]] = {}
@@ -76,7 +110,7 @@ class ComponentRegistry:
     def register(
         cls,
         component: str,
-        version: str,
+        version: int,
         *,
         name: str | None = None,
     ) -> Callable[[type[_AdapterT]], type[_AdapterT]]:
@@ -86,8 +120,8 @@ class ComponentRegistry:
         ----------
         component : str
             Component name (``"data"`` or ``"task"``).
-        version : str
-            Component version the adapter reads (e.g. ``"1.0"``).
+        version : int
+            Component version the adapter reads (e.g. ``3``).
         name : str | None, optional
             Task name of a task adapter or ``data_type`` of a data adapter;
             ``None`` registers the generic adapter of the component.
@@ -101,14 +135,10 @@ class ComponentRegistry:
         Raises
         ------
         ValueError
-            If *version* is not a valid version string or the key is already
-            registered.
+            If *version* is not an integer (``bool`` and ``float`` included) or
+            the key is already registered.
         """
-        try:
-            Version(version)
-        except InvalidVersion as exc:
-            msg = f"Invalid component version {version!r}"
-            raise ValueError(msg) from exc
+        check_component_version(version)
 
         def decorator(adapter_cls: type[_AdapterT]) -> type[_AdapterT]:
             key = (component, name, version)
@@ -129,7 +159,7 @@ class ComponentRegistry:
     # ------------------------------------------------------------------
 
     @classmethod
-    def get(cls, component: str, version: str, name: str | None = None) -> type["ComponentAdapter"]:
+    def get(cls, component: str, version: int, name: str | None = None) -> type["ComponentAdapter"]:
         """Return the adapter registered for exactly ``(component, name, version)``.
 
         Raises
@@ -141,7 +171,7 @@ class ComponentRegistry:
             return cls._adapters[(component, name, version)]
         except KeyError:
             raise UnknownVersionError(
-                f"No {component} adapter registered for version {version!r}" + (f" and task {name!r}" if name else ""),
+                f"No {component} adapter registered for version {version!r}" + (f" and name {name!r}" if name else ""),
             ) from None
 
     @classmethod
@@ -150,13 +180,12 @@ class ComponentRegistry:
         return sorted({n for (c, n, _) in cls._adapters if c == component and n is not None})
 
     @classmethod
-    def versions(cls, component: str, name: str | None = None) -> list[str]:
+    def versions(cls, component: str, name: str | None = None) -> list[int]:
         """Return the versions registered for ``(component, name)``, oldest first."""
-        found = [v for (c, n, v) in cls._adapters if c == component and n == name]
-        return sorted(found, key=Version)
+        return sorted(v for (c, n, v) in cls._adapters if c == component and n == name)
 
     @classmethod
-    def newest_version(cls, component: str, name: str | None = None, *, any_name: bool = False) -> str:
+    def newest_version(cls, component: str, name: str | None = None, *, any_name: bool = False) -> int:
         """Return the newest registered version of a component.
 
         Parameters
@@ -177,10 +206,10 @@ class ComponentRegistry:
         if not found:
             msg = f"No {component} adapters registered"
             raise UnknownVersionError(msg)
-        return max(found, key=Version)
+        return max(found)
 
     @classmethod
-    def resolve(cls, component: str, version: str | None, name: str | None = None) -> type["ComponentAdapter"]:
+    def resolve(cls, component: str, version: int | None, name: str | None = None) -> type["ComponentAdapter"]:
         """Return the adapter to use for a component version, with fallbacks.
 
         * A task *name* without adapters of its own falls back to the generic
@@ -188,15 +217,16 @@ class ComponentRegistry:
         * An exact ``(name, version)`` match is returned as is.
         * Otherwise the nearest older registered version is used.  A warning
           is issued when *version* is newer than anything known for the
-          component (a checkpoint from a newer package), unparseable, or
+          component (a checkpoint from a newer package), ``None``, or
           older than the oldest adapter available.
 
         Parameters
         ----------
         component : str
             Component name.
-        version : str | None
+        version : int | None
             Wanted version, from a stamp or inferred from the layout.
+            ``None`` uses the newest adapter, with a warning.
         name : str | None, optional
             Task name or data type.
 
@@ -209,7 +239,12 @@ class ComponentRegistry:
         ------
         UnknownVersionError
             If no adapter is registered for the component at all.
+        ValueError
+            If *version* is neither ``None`` nor an integer (``bool`` and
+            ``float`` included).
         """
+        if version is not None:
+            check_component_version(version)
         chosen = name
         if name is not None and not cls.versions(component, name):
             # A component without any named adapter has no name specific
@@ -229,11 +264,7 @@ class ComponentRegistry:
 
         newest_known = cls.newest_version(component, any_name=True)
 
-        try:
-            wanted = Version(version) if version is not None else None
-        except InvalidVersion:
-            wanted = None
-        if wanted is None:
+        if version is None:
             warnings.warn(
                 f"Unusable {component} version {version!r}; using the newest known adapter ({available[-1]}).",
                 UserWarning,
@@ -244,10 +275,10 @@ class ComponentRegistry:
         if version in available:
             return cls._adapters[(component, chosen, version)]
 
-        older = [v for v in available if Version(v) <= wanted]
+        older = [v for v in available if v <= version]
         if older:
             use = older[-1]
-            if wanted > Version(newest_known):
+            if version > newest_known:
                 warnings.warn(
                     f"Unknown {component} version {version!r}; using the newest known adapter ({use}).",
                     UserWarning,
@@ -261,17 +292,3 @@ class ComponentRegistry:
                 stacklevel=3,
             )
         return cls._adapters[(component, chosen, use)]
-
-    # ------------------------------------------------------------------
-    # Test isolation
-    # ------------------------------------------------------------------
-
-    @classmethod
-    def snapshot(cls) -> dict[_Key, type["ComponentAdapter"]]:
-        """Return a copy of the registry state, to be passed to :meth:`restore`."""
-        return dict(cls._adapters)
-
-    @classmethod
-    def restore(cls, state: dict[_Key, type["ComponentAdapter"]]) -> None:
-        """Reset the registry to a state returned by :meth:`snapshot`."""
-        cls._adapters = dict(state)

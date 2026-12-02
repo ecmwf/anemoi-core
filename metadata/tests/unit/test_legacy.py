@@ -6,7 +6,7 @@
 """Tests for the legacy formats F0 and F1 (no ``metadata_inference``).
 
 Legacy checkpoints are read by the same checkpoint adapter as every other
-format, through the legacy component adapters (component version ``0.1``).
+format, through the legacy component adapters (component version 1).
 The first part covers null-section handling on a minimal dict, the second the
 golden files: the repairs ported from anemoi-inference ``legacy.py`` and the
 nested ``data_request`` of real F1 checkpoints.
@@ -20,8 +20,13 @@ from typing import Any
 import pytest
 
 from anemoi.metadata.base import CheckpointAdapter
-from anemoi.metadata.components.legacy import ForecasterV0_1
-from anemoi.metadata.components.legacy import GriddedV0_1
+from anemoi.metadata.formats import DATA
+from anemoi.metadata.formats import LEGACY
+from anemoi.metadata.formats import TASK
+from anemoi.metadata.registry import ComponentRegistry
+
+ForecasterV1 = ComponentRegistry.get(TASK, LEGACY, "forecaster")
+GriddedV1 = ComponentRegistry.get(DATA, LEGACY, "gridded")
 
 LEGACY_GOLDEN = [
     "f0_ai_models",
@@ -106,7 +111,7 @@ class TestLegacyNullSectionRobustness:
 
 
 class TestLegacyRouting:
-    """Every legacy format goes through CheckpointAdapter and the 0.1 component adapters."""
+    """Every legacy format goes through CheckpointAdapter and the legacy component adapters."""
 
     @pytest.mark.parametrize("name", LEGACY_GOLDEN)
     def test_legacy_golden_files_use_legacy_components(
@@ -117,9 +122,9 @@ class TestLegacyRouting:
         adapter = CheckpointAdapter(golden_loader(name))
         assert type(adapter) is CheckpointAdapter
         assert adapter.is_legacy
-        assert adapter.component_versions["data"] == adapter.component_versions["task"] == "0.1"
-        assert type(adapter.data("data")) is GriddedV0_1
-        assert type(adapter.task) is ForecasterV0_1
+        assert adapter.component_versions[DATA] == adapter.component_versions[TASK] == LEGACY
+        assert type(adapter.data("data")) is GriddedV1
+        assert type(adapter.task) is ForecasterV1
 
     @pytest.mark.parametrize("name", LEGACY_GOLDEN)
     def test_legacy_is_one_dataset_called_data(self, name: str, golden_loader: Callable[[str], dict[str, Any]]) -> None:

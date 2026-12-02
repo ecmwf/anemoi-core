@@ -273,7 +273,7 @@ REAL_F6 = "real-f6/inference-last.ckpt.json"
 REAL_F4 = "real-f4/inference-last.ckpt.json"
 
 #: Same for anemoi-training after richer-batch (#1435, format "3.0"; run of 2026-11-26).
-REAL_F8 = "real-f8/inference-last.ckpt.json"
+REAL_F7 = "real-f8/inference-last.ckpt.json"
 
 #: Fixture -> real source: ``("checkpoint", key)`` or ``("file", path relative to --sources)``.
 REAL_SOURCES: dict[str, tuple[str, str]] = {
@@ -286,7 +286,7 @@ REAL_SOURCES: dict[str, tuple[str, str]] = {
     "f4_task_top_level.json": ("file", REAL_F4),
     "f5_offsets.json": ("file", f"{INF_INTEGRATION}/rmi-lam/metadata.json"),
     "f6_main.json": ("file", REAL_F6),
-    "f8_richer_batch.json": ("file", REAL_F8),
+    "f7_richer_batch.json": ("file", REAL_F7),
 }
 
 
@@ -608,16 +608,16 @@ def build_f6(sources: Path) -> None:
     write("f6_warm_start.json", warm)
 
 
-def build_f8(sources: Path) -> None:
-    """F8 (richer-batch, #1435, format "3.0"): a real training run plus one synthetic tabular dataset."""
-    real_f8 = sources / REAL_F8
-    if not real_f8.is_file():
-        print(f"SKIPPED f8_richer_batch.json: {REAL_F8} not found")
+def build_f7(sources: Path) -> None:
+    """F7 (richer-batch, #1435, format "3.0"): a real training run plus one synthetic tabular dataset."""
+    real_f7 = sources / REAL_F7
+    if not real_f7.is_file():
+        print(f"SKIPPED f7_richer_batch.json: {REAL_F7} not found")
         return
 
     # The real run has one gridded dataset, "data". The tabular "obs" dataset below is synthetic.
-    f8 = trim_common(load(real_f8))
-    check_index_collection(f8)
+    f7 = trim_common(load(real_f7))
+    check_index_collection(f7)
 
     obs_names = ["2t", "2d", "msl", "cos_julian_day", "sin_julian_day", "tp"]
     obs_types = {
@@ -628,7 +628,7 @@ def build_f8(sources: Path) -> None:
     }
     obs_ic = index_collection(obs_names, obs_types["prognostic"], obs_types["forcing"], obs_types["diagnostic"])
 
-    mi = f8["metadata_inference"]
+    mi = f7["metadata_inference"]
     task = mi.pop("task")
     gridded = mi["data"]
     mi["obs"] = metadata_inference_block(
@@ -640,22 +640,22 @@ def build_f8(sources: Path) -> None:
     mi["dataset_names"] = ["data", "obs"]
     mi["task"] = task
 
-    f8["dataset"]["obs"] = {}
+    f7["dataset"]["obs"] = {}
     # save_metadata writes an empty entry for a dataset without supporting arrays
-    f8["supporting_arrays_paths"]["obs"] = {}
-    f8["data_indices"]["obs"] = obs_ic
-    f8["config"]["data"]["datasets"]["obs"] = {
+    f7["supporting_arrays_paths"]["obs"] = {}
+    f7["data_indices"]["obs"] = obs_ic
+    f7["config"]["data"]["datasets"]["obs"] = {
         "forcing": obs_types["forcing"],
         "diagnostic": obs_types["diagnostic"],
         "target": None,
     }
     for part in ("training", "validation", "test"):
-        f8["config"]["dataloader"][part]["datasets"]["obs"] = {
+        f7["config"]["dataloader"][part]["datasets"]["obs"] = {
             "dataset_config": {"dataset": "example-observations", "frequency": "6h"},
-            "start": f8["config"]["dataloader"][part]["datasets"]["data"].get("start"),
-            "end": f8["config"]["dataloader"][part]["datasets"]["data"].get("end"),
+            "start": f7["config"]["dataloader"][part]["datasets"]["data"].get("start"),
+            "end": f7["config"]["dataloader"][part]["datasets"]["data"].get("end"),
         }
-    write("f8_richer_batch.json", f8)
+    write("f7_richer_batch.json", f7)
 
 
 def main() -> int:
@@ -696,7 +696,7 @@ def main() -> int:
     build_f4(sources)
     build_f5(sources)
     build_f6(sources)
-    build_f8(sources)
+    build_f7(sources)
     return 0
 
 

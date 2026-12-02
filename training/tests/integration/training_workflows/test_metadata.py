@@ -50,9 +50,10 @@ def test_metadata_reading(gnn_config: tuple[DictConfig, str], get_test_archive: 
     for checkpoint in to_check:
         metadata = Metadata.from_checkpoint(checkpoint)
 
-        # Training writes format "3.0" without component_versions; the package infers 1.0 for each component
+        # Training writes format "3.0" without component_versions; the package infers version 3 (an int)
+        # for each component
         assert metadata.version == "3.0", checkpoint.name
-        assert metadata.component_versions == {"data": "1.0", "task": "1.0", "lineage": "1.0"}, checkpoint.name
+        assert metadata.component_versions == {"data": 3, "task": 3, "lineage": 3}, checkpoint.name
         assert metadata.dataset_names == ["data"], checkpoint.name
 
         task = metadata.task

@@ -11,6 +11,7 @@ view (``data``, ``arrays``), the single-dataset shortcuts,
 ``with_overrides`` and the guarantee that everything returned is a copy.
 """
 
+import copy
 import json
 from collections.abc import Callable
 from datetime import datetime
@@ -24,6 +25,10 @@ import pytest
 from anemoi.metadata.arrays import DatasetArrays
 from anemoi.metadata.components.base import requires
 from anemoi.metadata.exceptions import VersionError
+from anemoi.metadata.formats import DATA
+from anemoi.metadata.formats import LAYOUT_2
+from anemoi.metadata.formats import LAYOUT_3
+from anemoi.metadata.formats import LEGACY
 from anemoi.metadata.interface import DatasetData
 from anemoi.metadata.interface import DatasetSelectionError
 from anemoi.metadata.interface import DatasetView
@@ -159,6 +164,45 @@ class TestTask:
         assert task.input_relative_date_indices() == [0, 1]
         assert task.output_relative_date_indices() == [2]
         assert task.lagged == [timedelta(hours=-6), timedelta(0)]
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "n_step_input",
+            "n_step_output",
+            "lagged",
+            "input_offsets",
+            "output_offsets",
+            "rollout_shift",
+            "advance_map",
+            "input_explicit_times",
+            "target_explicit_times",
+        ],
+    )
+    def test_view_accessors_follow_the_timing(
+        self,
+        golden_loader: Callable[[str], dict[str, Any]],
+        name: str,
+    ) -> None:
+        """Every timing accessor of the view gives the timing's value, as a copy."""
+        task = Metadata.from_dict(golden_loader("f5_offsets")).task
+        value = getattr(task, name)
+        assert value is not None
+        assert value == getattr(task.timing, name)
+        expected = copy.deepcopy(value)
+        if isinstance(value, list):
+            value.append(value[0])
+        elif isinstance(value, dict):
+            value["extra"] = []
+        assert getattr(task, name) == expected
+        assert getattr(task.timing, name) == expected
+
+    def test_timing_scalar_accessors(self, meta: Metadata) -> None:
+        """Timestep and indices, with and without a dataset name."""
+        task = meta.task
+        assert task.timestep() == task.timestep("data") == task.timing.timestep
+        assert task.input_relative_date_indices("data") == task.timing.input_relative_date_indices
+        assert task.output_relative_date_indices("data") == task.timing.output_relative_date_indices
 
     def test_timings_by_dataset(self, multi_meta: Metadata) -> None:
         """timings() has one entry per dataset."""
@@ -517,12 +561,12 @@ class TestArrays:
     @pytest.mark.parametrize(
         ("fixture", "dataset", "version"),
         [
-            ("f0_ai_models", "data", "0.1"),
-            ("f1_single_dataset", "data", "0.1"),
-            ("f2_dev_scalar_index", "data", "0.2"),
-            ("f3_multi_dataset", None, "0.2"),
-            ("f8_richer_batch", "data", "1.0"),
-            ("f8_richer_batch", "obs", "1.0"),
+            ("f0_ai_models", "data", LEGACY),
+            ("f1_single_dataset", "data", LEGACY),
+            ("f2_dev_scalar_index", "data", LAYOUT_2),
+            ("f3_multi_dataset", None, LAYOUT_2),
+            ("f7_richer_batch", "data", LAYOUT_3),
+            ("f7_richer_batch", "obs", LAYOUT_3),
         ],
     )
     def test_arrays_carry_the_data_component_and_version(
@@ -530,46 +574,46 @@ class TestArrays:
         golden_loader: Callable[[str], dict[str, Any]],
         fixture: str,
         dataset: str | None,
-        version: str,
+        version: int,
     ) -> None:
         """The arrays carry the component name and version of the dataset's data adapter, with or without arrays."""
         m = Metadata.from_dict(golden_loader(fixture), supporting_arrays=None)
         for name in [dataset] if dataset is not None else m.dataset_names:
             adapter = m._raw.data(name)
             arrays = m.dataset(name).arrays
-            assert arrays.component == adapter.component == "data"
+            assert arrays.component == adapter.component == DATA
             assert arrays.version == adapter.version == version
 
     def test_arrays_with_content_carry_the_version(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
         """Arrays holding data carry the version too, not only the empty ones."""
-        m = Metadata.from_dict(golden_loader("f8_richer_batch"), supporting_arrays={"data": _arrays(4)})
+        m = Metadata.from_dict(golden_loader("f7_richer_batch"), supporting_arrays={"data": _arrays(4)})
         assert len(m.dataset("data").arrays) > 0
-        assert m.dataset("data").arrays.version == "1.0"
+        assert m.dataset("data").arrays.version == LAYOUT_3
 
     def test_default_arrays_have_no_version(self) -> None:
         """Arrays built on their own have no version, so a gated member raises."""
         assert DatasetArrays().version is None
-        assert DatasetArrays(version="0.2").version == "0.2"
-        assert repr(DatasetArrays(version="0.2")) == "DatasetArrays([])"
+        assert DatasetArrays(version=2).version == 2
+        assert repr(DatasetArrays(version=2)) == "DatasetArrays([])"
 
     def test_arrays_carry_the_new_version_after_with_overrides(self, meta: Metadata) -> None:
         """Re-stamping the data component through with_overrides gives the new version, arrays kept."""
         meta = Metadata.from_dict(meta.to_dict(), supporting_arrays={"data": _arrays(4)})
-        assert meta.dataset().arrays.version == "0.2"
+        assert meta.dataset().arrays.version == LAYOUT_2
 
-        patched = meta.with_overrides({"component_versions": {"data": "1.0"}})
-        assert patched.component_versions["data"] == "1.0"
+        patched = meta.with_overrides({"component_versions": {DATA: LAYOUT_3}})
+        assert patched.component_versions[DATA] == LAYOUT_3
         arrays = patched.dataset().arrays
-        assert arrays.version == patched._raw.data("data").version == "1.0"
+        assert arrays.version == patched._raw.data("data").version == LAYOUT_3
         assert arrays.latitudes.shape == (4,)
         # The original is unchanged.
-        assert meta.dataset().arrays.version == "0.2"
+        assert meta.dataset().arrays.version == LAYOUT_2
 
     def test_arrays_keep_the_version_when_overriding_arrays(self, meta: Metadata) -> None:
         """Replacing arrays through with_overrides does not lose the version."""
         patched = meta.with_overrides({}, supporting_arrays={"data": _arrays(3)})
         assert patched.dataset().arrays.latitudes.shape == (3,)
-        assert patched.dataset().arrays.version == "0.2"
+        assert patched.dataset().arrays.version == LAYOUT_2
 
     def test_from_checkpoint_arrays_carry_the_version(
         self,
@@ -590,19 +634,19 @@ class TestArrays:
         for name in ("era5", "cerra"):
             arrays = m.dataset(name).arrays
             assert len(arrays) > 0
-            assert arrays.component == "data"
-            assert arrays.version == m._raw.data(name).version == m.component_versions["data"] == "0.2"
+            assert arrays.component == DATA
+            assert arrays.version == m._raw.data(name).version == m.component_versions[DATA] == LAYOUT_2
 
     def test_default_view_arrays_carry_the_adapter_version(
         self,
         golden_loader: Callable[[str], dict[str, Any]],
     ) -> None:
         """A DatasetView built with no arrays gets empty arrays with the data adapter's version."""
-        for fixture, version in [("f0_ai_models", "0.1"), ("f6_main", "0.2"), ("f8_richer_batch", "1.0")]:
+        for fixture, version in [("f0_ai_models", LEGACY), ("f6_main", LAYOUT_2), ("f7_richer_batch", LAYOUT_3)]:
             raw_adapter = Metadata.from_dict(golden_loader(fixture))._raw
             view = DatasetView(raw_adapter, raw_adapter.dataset_names[0])
             assert len(view.arrays) == 0
-            assert view.arrays.component == "data"
+            assert view.arrays.component == DATA
             assert view.arrays.version == raw_adapter.data(raw_adapter.dataset_names[0]).version == version
 
     @pytest.fixture
@@ -611,7 +655,7 @@ class TestArrays:
 
         class GatedArrays(DatasetArrays):
             @property
-            @requires(max_version="0.2")
+            @requires(max_version=LAYOUT_2)
             def legacy_only(self) -> str:
                 return "legacy"
 
@@ -619,7 +663,7 @@ class TestArrays:
 
     @pytest.mark.parametrize(
         ("fixture", "passes"),
-        [("f0_ai_models", True), ("f2_dev_scalar_index", True), ("f8_richer_batch", False)],
+        [("f0_ai_models", True), ("f2_dev_scalar_index", True), ("f7_richer_batch", False)],
     )
     def test_requires_gates_on_the_arrays_version(
         self,
@@ -628,13 +672,16 @@ class TestArrays:
         fixture: str,
         passes: bool,
     ) -> None:
-        """``@requires(max_version="0.2")`` passes for data 0.1 and 0.2 and raises for 1.0."""
+        """``@requires(max_version=LAYOUT_2)`` passes for legacy and layout 2 data and raises for layout 3."""
         view = Metadata.from_dict(golden_loader(fixture)).dataset("data")
         gated = gated_arrays_class(version=view.arrays.version)
         if passes:
             assert gated.legacy_only == "legacy"
         else:
-            with pytest.raises(VersionError, match=r"data\.legacy_only requires data version <= 0\.2.*version 1\.0"):
+            with pytest.raises(
+                VersionError,
+                match=rf"data\.legacy_only requires data version <= {LAYOUT_2}.*version {LAYOUT_3}",
+            ):
                 gated.legacy_only
 
     def test_requires_raises_without_a_version(self, gated_arrays_class: type[DatasetArrays]) -> None:
@@ -652,7 +699,7 @@ class TestArrays:
 
     def test_number_of_grid_points_of_tabular_dataset(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
         """A tabular dataset without arrays has no grid points."""
-        assert Metadata.from_dict(golden_loader("f8_richer_batch")).dataset("obs").number_of_grid_points is None
+        assert Metadata.from_dict(golden_loader("f7_richer_batch")).dataset("obs").number_of_grid_points is None
 
 
 # ---------------------------------------------------------------------------
@@ -778,7 +825,7 @@ class TestWithOverrides:
 
     def test_tabular_dataset_stays_without_arrays(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
         """Arrays of the gridded dataset are kept and the tabular one still has none."""
-        original = Metadata.from_dict(golden_loader("f8_richer_batch"), supporting_arrays={"data": _arrays(3)})
+        original = Metadata.from_dict(golden_loader("f7_richer_batch"), supporting_arrays={"data": _arrays(3)})
         patched = original.with_overrides({"config": {"a": 1}})
         assert patched.dataset("data").arrays.latitudes.shape == (3,)
         assert patched.dataset("obs").arrays.latitudes is None
@@ -802,8 +849,8 @@ class TestReturnedValuesAreCopies:
 
     def test_component_versions(self, meta: Metadata) -> None:
         """component_versions."""
-        meta.component_versions["data"] = "9.9"
-        assert meta.component_versions["data"] == "0.2"
+        meta.component_versions[DATA] = 9
+        assert meta.component_versions[DATA] == LAYOUT_2
 
     def test_datasets(self, meta: Metadata) -> None:
         """Datasets."""

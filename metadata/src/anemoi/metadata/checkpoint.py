@@ -17,7 +17,12 @@ the context of the metadata objects.
 
 import json
 import logging
+import os
+import shutil
+import tempfile
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from typing import Literal
@@ -30,6 +35,8 @@ from .exceptions import CheckpointError
 from .write_schema import validate_for_write
 
 LOG = logging.getLogger(__name__)
+
+_COPY_CHUNK_SIZE = 4 * 1024 * 1024
 
 
 def _resolve_metadata(
@@ -76,6 +83,83 @@ def _metadata_to_write(metadata: "CheckpointAdapter | dict[str, Any]", *, valida
     return validate_for_write(metadata_dict) if validate else metadata_dict
 
 
+def _metadata_name(path: Path) -> str:
+    """Return the name of the metadata entry in the checkpoint: the canonical one, else the deprecated one."""
+    if checkpoints_utils.has_metadata(str(path), name=checkpoints_utils.DEFAULT_NAME):
+        return checkpoints_utils.DEFAULT_NAME
+    return checkpoints_utils.DEPRECATED_NAME
+
+
+def _array_paths(entries: dict[str, Any]) -> set[str]:
+    """Collect the archive paths in a (possibly nested) ``supporting_arrays_paths`` mapping."""
+    paths: set[str] = set()
+    for entry in entries.values():
+        if isinstance(entry, dict) and set(entry) == {"path", "shape", "dtype"}:
+            paths.add(entry["path"])
+        elif isinstance(entry, dict):
+            paths |= _array_paths(entry)
+    return paths
+
+
+def _copy_without_metadata(source: Path, destination: Path) -> None:
+    """Copy a checkpoint, leaving out its metadata entry and the supporting arrays it references.
+
+    The metadata entry is found under either the canonical or the deprecated name, so a
+    legacy checkpoint comes out without the legacy entry.  Other entries, including
+    ``.numpy`` files the metadata does not reference, are copied unchanged.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the checkpoint has no metadata entry.
+    """
+    name = _metadata_name(source)
+    metadata_entry = checkpoints_utils.get_metadata_path(str(source), name=name)
+
+    with zipfile.ZipFile(source, "r") as source_zip:
+        old_metadata = json.loads(source_zip.read(metadata_entry))
+        skip = {metadata_entry} | _array_paths(old_metadata.get("supporting_arrays_paths") or {})
+
+        with zipfile.ZipFile(destination, "w", zipfile.ZIP_STORED) as destination_zip:
+            for info in source_zip.infolist():
+                if info.filename in skip:
+                    continue
+
+                # A fresh ZipInfo: the writer fills in sizes, CRC and offsets, and copying the source's
+                # extra field could duplicate its ZIP64 record.
+                new_info = zipfile.ZipInfo(info.filename, info.date_time)
+                new_info.compress_type = info.compress_type
+                new_info.external_attr = info.external_attr
+                new_info.comment = info.comment
+
+                if info.is_dir():
+                    destination_zip.writestr(new_info, b"")
+                    continue
+
+                # Stream in chunks: entries hold model weights of several GB.
+                with source_zip.open(info) as src, destination_zip.open(new_info, "w", force_zip64=True) as dst:
+                    shutil.copyfileobj(src, dst, length=_COPY_CHUNK_SIZE)
+
+
+@contextmanager
+def _work_file(checkpoint_path: Path) -> Iterator[Path]:
+    """Yield a new, uniquely named file next to *checkpoint_path* to build the replacement in.
+
+    The file is created exclusively (never through an existing path or symlink), in the
+    checkpoint's directory so that the final swap is an atomic rename on one filesystem,
+    and with the checkpoint's permissions.  It is removed on exit unless it was swapped in;
+    no other file is touched.
+    """
+    fd, name = tempfile.mkstemp(dir=checkpoint_path.parent, prefix=f".{checkpoint_path.name}.", suffix=".tmp")
+    os.close(fd)
+    work_path = Path(name)
+    try:
+        shutil.copymode(checkpoint_path, work_path)
+        yield work_path
+    finally:
+        work_path.unlink(missing_ok=True)
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -108,7 +192,11 @@ def has_metadata(path: str | Path) -> bool:
         return False
 
     try:
-        return checkpoints_utils.has_metadata(str(checkpoint_path))
+        # anemoi-utils 0.5 no longer falls back to the deprecated name here, so check both.
+        return checkpoints_utils.has_metadata(str(checkpoint_path)) or checkpoints_utils.has_metadata(
+            str(checkpoint_path),
+            name=checkpoints_utils.DEPRECATED_NAME,
+        )
     except zipfile.BadZipFile as exc:
         msg = f"Invalid checkpoint file: {checkpoint_path}"
         raise CheckpointError(msg) from exc
@@ -333,10 +421,21 @@ def replace_metadata(
 
     metadata_dict = _metadata_to_write(metadata, validate=validate)
 
+    if "version" not in metadata_dict:
+        msg = f"Cannot replace metadata in {checkpoint_path}: metadata must have a 'version' key"
+        raise CheckpointError(msg)
+
+    # Work on a copy and swap it in at the end, so a failure leaves the checkpoint untouched.
     try:
-        checkpoints_utils.replace_metadata(str(checkpoint_path), metadata_dict, supporting_arrays=supporting_arrays)
+        with _work_file(checkpoint_path) as work_path:
+            _copy_without_metadata(checkpoint_path, work_path)
+            checkpoints_utils.save_metadata(str(work_path), metadata_dict, supporting_arrays=supporting_arrays)
+            work_path.replace(checkpoint_path)
     except zipfile.BadZipFile as exc:
         msg = f"Invalid checkpoint file: {checkpoint_path}"
+        raise CheckpointError(msg) from exc
+    except FileNotFoundError as exc:
+        msg = f"No metadata found in checkpoint: {checkpoint_path}"
         raise CheckpointError(msg) from exc
     except ValueError as exc:
         msg = f"Cannot replace metadata in {checkpoint_path}: {exc}"
@@ -346,8 +445,11 @@ def replace_metadata(
 def remove_metadata(path: str | Path) -> None:
     """Remove metadata from a checkpoint file.
 
-    Rebuilds the ZIP archive, omitting the metadata JSON and any associated
-    supporting array files.
+    Rebuilds the ZIP archive, omitting the metadata JSON (under its canonical or
+    deprecated name) and the supporting array files it references.  Other
+    entries, including ``.numpy`` files the metadata does not reference, are
+    kept.  The checkpoint is rebuilt in a temporary file and swapped in at the
+    end, so a failure leaves it untouched.
 
     Parameters
     ----------
@@ -357,7 +459,8 @@ def remove_metadata(path: str | Path) -> None:
     Raises
     ------
     CheckpointError
-        If the checkpoint file does not exist.
+        If the checkpoint file does not exist, is not a valid ZIP archive, or
+        contains no metadata.
     """
     checkpoint_path = Path(path)
 
@@ -366,7 +469,15 @@ def remove_metadata(path: str | Path) -> None:
         raise CheckpointError(msg)
 
     try:
-        checkpoints_utils.remove_metadata(str(checkpoint_path))
+        with _work_file(checkpoint_path) as work_path:
+            _copy_without_metadata(checkpoint_path, work_path)
+            work_path.replace(checkpoint_path)
     except zipfile.BadZipFile as exc:
         msg = f"Invalid checkpoint file: {checkpoint_path}"
+        raise CheckpointError(msg) from exc
+    except FileNotFoundError as exc:
+        msg = f"No metadata found in checkpoint: {checkpoint_path}"
+        raise CheckpointError(msg) from exc
+    except ValueError as exc:
+        msg = f"Cannot remove metadata from {checkpoint_path}: {exc}"
         raise CheckpointError(msg) from exc

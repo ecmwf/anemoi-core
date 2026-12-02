@@ -64,7 +64,7 @@ class CheckpointAdapter:
         to *raw* do not affect the adapter.
 
     Every format, including the legacy ones without ``metadata_inference``
-    (component version ``0.1``), is read through component adapters.
+    (component version ``1``), is read through component adapters.
 
     Attributes
     ----------
@@ -183,7 +183,7 @@ class CheckpointAdapter:
         return parse_version(self._raw.get("version"))
 
     @property
-    def component_versions(self) -> dict[str, str]:
+    def component_versions(self) -> dict[str, int]:
         """Version of each structured component: the stamp when present, otherwise inferred."""
         return dict(self._component_versions)
 

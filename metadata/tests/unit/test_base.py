@@ -21,13 +21,22 @@ import pytest
 from packaging.version import Version
 
 from anemoi.metadata.base import CheckpointAdapter
-from anemoi.metadata.components.data import GriddedV0_2
-from anemoi.metadata.components.data import GriddedV1_0
-from anemoi.metadata.components.data import TabularV1_0
-from anemoi.metadata.components.legacy import ForecasterV0_1
-from anemoi.metadata.components.legacy import GriddedV0_1
-from anemoi.metadata.components.task import ForecasterV0_2
-from anemoi.metadata.components.task import ForecasterV1_0
+from anemoi.metadata.formats import DATA
+from anemoi.metadata.formats import LAYOUT_2
+from anemoi.metadata.formats import LAYOUT_3
+from anemoi.metadata.formats import LEGACY
+from anemoi.metadata.formats import LINEAGE
+from anemoi.metadata.formats import LINEAGE_ENTRIES
+from anemoi.metadata.formats import TASK
+from anemoi.metadata.registry import ComponentRegistry
+
+ForecasterV1 = ComponentRegistry.get(TASK, LEGACY, "forecaster")
+GriddedV1 = ComponentRegistry.get(DATA, LEGACY, "gridded")
+ForecasterV2 = ComponentRegistry.get(TASK, LAYOUT_2, "forecaster")
+GriddedV2 = ComponentRegistry.get(DATA, LAYOUT_2, "gridded")
+ForecasterV3 = ComponentRegistry.get(TASK, LAYOUT_3, "forecaster")
+GriddedV3 = ComponentRegistry.get(DATA, LAYOUT_3, "gridded")
+TabularV3 = ComponentRegistry.get(DATA, LAYOUT_3, "tabular")
 
 #: Metadata with a ``metadata_inference`` block and nothing else.
 _EMPTY = {"metadata_inference": {}}
@@ -57,7 +66,7 @@ class TestEnvelope:
         """parsed_version is a packaging Version that supports comparison."""
         assert adapter.parsed_version == Version("2.0")
         assert adapter.parsed_version < Version("3.0")
-        assert CheckpointAdapter(golden_loader("f8_richer_batch")).parsed_version == Version("3.0")
+        assert CheckpointAdapter(golden_loader("f7_richer_batch")).parsed_version == Version("3.0")
 
     def test_parsed_version_none_for_invalid(self, raw: dict[str, Any]) -> None:
         """An unparseable version reads as None rather than failing."""
@@ -66,8 +75,8 @@ class TestEnvelope:
 
     def test_component_versions_returns_a_copy(self, adapter: CheckpointAdapter) -> None:
         """Mutating component_versions does not change the adapter."""
-        adapter.component_versions["data"] = "9.9"
-        assert adapter.component_versions == {"data": "0.2", "task": "0.2", "lineage": "1.0"}
+        adapter.component_versions[DATA] = 9
+        assert adapter.component_versions == {DATA: LAYOUT_2, TASK: LAYOUT_2, LINEAGE: LINEAGE_ENTRIES}
 
     def test_created_at_is_the_timestamp(self, adapter: CheckpointAdapter) -> None:
         """created_at is the parsed ``timestamp`` of the file."""
@@ -97,9 +106,9 @@ class TestComposition:
     @pytest.mark.parametrize(
         ("name", "data_cls", "task_cls"),
         [
-            ("f1_single_dataset", GriddedV0_1, ForecasterV0_1),
-            ("f6_main", GriddedV0_2, ForecasterV0_2),
-            ("f8_richer_batch", GriddedV1_0, ForecasterV1_0),
+            ("f1_single_dataset", GriddedV1, ForecasterV1),
+            ("f6_main", GriddedV2, ForecasterV2),
+            ("f7_richer_batch", GriddedV3, ForecasterV3),
         ],
     )
     def test_adapters_selected_by_format(
@@ -119,10 +128,10 @@ class TestComposition:
         golden_loader: Callable[[str], dict[str, Any]],
     ) -> None:
         """Data adapters are per dataset: a gridded and a tabular dataset get the adapter of their kind."""
-        adapter = CheckpointAdapter(golden_loader("f8_richer_batch"))
+        adapter = CheckpointAdapter(golden_loader("f7_richer_batch"))
         assert adapter.dataset_names == ["data", "obs"]
-        assert type(adapter.data("data")) is GriddedV1_0
-        assert type(adapter.data("obs")) is TabularV1_0
+        assert type(adapter.data("data")) is GriddedV3
+        assert type(adapter.data("obs")) is TabularV3
 
     def test_unknown_dataset_raises(self, adapter: CheckpointAdapter) -> None:
         with pytest.raises(KeyError, match="Available datasets"):
@@ -132,7 +141,7 @@ class TestComposition:
         self,
         golden_loader: Callable[[str], dict[str, Any]],
     ) -> None:
-        raw = golden_loader("f8_richer_batch")
+        raw = golden_loader("f7_richer_batch")
         raw["metadata_inference"]["obs"]["data_type"] = "point-cloud"
         with pytest.warns(UserWarning, match="unknown data_type 'point-cloud'"):
             adapter = CheckpointAdapter(raw)
@@ -140,12 +149,12 @@ class TestComposition:
 
     def test_stamps_select_each_component_independently(self, golden_loader: Callable[[str], dict[str, Any]]) -> None:
         """A component_versions stamp selects that component's adapter only."""
-        raw = golden_loader("f8_richer_batch")
+        raw = golden_loader("f7_richer_batch")
         raw["version"] = "3.1"
-        raw["component_versions"] = {"data": "1.0", "task": "0.2"}
+        raw["component_versions"] = {DATA: LAYOUT_3, TASK: LAYOUT_2}
         adapter = CheckpointAdapter(raw)
-        assert type(adapter.data("data")) is GriddedV1_0
-        assert type(adapter.task) is ForecasterV0_2
+        assert type(adapter.data("data")) is GriddedV3
+        assert type(adapter.task) is ForecasterV2
 
     def test_sections_reader_present(self, adapter: CheckpointAdapter) -> None:
         """The sections reader is composed and reads the raw dumps."""
