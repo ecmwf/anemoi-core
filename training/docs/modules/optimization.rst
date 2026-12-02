@@ -100,7 +100,7 @@ per-replica minimum:
        learning_rate_minimum: null
        learning_rate_per_replica_minimum: 3.0e-8
 
-The peak learning rate is required. ``BaseGraphModule`` passes it as the
+The peak learning rate is required. ``BaseTrainingModule`` passes it as the
 ``lr`` argument when instantiating the optimizer. The minimum learning
 rate is passed to the scheduler as its ``lr_min`` argument. Set both
 minimum keys to ``null`` for a scheduler that takes no ``lr_min``, and
@@ -155,7 +155,7 @@ to ``null``:
      optimization:
        lr_scheduler: null
 
-``BaseGraphModule.configure_optimizers`` returns just the optimizer when
+``BaseTrainingModule.configure_optimizers`` returns just the optimizer when
 ``lr_scheduler`` is absent or null. When a scheduler is configured, it
 returns a tuple of ``([optimizer], [{"scheduler": scheduler,
 **pl_lr_scheduler}])``, which is the format Lightning expects when both
@@ -188,7 +188,7 @@ be added here — for example, ``monitor: val/loss`` when using
 for the full list of options.
 
 For ``timm`` schedulers, the stepping is handled by a custom
-``lr_scheduler_step`` in ``BaseGraphModule`` that calls
+``lr_scheduler_step`` in ``BaseTrainingModule`` that calls
 ``scheduler.step_update`` instead of the standard Lightning path, so
 ``interval: step`` works correctly with ``timm`` schedulers out of the
 box.

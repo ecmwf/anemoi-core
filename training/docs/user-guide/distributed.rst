@@ -156,14 +156,11 @@ PyTorch Lightning's ``DDPStrategy``:
 
 Because each replica processes ``batch_size.training`` samples per
 step, adding more data-parallel replicas increases the *effective*
-batch size linearly. The shipped learning rates are tuned for
-``B_eff = 16``: the default ``batch_size.training=2`` across 8
-data-parallel replicas. The single-GPU defaults in the table above give a
-smaller ``B_eff``. If you change the effective batch size, you may want to
-adjust the learning rate ``training.optimization.learning_rate``.
-Alternatively, set ``training.optimization.learning_rate_per_replica``,
-which is multiplied by the number of data-parallel replicas, so the
-learning rate grows with the effective batch size (see
+batch size linearly. The learning rate stays as configured. To scale it
+with the number of replicas, set
+``training.optimization.learning_rate_per_replica`` and set
+``training.optimization.learning_rate`` to ``null``. The per-replica
+value is multiplied by the number of data-parallel replicas (see
 :doc:`../modules/optimization`).
 
 Trade-offs and tips

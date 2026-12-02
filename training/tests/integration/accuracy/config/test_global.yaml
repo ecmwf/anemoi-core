@@ -42,5 +42,6 @@ dataloader:
 training:
   max_steps: 1000
   optimization:
+    learning_rate: 6.25e-5
     lr_scheduler:
       warmup_t: 100 # number of optimizer steps after that LR reaches the maximum

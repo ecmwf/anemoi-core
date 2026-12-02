@@ -595,7 +595,7 @@ training:
       t_initial: ${training.max_steps}
       warmup_t: 1000
       t_in_epochs: false
-    learning_rate: 6.25e-05
+    learning_rate: 1.0e-3
     learning_rate_minimum: 3.0e-07
     pl_lr_scheduler:
       interval: step
