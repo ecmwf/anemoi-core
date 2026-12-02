@@ -48,8 +48,6 @@ from .test_peft import trainable
 
 pytest.importorskip("peft")
 
-NO_CONFIG = SimpleNamespace()
-
 
 def with_adapters(model: nn.Module | None = None, method: str = "lora", **options: object) -> nn.Module:
     """A training module with adapters injected and non-zero adapter weights."""
@@ -119,7 +117,7 @@ def test_restore_then_strict_load(method: str) -> None:
     checkpoint = save(source)
     target = TrainingModule()
 
-    checkpoint = apply_checkpoint_corrections(checkpoint, target, NO_CONFIG)
+    checkpoint = apply_checkpoint_corrections(checkpoint, target)
     target.load_state_dict(checkpoint["state_dict"], strict=True)
 
     assert adapted(target) == adapted(source)
@@ -134,7 +132,7 @@ def test_restore_that_matches_other_modules_fails_the_strict_load() -> None:
     stored_config(checkpoint)["target_modules"] = ["lin_query"]
     target = TrainingModule()
 
-    checkpoint = apply_checkpoint_corrections(checkpoint, target, NO_CONFIG)
+    checkpoint = apply_checkpoint_corrections(checkpoint, target)
 
     with pytest.raises(RuntimeError, match=r"lin_value\.miss_block\.default"):
         target.load_state_dict(checkpoint["state_dict"], strict=True)
@@ -193,7 +191,7 @@ def test_matching_adapters_already_present_are_left_alone() -> None:
     target = with_adapters()  # the run's own PEFT stage ran first, as on a resume
     before = {name: id(m) for name, m in target.named_modules()}
 
-    apply_checkpoint_corrections(checkpoint, target, NO_CONFIG)
+    apply_checkpoint_corrections(checkpoint, target)
 
     assert {name: id(m) for name, m in target.named_modules()} == before
     target.load_state_dict(checkpoint["state_dict"], strict=True)
@@ -202,7 +200,7 @@ def test_matching_adapters_already_present_are_left_alone() -> None:
 def test_provenance_fields_do_not_count_as_a_difference() -> None:
     checkpoint = save(with_adapters())
     stored_config(checkpoint)["peft_version"] = "0.0.1"
-    apply_checkpoint_corrections(checkpoint, with_adapters(), NO_CONFIG)
+    apply_checkpoint_corrections(checkpoint, with_adapters())
 
 
 @pytest.mark.parametrize(
@@ -216,13 +214,13 @@ def test_provenance_fields_do_not_count_as_a_difference() -> None:
 def test_different_adapters_already_present_raise(options: dict, differing: str) -> None:
     checkpoint = save(with_adapters())
     with pytest.raises(CheckpointIncompatibleError, match=re.escape(f"'{differing}'")):
-        apply_checkpoint_corrections(checkpoint, with_adapters(**options), NO_CONFIG)
+        apply_checkpoint_corrections(checkpoint, with_adapters(**options))
 
 
 def test_a_different_method_already_present_raises() -> None:
     checkpoint = save(with_adapters(method="lora"))
     with pytest.raises(CheckpointIncompatibleError, match="peft_type"):
-        apply_checkpoint_corrections(checkpoint, with_adapters(method="miss"), NO_CONFIG)
+        apply_checkpoint_corrections(checkpoint, with_adapters(method="miss"))
 
 
 @pytest.mark.parametrize(
@@ -236,13 +234,13 @@ def test_a_different_method_already_present_raises() -> None:
 def test_adapter_keys_without_a_record_raise(key: str) -> None:
     checkpoint = {"state_dict": {key: torch.zeros(1)}, "hyper_parameters": {"metadata": {}}}
     with pytest.raises(CheckpointIncompatibleError, match="no adapter record"):
-        apply_checkpoint_corrections(checkpoint, TrainingModule(), NO_CONFIG)
+        apply_checkpoint_corrections(checkpoint, TrainingModule())
 
 
 def test_plain_checkpoint_into_plain_model_is_untouched() -> None:
     checkpoint = save(TrainingModule())
     target = TrainingModule()
-    apply_checkpoint_corrections(checkpoint, target, NO_CONFIG)
+    apply_checkpoint_corrections(checkpoint, target)
     assert adapted(target) == []
 
 
@@ -252,7 +250,7 @@ def test_unknown_stored_option_is_dropped_with_a_warning() -> None:
     target = TrainingModule()
 
     with pytest.warns(UserWarning, match="option_from_a_newer_peft"):
-        apply_checkpoint_corrections(checkpoint, target, NO_CONFIG)
+        apply_checkpoint_corrections(checkpoint, target)
 
     target.load_state_dict(checkpoint["state_dict"], strict=True)
 
@@ -263,7 +261,7 @@ def test_restoring_without_peft_raises_with_install_hint() -> None:
         patch.dict(sys.modules, {"peft": None}),
         pytest.raises(CheckpointConfigError, match=r"anemoi-training\[peft\]"),
     ):
-        apply_checkpoint_corrections(checkpoint, TrainingModule(), NO_CONFIG)
+        apply_checkpoint_corrections(checkpoint, TrainingModule())
 
 
 def test_transfer_learning_drops_a_mismatched_adapted_layer_whole(tmp_path: Path) -> None:
@@ -290,7 +288,7 @@ def test_continuing_adapters_without_a_peft_stage_survives_reload_and_resume() -
     # Someone hands over L and keeps training its adapters without declaring a PEFT stage.
     checkpoint_l = save(with_adapters())
     run = TrainingModule()
-    run.load_state_dict(apply_checkpoint_corrections(checkpoint_l, run, NO_CONFIG)["state_dict"], strict=True)
+    run.load_state_dict(apply_checkpoint_corrections(checkpoint_l, run)["state_dict"], strict=True)
     with torch.no_grad():
         for name, param in run.named_parameters():
             if ".lora_A." in name:
@@ -304,7 +302,7 @@ def test_continuing_adapters_without_a_peft_stage_survives_reload_and_resume() -
 
     reloaded = TrainingModule()
     reloaded.load_state_dict(
-        apply_checkpoint_corrections(checkpoint_run, reloaded, NO_CONFIG)["state_dict"],
+        apply_checkpoint_corrections(checkpoint_run, reloaded)["state_dict"],
         strict=True,
     )
     assert_same_weights(reloaded, run)
@@ -408,7 +406,7 @@ def test_fixture_checkpoint_still_loads(method: str) -> None:
     }
     target = TrainingModule()
 
-    checkpoint = apply_checkpoint_corrections(checkpoint, target, NO_CONFIG)
+    checkpoint = apply_checkpoint_corrections(checkpoint, target)
     target.load_state_dict(checkpoint["state_dict"], strict=True)
 
     assert set(target.state_dict()) == set(fixture["state_dict_shapes"])
