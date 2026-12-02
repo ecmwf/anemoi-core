@@ -1411,11 +1411,25 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         step_output = self._step(batch)
         train_loss = step_output.loss
 
+        # The per-step value is logged without synchronisation, because a blocking
+        # all-reduce at every step slows down training at large rank counts.
+        # The epoch value is synchronised once per epoch.
+        name = "train_" + self._get_loss_name() + "_loss"
         self.log(
-            "train_" + self._get_loss_name() + "_loss",
+            name + "_step",
+            train_loss,
+            on_epoch=False,
+            on_step=True,
+            prog_bar=True,
+            logger=self.logger_enabled,
+            batch_size=batch.batch_size,
+            sync_dist=False,
+        )
+        self.log(
+            name + "_epoch",
             train_loss,
             on_epoch=True,
-            on_step=True,
+            on_step=False,
             prog_bar=True,
             logger=self.logger_enabled,
             batch_size=batch.batch_size,
