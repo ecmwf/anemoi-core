@@ -425,7 +425,9 @@ class RemoveEdgesCrossingArea(BaseEdgeMaskingProcessor):
 
     For each edge, we will take a given number of middle points (if 1 only the midpoint)
     to check if the edge crosses any area. The check is done based on whether the closest
-    point to any of the middle points is in the restricted area.
+    point to any of the middle points is in the restricted area. The middle points are taken
+    along the great circle between the edge's nodes. Edges between (nearly) antipodal nodes
+    have no unique great circle, so they are always removed, with a warning.
 
     Parameters
     ----------
@@ -466,6 +468,25 @@ class RemoveEdgesCrossingArea(BaseEdgeMaskingProcessor):
         self.reference_nodes_name = reference_nodes_name
         self.reference_attribute_name = reference_attribute_name
 
+    ANTIPODAL_TOL = 1e-6
+
+    @staticmethod
+    def _points_along_great_circle(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
+        """Points at fraction ``t`` along the great circle from ``a`` to ``b`` (unit vectors).
+
+        Coincident and antipodal endpoints fall back to the normalised chord point. For
+        antipodal endpoints that point is not meaningful, and the caller handles them.
+        """
+        cos_theta = np.clip(np.einsum("ij,ij->i", a, b), -1.0, 1.0)
+        theta = np.arccos(cos_theta)[:, None]
+        sin_theta = np.sin(theta)
+        valid = sin_theta > 1e-9
+        safe_sin = np.where(valid, sin_theta, 1.0)
+        great_circle = (np.sin((1.0 - t) * theta) * a + np.sin(t * theta) * b) / safe_sin
+        chord = (1.0 - t) * a + t * b
+        chord /= np.maximum(np.linalg.norm(chord, axis=1, keepdims=True), 1e-12)
+        return np.where(valid, great_circle, chord)
+
     @staticmethod
     def _get_xyz_coordinates(graph: HeteroData, nodes_name: str) -> np.ndarray:
         return latlon_rad_to_cartesian_np(graph[nodes_name].x.detach().cpu().numpy().astype(np.float64))
@@ -495,10 +516,20 @@ class RemoveEdgesCrossingArea(BaseEdgeMaskingProcessor):
         b = self._get_xyz_coordinates(graph, self.target_name)[dst[idx]]
         crosses = torch.zeros(idx.size, dtype=torch.bool)
         for t in np.arange(1, self.num_middle_points + 1) / (self.num_middle_points + 1):
-            p = (1.0 - t) * a + t * b
-            p /= np.maximum(np.linalg.norm(p, axis=1, keepdims=True), 1e-12)  # back onto the sphere
-            _, nearest = tree.query(p, workers=-1)
+            _, nearest = tree.query(self._points_along_great_circle(a, b, t), workers=-1)
             crosses |= area_mask[nearest]
+
+        # Antipodal endpoints have no unique great circle between them, so the points along
+        # the edge are undefined. Such an edge spans half the globe: treat it as crossing.
+        antipodal = torch.from_numpy(np.einsum("ij,ij->i", a, b) < -1.0 + self.ANTIPODAL_TOL)
+        if antipodal.any():
+            LOGGER.warning(
+                "%s: %d edges of %s join (nearly) antipodal nodes and are removed.",
+                self.__class__.__name__,
+                int(antipodal.sum()),
+                self.edges_name,
+            )
+            crosses |= antipodal
 
         keep[idx[crosses]] = False
         return keep

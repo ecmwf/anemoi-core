@@ -238,7 +238,8 @@ def graph_crossing_a_pole() -> HeteroData:
 def test_remove_edges_crossing_area(graph_crossing_a_pole: HeteroData):
     """Test only the edge crossing the restricted area is removed."""
     processor = RemoveEdgesCrossingArea("test_nodes", "test_nodes", "reference_nodes", "is_pole", num_middle_points=3)
-    graph = processor.update_graph(graph_crossing_a_pole)
+    graph = graph_crossing_a_pole
+    processor.update_graph(graph)
 
     assert torch.equal(graph["test_nodes", "to", "test_nodes"].edge_index, torch.tensor([[0, 0], [1, 3]]))
 
@@ -254,7 +255,8 @@ def test_remove_edges_crossing_area_with_masks(graph_crossing_a_pole: HeteroData
         source_mask_attr_name="mask",
         target_mask_attr_name="mask",
     )
-    graph = processor.update_graph(graph_crossing_a_pole)
+    graph = graph_crossing_a_pole
+    processor.update_graph(graph)
 
     assert torch.equal(graph["test_nodes", "to", "test_nodes"].edge_index, torch.tensor([[2, 0, 0], [3, 1, 3]]))
 
@@ -266,9 +268,35 @@ def test_remove_edges_outside_area(graph_crossing_a_pole: HeteroData):
     edge stays inside the cap, not even the one crossing it, so all of them are removed.
     """
     processor = RemoveEdgesOutsideArea("test_nodes", "test_nodes", "reference_nodes", "is_pole", num_middle_points=3)
-    graph = processor.update_graph(graph_crossing_a_pole)
+    graph = graph_crossing_a_pole
+    processor.update_graph(graph)
 
     assert graph["test_nodes", "to", "test_nodes"].edge_index.shape[1] == 0
+
+
+def test_points_along_great_circle():
+    """Test the points sampled along an edge are spaced evenly along the great circle."""
+    a = np.array([[1.0, 0.0, 0.0]])
+    b = np.array([[0.0, 1.0, 0.0]])
+
+    p = RemoveEdgesCrossingArea._points_along_great_circle(a, b, 1 / 3)
+
+    np.testing.assert_allclose(p, [[np.cos(np.pi / 6), np.sin(np.pi / 6), 0.0]], atol=1e-12)
+
+
+def test_remove_edges_crossing_area_antipodal(graph_crossing_a_pole: HeteroData):
+    """Test an edge between antipodal nodes is removed, as the points along it are undefined."""
+    graph = graph_crossing_a_pole
+    # Node 4, at (0º, 180º), is antipodal to node 0, at (0º, 0º). Its nearest reference node is not the pole.
+    graph["test_nodes"].x = torch.cat([graph["test_nodes"].x, torch.tensor([[0.0, np.pi]])])
+    graph["test_nodes"].mask = torch.cat([graph["test_nodes"].mask, torch.tensor([[True]])])
+    graph["test_nodes", "to", "test_nodes"].edge_index = torch.tensor([[0, 0], [1, 4]])
+    graph["test_nodes", "to", "test_nodes"].edge_attr = torch.tensor([[1.0], [2.0]])
+    processor = RemoveEdgesCrossingArea("test_nodes", "test_nodes", "reference_nodes", "is_pole")
+
+    processor.update_graph(graph)
+
+    assert torch.equal(graph["test_nodes", "to", "test_nodes"].edge_index, torch.tensor([[0], [1]]))
 
 
 @pytest.mark.parametrize("num_middle_points", [0, -1])
