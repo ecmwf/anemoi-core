@@ -32,7 +32,7 @@ class CountingEdgeLength(EdgeLength):
 
 
 def test_attributes_computed_once_on_combined_edges(graph_with_nodes: HeteroData):
-    """Builders with different methods and masks are combined before computing the attributes once."""
+    """Edge connection builders with different methods and masks are combined before computing the attributes once."""
     knn = KNNEdges("test_nodes", "test_nodes", 1, source_mask_attr_name="mask2")
     graph_knn = knn.update_graph(HeteroData(test_nodes=graph_with_nodes["test_nodes"]))
     num_knn_edges = graph_knn[EDGE_TYPE].edge_index.shape[1]
@@ -54,13 +54,13 @@ def test_attributes_computed_once_on_combined_edges(graph_with_nodes: HeteroData
     assert graph_with_nodes[EDGE_TYPE].edge_direction.shape[0] == num_edges
 
 
-def test_builder_does_not_compute_attributes(graph_with_nodes: HeteroData):
-    """Edge builders only register the edges."""
+def test_edge_connection_builder_does_not_compute_attributes(graph_with_nodes: HeteroData):
+    """Edge connection builders only register the edge connections."""
     CutOffEdges("test_nodes", "test_nodes", cutoff_distance_km=20000.0).update_graph(graph_with_nodes)
     assert set(graph_with_nodes[EDGE_TYPE].keys()) == {"edge_index", "edge_type"}
 
 
-def test_fail_builder_with_other_nodes():
+def test_fail_edge_connection_builder_with_other_nodes():
     with pytest.raises(ValueError, match="builds the edges"):
         EdgeBuilder("data", "hidden", edge_builders=[KNNEdges("hidden", "data", 3)])
 
