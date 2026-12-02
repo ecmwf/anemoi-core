@@ -91,7 +91,7 @@ class TestGraphCreatorFromFile:
 
         graph = GraphCreator(
             node_builders=[data_nodes, hidden_nodes],
-            edges=[
+            edge_builders=[
                 EdgeBuilder(
                     source_name="data",
                     target_name="hidden",
@@ -145,7 +145,7 @@ class TestGraphCreatorFromFile:
 
 
 def test_parse_edges_keeps_builder_masks():
-    """Source/target masks defined on each edge builder are not overridden by the subgraph config."""
+    """Source/target masks defined on each edge connection builder are not overridden by the edge builder."""
     config = DotDict(
         {
             "edges": [
@@ -169,9 +169,9 @@ def test_parse_edges_keeps_builder_masks():
             ]
         }
     )
-    (edges,) = GraphCreator.initialize_from_config(config).edges
-    cutoff, knn = edges.edge_builders
+    (edge_builder,) = GraphCreator.initialize_from_config(config).edge_builders
+    cutoff, knn = edge_builder.edge_builders
 
     assert (cutoff.source_mask_attr_name, cutoff.target_mask_attr_name) == ("mask_a", None)
     assert (knn.source_mask_attr_name, knn.target_mask_attr_name) == (None, "mask_b")
-    assert [attribute.name for attribute in edges.attributes] == ["edge_length"]
+    assert [attribute.name for attribute in edge_builder.attributes] == ["edge_length"]
