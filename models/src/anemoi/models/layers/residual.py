@@ -87,10 +87,10 @@ class SkipConnection(BaseResidualConnection):
 
 
 class NoSkipConnection(BaseResidualConnection):
-    """Residual connection that adds nothing to the output.
+    """Dead-end residual connection that returns ``None``.
 
-    Returns zeros with the same shape as ``SkipConnection``, as a broadcast view,
-    so no memory is allocated and no input is processed.
+    The model treats a ``None`` residual like a missing one, so nothing is added
+    to the output and no input is processed.
 
     This is the default for input-only datasets (datasets without a decoder),
     whose residual is never added to an output.
@@ -102,10 +102,9 @@ class NoSkipConnection(BaseResidualConnection):
         grid_shard_sizes=None,
         model_comm_group=None,
         n_step_output: int | None = None,
-    ) -> torch.Tensor:
-        """Return zeros shaped like the latest input step."""
-        x_skip = x.new_zeros(()).expand_as(x[:, -1, ...])  # x shape: (batch, time, ens, nodes, features)
-        return self._expand_time(x_skip, n_step_output)
+    ) -> None:
+        """Return ``None``: there is no residual to add."""
+        return None
 
 
 class TruncatedConnection(BaseResidualConnection):
