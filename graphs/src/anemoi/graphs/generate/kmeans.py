@@ -71,7 +71,7 @@ class KMeansClusterBuilder:
             assert self.mask_attr_name in graph[self.reference_node_name].node_attrs(), (
                 f'Mask attribute "{self.mask_attr_name}" not found in the reference nodes.'
             )
-            mask = graph[self.reference_node_name][self.mask_attr_name].squeeze()
+            mask = graph[self.reference_node_name][self.mask_attr_name].reshape(-1).to(torch.bool)
             coords_rad = coords_rad[mask]
 
         if self.node_weight_attribute_name is not None:

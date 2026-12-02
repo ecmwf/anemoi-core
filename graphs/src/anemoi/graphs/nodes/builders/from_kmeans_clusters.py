@@ -15,6 +15,7 @@ import torch
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.generate.kmeans import KMeansClusterBuilder
+from anemoi.graphs.nodes.attributes.base_attributes import BaseNodeAttribute
 from anemoi.graphs.nodes.builders.base import BaseNodeBuilder
 
 LOGGER = logging.getLogger(__name__)
@@ -46,6 +47,8 @@ class KMeansClusteredNodes(BaseNodeBuilder):
     kmeans_kwargs : dict, optional
         Keyword arguments forwarded to `sklearn.cluster.MiniBatchKMeans`, such as
         `max_iter` or `random_state` (set it to make the graph reproducible).
+    attributes : list[BaseNodeAttribute], optional
+        Node attributes to register on the new nodes.
     """
 
     def __init__(
@@ -56,10 +59,11 @@ class KMeansClusteredNodes(BaseNodeBuilder):
         mask_attr_name: str | None = None,
         node_weight_attribute_name: str | None = None,
         kmeans_kwargs: dict | None = None,
+        attributes: list[BaseNodeAttribute] | None = None,
     ) -> None:
         if ratio <= 1:
             raise ValueError(f"ratio must be > 1, got {ratio}.")
-        super().__init__(name)
+        super().__init__(name, attributes=attributes)
         self.reference_node_name = reference_node_name
         self.ratio = ratio
         self.mask_attr_name = mask_attr_name
@@ -72,9 +76,9 @@ class KMeansClusteredNodes(BaseNodeBuilder):
         )
         self.kmeans_kwargs = kmeans_kwargs or {}
 
-    def register_nodes(self, graph: HeteroData) -> HeteroData:
+    def register_nodes(self, graph: HeteroData) -> None:
         self.kmeans_cluster.fit(graph)
-        return super().register_nodes(graph)
+        super().register_nodes(graph)
 
     def get_coordinates(self) -> torch.Tensor:
         """Get the coordinates of the K-means cluster centers in latitude and longitude (radians).
