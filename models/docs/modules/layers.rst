@@ -33,6 +33,19 @@ This environment variable controls the number of chunks used in the
  Mappers
 *********
 
+Every backward mapper (decoder) projects the source features it receives
+onto its own ``num_channels`` with a linear layer when their width
+differs, so a decoder can work narrower or wider than the processor.
+
+The model checks its layers when it is built:
+
+-  A graph mapper or processor (``GraphTransformer*``, ``GNN*``) needs
+   edges in the graph between the node sets it connects.
+-  A ``TransformerForwardMapper`` or ``TransformerBackwardMapper``
+   groups the rows by sample for its attention, so it cannot map from or
+   onto a tabular dataset, whose number of observations varies between
+   samples. Use a graph or point-wise mapper there.
+
 .. automodule:: anemoi.models.layers.mapper
    :members:
    :no-undoc-members:

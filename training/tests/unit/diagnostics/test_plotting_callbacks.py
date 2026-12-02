@@ -1481,7 +1481,8 @@ def test_sample_plot_fn_global_non_equirectangular_projection_does_not_crash(pro
 
 
 def test_graph_feature_plots_handle_different_feature_counts():
-    # A mesh a staged decoder maps onto can carry fewer learned features than the hidden mesh or the dataset.
+    # Node and edge sets can carry different numbers of learned features, e.g. two meshes with different
+    # trainable sizes.
     import matplotlib as mpl
 
     mpl.use("Agg")

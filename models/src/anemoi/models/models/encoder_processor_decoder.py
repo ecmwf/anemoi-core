@@ -157,6 +157,21 @@ class EncoderSource:
     shard_info: BipartiteGraphShardInfo
 
 
+def _check_layer_rows(layer: torch.nn.Module, label: str, dataset_name: str, is_tabular: bool) -> None:
+    """Refuse a layer that needs the same number of rows in every sample on a tabular dataset.
+
+    Such a layer (its class sets ``needs_equal_rows_per_sample``) splits the rows into equal blocks, one per
+    sample. The number of observations of a tabular dataset varies between samples, so one sample would see the
+    rows of another, or the rows would not split evenly.
+    """
+    if is_tabular and getattr(layer, "needs_equal_rows_per_sample", False):
+        raise ValueError(
+            f"{label} is a {type(layer).__name__}, whose attention needs the same number of rows in every sample, "
+            f"but runs on {dataset_name!r}, a tabular dataset whose number of observations varies between "
+            "samples; use a graph or point-wise mapper there."
+        )
+
+
 class AnemoiModelEncProcDec(BaseGraphModel):
     """Message passing graph neural network."""
 
@@ -293,12 +308,16 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 edge_dim=next(iter(edge_dims.values())),
             )
             for dataset_name in self.encoder2datasets[encoder_name]:
+                label = f"The encoder '{encoder_name}'"
                 check_layer_edges(
                     self.encoder[encoder_name],
                     self.encoder_graph_provider[dataset_name],
-                    f"The encoder '{encoder_name}'",
+                    label,
                     dataset_name,
                     self.dataset2hidden[dataset_name],
+                )
+                _check_layer_rows(
+                    self.encoder[encoder_name], label, dataset_name, not self.is_dataset_static[dataset_name]
                 )
 
     def _build_encoding_graphproviders(
@@ -468,12 +487,16 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 )
             else:
                 for dataset_name in self.decoder2datasets[decoder_name]:
+                    label = f"The decoder '{decoder_name}'"
                     check_layer_edges(
                         self.decoder[decoder_name],
                         self.decoder_graph_provider[dataset_name],
-                        f"The decoder '{decoder_name}'",
+                        label,
                         self.dataset2hidden[dataset_name],
                         dataset_name,
+                    )
+                    _check_layer_rows(
+                        self.decoder[decoder_name], label, dataset_name, not self.is_dataset_static[dataset_name]
                     )
 
     def _build_networks(self, model_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict) -> None:

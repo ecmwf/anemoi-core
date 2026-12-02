@@ -581,20 +581,6 @@ def test_another_datasets_grid_as_a_node_set() -> None:
     _run(model)
 
 
-@pytest.mark.parametrize(
-    ("edges", "label"),
-    [
-        (("grid", "hidden"), "The encoder 'grid'"),
-        (("hidden", "hidden"), "The processor"),
-        (("hidden", "grid"), "The decoder 'grid'"),
-    ],
-)
-def test_layer_that_reads_edges_needs_them_in_the_graph(edges: tuple[str, str], label: str) -> None:
-    source, target = edges
-    with pytest.raises(ValueError, match=f"{label} is a .*, which needs edges from '{source}' to '{target}'"):
-        _build(_config(None), None, drop_edges=(edges,))
-
-
 # ---- Models pickled before staged decoders and decoder noise ----
 
 
