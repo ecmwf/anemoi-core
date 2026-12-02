@@ -397,7 +397,9 @@ class RestrictEdgeLength(BaseEdgeMaskingProcessor):
         target_mask_attr_name: str | None = None,
         edge_attributes: dict | None = None,
     ) -> None:
-        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name, edge_attributes=edge_attributes)
+        super().__init__(
+            source_name, target_name, source_mask_attr_name, target_mask_attr_name, edge_attributes=edge_attributes
+        )
         self.threshold = max_length_km
 
     def compute_mask(self, graph: HeteroData) -> torch.Tensor:
