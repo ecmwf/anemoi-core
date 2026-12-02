@@ -177,6 +177,103 @@ class ExponentialSigmaSchedule(SigmaSchedule):
         )
 
 
+class PiecewiseSigmaSchedule(SigmaSchedule):
+    """Two-segment EDM schedule with a denser low-noise region.
+
+    The first ``num_steps_high`` solver steps go from ``sigma_max`` down to
+    ``sigma_transition``. The remaining ``num_steps - num_steps_high`` steps go on
+    down to ``sigma_min`` and include the terminal step to zero, so at least two
+    steps must be left for them. :class:`SigmaSchedule` appends the terminal zero.
+
+    Each segment is either ``"exponential"`` or ``"karras"``. ``rho_high`` and
+    ``rho_low`` set the Karras ``rho`` of their segment, 7.0 when left out, and
+    may only be given for a Karras segment.
+    """
+
+    def __init__(
+        self,
+        sigma_max: float,
+        sigma_min: float,
+        num_steps: int,
+        sigma_transition: float,
+        num_steps_high: int,
+        high_schedule_type: str = "exponential",
+        low_schedule_type: str = "karras",
+        rho_high: float | None = None,
+        rho_low: float | None = None,
+    ) -> None:
+        super().__init__(sigma_max=sigma_max, sigma_min=sigma_min, num_steps=num_steps)
+        self.sigma_transition = float(sigma_transition)
+        if not self.sigma_min < self.sigma_transition < self.sigma_max:
+            raise ValueError("sigma_transition must be strictly between sigma_min and sigma_max.")
+
+        if self.num_steps < 3:
+            raise ValueError(f"The piecewise schedule needs num_steps of at least 3; got {self.num_steps}.")
+        self.num_steps_high = int(num_steps_high)
+        self.num_steps_low = self.num_steps - self.num_steps_high
+        if self.num_steps_high < 1 or self.num_steps_low < 2:
+            raise ValueError(
+                f"num_steps_high must be between 1 and num_steps - 2 ({self.num_steps - 2}); "
+                f"got {self.num_steps_high}.",
+            )
+
+        self.high_schedule_type = high_schedule_type
+        self.low_schedule_type = low_schedule_type
+        self.rho_high = self._segment_rho("high", high_schedule_type, rho_high)
+        self.rho_low = self._segment_rho("low", low_schedule_type, rho_low)
+
+    @staticmethod
+    def _segment_rho(segment: str, schedule_type: str, rho: float | None) -> float | None:
+        """Check the type of one segment and return its Karras ``rho``, or None for an exponential segment."""
+        if schedule_type == "exponential":
+            if rho is not None:
+                raise ValueError(f"rho_{segment} only applies to a karras {segment} segment, not an exponential one.")
+            return None
+        if schedule_type == "karras":
+            return 7.0 if rho is None else float(rho)
+        raise ValueError(f"Unsupported {segment}_schedule_type: {schedule_type!r}.")
+
+    @staticmethod
+    def _build_segment(
+        schedule_type: str,
+        sigma_start: float,
+        sigma_end: float,
+        num_points: int,
+        rho: float | None,
+        device: torch.device | None,
+        dtype_compute: torch.dtype,
+    ) -> torch.Tensor:
+        unit_time = torch.linspace(0.0, 1.0, num_points, device=device, dtype=dtype_compute)
+        if schedule_type == "exponential":
+            return exponential_sigma_from_unit_time(unit_time, sigma_max=sigma_start, sigma_min=sigma_end)
+        return karras_sigma_from_unit_time(unit_time, sigma_max=sigma_start, sigma_min=sigma_end, rho=rho)
+
+    def _build_schedule(
+        self,
+        device: torch.device = None,
+        dtype_compute: torch.dtype = torch.float64,
+    ) -> torch.Tensor:
+        high = self._build_segment(
+            self.high_schedule_type,
+            self.sigma_max,
+            self.sigma_transition,
+            self.num_steps_high + 1,
+            self.rho_high,
+            device,
+            dtype_compute,
+        )
+        low = self._build_segment(
+            self.low_schedule_type,
+            self.sigma_transition,
+            self.sigma_min,
+            self.num_steps_low,
+            self.rho_low,
+            device,
+            dtype_compute,
+        )
+        return torch.cat((high, low[1:]))
+
+
 class TimeSchedule(SamplingSchedule):
     """Base class for time schedules used by vector-field transport samplers."""
 
@@ -370,6 +467,7 @@ SIGMA_SCHEDULES = {
     "linear": LinearSigmaSchedule,
     "cosine": CosineSigmaSchedule,
     "exponential": ExponentialSigmaSchedule,
+    "piecewise": PiecewiseSigmaSchedule,
 }
 
 TIME_SCHEDULES = {
