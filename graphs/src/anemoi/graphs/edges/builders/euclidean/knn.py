@@ -15,7 +15,7 @@ import torch
 from sklearn.neighbors import NearestNeighbors
 from torch_geometric.nn import knn
 
-from anemoi.graphs.edges.builders.euclidean.base import BaseDistanceEdgeBuilders
+from anemoi.graphs.edges.builders.euclidean.base import BaseDistanceEdgeConnectionBuilder
 from anemoi.graphs.edges.builders.euclidean.lookup_knn import lookup_knn
 from anemoi.graphs.utils import intersect_edges
 
@@ -29,7 +29,7 @@ def _node_set_key(name: str, mask_attr_name: str | None) -> str:
     return name if mask_attr_name is None else f"{name}[{mask_attr_name}]"
 
 
-class BaseKNNEdges(BaseDistanceEdgeBuilders):
+class BaseKNNEdges(BaseDistanceEdgeConnectionBuilder):
     """Base class for KNN-based edges."""
 
     BACKENDS = KNN_BACKENDS
@@ -43,7 +43,13 @@ class BaseKNNEdges(BaseDistanceEdgeBuilders):
         target_mask_attr_name: str | None = None,
         backend: Literal["auto", "sklearn", "lookup"] = "auto",
     ) -> None:
-        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name, backend=backend)
+        super().__init__(
+            source_name,
+            target_name,
+            source_mask_attr_name,
+            target_mask_attr_name,
+            backend=backend,
+        )
         assert isinstance(num_nearest_neighbours, int), "Number of nearest neighbours must be an integer."
         assert num_nearest_neighbours > 0, "Number of nearest neighbours must be positive."
         self.num_nearest_neighbours = num_nearest_neighbours
@@ -79,7 +85,7 @@ class BaseKNNEdges(BaseDistanceEdgeBuilders):
             The number of nearest neighbours to connect to each target node.
         skip_flip : bool, optional
             Whether to skip flipping the edge index. Defaults to False. This is
-            useful to avoid duplicated operations in reversed edge builders.
+            useful to avoid duplicated operations in reversed edge connection builders.
 
         Returns
         -------
@@ -168,17 +174,15 @@ class KNNEdges(BaseKNNEdges):
     -------
     register_edges(graph)
         Register the edges in the graph.
-    register_attributes(graph, config)
-        Register attributes in the edges of the graph.
-    update_graph(graph, attrs_config)
+    update_graph(graph)
         Update the graph with the edges.
     """
 
 
-class ReversedKNNEdges(KNNEdges):
+class ReversedKNNEdges(BaseKNNEdges):
     """Computes KNN based edges and adds them to the graph.
 
-    It uses as reference the source nodes.
+    It uses as reference the target nodes.
 
     Attributes
     ----------
@@ -202,16 +206,14 @@ class ReversedKNNEdges(KNNEdges):
     -------
     register_edges(graph)
         Register the edges in the graph.
-    register_attributes(graph, config)
-        Register attributes in the edges of the graph.
-    update_graph(graph, attrs_config)
+    update_graph(graph)
         Update the graph with the edges.
     """
 
     reversed_search = True
 
 
-class MutualKNNEdges(BaseDistanceEdgeBuilders):
+class MutualKNNEdges(BaseDistanceEdgeConnectionBuilder):
     """Computes mutual KNN based edges and adds them to the graph.
 
     An edge between a source node and a target node is kept only if the target
@@ -250,9 +252,7 @@ class MutualKNNEdges(BaseDistanceEdgeBuilders):
     -------
     register_edges(graph)
         Register the edges in the graph.
-    register_attributes(graph, config)
-        Register attributes in the edges of the graph.
-    update_graph(graph, attrs_config)
+    update_graph(graph)
         Update the graph with the edges.
     """
 
@@ -268,7 +268,13 @@ class MutualKNNEdges(BaseDistanceEdgeBuilders):
         target_mask_attr_name: str | None = None,
         backend: Literal["auto", "sklearn", "lookup"] = "auto",
     ) -> None:
-        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name, backend=backend)
+        super().__init__(
+            source_name,
+            target_name,
+            source_mask_attr_name,
+            target_mask_attr_name,
+            backend=backend,
+        )
         assert isinstance(num_nearest_neighbours, int), "Number of nearest neighbours must be an integer."
         assert num_nearest_neighbours > 0, "Number of nearest neighbours must be positive."
 
@@ -304,6 +310,7 @@ class MutualKNNEdges(BaseDistanceEdgeBuilders):
         num_nearest_neighbours: int,
         reversed_num_nearest_neighbours: int,
         skip_flip: bool = False,
+        **_kwargs,
     ) -> torch.Tensor:
         # skip_flip is passed by the base class for the reversed builders; mutual edges are already (source, target)
         # Forward: for each target node, its nearest source nodes.
