@@ -14,8 +14,8 @@ from torch_geometric.data import HeteroData
 
 from .attributes import BaseEdgeAttributeBuilder
 from .attributes import Timedeltas
-from .builders.delaunay import SphericalDelaunayEdges
 from .builders.base import BaseEdgeConnectionBuilder
+from .builders.delaunay import SphericalDelaunayEdges
 from .builders.euclidean.cutoff import CutOffEdges
 from .builders.euclidean.cutoff import ReversedCutOffEdges
 from .builders.euclidean.knn import KNNEdges
