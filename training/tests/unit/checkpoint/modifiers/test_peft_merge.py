@@ -32,7 +32,6 @@ from .test_peft import METHODS
 from .test_peft import TrainingModule
 from .test_peft import adapted
 from .test_peft import lora
-from .test_peft_restore import NO_CONFIG
 from .test_peft_restore import callback_module
 from .test_peft_restore import save
 from .test_peft_restore import with_adapters
@@ -188,7 +187,7 @@ def test_stacking_after_a_restore_keeps_the_recorded_lineage() -> None:
     second_adapters = adapter_record(first)["adapters"]
     checkpoint = save(first)  # one level of adapters, one lineage entry
     target = TrainingModule()
-    target.load_state_dict(apply_checkpoint_corrections(checkpoint, target, NO_CONFIG)["state_dict"], strict=True)
+    target.load_state_dict(apply_checkpoint_corrections(checkpoint, target)["state_dict"], strict=True)
     assert adapter_record(target)["lineage"] == [first_adapters]
 
     PeftModifierStage(peft_config=lora(target_modules=["decoder.data"])).process(CheckpointContext(model=target))
