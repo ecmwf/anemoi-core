@@ -4,20 +4,21 @@ datasets:
   data: # user-defined key in data
     # loss class to initialise, can be anything subclassing torch.nn.Module
     _target_: anemoi.training.losses.MultiscaleLossWrapper
+    ignore_nans: True
     # Disk mode:   multiscale_config: {loss_matrices_path: /path, loss_matrices: ["file.npz", null]}
     # Neighbour list: multiscale_config: {num_nearest_neighbours: 128, sigmas: [0.0157, 0.0078, 0.0039]}
     multiscale_config: null  # null = single scale, no smoothing
     weights: [1.0]
     per_scale_loss:
       _target_: anemoi.training.losses.CRPS
-      scalers: ['pressure_level', 'general_variable', 'nan_mask_weights', 'node_weights', 'time_steps']
+      scalers: ['pressure_level', 'general_variable', 'node_weights', 'time_steps']
 
       # Scalers to include in loss calculation
       # A selection of available scalers are listed in training/scalers.
       # '*' is a valid entry to use all `scalers` given, if a scaler is to be excluded
       # add `!scaler_name`, i.e. ['*', '!scaler_1'], and `scaler_1` will not be added.
-      # scalers: ['pressure_level', 'general_variable', 'nan_mask_weights', 'node_weights']
-      ignore_nans: False
+      # scalers: ['pressure_level', 'general_variable', 'node_weights']
+      ignore_nans: True
       no_autocast: True
       alpha: 0.95
 

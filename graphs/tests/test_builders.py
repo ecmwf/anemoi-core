@@ -45,7 +45,8 @@ def _knn_graph_table(graph: HeteroData, num_neighbours: int) -> torch.Tensor:
             ],
         }
     )
-    sources, targets = GraphCreator(config).update_graph(subgraph)[("data", "to", "data")].edge_index.cpu()
+    GraphCreator.initialize_from_config(config).update_graph(subgraph)
+    sources, targets = subgraph[("data", "to", "data")].edge_index.cpu()
     return sources[torch.argsort(targets, stable=True)].reshape(-1, num_neighbours)
 
 

@@ -84,6 +84,34 @@ def test_triton_backend_needs_a_gpu() -> None:
         SparseProjector()(torch.rand(2, 16, 4), provider)
 
 
+@pytest.fixture
+def deterministic_algorithms():
+    """Switch on deterministic algorithms for one test."""
+    was_enabled = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    yield
+    torch.use_deterministic_algorithms(was_enabled)
+
+
+@pytest.mark.usefixtures("deterministic_algorithms")
+@pytest.mark.parametrize("backend", ["torch", "triton"])
+def test_deterministic_mode_projects_with_a_dense_matrix(backend: str) -> None:
+    """With deterministic algorithms and gradients, both backends give the projection and gradient of the matrix."""
+    provider = _make_provider(n_rows=8, n_cols=16, nnz=32, backend=backend)
+    dense = _make_provider(n_rows=8, n_cols=16, nnz=32).get_edges().to_dense()
+    x = torch.rand(2, 16, 4, requires_grad=True)
+    reference_x = x.detach().clone().requires_grad_()
+
+    out = SparseProjector(autocast=False, num_chunks=2)(x, provider)
+    expected = torch.einsum("mn,bnc->bmc", dense, reference_x)
+    upstream = torch.rand(expected.shape)
+    (out * upstream).sum().backward()
+    (expected * upstream).sum().backward()
+
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(x.grad, reference_x.grad)
+
+
 def test_unknown_backend_is_rejected() -> None:
     with pytest.raises(ValueError, match="backend"):
         _make_provider(n_rows=8, n_cols=16, nnz=32, backend="cuda")

@@ -91,13 +91,12 @@ def build_neighbour_table(
     builder = KNNEdges(data_node_name, data_node_name, num_nearest_neighbours)
     nodes = graph_data[data_node_name]
     coords, _ = builder.get_cartesian_node_coordinates(nodes, nodes)
-    search_kwargs = builder.prepare_method_kwargs()
 
     num_nodes = coords.shape[0]
     table = torch.empty(num_nodes, num_nearest_neighbours, dtype=torch.int32, device=builder.device)
     for start in range(0, num_nodes, block_size):
         block = coords[start : start + block_size]
-        sources, targets = builder.compute_edge_index_from_coords(coords, block, **search_kwargs)
+        sources, targets = builder.compute_edge_index_from_coords(coords, block)
         counts = torch.bincount(targets, minlength=block.shape[0])
         if not bool((counts == num_nearest_neighbours).all()):
             raise ValueError(
@@ -167,7 +166,9 @@ def build_node_to_node_projection_subgraph(
             node_builder_cfg = {"_target_": "anemoi.graphs.nodes.ReducedGaussianGridNodes", "grid": grid}
         graph_config["nodes"][target_node_name] = {"node_builder": node_builder_cfg}
 
-    return GraphCreator(OmegaConf.create(graph_config)).update_graph(subgraph)
+    config = OmegaConf.create(graph_config)
+    GraphCreator.initialize_from_config(config).update_graph(subgraph)
+    return subgraph
 
 
 def build_truncation_subgraph(
@@ -229,4 +230,5 @@ def build_truncation_subgraph(
             ],
         }
     )
-    return GraphCreator(config).update_graph(subgraph)
+    GraphCreator.initialize_from_config(config).update_graph(subgraph)
+    return subgraph

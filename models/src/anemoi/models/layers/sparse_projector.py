@@ -27,6 +27,11 @@ class SparseProjector(torch.nn.Module):
     - ``"triton"``: padded table and the kernels in :mod:`anemoi.models.triton.sparse_projection`.
       Uses less memory; the backward pass uses atomic adds, so it is not bitwise reproducible.
 
+    With deterministic algorithms switched on (``torch.use_deterministic_algorithms``), the torch
+    backend multiplies with a dense copy of the matrix, as ``torch.sparse.mm`` has no deterministic
+    implementation. The triton backend does the same when gradients are needed; its forward kernel
+    is deterministic on its own.
+
     The provider is passed to :meth:`forward`; the projector holds no state.
     """
 
@@ -64,7 +69,8 @@ class SparseProjector(torch.nn.Module):
             projects all at once. Defaults to the value configured
             when constructing the projector.
         matrix_dtype : torch.dtype, optional
-            Torch backend only: dtype to cast the matrix to. Triton always uses float32 weights.
+            Dtype to cast the matrix to for this call; the provider keeps its own copy unchanged.
+            The triton kernels always use float32 weights.
 
         Returns
         -------
@@ -79,7 +85,16 @@ class SparseProjector(torch.nn.Module):
                 f"(shape {tuple(x.shape)})."
             )
 
-        if provider.backend == "triton":
+        deterministic = torch.are_deterministic_algorithms_enabled()
+        if provider.backend == "triton" and deterministic and torch.is_grad_enabled() and x.requires_grad:
+            # The triton backward pass adds up the gradients in no fixed order, so a dense matrix made from
+            # the table is used instead, as for the torch backend below.
+            matrix = self._dense_from_table(*provider.get_table(device=x.device), num_sources, matrix_dtype or x.dtype)
+
+            def project(flat: torch.Tensor) -> torch.Tensor:
+                return self._project_flattened(flat, matrix)
+
+        elif provider.backend == "triton":
             if not x.is_cuda:
                 raise ValueError(
                     "The triton backend of the sparse projection needs the input on a GPU; build the model with "
@@ -94,7 +109,15 @@ class SparseProjector(torch.nn.Module):
                 return project_triton(flat, neighbours, weights, row_lengths)
 
         else:
-            matrix = provider.get_edges(device=x.device, dtype=matrix_dtype)
+            matrix = provider.get_edges(device=x.device)
+            if matrix_dtype is not None:
+                matrix = matrix.to(dtype=matrix_dtype)
+            if deterministic:
+                # The sparse matmul in torch has no deterministic implementation.
+                # When determinism is necessary, use a dense matmul. Make the matrix dense
+                # one time here, not one time for each chunk.
+                # See https://github.com/pytorch/pytorch/issues/202030
+                matrix = matrix.to_dense()
 
             def project(flat: torch.Tensor) -> torch.Tensor:
                 return self._project_flattened(flat, matrix)
@@ -116,8 +139,27 @@ class SparseProjector(torch.nn.Module):
 
         return out.reshape(*input_shape[:-2], num_targets, input_shape[-1])
 
+    @staticmethod
+    def _dense_from_table(
+        neighbours: torch.Tensor,
+        weights: torch.Tensor,
+        row_lengths: torch.Tensor,
+        num_sources: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Dense ``[targets, sources]`` matrix holding the entries of a padded table."""
+        num_targets, width = neighbours.shape
+        filled = torch.arange(width, device=neighbours.device)[None, :] < row_lengths[:, None]
+        rows = torch.arange(num_targets, device=neighbours.device)[:, None].expand(num_targets, width)
+        matrix = torch.zeros(num_targets, num_sources, dtype=dtype, device=neighbours.device)
+        matrix[rows[filled], neighbours[filled].long()] = weights[filled].to(dtype)
+        return matrix
+
     def _project_flattened(self, x: torch.Tensor, projection_matrix: torch.Tensor) -> torch.Tensor:
-        """Torch backend: project ``[flat_batch, input_nodes, channels]`` with the CSR ``projection_matrix``."""
+        """Torch backend: project ``[flat_batch, input_nodes, channels]`` with ``projection_matrix``.
+
+        The matrix is a CSR matrix, or a dense one in deterministic mode.
+        """
         batch_size, input_nodes, channels = x.shape
 
         # Move batch/features into the dense RHS columns:
@@ -125,8 +167,9 @@ class SparseProjector(torch.nn.Module):
         x_rhs = x.permute(1, 0, 2).reshape(input_nodes, batch_size * channels)
 
         with torch.amp.autocast(device_type=x.device.type, enabled=self.autocast):
-            # One sparse matmul instead of B sparse matmuls:
-            # [M, N] @ [N, B*C] -> [M, B*C]
+            # One matmul instead of B matmuls: [M, N] @ [N, B*C] -> [M, B*C]
+            # torch.sparse.mm also accepts a dense (strided) matrix, which is
+            # used in deterministic mode (see forward).
             out = torch.sparse.mm(projection_matrix, x_rhs)
 
         output_nodes = out.shape[0]

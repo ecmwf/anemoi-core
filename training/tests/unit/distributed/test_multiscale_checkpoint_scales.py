@@ -22,6 +22,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch_geometric.data import HeteroData
 
+from anemoi.models.data import TensorLayout
+from anemoi.models.data.sources import GriddedSource
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
 from anemoi.training.losses.kcrps import CRPS
 from anemoi.training.losses.multiscale import MultiscaleLossWrapper
@@ -33,6 +35,18 @@ SIGMAS = (0.08, 0.04)  # widest first
 NUM_MEMBERS = 3
 # One variable on two processes leaves one process without channels.
 VARIABLE_COUNTS = (5, 1)
+
+
+def _view(data: torch.Tensor) -> GriddedSource:
+    """Wrap a (batch, time, ensemble, grid, variables) tensor in the source view the losses take."""
+    return GriddedSource(
+        name="data",
+        values=data,
+        variables=[f"v{i}" for i in range(data.shape[-1])],
+        statistics={},
+        coordinates=torch.zeros(data.shape[-2], 2, device=data.device),
+        layout=TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4),
+    )
 
 
 def _loss(graph: HeteroData, num_variables: int, checkpoint_scales: bool) -> MultiscaleLossWrapper:
@@ -75,14 +89,17 @@ def _check_against_one_process(rank: int, init_file: str) -> None:
 
             # The reference: one process scoring the whole grid.
             reference_prediction = prediction.clone().requires_grad_()
-            reference_loss = _loss(graph, num_variables, checkpoint_scales=False)(reference_prediction, target)
+            reference_loss = _loss(graph, num_variables, checkpoint_scales=False)(
+                _view(reference_prediction),
+                _view(target),
+            )
             reference_loss.backward()
 
             for checkpoint_scales in [False, True]:
                 own = prediction[:, :, :, grid_slice].clone().requires_grad_()
                 value = _loss(graph, num_variables, checkpoint_scales)(
-                    own,
-                    target[:, :, :, grid_slice],
+                    _view(own),
+                    _view(target[:, :, :, grid_slice]),
                     group=model_group,
                     grid_shard_slice=grid_slice,
                     grid_shard_sizes=grid_shard_sizes,

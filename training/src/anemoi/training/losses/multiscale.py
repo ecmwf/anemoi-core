@@ -12,6 +12,7 @@ import functools
 import logging
 import math
 import weakref
+from collections.abc import Callable
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -36,6 +37,7 @@ from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.base import BaseLossWrapper
 
 if TYPE_CHECKING:
+    from anemoi.models.data.sources.gridded import GriddedSource
     from anemoi.training.schemas.training import MultiscaleConfigNeighbourListSchema
 
 LOGGER = logging.getLogger(__name__)
@@ -135,7 +137,10 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         sparse_projector_backend : str
             ``"triton"`` (default, GPU) or ``"torch"`` (any device), in either mode.
         ignore_nans : bool
-            Passed to :class:`BaseLoss`; ignored by the wrapper itself.
+            Passed to :class:`BaseLoss`. The wrapper also enables it when the per-scale loss
+            ignores NaNs. When enabled, NaN targets and the predictions at the same points are
+            set to 0 before smoothing, and the targets are set back to NaN in every scale
+            afterwards, so the per-scale loss masks only the original NaN points.
         checkpoint_scales : bool
             Recompute each scale in the backward pass instead of keeping it. The memory no longer
             grows with the number of scales, at the cost of extra smoothing passes.
@@ -419,7 +424,7 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         self,
         i: int,
         layout: dict,
-        score: functools.partial,
+        score: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         y_pred_ens_for_smooth: torch.Tensor,
         y_for_smooth: torch.Tensor,
     ) -> torch.Tensor:
@@ -436,8 +441,8 @@ class MultiscaleLossWrapper(BaseLossWrapper):
 
     def forward(
         self,
-        y_pred_ens: torch.Tensor,
-        y: torch.Tensor,
+        y_pred_ens: "GriddedSource",
+        y: "GriddedSource",
         squash: bool = True,
         *,
         scaler_indices: tuple[int, ...] | None = None,
@@ -448,8 +453,27 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         grid_dim: int | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        """Smooth gridded tensors and evaluate each scale with the source metadata."""
+        if y_pred_ens.is_tabular:
+            msg = (
+                f"{self.__class__.__name__} smooths over a fixed grid and does not support tabular "
+                f"datasets such as {y_pred_ens.name!r}. Use a pointwise loss."
+            )
+            raise NotImplementedError(msg)
         channel_shard_sizes_pred = None
         channel_shard_sizes_y = None
+        # Smoothing a NaN target spreads the NaN over the filter stencil, so the per-scale loss
+        # would mask a halo around every missing point. So we put 0 in the target and, at the same
+        # points, in every ensemble member of the prediction before smoothing, so both sides are
+        # smoothed from the same points. The NaNs are restored in the target for each loss scale.
+        # The mask is taken in the grid-sharded layout. This needs the prediction and target to hold
+        # the same variables in the same order, which the variable mapper around this wrapper ensures.
+        target_nan_mask = torch.isnan(y.values) if self.ignore_nans else None
+        if target_nan_mask is None:
+            pred_data, y_data = y_pred_ens.values, y.values
+        else:
+            pred_data = y_pred_ens.values.masked_fill(target_nan_mask, 0.0)
+            y_data = y.values.masked_fill(target_nan_mask, 0.0)
         is_model_sharded = grid_shard_sizes is not None
         if is_model_sharded:
             # go to full sequence dimension for smoothing
@@ -459,14 +483,14 @@ class MultiscaleLossWrapper(BaseLossWrapper):
                 channel_shard_sizes_pred,
                 channel_shard_sizes_y,
             ) = self._prepare_for_smoothing(
-                y_pred_ens,
-                y,
+                pred_data,
+                y_data,
                 group,
                 grid_shard_sizes,
             )
         else:
-            y_pred_ens_for_smooth = y_pred_ens
-            y_for_smooth = y
+            y_pred_ens_for_smooth = pred_data
+            y_for_smooth = y_data
 
         layout = {
             "is_model_sharded": is_model_sharded,
@@ -479,16 +503,23 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         sharding_kwargs = (
             {"grid_shard_sizes": grid_shard_sizes, "grid_dim": grid_dim} if self.loss.needs_shard_layout_info else {}
         )
-        score = functools.partial(
-            self.loss,
-            squash=squash,
-            scaler_indices=scaler_indices,
-            without_scalers=without_scalers,
-            grid_shard_slice=grid_shard_slice,
-            group=group,
-            **sharding_kwargs,
-            **kwargs,
-        )
+
+        def score(y_pred_ens_values: torch.Tensor, y_values: torch.Tensor) -> torch.Tensor:
+            """Per-scale loss of the given values, with the target NaNs put back."""
+            if target_nan_mask is not None:
+                y_values = y_values.masked_fill(target_nan_mask, float("nan"))
+            return self.loss(
+                y_pred_ens.clone(values=y_pred_ens_values),
+                y.clone(values=y_values),
+                squash=squash,
+                scaler_indices=scaler_indices,
+                without_scalers=without_scalers,
+                grid_shard_slice=grid_shard_slice,
+                group=group,
+                **sharding_kwargs,
+                **kwargs,
+            )
+
         checkpointed = self.checkpoint_scales and torch.is_grad_enabled()
 
         weighted_losses = []

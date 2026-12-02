@@ -22,6 +22,8 @@ from torch_geometric.data import HeteroData
 
 from anemoi.graphs.builders import build_node_to_node_projection_subgraph
 from anemoi.graphs.projection_helpers import DEFAULT_EDGE_WEIGHT_ATTRIBUTE
+from anemoi.models.data import TensorLayout
+from anemoi.models.data.sources.gridded import GriddedSource
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.multiscale import _NEIGHBOUR_LISTS
@@ -38,14 +40,26 @@ class RecordingLoss(BaseLoss):
         super().__init__()
         self.inputs: list[tuple[torch.Tensor, torch.Tensor]] = []
 
-    def forward(self, pred: torch.Tensor, target: torch.Tensor, squash: bool = True, **kwargs) -> torch.Tensor:
+    def forward(self, pred: GriddedSource, target: GriddedSource, squash: bool = True, **kwargs) -> torch.Tensor:
         del squash, kwargs
-        self.inputs.append((pred.detach().clone(), target.detach().clone()))
-        return ((pred - target) ** 2).mean()
+        self.inputs.append((pred.values.detach().clone(), target.values.detach().clone()))
+        return ((pred.values - target.values) ** 2).mean()
 
 
 SIGMAS = (0.08, 0.04)  # widest first
 NEIGHBOUR_LIST_CONFIG = {"num_nearest_neighbours": 9, "sigmas": list(SIGMAS)}
+
+
+def _view(data: torch.Tensor) -> GriddedSource:
+    """Wrap a ``(batch, time, ensemble, grid, variables)`` tensor as a gridded source."""
+    return GriddedSource(
+        name="data",
+        values=data,
+        variables=[f"v{i}" for i in range(data.shape[-1])],
+        statistics={},
+        coordinates=torch.zeros(data.shape[-2], 2, device=data.device),
+        layout=TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4),
+    )
 
 
 def _wrapper(
@@ -101,8 +115,8 @@ def test_neighbour_list_gives_the_scales_of_the_smoothing_matrices(tmp_path: Pat
     pred = torch.randn(1, 1, 2, num_points, 3, generator=generator)
     target = torch.randn(1, 1, 1, num_points, 3, generator=generator)
 
-    loss_neighbours = neighbour_list(pred, target)
-    loss_matrices = matrices(pred, target)
+    loss_neighbours = neighbour_list(_view(pred), _view(target))
+    loss_matrices = matrices(_view(pred), _view(target))
 
     torch.testing.assert_close(loss_neighbours, loss_matrices, rtol=1e-5, atol=1e-6)
     for (pred_a, target_a), (pred_b, target_b) in zip(neighbour_list.loss.inputs, matrices.loss.inputs, strict=True):
@@ -200,7 +214,7 @@ def test_gradients_reach_the_prediction() -> None:
     pred = torch.randn(1, 1, 2, graph["data"].num_nodes, 2, requires_grad=True)
     target = torch.randn(1, 1, 1, graph["data"].num_nodes, 2)
 
-    wrapper(pred, target).backward()
+    wrapper(_view(pred), _view(target)).backward()
 
     assert pred.grad is not None and torch.isfinite(pred.grad).all() and pred.grad.abs().sum() > 0
 
@@ -217,7 +231,7 @@ def test_checkpointed_scales_give_the_same_loss_and_gradients(tmp_path: Path, mo
     for checkpoint_scales in (False, True):
         wrapper = _wrapper(graph, config, checkpoint_scales=checkpoint_scales)
         pred_leaf = pred.clone().requires_grad_()
-        loss = wrapper(pred_leaf, target)
+        loss = wrapper(_view(pred_leaf), _view(target))
         loss.backward()
         losses.append(loss.detach())
         gradients.append(pred_leaf.grad)
@@ -233,8 +247,8 @@ def test_checkpointed_scales_without_gradients_give_the_same_loss() -> None:
     target = torch.randn(1, 1, 1, graph["data"].num_nodes, 2)
 
     with torch.no_grad():
-        plain = _wrapper(graph, NEIGHBOUR_LIST_CONFIG)(pred, target)
-        checkpointed = _wrapper(graph, NEIGHBOUR_LIST_CONFIG, checkpoint_scales=True)(pred, target)
+        plain = _wrapper(graph, NEIGHBOUR_LIST_CONFIG)(_view(pred), _view(target))
+        checkpointed = _wrapper(graph, NEIGHBOUR_LIST_CONFIG, checkpoint_scales=True)(_view(pred), _view(target))
 
     torch.testing.assert_close(checkpointed, plain, rtol=0, atol=0)
 
