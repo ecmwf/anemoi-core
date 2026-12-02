@@ -248,9 +248,6 @@ training:
           y_intercept: -1.85
           slope: 0.057
 
-        nan_mask_weights:
-          _target_: anemoi.training.losses.scalers.NaNMaskScaler
-
         # Scalers from node attributes
         node_weights:
           _target_: anemoi.training.losses.scalers.GraphNodeAttributeScaler
@@ -427,7 +424,7 @@ model:
   encoders:
     "0":
       source_datasets: [ "data" ]
-      dataset_fusing_strategy: "not_supported"
+      dataset_fusing_strategy: "none"
       mapper:
         _target_: anemoi.models.layers.mapper.GraphTransformerForwardMapper
         num_channels: ${model.num_channels}
