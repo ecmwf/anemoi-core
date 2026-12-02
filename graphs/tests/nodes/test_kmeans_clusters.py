@@ -13,6 +13,7 @@ import torch
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.nodes import KMeansClusteredNodes
+from anemoi.graphs.nodes.attributes import UniformWeights
 
 
 @pytest.fixture
@@ -45,7 +46,8 @@ def test_register_nodes(graph_with_reference_nodes: HeteroData):
         "reference_nodes", ratio=4, name="test_nodes", kmeans_kwargs={"random_state": 42, "n_init": 3}
     )
 
-    graph = builder.update_graph(graph_with_reference_nodes)
+    graph = graph_with_reference_nodes
+    builder.update_graph(graph)
 
     assert graph["test_nodes"].num_nodes == 50
     assert graph["test_nodes"].x.shape == (50, 2)
@@ -64,7 +66,26 @@ def test_register_nodes_with_mask(graph_with_reference_nodes: HeteroData):
         kmeans_kwargs={"random_state": 42, "n_init": 3},
     )
 
-    graph = builder.update_graph(graph_with_reference_nodes)
+    graph = graph_with_reference_nodes
+    builder.update_graph(graph)
+
+    assert graph["test_nodes"].num_nodes == 25
+
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint8, torch.float32])
+def test_register_nodes_with_non_boolean_mask(graph_with_reference_nodes: HeteroData, dtype: torch.dtype):
+    """Test a 0/1 mask that is not boolean selects the same reference nodes as a boolean one."""
+    graph = graph_with_reference_nodes
+    graph["reference_nodes"].mask = graph["reference_nodes"].mask.to(dtype)
+    builder = KMeansClusteredNodes(
+        "reference_nodes",
+        ratio=4,
+        name="test_nodes",
+        mask_attr_name="mask",
+        kmeans_kwargs={"random_state": 42, "n_init": 3},
+    )
+
+    builder.update_graph(graph)
 
     assert graph["test_nodes"].num_nodes == 25
 
@@ -81,9 +102,26 @@ def test_register_nodes_with_weights(graph_with_reference_nodes: HeteroData):
         kmeans_kwargs={"random_state": 42, "n_init": 3},
     )
 
-    graph = builder.update_graph(graph_with_reference_nodes)
+    graph = graph_with_reference_nodes
+    builder.update_graph(graph)
 
     assert graph["test_nodes"].num_nodes == 50
+
+
+def test_register_attributes(graph_with_reference_nodes: HeteroData):
+    """Test KMeansClusteredNodes registers its node attributes."""
+    builder = KMeansClusteredNodes(
+        "reference_nodes",
+        ratio=4,
+        name="test_nodes",
+        kmeans_kwargs={"random_state": 42, "n_init": 3},
+        attributes=[UniformWeights(name="uniform_weights")],
+    )
+
+    graph = graph_with_reference_nodes
+    builder.update_graph(graph)
+
+    assert graph["test_nodes"].uniform_weights.shape[0] == graph["test_nodes"].num_nodes
 
 
 def test_fail_missing_reference_nodes(graph_with_reference_nodes: HeteroData):
