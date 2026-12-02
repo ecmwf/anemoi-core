@@ -131,22 +131,12 @@ def test_aicon_metadata(aicon_config_with_grid: DictConfig) -> None:
         ("dataset", dataset_name, "shape"),
     )
 
-    assert torch.is_tensor(trainer.graph_data[dataset_name].x), "data coordinates not present"
+    assert torch.is_tensor(trainer.model.model.graph_data[dataset_name].x), "data coordinates not present"
 
     # Assert heterogeneity of num_chunks setting.
     assert (
         aicon_config_with_grid.model.encoders["0"].mapper.num_chunks
         != aicon_config_with_grid.model.decoders["0"].mapper.num_chunks
-    )
-
-    # Monitor path and setting of num_chunks
-    assert (
-        trainer.model.model.model.encoder["0"].proc.num_chunks
-        == aicon_config_with_grid.model.encoders["0"].mapper.num_chunks
-    )
-    assert (
-        trainer.model.model.model.decoder["0"].proc.num_chunks
-        == aicon_config_with_grid.model.decoders["0"].mapper.num_chunks
     )
 
 

@@ -7,13 +7,17 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from collections.abc import Sequence
 from contextlib import nullcontext
-from typing import Literal
+from typing import get_args
 
 import torch
 import torch.distributed as dist
 from torch.distributed.distributed_c10d import ProcessGroup
 
+from anemoi.models.data import TensorLayout
+from anemoi.models.data.sources.base import Source
+from anemoi.models.data.utils import apply_pairwise
 from anemoi.models.distributed.graph import all_to_all_transpose
 from anemoi.models.distributed.graph import gather_tensor
 from anemoi.models.distributed.graph import reduce_tensor
@@ -22,19 +26,32 @@ from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.base import Squash_mode
 from anemoi.training.losses.scaler_tensor import ScaleTensor
+from anemoi.training.utils.enums import EnergyScoreDimension
 from anemoi.training.utils.enums import TensorDim
 
-EnergyScoreNorm = Literal["spatial", "variables", "spatial_and_variables"]
+# Norm dimension name -> tensor dimension, in tensor order (batch time ensemble grid variables).
+_TENSOR_DIMENSIONS = {
+    "time": TensorDim.TIME,
+    "grid": TensorDim.GRID,
+    "variables": TensorDim.VARIABLE,
+}
+_TENSOR_ORDER = {dimension: position for position, dimension in enumerate(_TENSOR_DIMENSIONS)}
 
 
 class EnergyScoreLoss(BaseLoss):
-    """Energy score over space, variables, or their joint field.
+    """Energy score whose multivariate outcome spans the chosen dimensions.
 
-    ``norm_over="spatial"`` calculates a spatial norm independently for each
-    variable. ``norm_over="variables"`` calculates a joint variable norm at
-    every grid node. ``norm_over="spatial_and_variables"`` calculates one norm
-    over the complete field. Forecast output steps are scored separately and
-    then summed.
+    ``norm_over`` lists the dimensions that form one outcome, any non-empty
+    combination of ``"time"``, ``"grid"`` and ``"variables"``. For example,
+    ``["grid"]`` scores each variable's field at each output step,
+    ``["variables"]`` scores the joint variable vector at every grid node and
+    step, and ``["time", "grid", "variables"]`` scores all output steps of one
+    model call as a single outcome. Dimensions outside the norm are scored
+    separately and then summed or averaged as for pointwise losses.
+
+    ``"time"`` covers the output steps the model predicts in one call. Rollout
+    steps are separate calls that are scored one by one and then averaged, so
+    a time norm never spans them.
 
     When variables belong to the norm, the joint score is repeated for every
     selected variable for diagnostics. Each repeated value represents the same
@@ -44,54 +61,55 @@ class EnergyScoreLoss(BaseLoss):
     def __init__(
         self,
         fair: bool = True,
-        norm_over: EnergyScoreNorm = "spatial",
+        norm_over: Sequence[EnergyScoreDimension] = ("grid",),
         no_autocast: bool = True,
         ignore_nans: bool = False,
     ) -> None:
         super().__init__(ignore_nans=ignore_nans)
-        if norm_over not in ("spatial", "variables", "spatial_and_variables"):
+        norm_over = tuple(norm_over)
+        if not norm_over or len(set(norm_over)) != len(norm_over) or not set(norm_over) <= _TENSOR_DIMENSIONS.keys():
             msg = (
-                f"Unknown energy score norm {norm_over!r}. Expected one of: "
-                "'spatial', 'variables', 'spatial_and_variables'."
+                f"Invalid energy score norm {list(norm_over)!r}. Expected a non-empty list of distinct "
+                f"dimensions from: {', '.join(repr(dimension) for dimension in get_args(EnergyScoreDimension))}."
             )
             raise ValueError(msg)
         self.fair = fair
-        self.norm_over = norm_over
+        # Kept in tensor order so the same set of dimensions always gives the same name.
+        self.norm_over = tuple(sorted(norm_over, key=_TENSOR_ORDER.__getitem__))
+        self.norm_dimensions = tuple(_TENSOR_DIMENSIONS[dimension] for dimension in self.norm_over)
         self.no_autocast = no_autocast
         self.supports_sharding = True
 
     @property
-    def norm_dimensions(self) -> tuple[int, ...]:
-        """Return the tensor dimensions that form each multivariate outcome."""
-        if self.norm_over == "spatial":
-            return (int(TensorDim.GRID),)
-        if self.norm_over == "variables":
-            return (int(TensorDim.VARIABLE),)
-        return (int(TensorDim.GRID), int(TensorDim.VARIABLE))
-
-    @property
     def variables_are_joint(self) -> bool:
         """Whether variables belong to the energy score norm."""
-        return int(TensorDim.VARIABLE) in self.norm_dimensions
+        return TensorDim.VARIABLE in self.norm_dimensions
+
+    @property
+    def grid_is_joint(self) -> bool:
+        """Whether grid nodes belong to the energy score norm."""
+        return TensorDim.GRID in self.norm_dimensions
+
+    @property
+    def scores_across_time(self) -> bool:
+        return TensorDim.TIME in self.norm_dimensions
 
     @property
     def name(self) -> str:
         prefix = "f" if self.fair else ""
-        return f"{prefix}energy_score_{self.norm_over}"
+        return f"{prefix}energy_score_{'_'.join(self.norm_over)}"
 
     @property
     def needs_shard_layout_info(self) -> bool:
-        """Spatial norms transpose grid sharding into variable sharding."""
-        return self.norm_over == "spatial"
+        """Whether the loss needs the grid shard sizes.
 
-    @staticmethod
-    def _resolve_scaler_dimensions(dimension: int | tuple[int, ...]) -> tuple[int, ...]:
-        dimensions = (dimension,) if isinstance(dimension, int) else dimension
-        num_dimensions = int(TensorDim.VARIABLE) + 1
-        return tuple(num_dimensions + int(dim) if -num_dimensions <= int(dim) < 0 else int(dim) for dim in dimensions)
+        Grid norms that keep variables separate regroup the data so that each GPU
+        holds whole fields for some of the variables.
+        """
+        return self.grid_is_joint and not self.variables_are_joint
 
-    def _uses_scaler_in_norm(self, dimension: int | tuple[int, ...]) -> bool:
-        dimensions = self._resolve_scaler_dimensions(dimension)
+    def _uses_scaler_in_norm(self, dimension: str | tuple[str, ...]) -> bool:
+        dimensions = (dimension,) if isinstance(dimension, str) else dimension
         return bool(set(dimensions).intersection(self.norm_dimensions))
 
     @staticmethod
@@ -107,7 +125,7 @@ class EnergyScoreLoss(BaseLoss):
 
     def add_scaler(
         self,
-        dimension: int | tuple[int, ...],
+        dimension: str | tuple[str, ...],
         scaler: torch.Tensor,
         *,
         name: str | None = None,
@@ -122,20 +140,20 @@ class EnergyScoreLoss(BaseLoss):
         super().update_scaler(name, scaler, override=override)
 
     @staticmethod
-    def _validate_input_shapes(pred: torch.Tensor, target: torch.Tensor) -> None:
-        if pred.ndim != 5 or target.ndim != 5:
+    def _validate_input_shapes(pred: torch.Tensor, target: torch.Tensor, layout: TensorLayout) -> None:
+        if pred.ndim != 5 or target.ndim != 5 or layout.pattern != "batch time ensemble grid variables":
             msg = (
                 "EnergyScoreLoss expects prediction and target tensors with shape "
                 "(batch, time, ensemble, grid, variable)."
             )
             raise ValueError(msg)
-        if target.shape[TensorDim.ENSEMBLE_DIM] != 1:
+        if target.shape[layout.axis(TensorDim.ENSEMBLE_DIM)] != 1:
             msg = "EnergyScoreLoss requires a singleton target ensemble dimension."
             raise ValueError(msg)
         if pred.shape[:2] != target.shape[:2] or pred.shape[3:] != target.shape[3:]:
             msg = f"Prediction and target shapes are incompatible: {tuple(pred.shape)} and {tuple(target.shape)}."
             raise ValueError(msg)
-        if pred.shape[TensorDim.ENSEMBLE_DIM] <= 1:
+        if pred.shape[layout.axis(TensorDim.ENSEMBLE_DIM)] <= 1:
             msg = "EnergyScoreLoss requires at least two ensemble members."
             raise ValueError(msg)
 
@@ -155,8 +173,7 @@ class EnergyScoreLoss(BaseLoss):
         norm_dimensions = set(self.norm_dimensions)
 
         for name, (dimensions, scaler) in scale_tensor.tensors.items():
-            resolved_dimensions = self._resolve_scaler_dimensions(dimensions)
-            destination = norm_scalers if norm_dimensions.intersection(resolved_dimensions) else outer_scalers
+            destination = norm_scalers if norm_dimensions.intersection(dimensions) else outer_scalers
             destination[name] = (dimensions, scaler)
 
         return ScaleTensor(**norm_scalers), ScaleTensor(**outer_scalers)
@@ -168,6 +185,7 @@ class EnergyScoreLoss(BaseLoss):
         scaler_indices: tuple[int, ...] | None,
         without_scalers: list[str] | list[int] | None,
         grid_shard_slice: slice | None,
+        layout: TensorLayout,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         scale_tensor = self._filtered_scaler(without_scalers)
         norm_scalers, outer_scalers = self._partition_scalers(scale_tensor)
@@ -175,14 +193,24 @@ class EnergyScoreLoss(BaseLoss):
         norm_weights = norm_scalers.scale_iteratively(
             ones,
             subset_indices=scaler_indices,
+            layout=layout,
             grid_shard_slice=grid_shard_slice,
         )
+        # Scalers on dimensions outside the norm are used to weight the energy
+        # score values after they have been calculated, so their weights need the
+        # shape of those values: size one along every norm dimension. For example,
+        # norm_over=[time, grid] with a target of shape (batch, time, 1, grid,
+        # variables) gives weights of shape (batch, 1, 1, 1, variables). The
+        # variable dimension keeps its size even when it is in the norm, because
+        # the joint value is then repeated for every variable.
         outer_shape = list(target.shape)
-        if int(TensorDim.GRID) in self.norm_dimensions:
-            outer_shape[TensorDim.GRID] = 1
+        for dimension in self.norm_dimensions:
+            if dimension != TensorDim.VARIABLE:
+                outer_shape[layout.axis(dimension)] = 1
         outer_weights = outer_scalers.scale_iteratively(
             target.new_ones(outer_shape),
             subset_indices=scaler_indices,
+            layout=layout,
             grid_shard_slice=grid_shard_slice,
         )
 
@@ -203,9 +231,10 @@ class EnergyScoreLoss(BaseLoss):
         group: ProcessGroup,
         grid_dim: int,
         grid_shard_sizes: list[int],
+        layout: TensorLayout,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
-        pred_variable_sizes = get_shard_sizes(pred, TensorDim.VARIABLE, group)
-        target_variable_sizes = get_shard_sizes(target, TensorDim.VARIABLE, group)
+        pred_variable_sizes = get_shard_sizes(pred, layout.axis(TensorDim.VARIABLE), group)
+        target_variable_sizes = get_shard_sizes(target, layout.axis(TensorDim.VARIABLE), group)
         if pred_variable_sizes != target_variable_sizes:
             msg = (
                 "Prediction and target variable shard sizes must match for the spatial energy score: "
@@ -215,7 +244,7 @@ class EnergyScoreLoss(BaseLoss):
 
         pred = all_to_all_transpose(
             pred,
-            TensorDim.VARIABLE,
+            layout.axis(TensorDim.VARIABLE),
             pred_variable_sizes,
             grid_dim,
             grid_shard_sizes,
@@ -223,7 +252,7 @@ class EnergyScoreLoss(BaseLoss):
         )
         target = all_to_all_transpose(
             target,
-            TensorDim.VARIABLE,
+            layout.axis(TensorDim.VARIABLE),
             target_variable_sizes,
             grid_dim,
             grid_shard_sizes,
@@ -231,7 +260,7 @@ class EnergyScoreLoss(BaseLoss):
         )
         norm_weights = all_to_all_transpose(
             norm_weights,
-            TensorDim.VARIABLE,
+            layout.axis(TensorDim.VARIABLE),
             target_variable_sizes,
             grid_dim,
             grid_shard_sizes,
@@ -255,11 +284,12 @@ class EnergyScoreLoss(BaseLoss):
         feature_valid: torch.Tensor | None,
         norm_dimensions: tuple[int, ...],
         group: ProcessGroup | None,
+        layout: TensorLayout,
     ) -> torch.Tensor:
         active = (weights > 0).expand_as(values)
 
         if feature_valid is not None:
-            valid = feature_valid.unsqueeze(TensorDim.ENSEMBLE_DIM).expand_as(values)
+            valid = feature_valid.unsqueeze(layout.axis(TensorDim.ENSEMBLE_DIM)).expand_as(values)
             active = active & valid
 
         safe_values = torch.where(active, values, torch.zeros_like(values))
@@ -274,7 +304,7 @@ class EnergyScoreLoss(BaseLoss):
         scaled_abs = weighted_abs / safe_distance_max
         scaled_abs = torch.where(distance_max > 0, scaled_abs, torch.zeros_like(scaled_abs))
 
-        norm_squared = scaled_abs.square().sum(dim=norm_dimensions)
+        norm_squared = scaled_abs.square().sum(dim=norm_dimensions, keepdim=True)
         if group is not None:
             norm_squared = reduce_tensor(norm_squared, group)
 
@@ -285,13 +315,10 @@ class EnergyScoreLoss(BaseLoss):
             torch.sqrt(safe_norm_squared),
             torch.zeros_like(norm_squared),
         )
-
-        for dimension in sorted(norm_dimensions, reverse=True):
-            distance_max = distance_max.squeeze(dimension)
         norm = distance_max * norm
 
         if feature_valid is not None:
-            support = active.to(dtype=values.dtype).sum(dim=norm_dimensions)
+            support = active.to(dtype=values.dtype).sum(dim=norm_dimensions, keepdim=True)
             if group is not None:
                 support = reduce_tensor(support, group)
             norm = norm.masked_fill(support <= 0, torch.nan)
@@ -304,41 +331,50 @@ class EnergyScoreLoss(BaseLoss):
         target: torch.Tensor,
         norm_weights: torch.Tensor,
         group: ProcessGroup | None,
+        layout: TensorLayout,
     ) -> torch.Tensor:
+        ensemble_dim = layout.axis(TensorDim.ENSEMBLE_DIM)
         feature_valid = None
         if self.ignore_nans:
-            feature_valid = torch.isfinite(target.squeeze(TensorDim.ENSEMBLE_DIM)) & torch.isfinite(pred).all(
-                dim=TensorDim.ENSEMBLE_DIM,
-            )
+            target_valid = torch.isfinite(target.squeeze(ensemble_dim))
+            pred_valid = torch.isfinite(pred).all(dim=ensemble_dim)
+            feature_valid = target_valid & pred_valid
 
         observation_distances = pred - target
         observation_term = self._weighted_norm(
             observation_distances,
             norm_weights,
             feature_valid,
-            self.norm_dimensions,
+            tuple(layout.axis(dim) for dim in self.norm_dimensions),
             group,
-        ).mean(dim=TensorDim.ENSEMBLE_DIM)
+            layout,
+        ).mean(dim=ensemble_dim, keepdim=True)
 
-        ensemble_size = pred.shape[TensorDim.ENSEMBLE_DIM]
+        ensemble_size = pred.shape[ensemble_dim]
         pair_distance_sum = torch.zeros_like(observation_term)
         for member in range(ensemble_size - 1):
-            pair_distances = pred[:, :, member].unsqueeze(TensorDim.ENSEMBLE_DIM) - pred[:, :, member + 1 :]
+            pair_distances = pred[:, :, member].unsqueeze(ensemble_dim) - pred[:, :, member + 1 :]
             pair_distance_sum = pair_distance_sum + self._weighted_norm(
                 pair_distances,
                 norm_weights,
                 feature_valid,
-                self.norm_dimensions,
+                tuple(layout.axis(dim) for dim in self.norm_dimensions),
                 group,
-            ).sum(dim=TensorDim.ENSEMBLE_DIM)
+                layout,
+            ).sum(dim=ensemble_dim, keepdim=True)
 
         pair_coefficient = 1.0 / (ensemble_size * (ensemble_size - 1)) if self.fair else 1.0 / (ensemble_size**2)
         return observation_term - pair_coefficient * pair_distance_sum
 
-    def forward(
+    def forward(self, pred: Source, target: Source, squash: bool = True, **kwargs) -> torch.Tensor:
+        """Evaluate the score using the source views' tensor layout."""
+        return apply_pairwise(pred, target, self._evaluate_loss_tensor, squash=squash, **kwargs)
+
+    def _forward_impl(
         self,
         pred: torch.Tensor,
         target: torch.Tensor,
+        layout: TensorLayout,
         squash: bool = True,
         *,
         scaler_indices: tuple[int, ...] | None = None,
@@ -351,7 +387,15 @@ class EnergyScoreLoss(BaseLoss):
         **_kwargs,
     ) -> torch.Tensor:
         """Calculate the energy score over the selected dimensions."""
-        self._validate_input_shapes(pred, target)
+        layout = layout.normalized(pred.ndim)
+        self._validate_input_shapes(pred, target, layout)
+        num_steps = pred.shape[layout.axis(TensorDim.TIME)]
+        if self.scores_across_time and num_steps < 2:
+            msg = (
+                f"EnergyScoreLoss with norm_over={list(self.norm_over)} needs at least two output steps, "
+                f"got {num_steps}."
+            )
+            raise ValueError(msg)
         if self.variables_are_joint and squash and squash_mode == "sum":
             msg = "squash_mode='sum' is not defined when variables are part of the joint energy score."
             raise ValueError(msg)
@@ -362,8 +406,9 @@ class EnergyScoreLoss(BaseLoss):
             scaler_indices,
             without_scalers,
             grid_shard_slice,
+            layout,
         )
-        num_variables = pred.shape[TensorDim.VARIABLE]
+        num_variables = pred.shape[layout.axis(TensorDim.VARIABLE)]
 
         is_sharded = grid_shard_slice is not None
         variable_shard_sizes = None
@@ -371,13 +416,13 @@ class EnergyScoreLoss(BaseLoss):
             if group is None:
                 msg = "EnergyScoreLoss requires a process group for spatially sharded inputs."
                 raise ValueError(msg)
-            if self.norm_over == "spatial" and (grid_dim is None or grid_shard_sizes is None):
+            if self.needs_shard_layout_info and (grid_dim is None or grid_shard_sizes is None):
                 msg = (
-                    "EnergyScoreLoss with norm_over='spatial' requires grid_dim and "
+                    f"EnergyScoreLoss with norm_over={list(self.norm_over)} requires grid_dim and "
                     "grid_shard_sizes for spatially sharded inputs."
                 )
                 raise ValueError(msg)
-            if self.norm_over == "spatial":
+            if self.needs_shard_layout_info:
                 assert grid_dim is not None
                 assert grid_shard_sizes is not None
                 pred, target, norm_weights, variable_shard_sizes = self._transpose_grid_to_variables(
@@ -387,28 +432,25 @@ class EnergyScoreLoss(BaseLoss):
                     group,
                     grid_dim,
                     grid_shard_sizes,
+                    layout,
                 )
 
-        norm_group = group if is_sharded and self.norm_over == "spatial_and_variables" else None
+        norm_group = group if is_sharded and self.grid_is_joint and self.variables_are_joint else None
         context = torch.amp.autocast(device_type=pred.device.type, enabled=False) if self.no_autocast else nullcontext()
         with context:
-            score = self._score_field(pred, target, norm_weights, norm_group)
+            score = self._score_field(pred, target, norm_weights, norm_group, layout)
 
-        if is_sharded and self.norm_over == "spatial":
+        if variable_shard_sizes is not None:
             assert group is not None
-            assert variable_shard_sizes is not None
             score = gather_tensor(score, -1, variable_shard_sizes, group)
 
         if self.variables_are_joint:
             # Show the joint variable score beside each selected variable.
-            score = score.unsqueeze(-1).expand(*score.shape, num_variables)
+            score = score.expand(*score.shape[:-1], num_variables)
 
-        score = score.unsqueeze(TensorDim.ENSEMBLE_DIM)
-        if int(TensorDim.GRID) in self.norm_dimensions:
-            score = score.unsqueeze(TensorDim.GRID)
         score = score * outer_weights
         if self.ignore_nans:
             score = torch.where(torch.isnan(score), torch.zeros_like(score), score)
 
-        reduction_group = group if is_sharded and self.norm_over == "variables" else None
-        return self.reduce(score, squash=squash, squash_mode=squash_mode, group=reduction_group)
+        reduction_group = group if is_sharded and not self.grid_is_joint else None
+        return self.reduce(score, layout=layout, squash=squash, squash_mode=squash_mode, group=reduction_group)

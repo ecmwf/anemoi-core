@@ -14,14 +14,14 @@ import torch
 from torch_geometric.data import HeteroData
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
+from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
 from anemoi.graphs.generate.icon_mesh import ICONCellDataGrid
 from anemoi.graphs.generate.icon_mesh import ICONMultiMesh
 
 LOGGER = logging.getLogger(__name__)
 
 
-class ICONTopologicalProcessorEdges(BaseEdgeBuilder):
+class ICONTopologicalProcessorEdges(BaseEdgeConnectionBuilder):
     """ICON Topological Processor Edges
 
     Computes edges based on ICON grid topology: processor grid built
@@ -48,25 +48,25 @@ class ICONTopologicalProcessorEdges(BaseEdgeBuilder):
         torch.Tensor of shape (2, num_edges)
             Indices of source and target nodes connected by an edge.
         """
-        assert isinstance(
-            source_nodes["_icon_nodes"], ICONMultiMesh
-        ), f"{self.__class__.__name__}: source nodes must be ICONMultiMesh"
-        assert isinstance(
-            target_nodes["_icon_nodes"], ICONMultiMesh
-        ), f"{self.__class__.__name__}: target nodes must be ICONMultiMesh"
+        assert isinstance(source_nodes["_icon_nodes"], ICONMultiMesh), (
+            f"{self.__class__.__name__}: source nodes must be ICONMultiMesh"
+        )
+        assert isinstance(target_nodes["_icon_nodes"], ICONMultiMesh), (
+            f"{self.__class__.__name__}: target nodes must be ICONMultiMesh"
+        )
         edge_index = source_nodes["_icon_nodes"].multi_mesh_edges
         return torch.from_numpy(edge_index.T)
 
 
-class BaseICONEdgeBuilder(BaseEdgeBuilder):
-    """Base ICON Edge Builder."""
+class BaseICONEdgeBuilder(BaseEdgeConnectionBuilder):
+    """Base ICON edge connection builder."""
 
     def prepare_node_data(self, graph: HeteroData) -> tuple[ICONCellDataGrid, ICONMultiMesh]:
         nodes_names = self.source_name, self.target_name
         cell_grid = graph[nodes_names[self.vertex_index[0]]]["_icon_nodes"]
-        assert isinstance(
-            cell_grid, ICONCellDataGrid
-        ), f"{self.__class__.__name__}: source nodes must be ICONCellDataGrid"
+        assert isinstance(cell_grid, ICONCellDataGrid), (
+            f"{self.__class__.__name__}: source nodes must be ICONCellDataGrid"
+        )
         multi_mesh = graph[nodes_names[self.vertex_index[1]]]["_icon_nodes"]
         assert isinstance(multi_mesh, ICONMultiMesh), f"{self.__class__.__name__}: target nodes must be ICONMultiMesh"
         return cell_grid, multi_mesh
