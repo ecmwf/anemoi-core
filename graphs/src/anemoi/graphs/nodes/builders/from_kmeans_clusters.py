@@ -46,7 +46,8 @@ class KMeansClusteredNodes(BaseNodeBuilder):
         specified, defaults to uniform weighting.
     kmeans_kwargs : dict, optional
         Keyword arguments forwarded to `sklearn.cluster.MiniBatchKMeans`, such as
-        `max_iter` or `random_state` (set it to make the graph reproducible).
+        `max_iter` or `random_state`. `random_state` defaults to 0, so the graph is
+        reproducible. `n_clusters` is not allowed: it is set by `ratio`.
     attributes : list[BaseNodeAttribute], optional
         Node attributes to register on the new nodes.
     """
@@ -74,7 +75,11 @@ class KMeansClusteredNodes(BaseNodeBuilder):
             mask_attr_name=mask_attr_name,
             node_weight_attribute_name=node_weight_attribute_name,
         )
-        self.kmeans_kwargs = kmeans_kwargs or {}
+        self.kmeans_kwargs = dict(kmeans_kwargs or {})
+        if "n_clusters" in self.kmeans_kwargs:
+            raise ValueError("n_clusters cannot be set in kmeans_kwargs: it is set by ratio.")
+        # A fixed seed makes the graph reproducible, e.g. when it is rebuilt for inference.
+        self.kmeans_kwargs.setdefault("random_state", 0)
 
     def register_nodes(self, graph: HeteroData) -> None:
         self.kmeans_cluster.fit(graph)

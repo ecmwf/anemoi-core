@@ -225,15 +225,25 @@ connects nodes that should not exchange information. A typical example
 is ``SphericalDelaunayEdges`` applied to an ocean mesh, which connects basins
 across narrow land barriers.
 
+In the example below, the data nodes come from an ocean dataset, where
+the ``sst`` variable is missing over land. ``sea_mask`` is therefore
+``True`` over the sea, and ``land_mask``, its negation, is ``True`` over
+land:
+
 .. code:: yaml
 
    nodes:
      data:
-       node_builder: ...
+       node_builder:
+         _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+         dataset: /path/to/ocean-dataset.zarr
        attributes:
-         land_mask:
+         sea_mask:
            _target_: anemoi.graphs.nodes.attributes.NonmissingAnemoiDatasetVariable
-           variable: lsm
+           variable: sst
+         land_mask:
+           _target_: anemoi.graphs.nodes.attributes.BooleanNot
+           masks: sea_mask
    edges: ...
 
    post_processors:
@@ -245,8 +255,8 @@ across narrow land barriers.
      num_middle_points: 1              # optional
 
 Each edge is checked by sampling ``num_middle_points`` points evenly
-spaced along it, projecting them back onto the sphere, and looking up
-the closest node of the reference set. If any of those points is closest
+spaced along the great circle between its nodes, and looking up the
+closest node of the reference set. If any of those points is closest
 to a node inside the restricted area, the edge is removed. The default,
 ``num_middle_points: 1``, tests only the midpoint of the edge; a larger
 value makes the test stricter at the cost of a slower post-processing
@@ -257,6 +267,12 @@ step.
    The test is based on the nearest reference node, so its resolution is
    limited by the resolution of the reference grid. Narrow barriers may
    be missed if the reference nodes are too coarse to resolve them.
+
+.. note::
+
+   An edge between two (nearly) antipodal nodes has no unique great
+   circle, so the points along it are undefined. Such edges span half
+   the globe and are always removed, with a warning.
 
 This post-processor also supports the ``source_mask_attr_name`` and
 ``target_mask_attr_name`` arguments, which restrict the check to the
@@ -275,8 +291,8 @@ point whose closest reference node is ``False`` under the attribute.
 
 It takes the same arguments, and is a convenience for the case where the
 available mask describes the area of interest rather than the area to
-avoid. The two configurations below are equivalent, assuming
-``sea_mask`` and ``land_mask`` are complementary:
+avoid. With the ``sea_mask`` and ``land_mask`` attributes defined above,
+which are complementary, the two configurations below are equivalent:
 
 .. code:: yaml
 

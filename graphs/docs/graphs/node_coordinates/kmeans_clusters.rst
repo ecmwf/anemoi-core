@@ -32,7 +32,7 @@ centroids, so a larger ratio gives a coarser mesh.
          ratio: 20
          mask_attr_name: sea_mask  # optional
          kmeans_kwargs:            # optional
-           random_state: 0
+           max_iter: 200
 
 The ``mask_attr_name`` argument restricts the clustering to a subset of
 the reference nodes, given by a boolean node attribute. Only the nodes
@@ -76,12 +76,14 @@ meshes:
 The clustering is performed with `scikit-learn's MiniBatchKMeans
 <https://scikit-learn.org/stable/modules/generated/sklearn.cluster.MiniBatchKMeans.html>`_
 on the 3D cartesian coordinates of the nodes. Any of its arguments can
-be passed through ``kmeans_kwargs``.
+be passed through ``kmeans_kwargs``, except ``n_clusters``, which is set
+by ``ratio``.
 
 .. note::
 
-   K-means is initialised randomly, so the resulting nodes are only
-   reproducible if a seed is set with ``kmeans_kwargs.random_state``.
+   K-means is initialised randomly. ``kmeans_kwargs.random_state``
+   defaults to 0, so the resulting nodes are reproducible. Set another
+   value to get a different clustering.
 
 The nodes produced by this builder have no regular structure, so the
 usual multi-scale edge builders do not apply to them. Use

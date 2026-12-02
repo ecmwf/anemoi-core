@@ -162,7 +162,7 @@ class KMeansClusteredNodeSchema(BaseModel):
     "Boolean attribute of the reference nodes defining the area of interest. Defaults to consider all reference nodes."
     node_weight_attribute_name: Optional[str] = Field(default=None, example=None)
     "Attribute of the reference nodes to use as clustering weights. Defaults to uniform weighting."
-    kmeans_kwargs: Optional[dict] = Field(default=None, examples=[{"random_state": 0}])
+    kmeans_kwargs: Optional[dict] = Field(default=None, examples=[{"max_iter": 200}])
     "Additional arguments passed to sklearn.cluster.MiniBatchKMeans. Defaults to None."
 
 

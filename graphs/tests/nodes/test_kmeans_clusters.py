@@ -40,6 +40,23 @@ def test_fail_init(ratio: float):
         KMeansClusteredNodes("reference_nodes", ratio=ratio, name="test_nodes")
 
 
+def test_fail_init_n_clusters():
+    """Test KMeansClusteredNodes rejects n_clusters, which is set by the ratio."""
+    with pytest.raises(ValueError, match="n_clusters cannot be set"):
+        KMeansClusteredNodes("reference_nodes", ratio=4, name="test_nodes", kmeans_kwargs={"n_clusters": 10})
+
+
+def test_register_nodes_reproducible(graph_with_reference_nodes: HeteroData):
+    """Test KMeansClusteredNodes gives the same nodes on every build by default."""
+    coords = []
+    for _ in range(2):
+        graph = graph_with_reference_nodes.clone()
+        KMeansClusteredNodes("reference_nodes", ratio=4, name="test_nodes").update_graph(graph)
+        coords.append(graph["test_nodes"].x)
+
+    assert torch.equal(coords[0], coords[1])
+
+
 def test_register_nodes(graph_with_reference_nodes: HeteroData):
     """Test KMeansClusteredNodes register correctly the nodes."""
     builder = KMeansClusteredNodes(
