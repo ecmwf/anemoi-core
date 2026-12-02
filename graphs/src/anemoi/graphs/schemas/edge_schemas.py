@@ -45,8 +45,8 @@ class MutualKNNEdgeSchema(BaseModel):
     "Mask to apply to source nodes of the edges. Default to None."
     target_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to target nodes of the edges. Default to None."
-    backend: Literal["auto", "sklearn", "lookup"] = Field(default="auto")
-    "Search backend: auto (pyg-lib if installed, else sklearn), sklearn or lookup (exact lookup table). Default: auto."
+    backend: Literal["auto", "sklearn"] = Field(default="auto")
+    "Search backend: auto (pyg-lib if installed, else sklearn) or sklearn. Default: auto."
 
 
 class CutoffEdgeSchema(BaseModel):

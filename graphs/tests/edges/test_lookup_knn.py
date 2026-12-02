@@ -287,8 +287,15 @@ def test_invalid_backend(builder_cls):
         getattr(edges, builder_cls)("a", "b", 3, backend="kdtree")
 
 
+def test_mutual_knn_has_no_lookup_backend():
+    from anemoi.graphs import edges
+
+    with pytest.raises(AssertionError):
+        edges.MutualKNNEdges("a", "b", 3, backend="lookup")
+
+
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("builder_cls", ["KNNEdges", "ReversedKNNEdges", "MutualKNNEdges"])
+@pytest.mark.parametrize("builder_cls", ["KNNEdges", "ReversedKNNEdges"])
 def test_knn_edge_builders_lookup_backend(builder_cls, device):
     """backend="lookup" gives the same edges as the default brute-force backend (up to ties)."""
     from anemoi.graphs import edges
@@ -300,9 +307,6 @@ def test_knn_edge_builders_lookup_backend(builder_cls, device):
     e_lookup = lookup.compute_edge_index_from_coords(x, y, **lookup.prepare_method_kwargs(x, y)).cpu()
     assert lk._CACHE, "the lookup table was not built"
     e_brute = brute.compute_edge_index_from_coords(x, y, **brute.prepare_method_kwargs(x, y)).cpu()
-    if builder_cls == "MutualKNNEdges":  # a tie broken differently can add or drop a mutual edge
-        assert abs(e_lookup.shape[1] - e_brute.shape[1]) <= 0.001 * e_brute.shape[1]
-        return
     assert e_lookup.shape == e_brute.shape
     xc, yc = x.cpu(), y.cpu()
 

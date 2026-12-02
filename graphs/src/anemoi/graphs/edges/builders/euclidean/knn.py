@@ -242,11 +242,10 @@ class MutualKNNEdges(BaseDistanceEdgeConnectionBuilder):
         The name of the source mask attribute to filter edge connections.
     target_mask_attr_name : str | None
         The name of the target mask attribute to filter edge connections.
-    backend : {"auto", "sklearn", "lookup"}
-        Nearest-neighbour search: "auto" (default; pyg-lib if installed, else scikit-learn), "sklearn" or "lookup"
-        (exact lookup-table search, see anemoi.graphs.edges.builders.euclidean.lookup_knn; for node sets covering
-        the globe, fast when there are many queries per searched node or the same node set is searched repeatedly;
-        regional node sets raise an error).
+    backend : {"auto", "sklearn"}
+        Nearest-neighbour search: "auto" (default; pyg-lib if installed, else scikit-learn) or "sklearn". The
+        lookup backend is not supported: mutual edges are meant for dynamic node sets, for which a cached table
+        does not pay off.
 
     Methods
     -------
@@ -256,8 +255,6 @@ class MutualKNNEdges(BaseDistanceEdgeConnectionBuilder):
         Update the graph with the edges.
     """
 
-    BACKENDS = KNN_BACKENDS
-
     def __init__(
         self,
         source_name: str,
@@ -266,7 +263,7 @@ class MutualKNNEdges(BaseDistanceEdgeConnectionBuilder):
         reversed_num_nearest_neighbours: int | None = None,
         source_mask_attr_name: str | None = None,
         target_mask_attr_name: str | None = None,
-        backend: Literal["auto", "sklearn", "lookup"] = "auto",
+        backend: Literal["auto", "sklearn"] = "auto",
     ) -> None:
         super().__init__(
             source_name,
@@ -322,26 +319,6 @@ class MutualKNNEdges(BaseDistanceEdgeConnectionBuilder):
         edge_index = intersect_edges(forward, reversed_)
         # The rows are already (source, target); skip_flip means the coordinate arguments were
         # swapped upstream and are expected the other way round, matching the scikit-learn branch.
-        if skip_flip:
-            edge_index = torch.flip(edge_index, [0])
-        return edge_index
-
-    def _compute_edge_index_lookup(
-        self,
-        source_coords: torch.Tensor,
-        target_coords: torch.Tensor,
-        num_nearest_neighbours: int,
-        reversed_num_nearest_neighbours: int,
-        skip_flip: bool = False,
-    ) -> torch.Tensor:
-        """Mutual edges from the lookup-table search, like :meth:`_compute_edge_index_pyg`."""
-        source_key = _node_set_key(self.source_name, self.source_mask_attr_name)
-        target_key = _node_set_key(self.target_name, self.target_mask_attr_name)
-        if skip_flip:  # the coordinates were swapped upstream, and so are the node sets they belong to
-            source_key, target_key = target_key, source_key
-        forward = lookup_knn(source_coords, target_coords, num_nearest_neighbours, name=source_key)
-        reversed_ = lookup_knn(target_coords, source_coords, reversed_num_nearest_neighbours, name=target_key)
-        edge_index = intersect_edges(torch.flip(forward, [0]), reversed_)
         if skip_flip:
             edge_index = torch.flip(edge_index, [0])
         return edge_index

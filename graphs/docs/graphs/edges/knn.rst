@@ -105,9 +105,10 @@ connection builder produces only the genuine boundary edges:
 
 By default (``backend: auto``) the nearest neighbours are found with a
 brute-force search: pyg-lib if installed, scikit-learn otherwise
-(``backend: sklearn`` forces scikit-learn). ``KNNEdges``,
-``ReversedKNNEdges`` and ``MutualKNNEdges`` accept ``backend: lookup``
-to search through a lookup table instead:
+(``backend: sklearn`` forces scikit-learn). ``KNNEdges`` and
+``ReversedKNNEdges`` accept ``backend: lookup`` to search through a
+lookup table instead (``MutualKNNEdges`` does not: mutual edges are not
+meant for dynamic node sets):
 
 .. code:: yaml
 
