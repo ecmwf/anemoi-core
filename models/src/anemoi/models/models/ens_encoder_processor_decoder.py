@@ -22,12 +22,9 @@ from torch_geometric.data import HeteroData
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.sources import BaseTemplate
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.models.distributed.graph import shard_tensor
 from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
-from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -174,15 +171,9 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         hidden_coordinates = self._hidden_coordinates(hidden_name).to(batch.device)
         hidden_coordinates_batched = einops.repeat(hidden_coordinates, "n f -> (repeat n) f", repeat=batch_ens_size)
         hidden_batch_sizes = (hidden_coordinates.shape[0],) * batch_ens_size
-        x_hidden_latent = latlons_to_sincos(hidden_coordinates)
-        x_hidden_latent = einops.repeat(x_hidden_latent, "n f -> (repeat n) f", repeat=batch_ens_size)
-
-        hidden_trainable_parameters = self.node_attributes(hidden_name, batch_size=batch_ens_size)
-        if hidden_trainable_parameters is not None:
-            x_hidden_latent = torch.cat([x_hidden_latent, hidden_trainable_parameters], dim=-1)
-
-        shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group)
-        x_hidden_latent = shard_tensor(x_hidden_latent, 0, shard_sizes_hidden, model_comm_group)
+        x_hidden_latent, shard_sizes_hidden = self._static_node_features(
+            hidden_name, batch_ens_size, batch.device, model_comm_group
+        )
 
         # Encoders, in config order, over their source datasets in listed order
         for encoder_name, source_datasets in self.encoder2datasets.items():

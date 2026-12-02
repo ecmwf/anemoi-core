@@ -487,13 +487,9 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         hidden_coordinates = self._hidden_coordinates(hidden_name).to(batch.device)
         hidden_coordinates_batched = einops.repeat(hidden_coordinates, "n f -> (repeat n) f", repeat=bse)
         hidden_batch_sizes = (hidden_coordinates.shape[0],) * bse
-        x_hidden_latent = latlons_to_sincos(hidden_coordinates)
-        x_hidden_latent = einops.repeat(x_hidden_latent, "n f -> (repeat n) f", repeat=bse)
-        hidden_trainable_parameters = self.node_attributes(hidden_name, batch_size=bse)
-        if hidden_trainable_parameters is not None:
-            x_hidden_latent = torch.cat([x_hidden_latent, hidden_trainable_parameters], dim=-1)
-        shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group=model_comm_group)
-        x_hidden_latent = shard_tensor(x_hidden_latent, 0, shard_sizes_hidden, model_comm_group)
+        x_hidden_latent, shard_sizes_hidden = self._static_node_features(
+            hidden_name, bse, batch.device, model_comm_group
+        )
 
         # Encoders run as in the deterministic model: in config order, each over its source
         # datasets, with the noisy target as part of the rows of each predicted dataset.

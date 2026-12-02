@@ -60,6 +60,9 @@ class NoOpProcessor(nn.Module):
 class BaseProcessor(nn.Module, ABC):
     """Base Processor."""
 
+    # Whether the processor reads edges between the nodes it runs on.
+    uses_edges: bool = False
+
     def __init__(
         self,
         *,
@@ -323,6 +326,8 @@ class TransformerProcessor(BaseProcessor):
 class GNNProcessor(BaseProcessor):
     """GNN Processor."""
 
+    uses_edges = True
+
     def __init__(
         self,
         *,
@@ -462,6 +467,8 @@ class GNNProcessor(BaseProcessor):
 
 class GraphTransformerProcessor(BaseProcessor):
     """Processor."""
+
+    uses_edges = True
 
     def __init__(
         self,
