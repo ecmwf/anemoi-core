@@ -100,8 +100,8 @@ graph.
 ********************
 
 The ``RestrictEdgeLength`` post-processor will remove edges longer than
-a certain treshold (set in km). This can be useful when one or multiple
-edge builders create edges of various lenghts, some of which are
+a certain threshold (set in km). This can be useful when one or multiple
+edge connection builders create edges of various lenghts, some of which are
 undesirable. For example when using ``KNNEdges`` applied to all of the
 hidden mesh but only a subset of the data nodes (e.g. those in a LAM
 region) also connections are made to hidden mesh nodes very far away
