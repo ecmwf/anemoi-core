@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
+from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
 from anemoi.graphs.edges.builders.masking import NodeMaskingMixin
 from anemoi.graphs.utils import PYG_INSTRUCTIONS
 from anemoi.graphs.utils import cuda_device_of
@@ -26,7 +26,7 @@ from anemoi.graphs.utils import is_pyg_lib_available
 LOGGER = logging.getLogger(__name__)
 
 
-class BaseDistanceEdgeBuilders(BaseEdgeBuilder, NodeMaskingMixin, ABC):
+class BaseDistanceEdgeBuilders(BaseEdgeConnectionBuilder, NodeMaskingMixin, ABC):
     """Base class for edge builders based on distance.
 
     Attributes

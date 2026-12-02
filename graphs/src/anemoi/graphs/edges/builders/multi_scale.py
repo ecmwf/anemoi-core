@@ -14,13 +14,13 @@ import logging
 import torch
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
+from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
 from anemoi.graphs.generate.multi_scale_edges import BaseIcosahedronEdgeStrategy
 
 LOGGER = logging.getLogger(__name__)
 
 
-class MultiScaleEdges(BaseEdgeBuilder):
+class MultiScaleEdges(BaseEdgeConnectionBuilder):
     """Base class for multi-scale edges in the nodes of a graph.
 
     Attributes

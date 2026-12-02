@@ -14,12 +14,12 @@ import time
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.edges.attributes import BaseEdgeAttributeBuilder
-from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
+from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
 
 LOGGER = logging.getLogger(__name__)
 
 
-class SubgraphBuilder:
+class EdgeBuilder:
     """Edges subgraph between two sets of nodes, built by one or more edge builders.
 
     The edges of all builders are combined first (each builder can use a different method and
@@ -32,7 +32,7 @@ class SubgraphBuilder:
         Name of the source nodes.
     target_name : str
         Name of the target nodes.
-    edge_builders : list[BaseEdgeBuilder]
+    edge_builders : list[BaseEdgeConnectionBuilder]
         Edge builders whose edges are combined. All of them must connect ``source_name`` to
         ``target_name``.
     attributes : list[BaseEdgeAttributeBuilder], optional
@@ -43,7 +43,7 @@ class SubgraphBuilder:
         self,
         source_name: str,
         target_name: str,
-        edge_builders: list[BaseEdgeBuilder],
+        edge_builders: list[BaseEdgeConnectionBuilder],
         attributes: list[BaseEdgeAttributeBuilder] | None = None,
     ) -> None:
         self.source_name = source_name

@@ -23,7 +23,7 @@ from anemoi.graphs.utils import get_distributed_device
 LOGGER = logging.getLogger(__name__)
 
 
-class BaseEdgeBuilder(ABC):
+class BaseEdgeConnectionBuilder(ABC):
     """Base class for edge builders."""
 
     def __init__(
@@ -89,7 +89,7 @@ class BaseEdgeBuilder(ABC):
         """Update the graph with the edges in-place.
 
         Edge attributes are not computed here: they belong to the subgraph, which may combine
-        several edge builders (see ``anemoi.graphs.edges.SubgraphBuilder``).
+        several edge builders (see ``anemoi.graphs.edges.EdgeBuilder``).
 
         Parameters
         ----------
