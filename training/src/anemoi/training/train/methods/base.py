@@ -1411,11 +1411,30 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         step_output = self._step(batch)
         train_loss = step_output.loss
 
+        # A blocking all-reduce at every step slows down training at large rank counts.
+        # Therefore the per-step loss is averaged over the ranks only on the steps that the
+        # logger writes (every ``trainer.log_every_n_steps``). Every rank takes the same decision.
+        # Lightning does not allow ``sync_dist`` to change between steps, so the reduction is done here.
+        # The epoch value is synchronised once per epoch.
+        name = "train_" + self._get_loss_name() + "_loss"
+        step_loss = train_loss.detach()
+        if (self.trainer.global_step + 1) % self.trainer.log_every_n_steps == 0:
+            step_loss = self.trainer.strategy.reduce(step_loss, reduce_op="mean")
         self.log(
-            "train_" + self._get_loss_name() + "_loss",
+            name + "_step",
+            step_loss,
+            on_epoch=False,
+            on_step=True,
+            prog_bar=True,
+            logger=self.logger_enabled,
+            batch_size=batch.batch_size,
+            sync_dist=False,
+        )
+        self.log(
+            name + "_epoch",
             train_loss,
             on_epoch=True,
-            on_step=True,
+            on_step=False,
             prog_bar=True,
             logger=self.logger_enabled,
             batch_size=batch.batch_size,
