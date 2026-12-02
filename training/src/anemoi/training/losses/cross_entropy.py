@@ -1,4 +1,4 @@
-# (C) Copyright 2025- Anemoi contributors.
+# (C) Copyright 2026- Anemoi contributors.
 #
 # This software is licensed under the terms of the Apache Licence Version 2.0
 # which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
@@ -26,10 +26,11 @@ LOG = logging.getLogger(__name__)
 
 
 class CrossEntropyLoss(BaseLoss):
-    """Cross-entropy loss for categorical variables predicted by an ensemble.
+    """Cross-entropy loss for a categorical variable.
 
     The variables passed to the loss are the classes of one categorical variable: the predictions
     are unnormalised logits, one per class, and the target is a one-hot or soft class distribution.
+    With an ensemble, each member is scored on its own and the members' losses are averaged.
 
     The loss is returned per class, ``-q(c) log p(c)``, so that scalers and the reduction work as for
     any other loss. With the default ``squash_mode="avg"`` the variable dimension is averaged, so the
@@ -39,7 +40,7 @@ class CrossEntropyLoss(BaseLoss):
     name: str = "cross_entropy"
 
     def __init__(self, ignore_nans: bool = False, **kwargs) -> None:
-        """Cross-entropy loss for categorical variables predicted by an ensemble.
+        """Cross-entropy loss for a categorical variable.
 
         The softmax and the cross-entropy are computed in float32 with autocast disabled.
 
@@ -91,9 +92,9 @@ class CrossEntropyLoss(BaseLoss):
         valid_counts: torch.Tensor | None = None,
         **_kwargs,
     ) -> torch.Tensor:
-        """Per-class term ``-q(c) log p(c)``, averaged over the members, then scaled and reduced.
+        """Per-class term ``-q(c) log p(c)``, averaged over any ensemble members, then scaled and reduced.
 
-        ``pred`` holds the logits of every member and ``target`` the class distribution, with the
+        ``pred`` holds the logits (of every member, with an ensemble) and ``target`` the class distribution, with the
         classes along the variables axis of ``layout``.
         """
         is_sharded = grid_shard_slice is not None

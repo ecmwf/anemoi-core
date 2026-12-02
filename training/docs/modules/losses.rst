@@ -32,6 +32,8 @@ The following loss functions are available by default:
 -  ``LogCoshLoss``: log-cosh loss.
 -  ``BinaryCrossEntropyLoss``: binary cross-entropy with an optional focal
    term, for predicted probabilities (see below).
+-  ``CrossEntropyLoss``: cross-entropy for a categorical variable, see
+   :ref:`categorical-loss-functions`.
 -  ``CombinedLoss``: Combined component weighted loss.
 
 ``MSELoss``, ``MAELoss``, ``HuberLoss`` and ``LogCoshLoss`` also apply
@@ -188,8 +190,6 @@ The following probabilistic loss functions are available by default:
    inside it. With step weights that sum to one, an error that is the same
    at every step gives the same score as scoring each step separately and
    averaging.
--  ``CrossEntropyLoss``: cross-entropy for a categorical variable
-   predicted by an ensemble, see :ref:`categorical-loss-functions`.
 
 The config for these loss functions is the same as for the
 deterministic:
@@ -216,12 +216,13 @@ scalers.
 ****************************
 
 ``CrossEntropyLoss`` is a cross-entropy loss for a categorical
-variable, such as precipitation type, predicted by an ensemble. The
-categorical variable is stored in the dataset as one variable per class,
-and the loss sees exactly these class variables:
+variable, such as precipitation type. The categorical variable is stored
+in the dataset as one variable per class, and the loss sees exactly these
+class variables:
 
--  the predictions are unnormalised logits, one per class and ensemble
-   member. A softmax over the classes turns them into probabilities;
+-  the predictions are unnormalised logits, one per class (and per member,
+   for an ensemble). A softmax over the classes turns them into
+   probabilities;
 -  the targets are a one-hot or soft (fractional) class distribution, so
    the class variables must not be normalised;
 -  the class order is the order of the class variables in the dataset.
@@ -233,16 +234,17 @@ the example at the end of this section.
 For a single 0/1 field whose prediction is already a probability, for
 example from a sigmoid bounding, see ``BinaryCrossEntropyLoss`` above.
 
-Each of the M ensemble members is scored on its own and the losses are
-averaged: ``-(1/M) sum_m sum_c q(c) log p_m(c)``, where ``q`` is the target
-distribution and ``p_m`` the probabilities of member ``m``. Every member is
-trained to predict calibrated class probabilities, and the forecast
-probability is the mean of the members' probabilities, over any number of
-members (for example two members in training and 50 at inference). With one
-member this is the usual cross-entropy.
+For a single prediction the loss is the usual cross-entropy,
+``-sum_c q(c) log p(c)``, where ``q`` is the target distribution and ``p`` the predicted
+probabilities. For an ensemble of M members, each member is scored on its
+own and the losses are averaged: ``-(1/M) sum_m sum_c q(c) log p_m(c)``.
+Every member is then trained to predict calibrated class probabilities, and
+the forecast probability is the mean of the members' probabilities, over any
+number of members (for example two members in training and 50 at
+inference).
 
 With ``ignore_nans: true`` a grid point where any class of the target, or of
-any member's logits, is NaN does not contribute to the loss.
+the predicted logits (of any member), is NaN does not contribute to the loss.
 
 The loss returns one term ``-q(c) log p(c)`` per class, so scalers on the
 variable dimension and the usual reduction apply. With the default
