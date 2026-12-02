@@ -100,7 +100,10 @@ target nodes uses the edges from the node set before it, so once a
 decoder passes through a mesh its ``hidden -> data`` edges are no longer
 used. A ``GraphTransformerProcessor`` needs one fixed edge set, so on
 the target nodes it is limited to decoders with a single gridded
-dataset. The hierarchical model does not support staged decoders.
+dataset. A ``TransformerProcessor`` or ``TransformerBackwardMapper``
+groups the rows by sample for its attention, so it cannot run on the
+nodes of a tabular dataset, whose number of observations varies between
+samples. The hierarchical model does not support staged decoders.
 
 A conditioning of the decoder, such as the noise level of a transport
 model, reaches every stage: each stage gets the conditioning on the node

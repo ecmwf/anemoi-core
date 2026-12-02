@@ -160,6 +160,12 @@ class EncoderSource:
 class AnemoiModelEncProcDec(BaseGraphModel):
     """Message passing graph neural network."""
 
+    def __setstate__(self, state: dict) -> None:
+        """To ensure compatibility with older checkpoints, we set an empty ``decoder_stage_graph_provider``."""
+        super().__setstate__(state)
+        if "decoder_stage_graph_provider" not in self._modules:
+            self.decoder_stage_graph_provider = torch.nn.ModuleDict()
+
     def _configure_dynamic_node_attributes(self, dynamic_node_config: DotDict) -> None:
         """Instantiate runtime timedelta encoders for dynamic dataset nodes."""
         timedelta_target = "anemoi.graphs.nodes.attributes.Timedeltas"
@@ -407,7 +413,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             return self.decoder_stage_graph_provider[decoder_name].target_source(dataset_name)
         return super().decoder_source_nodes(dataset_name)
 
-    def _build_decoding_networks(self, decoders_config: DotDict, static_graph: HeteroData) -> None:
+    def _build_decoding_networks(self, decoders_config: DotDict) -> None:
         """Builds the decoding networks.
 
         Each stage of a staged decoder gets the number of features per edge from its graph providers and the
@@ -454,11 +460,11 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             )
             # A staged decoder checks each of its stages; a plain decoder is one mapper from the hidden mesh.
             if stage_edges is not None:
-                stage_edges.check(
+                stage_edges.check_stage_layers(
                     decoder_name,
                     self.decoder[decoder_name],
                     target_providers=self.decoder_graph_provider,
-                    num_nodes={name: static_graph[name].num_nodes for name in static_graph.node_types},
+                    tabular_datasets=[name for name, is_static in self.is_dataset_static.items() if not is_static],
                 )
             else:
                 for dataset_name in self.decoder2datasets[decoder_name]:
@@ -480,7 +486,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         self._build_processing_networks(model_config.processor)
 
         self._build_decoding_graphproviders(model_config.decoders, static_graph, dynamic_graph_config)
-        self._build_decoding_networks(model_config.decoders, static_graph)
+        self._build_decoding_networks(model_config.decoders)
 
     def _assemble_input(
         self,

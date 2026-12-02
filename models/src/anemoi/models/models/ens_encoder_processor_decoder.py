@@ -96,6 +96,12 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                 )
             self.decoder_noise_injector = instantiate(decoder_noise_config, _recursive_=False)
 
+    def __setstate__(self, state: dict) -> None:
+        """To ensure compatibility with older checkpoints, we set ``decoder_noise_injector`` to ``None``."""
+        super().__setstate__(state)
+        if "decoder_noise_injector" not in self.__dict__ and "decoder_noise_injector" not in self._modules:
+            self.decoder_noise_injector = None
+
     def _calculate_input_dim(self, dataset_name: str) -> int:
         base_input_dim = super()._calculate_input_dim(dataset_name)
         base_input_dim += 1  # for forecast step (fcstep)

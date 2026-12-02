@@ -69,6 +69,8 @@ class BaseMapper(nn.Module, ABC):
     uses_edges: bool = False
     # Whether the destination nodes must be the source nodes (the mapper works on each node alone).
     keeps_nodes: bool = False
+    # Whether every sample must have the same number of rows, which rules out observation nodes.
+    needs_equal_rows_per_sample: bool = False
 
     def __init__(
         self,
@@ -97,6 +99,12 @@ class BaseMapper(nn.Module, ABC):
     def offload_layers(self, cpu_offload):
         if cpu_offload:
             self.proc = nn.ModuleList([offload_wrapper(x) for x in self.proc])
+
+    def __setstate__(self, state: dict) -> None:
+        """To ensure compatibility with older checkpoints, we set ``emb_nodes_src`` to an identity when missing."""
+        super().__setstate__(state)
+        if "emb_nodes_src" not in self._modules:
+            self.emb_nodes_src = nn.Identity()
 
     def _source_projection(self) -> nn.Module:
         """Linear projection of the source features onto the mapper's width; nothing when they already match."""
@@ -1322,6 +1330,9 @@ class PointWiseBackwardMapper(PointWiseMapper):
 
 class TransformerBaseMapper(BaseMapper, ABC):
     """Transformer Base Mapper from hidden -> data or data -> hidden."""
+
+    # Attention groups the rows by sample, so every sample must have the same number of rows.
+    needs_equal_rows_per_sample = True
 
     def __init__(
         self,

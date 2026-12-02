@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
@@ -123,19 +124,20 @@ class StagedDecoderEdges(torch.nn.ModuleDict):
             edge_dims.append(dims.pop() if dims else 0)
         return edge_dims
 
-    def check(
+    def check_stage_layers(
         self,
         decoder_name: str,
         decoder: StagedBackwardMapper,
         target_providers: Mapping[str, BaseGraphProvider],
-        num_nodes: Mapping[str, int],
+        tabular_datasets: Collection[str],
     ) -> None:
         """Check that each stage has the edges and the nodes its layer needs.
 
-        A layer that reads edges needs them in the graph, a layer that needs one fixed edge set gets a single
-        static one, and a layer that keeps its nodes (the point-wise mapper) only maps between node sets of the
-        same size. ``target_providers`` holds the providers of the mappers onto the target nodes, by dataset;
-        ``num_nodes`` the node counts of the static node sets.
+        A layer that reads edges needs them in the graph, and a layer that needs one fixed edge set gets a single
+        static one. A layer that keeps its nodes (the point-wise mapper) stays on one node set. A layer whose
+        attention needs the same number of rows in every sample does not run on a tabular dataset's nodes.
+        ``target_providers`` holds the providers of the mappers onto the target nodes, by dataset;
+        ``tabular_datasets`` names the datasets whose nodes change from sample to sample.
         """
         for dataset_name, stages in self.routes.items():
             for stage in stages:
@@ -156,12 +158,16 @@ class StagedDecoderEdges(torch.nn.ModuleDict):
                         "of the decoder, or on the target nodes of a decoder with a single gridded dataset."
                     )
                 if getattr(layer, "keeps_nodes", False) and stage.src != stage.dst:
-                    src_nodes, dst_nodes = num_nodes.get(stage.src), num_nodes.get(stage.dst)
-                    if src_nodes is None or src_nodes != dst_nodes:
-                        raise ValueError(
-                            f"{label}, which keeps the nodes it is given, but maps from {stage.src!r} "
-                            f"({src_nodes} nodes) to {stage.dst!r} ({dst_nodes} nodes)."
-                        )
+                    raise ValueError(
+                        f"{label}, which keeps the nodes it is given, but maps from {stage.src!r} to "
+                        f"{stage.dst!r}; use it on one node set only, to change the width."
+                    )
+                if getattr(layer, "needs_equal_rows_per_sample", False) and stage.dst in tabular_datasets:
+                    raise ValueError(
+                        f"{label}, whose attention needs the same number of rows in every sample, but runs on "
+                        f"{stage.dst!r}, a tabular dataset whose number of observations varies between samples; "
+                        "use a graph or point-wise layer there."
+                    )
 
     def stage_edges(
         self,

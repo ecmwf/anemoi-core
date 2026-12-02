@@ -238,6 +238,16 @@ class TestGNNBackwardMapper(TestGNNBaseMapper):
         # (``encoded_data``): both at the mapper's width.
         return MapperConfig(in_channels_src=MapperConfig.num_channels, in_channels_dst=MapperConfig.num_channels)
 
+    def test_mapper_pickled_before_source_projection_takes_its_own_width(self, mapper):
+        # Inference checkpoints pickle the whole model; older backward mappers have no source projection.
+        state = dict(mapper.__dict__)
+        state["_modules"] = {name: module for name, module in state["_modules"].items() if name != "emb_nodes_src"}
+
+        restored = GNNBackwardMapper.__new__(GNNBackwardMapper)
+        restored.__setstate__(state)
+
+        assert isinstance(restored.emb_nodes_src, nn.Identity)
+
     def test_source_features_of_another_width_are_projected(self, mapper_init, graph_provider, device):
         config = {**asdict(mapper_init), "in_channels_src": 3, "edge_dim": graph_provider.edge_dim}
         mapper = GNNBackwardMapper(**config).to(device)

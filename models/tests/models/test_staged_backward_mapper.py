@@ -14,6 +14,7 @@ with the work split across ranks and on a single device.
 """
 
 import os
+from functools import partial
 
 import pytest
 import torch
@@ -592,3 +593,77 @@ def test_layer_that_reads_edges_needs_them_in_the_graph(edges: tuple[str, str], 
     source, target = edges
     with pytest.raises(ValueError, match=f"{label} is a .*, which needs edges from '{source}' to '{target}'"):
         _build(_config(None), None, drop_edges=(edges,))
+
+
+# ---- Models pickled before staged decoders and decoder noise ----
+
+
+def test_model_pickled_before_staged_decoders_still_runs() -> None:
+    model = _build(_config(None), None)
+    state = dict(model.__dict__)
+    state["_modules"] = {
+        name: module for name, module in state["_modules"].items() if name != "decoder_stage_graph_provider"
+    }
+    del state["decoder_node_sets"]
+
+    restored = AnemoiModelEncProcDec.__new__(AnemoiModelEncProcDec)
+    restored.__setstate__(state)
+
+    assert restored.decoder_node_sets == {}
+    assert len(restored.decoder_stage_graph_provider) == 0
+    _run(restored)
+
+
+def test_ensemble_pickled_before_decoder_noise_still_runs() -> None:
+    model = _build(_config(None, AnemoiEnsModelEncProcDec), None, AnemoiEnsModelEncProcDec)
+    state = dict(model.__dict__)
+    del state["decoder_noise_injector"]
+
+    restored = AnemoiEnsModelEncProcDec.__new__(AnemoiEnsModelEncProcDec)
+    restored.__setstate__(state)
+
+    assert restored.decoder_noise_injector is None
+    restored.noise_injector.forward = partial(restored.noise_injector.forward, noise_dtype=DTYPE)
+    _run(restored)
+
+
+# ---- Layers that cannot run on observation nodes ----
+
+
+def _transformer_processor(channels: int) -> dict:
+    return {
+        "_target_": "anemoi.models.layers.processor.TransformerProcessor",
+        "num_channels": channels,
+        "num_layers": 1,
+        "num_chunks": 1,
+        "mlp_hidden_ratio": 2,
+        "num_heads": 2,
+        "window_size": None,
+        "dropout_p": 0.0,
+        "attention_implementation": "scaled_dot_product_attention",
+        "qk_norm": False,
+        "softcap": 0.0,
+        "use_alibi_slopes": False,
+        "use_rotary_embeddings": False,
+        "cpu_offload": False,
+        "gradient_checkpointing": False,
+        "layer_kernels": {
+            "LayerNorm": {"_target_": "torch.nn.LayerNorm", "normalized_shape": channels},
+            "Linear": {"_target_": "torch.nn.Linear"},
+            "Activation": {"_target_": "torch.nn.GELU"},
+        },
+    }
+
+
+def test_transformer_processor_on_observations_is_refused() -> None:
+    config = _config("processors")
+    _stages(config, "obs")[1].processor = _transformer_processor(NARROW_CHANNELS)
+    with pytest.raises(ValueError, match="attention needs the same number of rows in every sample, but runs on 'obs'"):
+        _build(config, "processors")
+
+
+def test_transformer_mapper_onto_observations_is_refused() -> None:
+    config = _config("mesh")
+    _stages(config, "obs")[1].mapper = _transformer_mapper(LATENT_CHANNELS)
+    with pytest.raises(ValueError, match="attention needs the same number of rows in every sample, but runs on 'obs'"):
+        _build(config, "mesh")

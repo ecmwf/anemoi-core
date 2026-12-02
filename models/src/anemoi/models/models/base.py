@@ -162,6 +162,7 @@ class BaseGraphModel(nn.Module):
           static graph as ``_graph_data``. The geometry is built from it, and the graph is
           dropped. If the checkpoint was saved without the graph (``_graph_data`` is
           ``None``), the geometry has to be restored with :meth:`restore_graph_geometry`.
+        - To ensure compatibility, we set ``decoder_node_sets`` to ``{}`` when missing.
 
         Parameters
         ----------
@@ -175,6 +176,8 @@ class BaseGraphModel(nn.Module):
             if isinstance(self._graph_name_hidden, str) and isinstance(provider, nn.Module):
                 if not isinstance(provider, nn.ModuleDict):
                     self._modules["processor_graph_provider"] = nn.ModuleDict({self._graph_name_hidden: provider})
+        if "decoder_node_sets" not in self.__dict__:
+            self.decoder_node_sets = {}
 
         graph = self.__dict__.pop("_graph_data", None)
         if "static_graph_geometry" not in self.__dict__ and graph is not None:
