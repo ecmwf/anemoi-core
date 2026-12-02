@@ -17,7 +17,7 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig
 from torch_geometric.data import HeteroData
 
-from anemoi.graphs.edges.subgraph import EdgeSubgraph
+from anemoi.graphs.edges.subgraph import SubgraphBuilder
 from anemoi.graphs.nodes.builders.base import BaseNodeBuilder
 from anemoi.graphs.processors.post_process import PostProcessor
 from anemoi.utils.config import DotDict
@@ -32,7 +32,7 @@ class GraphCreator:
     ----------
     node_builders : list[BaseNodeBuilder], optional
         Builders used to create graph nodes. If omitted, an empty list is used.
-    edges : list[EdgeSubgraph], optional
+    edges : list[SubgraphBuilder], optional
         Edge subgraphs to create, each combining one or more edge builders and computing its
         attributes on the combined edges. If omitted, an empty list is used.
     post_processors : list[PostProcessor], optional
@@ -43,7 +43,7 @@ class GraphCreator:
     def __init__(
         self,
         node_builders: list[BaseNodeBuilder] | None = None,
-        edges: list[EdgeSubgraph] | None = None,
+        edges: list[SubgraphBuilder] | None = None,
         post_processors: list[PostProcessor] | None = None,
     ) -> None:
         self.node_builders = node_builders or []
@@ -204,7 +204,7 @@ def _parse_nodes(cfg: DotDict) -> list[BaseNodeBuilder]:
     return _nodes
 
 
-def _parse_edges(cfg: DotDict) -> list[EdgeSubgraph]:
+def _parse_edges(cfg: DotDict) -> list[SubgraphBuilder]:
     _edges = []
     edges_cfg = cfg.get("edges")
     if edges_cfg:
@@ -221,7 +221,7 @@ def _parse_edges(cfg: DotDict) -> list[EdgeSubgraph]:
             attributes_cfg = edge_cfg.get("attributes") or {}
             attributes = [instantiate(attr_cfg, name=attr_name) for attr_name, attr_cfg in attributes_cfg.items()]
 
-            _edges.append(EdgeSubgraph(source_name, target_name, edge_builders=edge_builders, attributes=attributes))
+            _edges.append(SubgraphBuilder(source_name, target_name, edge_builders=edge_builders, attributes=attributes))
     return _edges
 
 

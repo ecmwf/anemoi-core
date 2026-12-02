@@ -89,7 +89,7 @@ class BaseEdgeBuilder(ABC):
         """Update the graph with the edges in-place.
 
         Edge attributes are not computed here: they belong to the subgraph, which may combine
-        several edge builders (see ``anemoi.graphs.edges.EdgeSubgraph``).
+        several edge builders (see ``anemoi.graphs.edges.SubgraphBuilder``).
 
         Parameters
         ----------

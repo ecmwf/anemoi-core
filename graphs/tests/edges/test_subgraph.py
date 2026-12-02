@@ -11,7 +11,7 @@ import pytest
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.edges import CutOffEdges
-from anemoi.graphs.edges import EdgeSubgraph
+from anemoi.graphs.edges import SubgraphBuilder
 from anemoi.graphs.edges import KNNEdges
 from anemoi.graphs.edges.attributes import EdgeDirection
 from anemoi.graphs.edges.attributes import EdgeLength
@@ -38,7 +38,7 @@ def test_attributes_computed_once_on_combined_edges(graph_with_nodes: HeteroData
     num_knn_edges = graph_knn[EDGE_TYPE].edge_index.shape[1]
 
     edge_length = CountingEdgeLength()
-    edges = EdgeSubgraph(
+    edges = SubgraphBuilder(
         "test_nodes",
         "test_nodes",
         edge_builders=[knn, CutOffEdges("test_nodes", "test_nodes", cutoff_distance_km=20000.0)],
@@ -62,17 +62,17 @@ def test_builder_does_not_compute_attributes(graph_with_nodes: HeteroData):
 
 def test_fail_builder_with_other_nodes():
     with pytest.raises(ValueError, match="builds the edges"):
-        EdgeSubgraph("data", "hidden", edge_builders=[KNNEdges("hidden", "data", 3)])
+        SubgraphBuilder("data", "hidden", edge_builders=[KNNEdges("hidden", "data", 3)])
 
 
 def test_fail_without_builders():
     with pytest.raises(ValueError, match="No edge builders"):
-        EdgeSubgraph("data", "hidden", edge_builders=[])
+        SubgraphBuilder("data", "hidden", edge_builders=[])
 
 
 def test_fail_duplicated_attribute_names():
     with pytest.raises(ValueError, match="Duplicated edge attribute names"):
-        EdgeSubgraph(
+        SubgraphBuilder(
             "data",
             "hidden",
             edge_builders=[KNNEdges("data", "hidden", 3)],

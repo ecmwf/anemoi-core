@@ -19,8 +19,8 @@ from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
 LOGGER = logging.getLogger(__name__)
 
 
-class EdgeSubgraph:
-    """Edges between two sets of nodes, built by one or more edge builders.
+class SubgraphBuilder:
+    """Edges subgraph between two sets of nodes, built by one or more edge builders.
 
     The edges of all builders are combined first (each builder can use a different method and
     different source/target masks), and the edge attributes are then computed once on the

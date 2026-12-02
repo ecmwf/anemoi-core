@@ -16,7 +16,7 @@ from torch_geometric.data import HeteroData
 
 from anemoi.graphs.create import GraphCreator
 from anemoi.graphs.edges import CutOffEdges
-from anemoi.graphs.edges import EdgeSubgraph
+from anemoi.graphs.edges import SubgraphBuilder
 from anemoi.graphs.edges.attributes import EdgeDirection
 from anemoi.graphs.edges.attributes import EdgeLength
 from anemoi.graphs.nodes import LatLonNodes
@@ -92,7 +92,7 @@ class TestGraphCreatorFromFile:
         graph = GraphCreator(
             node_builders=[data_nodes, hidden_nodes],
             edges=[
-                EdgeSubgraph(
+                SubgraphBuilder(
                     source_name="data",
                     target_name="hidden",
                     edge_builders=[CutOffEdges(source_name="data", target_name="hidden", cutoff_distance_km=20000)],

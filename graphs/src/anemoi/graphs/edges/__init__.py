@@ -18,10 +18,10 @@ from .builders.icon import ICONTopologicalDecoderEdges
 from .builders.icon import ICONTopologicalEncoderEdges
 from .builders.icon import ICONTopologicalProcessorEdges
 from .builders.multi_scale import MultiScaleEdges
-from .subgraph import EdgeSubgraph
+from .subgraph import SubgraphBuilder
 
 __all__ = [
-    "EdgeSubgraph",
+    "SubgraphBuilder",
     "KNNEdges",
     "MutualKNNEdges",
     "CutOffEdges",
