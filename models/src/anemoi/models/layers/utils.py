@@ -10,17 +10,24 @@
 
 import logging
 import math
+from itertools import chain
+from typing import Literal
 from typing import Optional
 
+import torch
 from hydra.errors import InstantiationException
 from hydra.utils import instantiate
+from torch import Tensor
 from torch import nn
 from torch.distributed.distributed_c10d import ProcessGroup
+from torch.func import functional_call
 from torch.utils.checkpoint import checkpoint
 
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
+
+ComputePrecision = Literal["autocast", "float64", "float32", "bfloat16", "float16"]
 
 
 def compute_mlp_hidden_dim(num_channels: int, mlp_hidden_ratio: float) -> int:
@@ -83,6 +90,39 @@ def maybe_checkpoint(func, enabled: bool, *args, **kwargs):
     if enabled:
         return checkpoint(func, *args, **kwargs, use_reentrant=False)
     return func(*args, **kwargs)
+
+
+def run_in_precision(module: nn.Module, x: Tensor, precision: ComputePrecision) -> Tensor:
+    """Run a module on one input tensor in a chosen precision.
+
+    Parameters
+    ----------
+    module : nn.Module
+        The module to run.
+    x : Tensor
+        Its input.
+    precision : ComputePrecision
+        ``"autocast"`` runs the module as it is, so it follows any surrounding autocast.
+        Any other value names a torch dtype: autocast is switched off, and the input and the
+        module's floating-point weights and buffers are cast to that dtype for this call.
+        The stored weights keep their own dtype, and their gradients come back in it.
+
+    Returns
+    -------
+    Tensor
+        The module output, in the chosen dtype unless ``precision`` is ``"autocast"``.
+    """
+    if precision == "autocast":
+        return module(x)
+
+    dtype = getattr(torch, precision)
+    tensors = {
+        name: tensor.to(dtype)
+        for name, tensor in chain(module.named_parameters(), module.named_buffers())
+        if tensor.is_floating_point()
+    }
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        return functional_call(module, tensors, (x.to(dtype),))
 
 
 def load_layer_kernels(kernel_config: Optional[DotDict] = None, instance: bool = True) -> DotDict["str" : nn.Module]:

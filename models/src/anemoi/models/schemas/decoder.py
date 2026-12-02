@@ -20,6 +20,8 @@ from .common_components import GNNModelComponent
 from .common_components import PointWiseMapperComponent
 from .common_components import TransformerModelComponent
 
+DataExtractorPrecision = Literal["autocast", "float64", "float32", "bfloat16", "float16"]
+
 
 class GNNDecoderSchema(GNNModelComponent):
     target_: Literal["anemoi.models.layers.mapper.GNNBackwardMapper"] = Field(..., alias="_target_")
@@ -30,6 +32,8 @@ class GNNDecoderSchema(GNNModelComponent):
     "Size of trainable parameters vector. Default to 0."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
+    data_extractor_precision: DataExtractorPrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
 
 
 class GraphTransformerDecoderSchema(TransformerModelComponent):
@@ -45,6 +49,8 @@ class GraphTransformerDecoderSchema(TransformerModelComponent):
     "Normalize the query and key vectors. Default to False."
     initialise_data_extractor_zero: bool = Field(example=False)
     "Initialise the data extractor with zeros. Default to False."
+    data_extractor_precision: DataExtractorPrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
 
     @model_validator(mode="after")
     def check_valid_extras(self) -> Any:
@@ -84,6 +90,8 @@ class TransformerDecoderSchema(TransformerModelComponent):
     "Use alibi slopes for attention implementation. Default to False."
     use_rotary_embeddings: bool = Field(example=False)
     "Use rotary embeddings for attention implementation. Default to False."
+    data_extractor_precision: DataExtractorPrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
 
 
 class PointWiseBackwardMapperSchema(PointWiseMapperComponent):
@@ -93,3 +101,5 @@ class PointWiseBackwardMapperSchema(PointWiseMapperComponent):
     "Hidden dimension of the Point-wise decoder. Default to 512."
     initialise_data_extractor_zero: bool = Field(default=False)
     "Initialise the data extractor with zeros. Default to False."
+    data_extractor_precision: DataExtractorPrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
