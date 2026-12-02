@@ -24,7 +24,11 @@ LOGGER = logging.getLogger(__name__)
 
 
 class BaseEdgeConnectionBuilder(ABC):
-    """Base class for edge builders."""
+    """Base class for edge connection builders.
+
+    An edge connection builder only computes the ``edge_index`` between two sets of nodes. The
+    edge attributes are computed by the :class:`~anemoi.graphs.edges.EdgeBuilder` wrapping it.
+    """
 
     def __init__(
         self,
@@ -41,7 +45,7 @@ class BaseEdgeConnectionBuilder(ABC):
 
     @property
     def name(self) -> tuple[str, str, str]:
-        """Name of the edge subgraph."""
+        """Name of the edges, as ``(source_name, "to", target_name)``."""
         return self.source_name, "to", self.target_name
 
     @abstractmethod
@@ -86,10 +90,10 @@ class BaseEdgeConnectionBuilder(ABC):
         graph[self.name].edge_type = edge_type
 
     def update_graph(self, graph: HeteroData) -> HeteroData:
-        """Update the graph with the edges in-place.
+        """Update the graph with the edge connections in-place.
 
-        Edge attributes are not computed here: they belong to the subgraph, which may combine
-        several edge builders (see ``anemoi.graphs.edges.EdgeBuilder``).
+        Edge attributes are not computed here: they are computed by the edge builder, which may
+        combine several edge connection builders (see ``anemoi.graphs.edges.EdgeBuilder``).
 
         Parameters
         ----------
@@ -99,7 +103,7 @@ class BaseEdgeConnectionBuilder(ABC):
         Returns
         -------
         HeteroData
-            The graph with the edges.
+            The graph with the edge connections.
         """
         t0 = time.time()
         self.register_edges(graph)

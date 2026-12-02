@@ -145,7 +145,7 @@ class BaseCutOffEdges(BaseDistanceEdgeBuilders):
             The maximum number of nearest neighbours to consider for each target node.
         skip_flip : bool, optional
             Whether to skip flipping the edge index. Defaults to False. This is
-            useful to avoid duplicated operations in reversed edge builders.
+            useful to avoid duplicated operations in reversed edge connection builders.
 
         Returns
         -------

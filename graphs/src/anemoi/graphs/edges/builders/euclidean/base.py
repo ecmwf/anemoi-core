@@ -27,7 +27,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class BaseDistanceEdgeBuilders(BaseEdgeConnectionBuilder, NodeMaskingMixin, ABC):
-    """Base class for edge builders based on distance.
+    """Base class for edge connection builders based on distance.
 
     Attributes
     ----------

@@ -44,11 +44,12 @@ __all__ = [
 
 
 class EdgeBuilder:
-    """Edges subgraph between two sets of nodes, built by one or more edge builders.
+    """Edge builder for the edges between two sets of nodes.
 
-    The edges of all builders are combined first (each builder can use a different method and
-    different source/target masks), and the edge attributes are then computed once on the
-    combined edges.
+    It builds the edge connections with one or more edge connection builders and then computes
+    the edge attributes. The edge connections of all builders are combined first (each one can use
+    a different method and different source/target masks), and the edge attributes are then
+    computed once on the combined edges.
 
     Parameters
     ----------
@@ -57,8 +58,8 @@ class EdgeBuilder:
     target_name : str
         Name of the target nodes.
     edge_builders : list[BaseEdgeConnectionBuilder]
-        Edge builders whose edges are combined. All of them must connect ``source_name`` to
-        ``target_name``.
+        Edge connection builders whose edge connections are combined. All of them must connect
+        ``source_name`` to ``target_name``.
     attributes : list[BaseEdgeAttributeBuilder], optional
         Attributes computed on the combined edges. Their names must be unique.
     """
@@ -92,23 +93,23 @@ class EdgeBuilder:
 
     @property
     def name(self) -> tuple[str, str, str]:
-        """Name of the edge subgraph."""
+        """Name of the edges, as ``(source_name, "to", target_name)``."""
         return self.source_name, "to", self.target_name
 
     def register_edges(self, graph: HeteroData) -> None:
-        """Register the edges of all the edge builders in the graph in-place."""
+        """Register the edge connections of all the edge connection builders in the graph in-place."""
         for edge_builder in self.edge_builders:
             edge_builder.register_edges(graph)
 
     def register_attributes(self, graph: HeteroData) -> None:
-        """Register the attributes on the combined edges in-place."""
+        """Register the edge attributes on the combined edge connections in-place."""
         edge_index = graph[self.name].edge_index
         nodes = (graph[self.source_name], graph[self.target_name])
         for attribute in self.attributes:
             graph[self.name][attribute.name] = attribute(x=nodes, edge_index=edge_index)
 
     def update_graph(self, graph: HeteroData) -> None:
-        """Update the graph with the edges and their attributes in-place.
+        """Update the graph with the edge connections and their attributes in-place.
 
         Parameters
         ----------

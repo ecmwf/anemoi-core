@@ -17,7 +17,7 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig
 from torch_geometric.data import HeteroData
 
-from anemoi.graphs.edges.subgraph import EdgeBuilder
+from anemoi.graphs.edges import EdgeBuilder
 from anemoi.graphs.nodes.builders.base import BaseNodeBuilder
 from anemoi.graphs.processors.post_process import PostProcessor
 from anemoi.utils.config import DotDict
@@ -32,9 +32,9 @@ class GraphCreator:
     ----------
     node_builders : list[BaseNodeBuilder], optional
         Builders used to create graph nodes. If omitted, an empty list is used.
-    edges : list[EdgeBuilder], optional
-        Edge subgraphs to create, each combining one or more edge builders and computing its
-        attributes on the combined edges. If omitted, an empty list is used.
+    edge_builders : list[EdgeBuilder], optional
+        Edge builders, each combining the edge connections of one or more edge connection
+        builders and computing the edge attributes on the combined edges. If omitted, an empty list is used.
     post_processors : list[PostProcessor], optional
         Processors applied after nodes and edges have been created. If omitted,
         an empty list is used.
@@ -43,11 +43,11 @@ class GraphCreator:
     def __init__(
         self,
         node_builders: list[BaseNodeBuilder] | None = None,
-        edges: list[EdgeBuilder] | None = None,
+        edge_builders: list[EdgeBuilder] | None = None,
         post_processors: list[PostProcessor] | None = None,
     ) -> None:
         self.node_builders = node_builders or []
-        self.edges = edges or []
+        self.edge_builders = edge_builders or []
         self.post_processors = post_processors or []
 
     @classmethod
@@ -67,7 +67,7 @@ class GraphCreator:
         Returns
         -------
         GraphCreator
-            A graph builder populated with node builders, edge subgraphs, and
+            A graph creator populated with node builders, edge builders, and
             post-processors parsed from the configuration.
         """
         if isinstance(config, (Path, str)):
@@ -76,19 +76,19 @@ class GraphCreator:
             config = DotDict(config)
 
         node_builders = _parse_nodes(config)
-        edges = _parse_edges(config)
+        edge_builders = _parse_edges(config)
         post_processors = _parse_post_processors(config)
 
         return cls(
             node_builders=node_builders,
-            edges=edges,
+            edge_builders=edge_builders,
             post_processors=post_processors,
         )
 
     def update_graph(self, graph: HeteroData) -> None:
         """Update the graph.
 
-        It iterates over the node builders and edge subgraphs and applies them to the graph (in-place).
+        It iterates over the node builders and edge builders and applies them to the graph (in-place).
 
         Parameters
         ----------
@@ -98,8 +98,8 @@ class GraphCreator:
         for node_builder in self.node_builders:
             node_builder.update_graph(graph)
 
-        for edges in self.edges:
-            edges.update_graph(graph)
+        for edge_builder in self.edge_builders:
+            edge_builder.update_graph(graph)
 
         if graph.num_nodes == 0:
             LOGGER.warning("The graph that was created has no nodes.")
@@ -186,9 +186,9 @@ class GraphCreator:
         return graph
 
 
-def _parse_nodes(cfg: DotDict) -> list[BaseNodeBuilder]:
+def _parse_nodes(config: DotDict) -> list[BaseNodeBuilder]:
     _nodes = []
-    nodes_cfg = cfg.get("nodes")
+    nodes_cfg = config.get("nodes")
     if nodes_cfg:
         for node_name, node_cfg in nodes_cfg.items():
             node_builder_cfg = node_cfg.node_builder
@@ -204,18 +204,18 @@ def _parse_nodes(cfg: DotDict) -> list[BaseNodeBuilder]:
     return _nodes
 
 
-def _parse_edges(cfg: DotDict) -> list[EdgeBuilder]:
+def _parse_edges(config: DotDict) -> list[EdgeBuilder]:
     _edges = []
-    edges_cfg = cfg.get("edges")
+    edges_cfg = config.get("edges")
     if edges_cfg:
         for edge_cfg in edges_cfg:
             source_name = edge_cfg.source_name
             target_name = edge_cfg.target_name
 
-            # Each edge builder can use its own method and source/target masks (set in its config).
+            # Each edge connection builder can use its own method and source/target masks (set in its config).
             edge_builders = [
-                instantiate(builder_cfg, source_name=source_name, target_name=target_name)
-                for builder_cfg in edge_cfg.edge_builders
+                instantiate(edge_builder_cfg, source_name=source_name, target_name=target_name)
+                for edge_builder_cfg in edge_cfg.edge_builders
             ]
 
             attributes_cfg = edge_cfg.get("attributes") or {}
@@ -225,9 +225,9 @@ def _parse_edges(cfg: DotDict) -> list[EdgeBuilder]:
     return _edges
 
 
-def _parse_post_processors(cfg: DotDict) -> list[PostProcessor]:
+def _parse_post_processors(config: DotDict) -> list[PostProcessor]:
     _post_processors = []
-    post_processors_cfg = cfg.get("post_processors")
+    post_processors_cfg = config.get("post_processors")
     if post_processors_cfg:
         for pp_cfg in post_processors_cfg:
             post_processor = instantiate(pp_cfg)

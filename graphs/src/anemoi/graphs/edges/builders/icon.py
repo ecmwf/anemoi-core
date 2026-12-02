@@ -59,7 +59,7 @@ class ICONTopologicalProcessorEdges(BaseEdgeConnectionBuilder):
 
 
 class BaseICONEdgeBuilder(BaseEdgeConnectionBuilder):
-    """Base ICON Edge Builder."""
+    """Base ICON edge connection builder."""
 
     def prepare_node_data(self, graph: HeteroData) -> tuple[ICONCellDataGrid, ICONMultiMesh]:
         nodes_names = self.source_name, self.target_name
