@@ -12,7 +12,7 @@
 .. automodule:: anemoi.graphs.nodes.builders.from_icon
    :members:
    :no-undoc-members:
-   :exclude-members: ICONTopologicalBaseEdgeBuilder
+   :exclude-members: ICONTopologicalBaseEdgeConnectionBuilder
    :show-inheritance:
 
 .. automodule:: anemoi.graphs.nodes.builders.from_healpix
