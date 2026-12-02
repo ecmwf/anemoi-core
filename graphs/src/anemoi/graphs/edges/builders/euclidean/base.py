@@ -26,7 +26,7 @@ from anemoi.graphs.utils import is_pyg_lib_available
 LOGGER = logging.getLogger(__name__)
 
 
-class BaseDistanceEdgeBuilders(BaseEdgeConnectionBuilder, NodeMaskingMixin, ABC):
+class BaseDistanceEdgeConnectionBuilder(BaseEdgeConnectionBuilder, NodeMaskingMixin, ABC):
     """Base class for edge connection builders based on distance.
 
     Attributes

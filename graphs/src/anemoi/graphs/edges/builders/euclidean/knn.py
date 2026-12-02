@@ -15,13 +15,13 @@ import torch
 from sklearn.neighbors import NearestNeighbors
 from torch_geometric.nn import knn
 
-from anemoi.graphs.edges.builders.euclidean.base import BaseDistanceEdgeBuilders
+from anemoi.graphs.edges.builders.euclidean.base import BaseDistanceEdgeConnectionBuilder
 from anemoi.graphs.utils import intersect_edges
 
 LOGGER = logging.getLogger(__name__)
 
 
-class BaseKNNEdges(BaseDistanceEdgeBuilders):
+class BaseKNNEdges(BaseDistanceEdgeConnectionBuilder):
     """Base class for KNN-based edges."""
 
     def __init__(
@@ -171,7 +171,7 @@ class ReversedKNNEdges(BaseKNNEdges):
     reversed_search = True
 
 
-class MutualKNNEdges(BaseDistanceEdgeBuilders):
+class MutualKNNEdges(BaseDistanceEdgeConnectionBuilder):
     """Computes mutual KNN based edges and adds them to the graph.
 
     An edge between a source node and a target node is kept only if the target
