@@ -105,14 +105,10 @@ class SparseProjector(torch.nn.Module):
         x_rhs = x_flat.permute(1, 0, 2).reshape(input_nodes, batch_size * channels)
 
         with torch.amp.autocast(device_type=x.device.type, enabled=self.autocast):
-            if projection_matrix.layout == torch.strided:
-                # Dense matrix (deterministic mode, see forward):
-                # [M, N] @ [N, B*C] -> [M, B*C]
-                out = torch.mm(projection_matrix, x_rhs)
-            else:
-                # One sparse matmul instead of B sparse matmuls:
-                # [M, N] @ [N, B*C] -> [M, B*C]
-                out = torch.sparse.mm(projection_matrix, x_rhs)
+            # One matmul instead of B matmuls: [M, N] @ [N, B*C] -> [M, B*C]
+            # torch.sparse.mm also accepts a dense (strided) matrix, which is
+            # used in deterministic mode (see forward).
+            out = torch.sparse.mm(projection_matrix, x_rhs)
 
         output_nodes = out.shape[0]
 
