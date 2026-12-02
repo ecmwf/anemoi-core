@@ -13,12 +13,12 @@ from typing import Optional
 import torch
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
+from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
 
 LOGGER = logging.getLogger(__name__)
 
 
-class HEALPixMultiScaleEdges(BaseEdgeBuilder):
+class HEALPixMultiScaleEdges(BaseEdgeConnectionBuilder):
     """HEALPix Multi Scale Edges."""
 
     def __init__(
