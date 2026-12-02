@@ -67,6 +67,13 @@ class SphericalDelaunayEdges(BaseEdgeBuilder, NodeMaskingMixin):
         super().__init__(source_name, target_name, **kwargs)
 
     def compute_edge_index_from_coords(self, source_coords: torch.Tensor, target_coords: torch.Tensor) -> torch.Tensor:
+        """Compute the edge index directly from the coordinates of the nodes.
+
+        Raises
+        ------
+        NotImplementedError
+            This builder does not support computing edge index directly from coordinates.
+        """
         raise NotImplementedError(
             f"{type(self).__name__} doesn't support computing edge index directly from its coordinates."
         )
