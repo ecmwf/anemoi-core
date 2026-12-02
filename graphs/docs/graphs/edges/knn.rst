@@ -180,3 +180,77 @@ A100:
 The search does not reorder the queries itself, because for small k
 sorting costs more than it saves. Sorting pays off when the same
 queries are searched repeatedly, or for large k.
+
+##########################################
+ Segmented search for changing point sets
+##########################################
+
+The lookup table pays off for a fixed node set. Observations change
+every batch and need not cover the globe. For them,
+``anemoi.graphs.edges.builders.euclidean.segment_knn`` finds, for each
+point, the k nearest points of the same segment (a time window, a
+sample) within a distance range. A point is never its own neighbour.
+Without a minimum distance (the default), distinct reports at the same
+position, such as a station's repeated reports in one window, are
+neighbours at distance 0; a minimum distance is exclusive, so
+``min_chord=0`` drops them. Points with fewer neighbours in range get
+fewer edges.
+
+.. code:: python
+
+   from anemoi.graphs.edges.builders.euclidean.segment_knn import km_to_chord
+   from anemoi.graphs.edges.builders.euclidean.segment_knn import segment_knn_edges
+
+   # xyz: (N, 3) unit vectors of the reports, ordered by time window
+   source, destination = segment_knn_edges(
+       xyz,
+       8,
+       offsets=[0, n_window_1, n_window_1 + n_window_2],
+       min_chord=km_to_chord(2.0),
+       max_chord=km_to_chord(150.0),
+   )
+
+Nothing is precomputed. On CUDA one of two Triton kernels runs,
+chosen automatically:
+
+- a tiled brute force: each query against every point of its segment,
+  a few queries against a block of points at a time;
+- a cell list bounded by the maximum distance: a query only scans the
+  points of the grid cells around its own, one at a time.
+
+Distances are chord distances between unit vectors. They order points
+exactly like great-circle (haversine) distances, and ``km_to_chord``
+converts the bounds, so the neighbours are the same, without the
+trigonometry per pair.
+
+The cell list pays off for large segments and short distances: one
+window of surface reports (27,000) and 150 km, for any number of
+neighbours up to 64. It has a fixed cost (a sort, about 0.7 ms) and
+its work grows with the number of points within the maximum distance
+times the number of neighbours, so the tiled kernel is used for:
+
+- segments under 15,000 points;
+- long distances for the segment size and number of neighbours
+  (surface reports: beyond about 350 km for 8 neighbours);
+- no maximum distance, or one above about 3,200 km;
+- a maximum of a few metres, where the grid has too many cells.
+
+On the CPU the search is a float64 brute force. The kernels compute
+distances in float32 from coordinate differences, exact to under a
+metre, so only pairs within that of a bound or of a tie can come out
+differently.
+
+Searching 8 neighbours between 2 and 150 km in one window, on an A100
+(``auto`` picks the faster kernel):
+
++-------------------------------+---------------------+-----------+------------+
+| reports                       | float64 brute force | tiled     | cell list  |
++===============================+=====================+===========+============+
+| 10,000 station-like           | 16 ms               | 0.54 ms   | 0.74 ms    |
++-------------------------------+---------------------+-----------+------------+
+| 27,000 surface (00 UTC)       | --                  | 1.9 ms    | 1.4 ms     |
++-------------------------------+---------------------+-----------+------------+
+| 100,000 station-like          | 1.2 s               | 26 ms     | 1.7 ms     |
++-------------------------------+---------------------+-----------+------------+
+| 1,000,000 station-like        | --                  | 2.4 s     | 39 ms      |
++-------------------------------+---------------------+-----------+------------+
