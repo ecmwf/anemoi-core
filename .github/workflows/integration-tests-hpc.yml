@@ -63,6 +63,7 @@ jobs:
     name: build-env
     needs: validate-inputs
     runs-on: hpc
+    container: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
     timeout-minutes: 120
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
@@ -164,6 +165,7 @@ jobs:
   cleanup-env:
     name: cleanup-env
     runs-on: hpc
+    container: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
     timeout-minutes: 30
     needs: [build-env, test_benchmark, test_training_cycle, test_accuracy]
     # Keep the env on failure so "Re-run failed jobs" (same run_id) can reuse it.
@@ -194,6 +196,7 @@ jobs:
   sweep-stale-envs:
     name: sweep-stale-envs
     runs-on: hpc
+    container: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
     timeout-minutes: 30
     if: github.event_name == 'schedule'
     steps:
