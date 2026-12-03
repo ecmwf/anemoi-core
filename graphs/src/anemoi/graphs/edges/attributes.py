@@ -193,49 +193,38 @@ class EdgeLength(BasePositionalBuilder):
 
 
 class EdgeDirection(BasePositionalBuilder):
-    """Computes edge direction.
+    """Compute edge directions.
 
-    Computes the direction vectors from the source to the target nodes for each edge.
+    With the old behaviour (`legacy=True`, the default), the vector for a given compass
+    bearing turns with the target node's longitude.
+
+    The new behaviour (`legacy=False`) gives a unit vector (east, north) at the target
+    node pointing towards the source node. These are the wind component axes, so the
+    same bearing gives the same vector at any longitude. The vector is zero if the
+    source is within about 64 m of the target or its antipode.
+
+    Attributes
+    ----------
+    legacy : bool
+        Selects the old or new behaviour.
+    name : str
+        Edge attribute name.
+    norm : str | None
+        Normalisation method.
     """
 
     name: str = "edge_direction"
 
-    @property
-    def ndim(self) -> int:
-        """Number of output features produced per edge.
-
-        Used by the dynamic graph providers to size the edge feature dimension at construction time (before any edges
-        exist).
-        """
-        return 2
-
-    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
-        edge_dirs = compute_directions(source_coords=x_j, target_coords=x_i)
-        return edge_dirs
-
-
-class EdgeDirectionLocal(BasePositionalBuilder):
-    """Computes the edge direction as east and north components at the target node.
-
-    The direction points from the target node towards the source node and has length 1. It is
-    measured against the target node's own east and north, the axes in which wind components are
-    given, so it is the same for an edge of the same bearing at any longitude.
-
-    An edge whose nodes are closer than about 64 m, or that close to opposite sides of the Earth, gets
-    the zero vector, because its bearing cannot be resolved. This also covers one place written with
-    two longitudes, such as 0 and 2 pi, or a pole with any longitude.
-
-    A target node exactly on a pole takes its east and north from its stored longitude, the same
-    convention the wind components at that node follow.
-    """
-
-    name: str = "edge_direction_local"
-
-    # The east and north parts before scaling have length sin(angle between the nodes). This limit
-    # is about 64 m on the Earth: well above the float32 rounding of coordinates in radians (a few
-    # metres) and below the spacing of the grids in use.
+    # New behaviour: the vector is zero where sin(angle between the nodes) is below this, which is
+    # within about 64 m of the target or its antipode.
     _min_length: float = 1e-5
 
+    def __init__(
+        self, legacy: bool = True, name: str | None = None, norm: str | None = None, dtype: str = "float32"
+    ) -> None:
+        self.legacy = legacy
+        super().__init__(name=name, norm=norm, dtype=dtype)
+
     @property
     def ndim(self) -> int:
         """Number of output features produced per edge.
@@ -245,42 +234,59 @@ class EdgeDirectionLocal(BasePositionalBuilder):
         """
         return 2
 
-    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+    def _local_directions(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+        """Return unit (east, north) at each target towards its source, or the zero vector without a bearing."""
         east, north = bearing_components(x_i, x_j, self._idx_lat, self._idx_lon)
         length = torch.sqrt(east**2 + north**2)
         # Dividing by infinity turns the edges without a bearing into zero vectors.
         length = torch.where(length > self._min_length, length, torch.inf)
         return torch.stack([east / length, north / length], dim=1)
 
+    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+        if self.legacy:
+            return compute_directions(source_coords=x_j, target_coords=x_i)
+        return self._local_directions(x_i, x_j)
+
 
 class DirectionalHarmonics(EdgeDirection):
-    """Computes directional harmonics from edge directions.
+    """Compute directional harmonics from edge directions.
 
-    Builds directional harmonics [sin(mψ), cos(mψ)]_{m=1..order} from per-edge
-    2D directions (dx, dy). Returns shape [N, 2*order].
+    The old behaviour (`legacy=True`, the default) uses the direction vector that turns
+    with the target's longitude for a given bearing.
+
+    The new behaviour (`legacy=False`) uses the compass bearing from target to source
+    as the angle. Order 1 equals `EdgeDirection` with `legacy=False`. Edges without a
+    bearing give zeros.
 
     Attributes
     ----------
     order : int
-        The maximum order of harmonics to compute.
+        Maximum harmonic order.
+    legacy : bool
+        Selects the old or new behaviour.
     name : str
-        The name of the edge attribute that will be used to store the computed values in the :class:`HeteroData` graph.
+        Edge attribute name.
     norm : str | None
-        Normalisation method. Options: None, "l1", "l2", "unit-max", "unit-range", "unit-std".
+        Normalisation method.
 
     Methods
     -------
     _compute_edge_attribute(x_i, x_j)
-        Compute directional harmonics from edge directions.
+        Compute harmonics for each edge.
     """
 
     name: str = "directional_harmonics"
 
     def __init__(
-        self, order: int = 3, name: str | None = None, norm: str | None = None, dtype: str = "float32"
+        self,
+        order: int = 3,
+        legacy: bool = True,
+        name: str | None = None,
+        norm: str | None = None,
+        dtype: str = "float32",
     ) -> None:
         self.order = order
-        super().__init__(name=name, norm=norm, dtype=dtype)
+        super().__init__(legacy=legacy, name=name, norm=norm, dtype=dtype)
 
     @property
     def ndim(self) -> int:
@@ -292,19 +298,30 @@ class DirectionalHarmonics(EdgeDirection):
         return 2 * self.order
 
     def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
-        # Get the 2D direction vectors [dx, dy]
-        edge_dirs = compute_directions(source_coords=x_j, target_coords=x_i)
+        if self.legacy:
+            # Get the 2D direction vectors [dx, dy]
+            edge_dirs = compute_directions(source_coords=x_j, target_coords=x_i)
 
-        # Compute the angle ψ from the direction vectors
-        psi = torch.atan2(edge_dirs[:, 1], edge_dirs[:, 0])  # atan2(dy, dx)
+            # Compute the angle ψ from the direction vectors
+            psi = torch.atan2(edge_dirs[:, 1], edge_dirs[:, 0])  # atan2(dy, dx)
 
-        # Build harmonics: [sin(ψ), cos(ψ), sin(2ψ), cos(2ψ), ..., sin(order*ψ), cos(order*ψ)]
-        harmonics = []
-        for m in range(1, self.order + 1):
-            harmonics.append(torch.sin(m * psi))
-            harmonics.append(torch.cos(m * psi))
+            # Build harmonics: [sin(ψ), cos(ψ), sin(2ψ), cos(2ψ), ..., sin(order*ψ), cos(order*ψ)]
+            harmonics = []
+            for m in range(1, self.order + 1):
+                harmonics.append(torch.sin(m * psi))
+                harmonics.append(torch.cos(m * psi))
 
-        # Stack into shape [N, 2*order]
+            # Stack into shape [N, 2*order]
+            return torch.stack(harmonics, dim=1)
+
+        # (east, north) is (sin, cos) of the bearing, or zero without a bearing. Each next order
+        # follows from the angle-addition formulas, which keeps the zero edges at zero.
+        sin_1, cos_1 = self._local_directions(x_i, x_j).unbind(dim=1)
+        sin_m, cos_m = sin_1, cos_1
+        harmonics = [sin_m, cos_m]
+        for _ in range(2, self.order + 1):
+            sin_m, cos_m = sin_m * cos_1 + cos_m * sin_1, cos_m * cos_1 - sin_m * sin_1
+            harmonics += [sin_m, cos_m]
         return torch.stack(harmonics, dim=1)
 
 

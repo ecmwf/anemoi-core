@@ -12,6 +12,7 @@ import math
 
 import pytest
 import torch
+from pydantic import TypeAdapter
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.edges.attributes import AttributeFromSourceNode
@@ -19,19 +20,19 @@ from anemoi.graphs.edges.attributes import AttributeFromTargetNode
 from anemoi.graphs.edges.attributes import Azimuth
 from anemoi.graphs.edges.attributes import DirectionalHarmonics
 from anemoi.graphs.edges.attributes import EdgeDirection
-from anemoi.graphs.edges.attributes import EdgeDirectionLocal
 from anemoi.graphs.edges.attributes import EdgeLength
 from anemoi.graphs.edges.attributes import GaussianDistanceWeights
 from anemoi.graphs.edges.attributes import RadialBasisFeatures
+from anemoi.graphs.schemas.edge_attributes_schemas import EdgeAttributeSchema
 
 TEST_EDGES = ("test_nodes", "to", "test_nodes")
 
 
-@pytest.mark.parametrize("edge_attr_cls", [EdgeDirection, EdgeDirectionLocal])
+@pytest.mark.parametrize("legacy", [True, False])
 @pytest.mark.parametrize("norm", ["l1", "l2", "unit-max", "unit-std", "unit-range"])
-def test_directional_features(edge_attr_cls, graph_nodes_and_edges, norm):
-    """Both direction attributes build on a graph with each norm."""
-    edge_attr_builder = edge_attr_cls(norm=norm)
+def test_directional_features(legacy, graph_nodes_and_edges, norm):
+    """EdgeDirection builds on a graph with each norm, in both frames."""
+    edge_attr_builder = EdgeDirection(legacy=legacy, norm=norm)
     edge_index = graph_nodes_and_edges[TEST_EDGES].edge_index
     source_nodes = graph_nodes_and_edges[TEST_EDGES[0]]
     target_nodes = graph_nodes_and_edges[TEST_EDGES[2]]
@@ -55,7 +56,7 @@ def test_local_edge_direction_is_east_and_north_at_the_target(lat, lon):
     )
     source = torch.stack([lat_s, lon_s], dim=1)
 
-    edge_dirs = EdgeDirectionLocal()._compute_edge_attribute(x_i=target, x_j=source)
+    edge_dirs = EdgeDirection(legacy=False)._compute_edge_attribute(x_i=target, x_j=source)
 
     expected = torch.stack([torch.sin(bearings), torch.cos(bearings)], dim=1)
     torch.testing.assert_close(edge_dirs, expected, atol=1e-9, rtol=0)
@@ -69,7 +70,7 @@ def test_local_edge_direction_through_the_graph():
     graph["dst"].x = torch.deg2rad(torch.tensor([[0.0, 0.0]]))
     edge_index = torch.tensor([[0, 1, 2, 3, 4], [0, 0, 0, 0, 0]])
 
-    builder = EdgeDirectionLocal()
+    builder = EdgeDirection(legacy=False)
     edge_dirs = builder(x=(graph["src"], graph["dst"]), edge_index=edge_index)
 
     expected = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [0.0, 0.0]])
@@ -93,7 +94,7 @@ def test_local_edge_direction_is_zero_without_a_bearing(target, source):
     x_i = torch.deg2rad(torch.tensor([target]))
     x_j = torch.deg2rad(torch.tensor([source]))
 
-    edge_dirs = EdgeDirectionLocal()._compute_edge_attribute(x_i=x_i, x_j=x_j)
+    edge_dirs = EdgeDirection(legacy=False)._compute_edge_attribute(x_i=x_i, x_j=x_j)
 
     torch.testing.assert_close(edge_dirs, torch.zeros(1, 2), atol=0, rtol=0)
 
@@ -106,7 +107,7 @@ def test_local_edge_direction_limit_for_close_nodes(distance_m, expected_length)
     # One source due north, one due east.
     source = target + torch.tensor([[angle, 0.0], [0.0, angle / math.cos(math.radians(45.0))]])
 
-    edge_dirs = EdgeDirectionLocal()._compute_edge_attribute(x_i=target, x_j=source)
+    edge_dirs = EdgeDirection(legacy=False)._compute_edge_attribute(x_i=target, x_j=source)
 
     expected = expected_length * torch.tensor([[0.0, 1.0], [1.0, 0.0]])
     torch.testing.assert_close(edge_dirs, expected, atol=1e-3, rtol=0)
@@ -121,7 +122,7 @@ def test_local_edge_direction_across_the_longitude_seam(target_lon, source_lon):
     target = torch.deg2rad(torch.tensor([[20.0, target_lon], [20.0, -0.1]], dtype=torch.float64))
     source = torch.deg2rad(torch.tensor([[20.0, source_lon], [20.0, 0.1]], dtype=torch.float64))
 
-    edge_dirs = EdgeDirectionLocal()._compute_edge_attribute(x_i=target, x_j=source)
+    edge_dirs = EdgeDirection(legacy=False)._compute_edge_attribute(x_i=target, x_j=source)
 
     torch.testing.assert_close(edge_dirs[0], edge_dirs[1], atol=1e-9, rtol=0)
 
@@ -259,10 +260,11 @@ def test_directional_harmonics_default(graph_nodes_and_edges):
     assert edge_attr.shape[1] == 2 * 3  # default order=3 -> 2*order features
 
 
+@pytest.mark.parametrize("legacy", [True, False])
 @pytest.mark.parametrize("order", [1, 2, 3, 5])
-def test_directional_harmonics_order(graph_nodes_and_edges, order):
+def test_directional_harmonics_order(graph_nodes_and_edges, order, legacy):
     """Test DirectionalHarmonics with different orders."""
-    edge_attr_builder = DirectionalHarmonics(order=order)
+    edge_attr_builder = DirectionalHarmonics(order=order, legacy=legacy)
     edge_index = graph_nodes_and_edges[TEST_EDGES].edge_index
     source_nodes = graph_nodes_and_edges[TEST_EDGES[0]]
     target_nodes = graph_nodes_and_edges[TEST_EDGES[2]]
@@ -270,12 +272,14 @@ def test_directional_harmonics_order(graph_nodes_and_edges, order):
 
     assert isinstance(edge_attr, torch.Tensor)
     assert edge_attr.shape[1] == 2 * order  # sin and cos for each order
+    assert edge_attr.shape[1] == edge_attr_builder.ndim
 
 
+@pytest.mark.parametrize("legacy", [True, False])
 @pytest.mark.parametrize("norm", ["l1", "l2", "unit-max", "unit-std", "unit-range"])
-def test_directional_harmonics_with_norm(graph_nodes_and_edges, norm):
+def test_directional_harmonics_with_norm(graph_nodes_and_edges, norm, legacy):
     """Test DirectionalHarmonics with different normalization methods."""
-    edge_attr_builder = DirectionalHarmonics(order=2, norm=norm)
+    edge_attr_builder = DirectionalHarmonics(order=2, legacy=legacy, norm=norm)
     edge_index = graph_nodes_and_edges[TEST_EDGES].edge_index
     source_nodes = graph_nodes_and_edges[TEST_EDGES[0]]
     target_nodes = graph_nodes_and_edges[TEST_EDGES[2]]
@@ -285,9 +289,10 @@ def test_directional_harmonics_with_norm(graph_nodes_and_edges, norm):
     assert edge_attr.shape[1] == 2 * 2  # order=2
 
 
-def test_directional_harmonics_values(graph_nodes_and_edges):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_directional_harmonics_values(graph_nodes_and_edges, legacy):
     """Test that DirectionalHarmonics produces reasonable values."""
-    edge_attr_builder = DirectionalHarmonics(order=1, norm=None)
+    edge_attr_builder = DirectionalHarmonics(order=1, legacy=legacy, norm=None)
     edge_index = graph_nodes_and_edges[TEST_EDGES].edge_index
     source_nodes = graph_nodes_and_edges[TEST_EDGES[0]]
     target_nodes = graph_nodes_and_edges[TEST_EDGES[2]]
@@ -300,3 +305,54 @@ def test_directional_harmonics_values(graph_nodes_and_edges):
     norms = sin_vals**2 + cos_vals**2
 
     assert torch.allclose(norms, torch.ones_like(norms), atol=1e-6)
+
+
+@pytest.mark.parametrize("lat", [-70.0, 0.0, 50.0])
+@pytest.mark.parametrize("lon", [-150.0, 20.0, 170.0])
+def test_local_directional_harmonics_are_multiples_of_the_bearing(lat, lon):
+    """With legacy=False, order 1 is the local edge direction and order m is (sin, cos) of m times the bearing."""
+    order = 4
+    bearings = torch.deg2rad(torch.arange(5.0, 360.0, 25.0, dtype=torch.float64))
+    target = torch.deg2rad(torch.tensor([[lat, lon]], dtype=torch.float64)).repeat(len(bearings), 1)
+    lat_t, lon_t = target[:, 0], target[:, 1]
+    angle = torch.tensor(1e-3, dtype=torch.float64)
+    lat_s = torch.asin(torch.sin(lat_t) * torch.cos(angle) + torch.cos(lat_t) * torch.sin(angle) * torch.cos(bearings))
+    lon_s = lon_t + torch.atan2(
+        torch.sin(bearings) * torch.sin(angle) * torch.cos(lat_t),
+        torch.cos(angle) - torch.sin(lat_t) * torch.sin(lat_s),
+    )
+    source = torch.stack([lat_s, lon_s], dim=1)
+
+    harmonics = DirectionalHarmonics(order=order, legacy=False)._compute_edge_attribute(x_i=target, x_j=source)
+    edge_dirs = EdgeDirection(legacy=False)._compute_edge_attribute(x_i=target, x_j=source)
+
+    torch.testing.assert_close(harmonics[:, :2], edge_dirs, atol=0, rtol=0)
+    for m in range(1, order + 1):
+        expected = torch.stack([torch.sin(m * bearings), torch.cos(m * bearings)], dim=1)
+        torch.testing.assert_close(harmonics[:, 2 * (m - 1) : 2 * m], expected, atol=1e-9, rtol=0)
+
+
+def test_local_directional_harmonics_are_zero_without_a_bearing():
+    """With legacy=False, every harmonic of an edge without a bearing is zero."""
+    x_i = torch.deg2rad(torch.tensor([[10.0, 20.0], [10.0, 0.0], [90.0, 0.0], [30.0, 0.0]]))
+    x_j = torch.deg2rad(torch.tensor([[10.0, 20.0], [10.0, 360.0], [90.0, 90.0], [-30.0, 180.0]]))
+
+    harmonics = DirectionalHarmonics(order=3, legacy=False)._compute_edge_attribute(x_i=x_i, x_j=x_j)
+
+    torch.testing.assert_close(harmonics, torch.zeros(4, 6), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"_target_": "anemoi.graphs.edges.attributes.EdgeDirection", "norm": "unit-std"},
+        {"_target_": "anemoi.graphs.edges.attributes.EdgeDirection", "norm": "unit-std", "legacy": False},
+        {"_target_": "anemoi.graphs.edges.attributes.DirectionalHarmonics", "order": 2},
+        {"_target_": "anemoi.graphs.edges.attributes.DirectionalHarmonics", "order": 2, "legacy": False},
+    ],
+)
+def test_direction_schemas_accept_legacy(config):
+    """The direction schemas accept the legacy switch and default it to True."""
+    validated = TypeAdapter(EdgeAttributeSchema).validate_python(config)
+
+    assert validated.legacy is config.get("legacy", True)
