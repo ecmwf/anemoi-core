@@ -22,6 +22,7 @@ from typing import Literal
 import torch
 from torch import nn
 from torch.distributed.distributed_c10d import ProcessGroup
+from torch.utils.checkpoint import checkpoint
 
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.utils import apply_pairwise
@@ -449,7 +450,8 @@ class BaseLossWrapper(BaseLoss):
         self.loss = loss
         # Share the inner loss's scaler so that scaler additions/updates
         # applied to this wrapper are visible to the actual loss computation.
-        self.scaler = self.loss.scaler
+        # A CombinedLoss keeps its scalers in its sub-losses and has none of its own.
+        self.scaler = getattr(self.loss, "scaler", None)
         self.supports_sharding = getattr(self.loss, "supports_sharding", True)
 
     # -- scaler delegation --------------------------------------------------
@@ -481,6 +483,23 @@ class BaseLossWrapper(BaseLoss):
     def iter_leaf_losses(self) -> Iterator["BaseLoss"]:
         """Yield leaf losses from the wrapped loss."""
         yield from self.loss.iter_leaf_losses()
+
+
+class CheckpointedLoss(BaseLossWrapper):
+    """Recomputes the wrapped loss in the backward pass so its intermediate results are not kept.
+
+    Set with ``gradient_checkpointing: true`` on a loss config. Inside a checkpointed parent (the training
+    module checkpoints the whole loss computation), only one checkpointed sub-loss at a time holds
+    its intermediate results during the backward pass, at the cost of one more forward evaluation.
+    """
+
+    @property
+    def name(self) -> str:
+        """Logs under the name of the wrapped loss."""
+        return self.loss.name
+
+    def forward(self, pred: "Source", target: "Source", *args: Any, **kwargs: Any) -> torch.Tensor:
+        return checkpoint(self.loss, pred, target, *args, use_reentrant=False, **kwargs)
 
 
 class FunctionalLoss(BaseLoss):

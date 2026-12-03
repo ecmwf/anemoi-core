@@ -163,6 +163,8 @@ def check_loss_tree_variable_units(
             **node_options,
         )
 
-    # Recurse into composite losses (e.g. CombinedLoss.losses)
+    # Recurse into wrapped and composite losses (e.g. a CheckpointedLoss around a CombinedLoss)
+    if isinstance(loss, BaseLossWrapper):
+        check_loss_tree_variable_units(loss.loss, variables_metadata, **options)
     for sub_loss in getattr(loss, "losses", []):
         check_loss_tree_variable_units(sub_loss, variables_metadata, **options)

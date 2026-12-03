@@ -9,6 +9,9 @@ datasets:
     # On-the-fly:  multiscale_config: {num_scales: 4, base_num_nearest_neighbours: 16, base_sigma: 0.01570}
     multiscale_config: null  # null = single scale, no smoothing
     weights: [1.0]
+    # recompute this loss in the backward pass instead of keeping its intermediate results;
+    # set on per_scale_loss, each scale is recomputed on its own, one scale at a time
+    gradient_checkpointing: False
     per_scale_loss:
       _target_: anemoi.training.losses.CRPS
       scalers: ['pressure_level', 'general_variable', 'node_weights', 'time_steps']
@@ -21,6 +24,7 @@ datasets:
       ignore_nans: True
       no_autocast: True
       alpha: 0.95
+      gradient_checkpointing: False
 
       # # To remap predicted variables to different target variables (e.g. model output
       # # 'tp' vs. observation 'imerg'), add predicted_variables / target_variables and,

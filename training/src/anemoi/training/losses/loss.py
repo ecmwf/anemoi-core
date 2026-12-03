@@ -21,6 +21,7 @@ from omegaconf import OmegaConf
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.data_indices.tensor import OutputTensorIndex
 from anemoi.training.losses.base import BaseLoss
+from anemoi.training.losses.base import CheckpointedLoss
 from anemoi.training.losses.base import LossFactoryContextKey
 from anemoi.training.losses.scaler_tensor import TENSOR_SPEC
 from anemoi.training.losses.variable_mapper import LossVariableMapper
@@ -195,6 +196,8 @@ def get_loss_function(
     ----------
     config : DictConfig
         Loss function configuration, should include `scalers` if scalers are to be added to the loss function.
+        With `gradient_checkpointing: true` the loss is wrapped in a `CheckpointedLoss`, which recomputes it in the
+        backward pass. The variable selection stays outside it.
     scalers : TENSOR_SPEC, optional,
         Scalers which can be added to the loss function. Defaults to None., by default None
         If a scaler is to be added to the loss, ensure it is in `scalers` in the loss config.
@@ -222,6 +225,29 @@ def get_loss_function(
         If scaler is not found in valid scalers
     """
     loss_config = OmegaConf.to_container(config, resolve=True)
+    recompute_in_backward = loss_config.pop("gradient_checkpointing", False)
+    loss_function = _build_loss_function(
+        loss_config,
+        scalers,
+        data_indices,
+        graph_data=graph_data,
+        data_node_name=data_node_name,
+        **kwargs,
+    )
+    if recompute_in_backward:
+        loss_function = _wrap_inside_variable_mapper(loss_function, CheckpointedLoss)
+    return loss_function
+
+
+def _build_loss_function(
+    loss_config: dict,
+    scalers: dict[str, TENSOR_SPEC] | None = None,
+    data_indices: IndexCollection | None = None,
+    graph_data: object | None = None,
+    data_node_name: str | None = None,
+    **kwargs,
+) -> BaseLoss:
+    """Build the loss described by ``loss_config``, a plain-dict loss config. See ``get_loss_function``."""
     _check_subgrid_resolved(loss_config)
     has_scalers_config = "scalers" in loss_config
     scalers_to_include = loss_config.pop("scalers", [])
