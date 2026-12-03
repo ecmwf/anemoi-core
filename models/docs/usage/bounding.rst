@@ -47,9 +47,10 @@ without an entry is simply not bounded.
 *************************
 
 All boundings take ``variables``, the list of variables they apply to.
-Each has a *leaky* counterpart which replaces the hard cut by a small
-slope (0.01) outside the allowed range, so that gradients still flow
-there during training.
+Except for ``SigmoidBounding`` and ``ForcingMaskBounding``, each has a
+*leaky* counterpart which replaces the hard cut by a small slope (0.01)
+outside the allowed range, so that gradients still flow there during
+training.
 
 .. list-table::
    :header-rows: 1
@@ -62,6 +63,12 @@ there during training.
    -  -  ``ReluBounding``
       -  none
       -  ``max(x, 0)`` in normalised space.
+
+   -  -  ``SigmoidBounding``
+      -  ``min_val`` (0), ``max_val`` (1)
+      -  ``min_val + (max_val - min_val) * sigmoid(x)``, mapping to the
+         open interval ``(min_val, max_val)`` in normalised space. Useful
+         for probabilities, e.g. with a binary cross-entropy loss.
 
    -  -  ``NormalizedReluBounding``
       -  ``min_val``, ``normalizer``
