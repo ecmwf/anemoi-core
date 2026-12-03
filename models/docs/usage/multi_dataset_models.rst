@@ -400,5 +400,7 @@ first batch.
    construction time.
 
 
+See :ref:`usage-bounding` for the available boundings.
+
 A complete example is available in
 ``training/src/anemoi/training/config/model/graphtransformer_multi.yaml``.

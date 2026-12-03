@@ -114,19 +114,8 @@ This environment variable controls the number of chunks used in the
  Bounding
 **********
 
-Output boundings are applied to the predictions of each dataset, in the order of the ``bounding`` config.
-``ForcingMaskBounding`` sets variables to a fill value where a mask computed from the output-time forcings is
-true, e.g. to zero accumulated radiation where the sun was down for the whole accumulation period:
-
-.. code:: yaml
-
-   bounding:
-     - _target_: anemoi.models.layers.bounding.ForcingMaskBounding
-       variables: [ssr, ssrd, fdir]
-       normalizer: [mean-std, mean-std, mean-std]
-       mask:
-         _target_: anemoi.models.layers.forcing_functions.NoSunlightInWindow
-         window: 6h # the model's output timestep
+Output boundings constrain the predictions of each dataset, in the order of the ``bounding`` config. See
+:ref:`usage-bounding` for how to configure them.
 
 .. automodule:: anemoi.models.layers.bounding
    :members:
