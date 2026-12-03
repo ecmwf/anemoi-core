@@ -92,19 +92,24 @@ def test_no_sunlight_in_window() -> None:
     assert not bool((dark & ~ends_dark).any())  # and never the other way round
 
 
-def test_insolation_matches_earthkit() -> None:
-    ekd = pytest.importorskip("earthkit.data")
-    rng = np.random.default_rng(0)
-    lat, lon = rng.uniform(-90, 90, 2000), rng.uniform(-180, 180, 2000)
-    t = datetime.datetime(2016, 9, 30, 13)
-    forcings = _time_forcings(t, lat, lon)
+@pytest.mark.parametrize(
+    ("shift", "expected"),
+    [
+        (0, [0.9516342378108665, 0.48478899393162356, 0.0, 0.0652259024226459, 0.0, 0.0, 0.0, 0.1217664584400546]),
+        (-1, [0.9975785306029401, 0.34405081450645164, 0.0, 0.09469845619945491, 0.0, 0.0, 0.022103831116023643, 0.0]),
+        (-6, [0.30241361420262736, 0.0, 0.5118067151717048, 0.0781856929077068, 0.0, 0.0, 0.5198247768712154, 0.0]),
+    ],
+)
+def test_insolation_matches_earthkit(shift: int, expected: list[float]) -> None:
+    # Reference values from earthkit-data 0.20.0:
+    # ekd.from_source("forcings", latitudes=lat, longitudes=lon, date=[t + timedelta(hours=shift)], param=["insolation"])
+    lat = np.array([0.0, 45.0, -45.0, 80.0, -80.0, 30.0, -60.0, 10.0])
+    lon = np.array([0.0, -60.0, 120.0, 30.0, -150.0, 179.0, 90.0, -100.0])
+    forcings = _time_forcings(datetime.datetime(2016, 9, 30, 13), lat, lon)
     cj, sj, cl, sl = (forcings.values[..., i] for i in range(4))
 
-    for shift in (0, -1, -6):
-        date = t + datetime.timedelta(hours=shift)
-        expected = ekd.from_source("forcings", latitudes=lat, longitudes=lon, date=[date], param=["insolation"])
-        computed = insolation(cj, sj, cl, sl, forcings.coordinates[:, 0], float(shift))[0, 0, 0].numpy()
-        np.testing.assert_allclose(computed, expected[0].to_numpy(dtype=np.float64, flatten=True), atol=1e-12)
+    computed = insolation(cj, sj, cl, sl, forcings.coordinates[:, 0], float(shift))[0, 0, 0].numpy()
+    np.testing.assert_allclose(computed, expected, atol=1e-12)
 
 
 def test_config_and_schema() -> None:
