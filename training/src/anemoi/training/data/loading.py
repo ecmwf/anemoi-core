@@ -451,7 +451,7 @@ class GroupedDatasetLoadingPolicy(MultiDomainLoadingPolicy):
     :class:`MultiDomainLoadingPolicy`.
     """
 
-    def __init__(self, dataset_groups: ListConfig) -> None:
+    def __init__(self, dataset_groups: ListConfig, combination: str = "product") -> None:
         self.dataset_groups = [list(group) for group in dataset_groups]
         if not all(self.dataset_groups):
             msg = f"dataset_groups must not contain an empty group, got {self.dataset_groups}."
@@ -460,7 +460,19 @@ class GroupedDatasetLoadingPolicy(MultiDomainLoadingPolicy):
         if duplicates := sorted(name for name, count in counts.items() if count > 1):
             msg = f"Datasets must belong to a single group, but {duplicates} appear more than once."
             raise ValueError(msg)
-        self.combinations = list(itertools.product(*self.dataset_groups))
+        if combination == "product":
+            self.combinations = list(itertools.product(*self.dataset_groups))
+        elif combination == "zip":
+            if not all(len(group) == len(self.dataset_groups[0]) for group in self.dataset_groups):
+                msg = (
+                    f"dataset_groups must have the same length for combination='zip', "
+                    f"but got {[len(group) for group in self.dataset_groups]}."
+                )
+                raise ValueError(msg)
+            self.combinations = list(zip(*self.dataset_groups, strict=True))
+        else:
+            msg = f"Unknown combination type: {combination}"
+            raise ValueError(msg)
 
     def build_dataset(
         self,
