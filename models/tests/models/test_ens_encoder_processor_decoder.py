@@ -22,7 +22,7 @@ class _NodeAttributes(nn.Module):
 def _ens_model(prognostic_indices: list[int], num_variables: int, input_steps: int) -> AnemoiEnsModelEncProcDec:
     model = AnemoiEnsModelEncProcDec.__new__(AnemoiEnsModelEncProcDec)
     nn.Module.__init__(model)
-    model.dataset2encoder = {}  # no joint encoder: every dataset carries its coordinates
+    model.dataset2encoder = {}  # no concat_channels encoder: every dataset carries its coordinates
     model.condition_on_residual = True
     model.n_step_input = {"data": input_steps}
     model.num_input_channels = {"data": num_variables}

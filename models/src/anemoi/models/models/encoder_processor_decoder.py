@@ -37,6 +37,7 @@ from anemoi.models.layers.node_embedder import NoOpNodeEmbedder
 from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
 from anemoi.models.layers.processor import NoOpProcessor
 from anemoi.models.models import BaseGraphModel
+from anemoi.models.models.base import DatasetFusingStrategy
 from anemoi.utils.config import DotDict
 
 if TYPE_CHECKING:
@@ -136,12 +137,12 @@ def _mismatched_edge_dims_message(encoder_name: str, edge_dims: dict[str, int]) 
     )
 
 
-def _mismatched_joint_rows_message(encoder_name: str, rows: dict[str, tuple]) -> str:
-    """Explain why the source datasets of a 'joint' encoder cannot be joined node by node."""
+def _mismatched_concat_channels_rows_message(encoder_name: str, rows: dict[str, tuple]) -> str:
+    """Explain why the source datasets of a 'concat_channels' encoder cannot be concatenated node by node."""
     return (
-        f"Encoder '{encoder_name}' has dataset_fusing_strategy 'joint', which joins its source datasets node by "
-        "node, so they must have the same nodes, split the same way across ranks. Got (rows, shard sizes):\n"
-        + "\n".join(f"      {name}: {value}" for name, value in rows.items())
+        f"Encoder '{encoder_name}' has dataset_fusing_strategy 'concat_channels', which concatenates the channels "
+        "of its source datasets node by node, so they must have the same nodes, split the same way across ranks. "
+        "Got (rows, shard sizes):\n" + "\n".join(f"      {name}: {value}" for name, value in rows.items())
     )
 
 
@@ -151,7 +152,7 @@ class EncoderSource:
 
     Produced by _prepare_encoder_source and consumed by the fusing strategies, so that
     assembling a source is done identically however it is later encoded. A source that a
-    'joint' encoder encodes on the edges of its first source dataset has no edges of its own.
+    'concat_channels' encoder encodes on the edges of its first source dataset has no edges of its own.
     """
 
     dataset_name: str
@@ -231,7 +232,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         """
         if "encoder_src_projection" in self._modules:
             return self._projecting_node_embedder(encoder_name) is not None
-        return self.encoder_fusing_strategy[encoder_name] == "sequential"
+        return self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.SEQUENTIAL
 
     def _project_source(
         self,
@@ -282,14 +283,15 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 raise ValueError(_mismatched_edge_dims_message(encoder_name, edge_dims))
 
             node_embedder_config = encoder_config.get("node_embedder")
-            if strategy in ("none", "joint"):
-                # 'none' and 'joint' never project: null or another node embedder falls back to the pass-through one.
+            if strategy in (DatasetFusingStrategy.NONE, DatasetFusingStrategy.CONCAT_CHANNELS):
+                # 'none' and 'concat_channels' never project: null or another node embedder falls back to the
+                # pass-through one.
                 if node_embedder_config is None or not is_noop_node_embedder_config(node_embedder_config):
                     node_embedder_config = DotDict({"_target_": NOOP_NODE_EMBEDDER_TARGET})
-            if strategy == "joint":
-                # The mapper takes the joined input of all source datasets, as one source.
+            if strategy == DatasetFusingStrategy.CONCAT_CHANNELS:
+                # The mapper takes the concatenated input of all source datasets, as one source.
                 in_dims = {source_datasets[0]: self.encoded_input_dim(source_datasets[0])}
-            elif strategy == "none" and len(set(in_dims.values())) > 1:
+            elif strategy == DatasetFusingStrategy.NONE and len(set(in_dims.values())) > 1:
                 raise ValueError(_mismatched_input_dims_message(encoder_name, in_dims))
             layer_kernels = node_embedder_config.get("layer_kernels") or encoder_config.mapper.get("layer_kernels")
             node_embedder = instantiate(
@@ -312,37 +314,38 @@ class AnemoiModelEncProcDec(BaseGraphModel):
     def encoded_input_dim(self, dataset_name: str) -> int:
         """Input channels the encoder mapper takes for ``dataset_name``.
 
-        The dataset's assembled input channels, or for a 'joint' encoder those of all its source
+        The dataset's assembled input channels, or for a 'concat_channels' encoder those of all its source
         datasets together (with the coordinates only once, from the first source dataset).
         """
         encoder_name = self.dataset2encoder[dataset_name]
-        if self.encoder_fusing_strategy[encoder_name] == "joint":
+        if self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.CONCAT_CHANNELS:
             return sum(self.input_dim[d] for d in self.encoder2datasets[encoder_name])
         return self.input_dim[dataset_name]
 
-    def _check_joint_sources(self, static_graph: HeteroData, atol: float = 1e-6) -> None:
-        """Check that the source datasets of each 'joint' encoder sit on the same grid nodes.
+    def _check_concat_channels_sources(self, static_graph: HeteroData, atol: float = 1e-6) -> None:
+        """Check that the source datasets of each 'concat_channels' encoder sit on the same grid nodes.
 
         Coordinates are compared with a tolerance, since a node set built on the output grid of a
         spatial processor may be rounded differently from the native one.
         """
         for encoder_name, datasets in self.encoder2datasets.items():
-            if self.encoder_fusing_strategy[encoder_name] != "joint":
+            if self.encoder_fusing_strategy[encoder_name] != DatasetFusingStrategy.CONCAT_CHANNELS:
                 continue
             tabular = [d for d in datasets if not self.is_dataset_static.get(d, True)]
             if tabular:
                 raise ValueError(
-                    f"Encoder '{encoder_name}' has dataset_fusing_strategy 'joint', which joins its source datasets "
-                    f"node by node, but {tabular} have no fixed grid. Use 'sequential' for them."
+                    f"Encoder '{encoder_name}' has dataset_fusing_strategy 'concat_channels', which concatenates the "
+                    f"channels of its source datasets node by node, but {tabular} have no fixed grid. Use "
+                    "'sequential' for them."
                 )
             lead = static_graph[datasets[0]].x
             for dataset_name in datasets[1:]:
                 coordinates = static_graph[dataset_name].x
                 if coordinates.shape != lead.shape or not torch.allclose(coordinates, lead, rtol=0, atol=atol):
                     raise ValueError(
-                        f"Encoder '{encoder_name}' has dataset_fusing_strategy 'joint', which joins its source "
-                        f"datasets node by node, but the nodes of '{dataset_name}' ({coordinates.shape[0]}) differ "
-                        f"from those of '{datasets[0]}' ({lead.shape[0]}). Build both node sets on the same grid, "
+                        f"Encoder '{encoder_name}' has dataset_fusing_strategy 'concat_channels', which concatenates "
+                        f"the channels of its source datasets node by node, but the nodes of '{dataset_name}' "
+                        f"({coordinates.shape[0]}) differ from those of '{datasets[0]}' ({lead.shape[0]}). Build both node sets on the same grid, "
                         "e.g. on the output grid of a spatial processor."
                     )
 
@@ -351,9 +354,9 @@ class AnemoiModelEncProcDec(BaseGraphModel):
     ) -> None:
         """Builds the graph providers for the encoding networks.
 
-        A dataset that a 'joint' encoder encodes on the edges of its first source dataset gets none.
+        A dataset that a 'concat_channels' encoder encodes on the edges of its first source dataset gets none.
         """
-        self._check_joint_sources(static_graph)
+        self._check_concat_channels_sources(static_graph)
 
         self.encoder_graph_provider = torch.nn.ModuleDict()
         for dataset_name in self.dataset_names:
@@ -362,7 +365,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                     f"Dataset {dataset_name} is not part of the input as it doesn't have a corresponding encoder."
                 )
                 continue
-            if self._joint_follower(dataset_name):
+            if self._concat_channels_follower(dataset_name):
                 continue
 
             encoder_config = encoders_config[self.dataset2encoder[dataset_name]]
@@ -731,8 +734,8 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         samples in its batch have observations.
         """
         data_coords, x_data_latent, x_skip, shard_sizes_data, data_batch_sizes, data_timedeltas = assembled
-        if self._joint_follower(dataset_name):
-            # Encoded on the edges of the first source dataset of its 'joint' encoder.
+        if self._concat_channels_follower(dataset_name):
+            # Encoded on the edges of the first source dataset of its 'concat_channels' encoder.
             return EncoderSource(
                 dataset_name=dataset_name,
                 x_data_latent=x_data_latent,
@@ -867,10 +870,10 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         one of the encoder's source datasets, which is encoded unprojected. ``mapper_kwargs`` holds
         extra mapper arguments per dataset (e.g. the noise conditioning of a transport model).
         """
-        if self.encoder_fusing_strategy[encoder_name] == "none" and len(sources) > 1:
+        if self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.NONE and len(sources) > 1:
             raise ValueError(_several_sources_message(encoder_name, [source.dataset_name for source in sources]))
-        if self.encoder_fusing_strategy[encoder_name] == "joint":
-            return self._encode_joint(
+        if self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.CONCAT_CHANNELS:
+            return self._encode_concat_channels(
                 encoder_name,
                 sources,
                 x_hidden_latent=x_hidden_latent,
@@ -908,7 +911,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         return latents
 
-    def _encode_joint(
+    def _encode_concat_channels(
         self,
         encoder_name: str,
         sources: list[EncoderSource],
@@ -919,27 +922,27 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         model_comm_group: ProcessGroup | None = None,
         mapper_kwargs: dict[str, dict] | None = None,
     ) -> dict[str, Tensor]:
-        """Encode all source datasets of a 'joint' encoder in one pass.
+        """Encode all source datasets of a 'concat_channels' encoder in one pass.
 
-        Their assembled inputs are joined along the features, node by node, in the order listed
+        Their assembled inputs are concatenated along the channels, node by node, in the order listed
         under ``source_datasets``, and encoded with the edges (and the extra mapper arguments) of
-        the first source dataset. The sources sit on the same nodes (``_check_joint_sources``), so only
+        the first source dataset. The sources sit on the same nodes (``_check_concat_channels_sources``), so only
         the rows of the first source dataset carry the node coordinates (see ``_with_coordinates``).
         The one latent is named after the first source dataset. Every
-        source dataset gets the joined encoder input as its encoded data, so its decoder sees the
+        source dataset gets the concatenated encoder input as its encoded data, so its decoder sees the
         other datasets at its nodes too.
         """
         expected = self.encoder2datasets[encoder_name]
         present = [source.dataset_name for source in sources]
         if present != expected:
             raise ValueError(
-                f"Encoder '{encoder_name}' has dataset_fusing_strategy 'joint', which needs all its source datasets "
-                f"{expected} in every batch; got {present}."
+                f"Encoder '{encoder_name}' has dataset_fusing_strategy 'concat_channels', which needs all its "
+                f"source datasets {expected} in every batch; got {present}."
             )
         lead = sources[0]
         rows = {source.dataset_name: (source.x_data_latent.shape[0], source.shard_info.src_nodes) for source in sources}
         if any(value != rows[lead.dataset_name] for value in rows.values()):
-            raise ValueError(_mismatched_joint_rows_message(encoder_name, rows))
+            raise ValueError(_mismatched_concat_channels_rows_message(encoder_name, rows))
 
         x_src = torch.cat([source.x_data_latent for source in sources], dim=-1)
         x_data_latent, x_latent = self.encoder[encoder_name](

@@ -200,7 +200,7 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         ``[history | noisy target | coordinates | ...]``. A tabular dataset has different nodes, so
         each ``(sample, member)`` block holds its history rows, ``[history | 0 | ... | flag 0]``,
         followed by its noisy-target rows, ``[0 | noisy target | ... | flag 1]``. The coordinates are
-        left out for a dataset that a 'joint' encoder joins to the rows of an earlier source dataset.
+        left out for a dataset that a 'concat_channels' encoder concatenates to the rows of an earlier source dataset.
         """
         assert dataset_name is not None, "dataset_name must be provided when using multiple datasets."
 

@@ -1,5 +1,5 @@
 # Transport model of the spatial downscaler: predicts hres from lres (projected onto the hres grid) and the
-# hres forcings, encoded together by one joint encoder.
+# hres forcings, encoded together by one concat_channels encoder.
 num_channels: 1024
 cpu_offload: False
 
@@ -57,12 +57,12 @@ processor:
 
 encoders:
   inputs: # user-defined key. It will appear in the state-dict
-    # lres (projected onto the hres grid) and hres sit on the same nodes, so their inputs are joined node by
+    # lres (projected onto the hres grid) and hres sit on the same nodes, so their inputs are concatenated node by
     # node and encoded in one pass with the lres -> hidden edges. Only the first source (lres) adds its sin/cos
     # coordinates; hres has no trainable node parameters, so the input matches the original downscaler.
     source_datasets: [ "lres", "hres" ]
-    dataset_fusing_strategy:  "joint" # Options: "none" (one source dataset per batch), "sequential" (needs a projecting node embedder), "joint" (source datasets on the same grid nodes, joined node by node)
-    node_embedder: # NoOpNodeEmbedder (pass-through) for "none" and "joint"; "sequential" needs a projecting one, e.g. {_target_: anemoi.models.layers.node_embedder.LinearNodeEmbedder, num_channels: 512}
+    dataset_fusing_strategy:  "concat_channels" # Options: "none" (one source dataset per batch), "sequential" (needs a projecting node embedder), "concat_channels" (source datasets on the same grid nodes, channels concatenated node by node)
+    node_embedder: # NoOpNodeEmbedder (pass-through) for "none" and "concat_channels"; "sequential" needs a projecting one, e.g. {_target_: anemoi.models.layers.node_embedder.LinearNodeEmbedder, num_channels: 512}
       _target_: anemoi.models.layers.node_embedder.NoOpNodeEmbedder
     mapper:
       _target_: anemoi.models.layers.mapper.GraphTransformerForwardMapper
@@ -131,7 +131,7 @@ output_mask:
 
 node_trainable_parameters:
   lres: 8
-  hres: 0 # joined to the lres rows, which carry the trainable parameters
+  hres: 0 # concatenated to the lres rows, which carry the trainable parameters
   hidden: 8
 
 edge_trainable_parameters:

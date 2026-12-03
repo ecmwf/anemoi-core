@@ -336,7 +336,7 @@ class EncodedDataFeature(DecodingTargetFeature):
         dataset_name = self.datasets_names[0]
         # An encoder whose mapper updates its source nodes (e.g. GNNForwardMapper) returns the
         # source latent; other mappers, and projecting encoders, hand over the assembled input (for a
-        # 'joint' encoder, the joined input of all its source datasets).
+        # 'concat_channels' encoder, the concatenated input of all its source datasets).
         encoder_name = getattr(self.model, "dataset2encoder", {}).get(dataset_name)
         latent_dim = getattr(self.model, "encoder_src_latent_dim", {}).get(encoder_name)
         if latent_dim is not None and not self.model._encoder_projects_sources(encoder_name):

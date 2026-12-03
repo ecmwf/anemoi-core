@@ -186,12 +186,13 @@ def _model_config(
     level_processing: bool,
     input_only: tuple[str, ...] = (),
     output_only: tuple[str, ...] = (),
-    joint: tuple[str, ...] = (),
+    concat_channels: tuple[str, ...] = (),
     model_target: str = "anemoi.models.models.AnemoiModelEncProcDecHierarchical",
 ) -> dict:
     """Model config; every dataset is encoded and decoded unless named in ``input_only``/``output_only``.
 
-    The datasets in ``joint`` share one encoder with ``dataset_fusing_strategy: joint``, in that order.
+    The datasets in ``concat_channels`` share one encoder with ``dataset_fusing_strategy: concat_channels``, in
+    that order.
     ``model_target`` other than the hierarchical model runs on the first level only.
     """
     # A DynamicGraphProvider cannot carry trainable edge parameters, so tabular datasets ask for none.
@@ -205,13 +206,13 @@ def _model_config(
             "mapper": _gnn_mapper("GNNForwardMapper", trainable_size=trainable[name]),
         }
         for name in datasets
-        if name not in (*output_only, *joint)
+        if name not in (*output_only, *concat_channels)
     }
-    if joint:
-        encoders["joint"] = {
-            "source_datasets": list(joint),
-            "dataset_fusing_strategy": "joint",
-            "mapper": _gnn_mapper("GNNForwardMapper", trainable_size=trainable[joint[0]]),
+    if concat_channels:
+        encoders["concat_channels"] = {
+            "source_datasets": list(concat_channels),
+            "dataset_fusing_strategy": "concat_channels",
+            "mapper": _gnn_mapper("GNNForwardMapper", trainable_size=trainable[concat_channels[0]]),
         }
     hierarchical = model_target.endswith("Hierarchical")
     return {
@@ -669,16 +670,16 @@ def test_forward_skips_a_dataset_absent_from_the_batch(three_level_interface) ->
     assert torch.all(torch.isfinite(out[GRIDDED].values))
 
 
-def test_joint_encoder_joins_datasets_on_the_same_grid() -> None:
-    """Two gridded datasets on the same nodes share one 'joint' encoder: one pass on the edges of the
+def test_concat_channels_encoder_joins_datasets_on_the_same_grid() -> None:
+    """Two gridded datasets on the same nodes share one 'concat_channels' encoder: one pass on the edges of the
     first, which alone adds the node coordinates, and both are decoded from the joined input.
     """
     datasets = {GRIDDED: True, "aux": True}
-    model_interface = build_interface(TWO_LEVELS, datasets, level_processing=False, joint=(GRIDDED, "aux"))
+    model_interface = build_interface(TWO_LEVELS, datasets, level_processing=False, concat_channels=(GRIDDED, "aux"))
     model = model_interface.model
     assert list(model.encoder_graph_provider) == [GRIDDED]
     assert model.input_dim["aux"] == model.input_dim[GRIDDED] - COORDS_DIM
-    assert model.encoder["joint"].in_channels_src == model.input_dim[GRIDDED] + model.input_dim["aux"]
+    assert model.encoder["concat_channels"].in_channels_src == model.input_dim[GRIDDED] + model.input_dim["aux"]
 
     batch, forcings, templates = forward_inputs(model_interface, datasets, batch_size=2)
     with torch.no_grad():

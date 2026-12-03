@@ -55,7 +55,7 @@ def _transport_model_stub() -> AnemoiTransportModelEncProcDec:
     # Single hidden mesh: every dataset routes to "hidden".
     model.hidden_names = ["hidden"]
     model.dataset2hidden = defaultdict(lambda: "hidden")
-    model.dataset2encoder = {}  # no joint encoder: every dataset carries its coordinates
+    model.dataset2encoder = {}  # no concat_channels encoder: every dataset carries its coordinates
     return model
 
 

@@ -7,10 +7,10 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Encoders with ``dataset_fusing_strategy: joint``.
+"""Encoders with ``dataset_fusing_strategy: concat_channels``.
 
 The spatial downscaler setup of ``test_transport_tendency_reference``: ``lres`` and ``hres`` on the
-same grid, ``hres`` predicted as tendencies against ``lres``, here with one joint encoder for both.
+same grid, ``hres`` predicted as tendencies against ``lres``, here with one concat_channels encoder for both.
 """
 
 import pytest
@@ -45,17 +45,18 @@ def _graphs_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
 LRES_HISTORY, HRES_HISTORY, HRES_NOISY_TARGET = 3, 1, 3
 
 
-def _joint_model(
+def _concat_channels_model(
     shift_hres_nodes: float = 0.0,
     hres_first: bool = False,
     source_datasets: tuple[str, ...] = ("lres", "hres"),
     **overrides,
 ) -> AnemoiTransportTendModelEncProcDec:
-    """The downscaler model with one joint encoder over ``lres`` and ``hres``.
+    """The downscaler model with one concat_channels encoder over ``lres`` and ``hres``.
 
     ``shift_hres_nodes`` moves the ``hres`` nodes away from the ``lres`` ones (in radians).
     ``hres_first`` lists ``hres`` before ``lres`` in the data indices.
-    ``source_datasets`` is the order of the joint encoder's source datasets; ``overrides`` go to the model config.
+    ``source_datasets`` is the order of the 'concat_channels' encoder's source datasets; ``overrides`` go to the
+    model config.
     """
     latitudes, longitudes = _points_on_sphere(NUM_GRID_POINTS, torch.Generator().manual_seed(0))
     torch.manual_seed(1)
@@ -68,7 +69,11 @@ def _joint_model(
     config = _model_config(**overrides)
     mapper = config.encoders.lres.mapper
     config.encoders = {
-        "joint": {"source_datasets": list(source_datasets), "dataset_fusing_strategy": "joint", "mapper": mapper}
+        "concat_channels": {
+            "source_datasets": list(source_datasets),
+            "dataset_fusing_strategy": "concat_channels",
+            "mapper": mapper,
+        }
     }
     model = AnemoiTransportTendModelEncProcDec(
         model_config=config,
@@ -84,8 +89,8 @@ def _joint_model(
 
 
 @pytest.mark.parametrize("hres_first", [False, True], ids=["lres_first", "hres_first"])
-def test_joint_encoder_has_one_latent_on_the_edges_of_its_first_dataset(hres_first: bool) -> None:
-    model = _joint_model(hres_first=hres_first)
+def test_concat_channels_encoder_has_one_latent_on_the_edges_of_its_first_dataset(hres_first: bool) -> None:
+    model = _concat_channels_model(hres_first=hres_first)
 
     assert list(model.encoder_graph_provider) == ["lres"]
     assert model.latent_aggregator.source_names == ("lres",)
@@ -94,8 +99,8 @@ def test_joint_encoder_has_one_latent_on_the_edges_of_its_first_dataset(hres_fir
 
 
 @pytest.mark.parametrize("source_datasets", [("lres", "hres"), ("hres", "lres")], ids=["lres_leads", "hres_leads"])
-def test_only_the_first_joint_source_has_coordinates(source_datasets: tuple[str, str]) -> None:
-    model = _joint_model(source_datasets=source_datasets)
+def test_only_the_first_concat_channels_source_has_coordinates(source_datasets: tuple[str, str]) -> None:
+    model = _concat_channels_model(source_datasets=source_datasets)
 
     widths = {"lres": LRES_HISTORY, "hres": HRES_HISTORY + HRES_NOISY_TARGET}
     lead, follower = source_datasets
@@ -124,8 +129,8 @@ def test_sources_of_other_strategies_keep_their_coordinates(strategy: str) -> No
     assert model.input_dim["hres"] == HRES_HISTORY + HRES_NOISY_TARGET + COORDS_DIM
 
 
-def test_joint_encoder_joins_the_assembled_inputs_node_by_node() -> None:
-    model = _joint_model()
+def test_concat_channels_encoder_joins_the_assembled_inputs_node_by_node() -> None:
+    model = _concat_channels_model()
     batches = _synthetic_batches(model)
     pre_processors, post_processors = _processors()
     assembled, mapper_inputs = {}, []
@@ -137,7 +142,9 @@ def test_joint_encoder_joins_the_assembled_inputs_node_by_node() -> None:
         return source
 
     model._encoder_source_from_rows = record_rows
-    model.encoder["joint"].register_forward_pre_hook(lambda _module, args: mapper_inputs.append(args[0][0].detach()))
+    model.encoder["concat_channels"].register_forward_pre_hook(
+        lambda _module, args: mapper_inputs.append(args[0][0].detach())
+    )
 
     out = model.predict_step(
         batches["x"],
@@ -161,9 +168,9 @@ def test_joint_encoder_joins_the_assembled_inputs_node_by_node() -> None:
     torch.testing.assert_close(mapper_inputs[-1], torch.cat([assembled["lres"], assembled["hres"]], dim=-1))
 
 
-def test_joint_encoder_needs_the_same_nodes() -> None:
+def test_concat_channels_encoder_needs_the_same_nodes() -> None:
     with pytest.raises(ValueError, match="the nodes of 'hres' .* differ from those of 'lres'"):
-        _joint_model(shift_hres_nodes=1e-3)
+        _concat_channels_model(shift_hres_nodes=1e-3)
 
 
 def _source(dataset_name: str, rows: int, shard_sizes: list[int] | None = None) -> EncoderSource:
@@ -186,14 +193,14 @@ def _source(dataset_name: str, rows: int, shard_sizes: list[int] | None = None) 
         ([("lres", 20, [20, 20]), ("hres", 20, [20, 21])], "must have the same nodes"),
     ],
 )
-def test_joint_encoder_rejects_batches_it_cannot_join(
+def test_concat_channels_encoder_rejects_batches_it_cannot_join(
     sources: list[tuple[str, int, list[int] | None]], message: str
 ) -> None:
-    model = _joint_model()
+    model = _concat_channels_model()
 
     with pytest.raises(ValueError, match=message):
         model._encode_sources(
-            "joint",
+            "concat_channels",
             [_source(*source) for source in sources],
             x_hidden_latent=torch.zeros(1, 3),
             x_data_latent_dict={},

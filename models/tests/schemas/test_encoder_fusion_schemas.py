@@ -94,12 +94,14 @@ def test_node_embedder_target_must_be_known() -> None:
         )
 
 
-def test_joint_ignores_a_node_embedder_with_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+def test_concat_channels_ignores_a_node_embedder_with_a_warning(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING):
-        schema = EncodersSchema(**_encoder(dataset_fusing_strategy="joint", node_embedder=LINEAR_NODE_EMBEDDER))
+        schema = EncodersSchema(
+            **_encoder(dataset_fusing_strategy="concat_channels", node_embedder=LINEAR_NODE_EMBEDDER)
+        )
 
-    assert schema.dataset_fusing_strategy == "joint"
-    assert "'joint'; its node embedder" in caplog.text
+    assert schema.dataset_fusing_strategy == "concat_channels"
+    assert "'concat_channels'; its node embedder" in caplog.text
 
 
 def test_none_ignores_a_node_embedder_with_a_warning(caplog: pytest.LogCaptureFixture) -> None:

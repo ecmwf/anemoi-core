@@ -26,6 +26,7 @@ from pydantic import PositiveFloat
 from pydantic import PositiveInt
 from pydantic import model_validator
 
+from anemoi.models.models.base import DatasetFusingStrategy
 from anemoi.models.models.target_features import VALID_TARGET_FEATURES
 from anemoi.models.schemas.schema_utils import DatasetDict
 from anemoi.utils.schemas import BaseModel
@@ -149,7 +150,7 @@ class EncodersSchema(BaseModel):
 
     source_datasets: list[str] = Field(..., example=["dataset1", "dataset2"])
     "List of datasets for which the encoder is applicable."
-    dataset_fusing_strategy: Literal["none", "sequential", "joint"] = Field(default="none")
+    dataset_fusing_strategy: DatasetFusingStrategy = Field(default=DatasetFusingStrategy.NONE)
     """How the source datasets of this encoder are combined.
 
     - 'none' (default): no fusion; the node embedder is a ``NoOpNodeEmbedder``, so the mapper takes the
@@ -161,18 +162,18 @@ class EncodersSchema(BaseModel):
       ``node_embedder.num_channels`` and encoded in its own pass with the shared mapper weights, in
       the order listed in ``source_datasets``. The latents are combined by the latent
       aggregator. Source datasets may differ in their number of input channels.
-    - 'joint': all source datasets sit on the same grid nodes (e.g. a dataset projected onto another's grid by
-      its spatial processor). Their assembled inputs are joined along the features, node by node, and encoded
-      in one pass with the encoder edges of the first source dataset, which gives one latent. Every source
-      dataset must be in every batch. Only the first source dataset needs encoder edges in the graph.
+    - 'concat_channels': all source datasets sit on the same grid nodes (e.g. a dataset projected onto another's
+      grid by its spatial processor). Their assembled inputs are concatenated along the channels, node by node,
+      and encoded in one pass with the encoder edges of the first source dataset, which gives one latent. Every
+      source dataset must be in every batch. Only the first source dataset needs encoder edges in the graph.
     """
     node_embedder: Optional[NodeEmbedderSchemas] = Field(
         default_factory=lambda: NoOpNodeEmbedderSchema(_target_="anemoi.models.layers.node_embedder.NoOpNodeEmbedder")
     )
     """Per-dataset embedding onto the mapper input channels.
 
-    'none' and 'joint' use ``NoOpNodeEmbedder`` (the default; ``null`` is read as it too, and any other node
-    embedder is ignored). 'sequential' needs a projecting one such as ``LinearNodeEmbedder``. A node embedder embeds node
+    'none' and 'concat_channels' use ``NoOpNodeEmbedder`` (the default; ``null`` is read as it too, and any other
+    node embedder is ignored). 'sequential' needs a projecting one such as ``LinearNodeEmbedder``. A node embedder embeds node
     features only: the encoder edges of all source datasets must still carry the same number of edge features."""
     mapper: Union[
         GNNEncoderSchema,
@@ -188,13 +189,16 @@ class EncodersSchema(BaseModel):
     def check_fusing_strategy(self) -> EncodersSchema:
         """Reject a 'sequential' encoder without a projecting node embedder."""
         pass_through = self.node_embedder is None or isinstance(self.node_embedder, NoOpNodeEmbedderSchema)
-        if self.dataset_fusing_strategy == "sequential" and pass_through:
+        if self.dataset_fusing_strategy == DatasetFusingStrategy.SEQUENTIAL and pass_through:
             msg = (
                 "dataset_fusing_strategy 'sequential' needs a projecting node embedder (not NoOpNodeEmbedder), e.g. "
                 "node_embedder: {_target_: anemoi.models.layers.node_embedder.LinearNodeEmbedder, num_channels: 512}."
             )
             raise ValueError(msg)
-        if self.dataset_fusing_strategy in ("none", "joint") and not pass_through:
+        if (
+            self.dataset_fusing_strategy in (DatasetFusingStrategy.NONE, DatasetFusingStrategy.CONCAT_CHANNELS)
+            and not pass_through
+        ):
             LOGGER.warning(
                 "Encoder with source_datasets %s has dataset_fusing_strategy '%s'; its node embedder %s is ignored "
                 "and NoOpNodeEmbedder is used instead.",

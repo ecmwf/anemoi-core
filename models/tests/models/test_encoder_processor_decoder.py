@@ -189,8 +189,8 @@ def test_validate_fusing_strategy_rejects_invalid_settings(
         AnemoiModelEncProcDec._validate_fusing_strategy("shared", config)
 
 
-@pytest.mark.parametrize("strategy", ["none", "joint"])
-def test_validate_fusing_strategy_ignores_node_embedder_for_none_and_joint(
+@pytest.mark.parametrize("strategy", ["none", "concat_channels"])
+def test_validate_fusing_strategy_ignores_node_embedder_for_none_and_concat_channels(
     strategy: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     config = _encoder_config(strategy, ["dataset_a"], LINEAR_NODE_EMBEDDER)["shared"]
@@ -315,22 +315,22 @@ def test_sequential_projects_each_source_through_its_node_embedder(legacy_module
             torch.testing.assert_close(model.latent_aggregator.latents[name], expected)
 
 
-def test_joint_encoder_joins_datasets_on_the_same_grid() -> None:
-    """A real model with two gridded datasets on the same nodes and one 'joint' encoder: only the
+def test_concat_channels_encoder_joins_datasets_on_the_same_grid() -> None:
+    """A real model with two gridded datasets on the same nodes and one 'concat_channels' encoder: only the
     first dataset adds the node coordinates, and the forward pass decodes both.
     """
     datasets = {"era5": True, "aux": True}
     model_interface = build_interface(
         ["hidden_1"],
         datasets,
-        joint=("era5", "aux"),
+        concat_channels=("era5", "aux"),
         model_target="anemoi.models.models.AnemoiModelEncProcDec",
     )
     model = model_interface.model
     assert type(model) is AnemoiModelEncProcDec
     assert list(model.encoder_graph_provider) == ["era5"]
     assert model.input_dim["aux"] == model.input_dim["era5"] - COORDS_DIM
-    assert model.encoder["joint"].in_channels_src == model.input_dim["era5"] + model.input_dim["aux"]
+    assert model.encoder["concat_channels"].in_channels_src == model.input_dim["era5"] + model.input_dim["aux"]
 
     batch, forcings, templates = forward_inputs(model_interface, datasets, batch_size=2)
     with torch.no_grad():

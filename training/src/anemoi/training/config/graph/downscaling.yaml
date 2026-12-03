@@ -1,6 +1,6 @@
 # Graph of the spatial downscaler. The spatial processor projects lres onto the hres grid before the
-# encoder, so both data node sets are built on the hres grid. The joint encoder joins lres and hres
-# node by node and uses the lres encoder edges; the decoder predicts hres.
+# encoder, so both data node sets are built on the hres grid. The concat_channels encoder concatenates the
+# channels of lres and hres node by node and uses the lres encoder edges; the decoder predicts hres.
 overwrite: True
 
 nodes:
