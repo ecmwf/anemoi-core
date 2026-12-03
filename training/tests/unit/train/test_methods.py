@@ -3071,12 +3071,12 @@ def _downscaler_tend_model(hres_forcing: list[str]) -> AnemoiTransportTendModelE
 
 
 def test_tendency_prediction_mode_reference_from_another_dataset_needs_tendency_statistics_file() -> None:
-    """Checked by the training module, so also without config validation."""
+    """Without the file the reader's own tendency statistics (changes over time) would be used silently."""
     mode = TendencyPredictionMode.__new__(TendencyPredictionMode)
+    reader_statistics = {"6h": {"mean": [0.0]}, "lead_times": ["6h"]}
     mode.module = SimpleNamespace(
         model=SimpleNamespace(model=_downscaler_tend_model(hres_forcing=["lsm"])),
-        statistics_tendencies=None,
-        config={"data": {"datasets": {"lres": {}, "hres": {}}}},
+        statistics_tendencies={"lres": reader_statistics, "hres": reader_statistics},
     )
 
     with pytest.raises(ValueError, match=r"\['hres'\] take their tendency reference.*tendency_statistics_file"):

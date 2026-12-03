@@ -30,12 +30,13 @@ __all__ = [
 ]
 
 
-def create_reader(config: dict | DictConfig) -> DataReader:
+def create_reader(config: dict | DictConfig, tendency_statistics_file: str | None = None) -> DataReader:
     """Create the data reader for one dataset entry of the dataloader configuration.
 
     The reader is chosen from the kind of data, inferred from ``dataset_config`` (tabular
     datasets set a ``window`` and a ``frequency``, all others are gridded), and from whether
-    the entry has a ``trajectory`` block.
+    the entry has a ``trajectory`` block. ``tendency_statistics_file`` is a dataset option
+    (``data.datasets.<name>.tendency_statistics_file``), the same for every split.
     """
     reader_config = _normalize_reader_config(config)
     trajectory_config = _as_dict(reader_config.pop("trajectory", None))
@@ -43,11 +44,15 @@ def create_reader(config: dict | DictConfig) -> DataReader:
     if trajectory_config is not None:
         sampling = _as_dict(trajectory_config.get("sampling")) if isinstance(trajectory_config, dict) else None
         LOGGER.info("Creating TrajectoryDataReader...")
-        return TrajectoryDataReader(**reader_config, sampling=sampling)
+        return TrajectoryDataReader(
+            **reader_config,
+            sampling=sampling,
+            tendency_statistics_file=tendency_statistics_file,
+        )
 
     if "window" in reader_config["dataset_config"] and "frequency" in reader_config["dataset_config"]:
         LOGGER.info("Creating TabularDataReader...")
-        return TabularDataReader(**reader_config)
+        return TabularDataReader(**reader_config, tendency_statistics_file=tendency_statistics_file)
 
     LOGGER.info("Creating a GriddedDataReader...")
-    return GriddedDataReader(**reader_config)
+    return GriddedDataReader(**reader_config, tendency_statistics_file=tendency_statistics_file)

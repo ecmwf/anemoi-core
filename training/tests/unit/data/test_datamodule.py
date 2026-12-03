@@ -12,7 +12,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import numpy as np
 import pytest
 import pytorch_lightning as pl
 import torch
@@ -21,9 +20,7 @@ from pytest_mock import MockFixture
 from torch.utils.data import Dataset
 from torch.utils.data import default_collate
 
-from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.data.datamodule import AnemoiDatasetsDataModule
-from anemoi.training.data.tendency_statistics import TENDENCY_STATISTICS_KEYS
 from anemoi.training.tasks import Forecaster
 from anemoi.training.tasks import TemporalDownscaler
 from anemoi.training.tasks.base import BaseTask
@@ -101,7 +98,7 @@ def _attach_statistics_reader(
     datamodule: AnemoiDatasetsDataModule,
     mocker: MockFixture,
 ) -> Mock:
-    reader = mocker.Mock()
+    reader = mocker.Mock(tendency_statistics_file=None)
     reader.statistics_tendencies.side_effect = lambda delta: {"delta": delta}
     datamodule.__dict__["ds_train"] = SimpleNamespace(data_readers={"data": reader})
     return reader
@@ -144,27 +141,33 @@ def test_temporal_downscaler_uses_cumulative_tendency_statistics_per_lead_time(m
     assert [call.args[0] for call in reader.statistics_tendencies.call_args_list] == ["2h", "4h"]
 
 
-def test_tendency_statistics_file_replaces_tendency_statistics_for_every_lead_time(
-    mocker: MockFixture,
-    tmp_path: Path,
-) -> None:
-    """A dataset with ``tendency_statistics_file`` takes them from the file for every step; its reader is not asked."""
-    task = Forecaster(multistep_input=1, multistep_output=2, timestep="6h")
-    datamodule = _make_datamodule(task)
+def test_readers_get_the_tendency_statistics_file_of_their_dataset(mocker: MockFixture) -> None:
+    """The file is a dataset option (``data.datasets``), handed to the readers of every split."""
+    datamodule = _make_datamodule(Forecaster(multistep_input=1, multistep_output=1, timestep="6h"))
+    datamodule.config.data.datasets.data.tendency_statistics_file = "hres_minus_lres.npz"
+    datamodule.__dict__["loading_policy"] = mocker.MagicMock()
+    mocker.patch("anemoi.training.data.datamodule.compute_relative_date_indices")
+    create_reader = mocker.patch("anemoi.training.data.datamodule.create_reader")
+
+    datamodule._get_dataset({"data": {"dataset_config": "hres.zarr"}})
+
+    create_reader.assert_called_once_with(
+        {"dataset_config": "hres.zarr"},
+        tendency_statistics_file="hres_minus_lres.npz",
+    )
+
+
+def test_tendency_statistics_record_their_file(mocker: MockFixture) -> None:
+    """The training module checks the file from here, not from the config."""
+    datamodule = _make_datamodule(Forecaster(multistep_input=1, multistep_output=2, timestep="6h"))
     reader = _attach_statistics_reader(datamodule, mocker)
-    path = tmp_path / "tendency_statistics.npz"
-    np.savez(path, **{key: np.array({"a": 1.0, "b": 2.0}, dtype=object) for key in TENDENCY_STATISTICS_KEYS})
-    datamodule.config.data.datasets.data.tendency_statistics_file = str(path)
-    datamodule.__dict__["data_indices"] = {
-        "data": IndexCollection(DictConfig({"forcing": ["f"]}), {"a": 0, "f": 1, "b": 2}),
-    }
+    reader.tendency_statistics_file = "hres_minus_lres.npz"
 
     statistics = datamodule.statistics_tendencies["data"]
 
+    assert statistics["file"] == "hres_minus_lres.npz"
     assert statistics["lead_times"] == ["6h", "12h"]
-    assert statistics["6h"] is statistics["12h"]
-    np.testing.assert_array_equal(statistics["6h"]["mean"], [1.0, np.nan, 2.0])
-    reader.statistics_tendencies.assert_not_called()
+    assert statistics["6h"] == {"delta": "6h"}
 
 
 @pytest.mark.parametrize(
@@ -226,6 +229,7 @@ def test_get_dataset_loads_time_steps_of_current_rollout(mocker: MockFixture) ->
     """Datasets load the time steps that the task needs when they are constructed."""
     datamodule = AnemoiDatasetsDataModule.__new__(AnemoiDatasetsDataModule)
     datamodule.task = mocker.Mock()
+    datamodule.config = DictConfig({"data": {"datasets": {"data": {}}}})
     datamodule.__dict__["loading_policy"] = mocker.MagicMock()
 
     data_reader = object()

@@ -25,7 +25,6 @@ from anemoi.training.data.loading import DataLoadingPolicy
 from anemoi.training.data.multidataset import MultiDataset
 from anemoi.training.data.readers import create_reader
 from anemoi.training.data.relative_time_indices import compute_relative_date_indices
-from anemoi.training.data.tendency_statistics import load_tendency_statistics
 from anemoi.training.schemas.base_schema import BaseSchema
 from anemoi.training.tasks.base import BaseTask
 from anemoi.training.utils.seeding import SeedContext
@@ -81,29 +80,20 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
     def statistics_tendencies(self) -> dict[str, dict | None] | None:
         """Return tendency statistics from all training datasets.
 
-        A dataset that sets ``data.datasets.<name>.tendency_statistics_file`` takes them from that file, the
-        same for every lead time; the others from their reader.
+        Each reader gives them per lead time, from the dataset itself or from its
+        ``tendency_statistics_file``, which is recorded under ``"file"`` so that the training module can
+        check that a dataset with a tendency reference from another dataset uses one.
         """
         lead_times = [frequency_to_string(step) for step in self.task.get_output_offsets()]
-        data_config = get_multiple_datasets_config(self.config.data)
 
         stats_by_dataset: dict[str, dict | None] = {}
         for dataset_name, reader in self.ds_train.data_readers.items():
-            path = data_config[dataset_name].get("tendency_statistics_file")
-            if path is not None:
-                file_statistics = load_tendency_statistics(
-                    path,
-                    list(self.data_indices[dataset_name].name_to_index),
-                )
-                stats_by_dataset[dataset_name] = {
-                    **dict.fromkeys(lead_times, file_statistics),
-                    "lead_times": lead_times,
-                }
-                continue
             stats_by_lead = {lead_time: reader.statistics_tendencies(lead_time) for lead_time in lead_times}
             if all(stats is None for stats in stats_by_lead.values()):
                 stats_by_dataset[dataset_name] = None
                 continue
+            if reader.tendency_statistics_file is not None:
+                stats_by_lead["file"] = reader.tendency_statistics_file
             stats_by_lead["lead_times"] = lead_times
             stats_by_dataset[dataset_name] = stats_by_lead
 
@@ -158,7 +148,14 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
         config: dict[str, dict],
         label: str = "generic",
     ) -> MultiDataset:
-        data_readers = {name: create_reader(data_reader) for name, data_reader in config.items()}
+        data_config = get_multiple_datasets_config(self.config.data)
+        data_readers = {
+            name: create_reader(
+                data_reader,
+                tendency_statistics_file=data_config[name].get("tendency_statistics_file"),
+            )
+            for name, data_reader in config.items()
+        }
         relative_date_indices = compute_relative_date_indices(self.task, data_readers, mode=label)
         dataset_options = {}
         dataloader_config = getattr(getattr(self, "config", None), "dataloader", {})

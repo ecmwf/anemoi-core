@@ -168,9 +168,9 @@ class TendencyPredictionMode(PredictionMode):
         )
 
     def _tendency_statistics_file(self, dataset_name: str) -> str | None:
-        """The configured tendency statistics file of ``dataset_name``, if any."""
-        datasets = (getattr(self.module, "config", None) or {}).get("data", {}).get("datasets") or {}
-        return (datasets.get(dataset_name) or {}).get("tendency_statistics_file")
+        """The file the tendency statistics of ``dataset_name`` come from, if any (recorded by its reader)."""
+        statistics = (self.module.statistics_tendencies or {}).get(dataset_name) or {}
+        return statistics.get("file")
 
     def prepare_target(
         self,
