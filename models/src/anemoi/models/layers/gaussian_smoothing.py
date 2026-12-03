@@ -225,8 +225,6 @@ def gaussian_smooth(
     # Explicit sizes so that a field with zero channels reshapes too.
     flat = x.reshape(math.prod(shape[:-2]), shape[-2], shape[-1]).contiguous()
     if backend == "triton":
-        if not flat.is_cuda:
-            raise ValueError("The triton backend of Gaussian smoothing needs the field on a GPU; use backend 'torch'.")
         from anemoi.models.triton.gaussian_smoothing import gaussian_smooth_triton
 
         out = gaussian_smooth_triton(flat, neighbours, unit_vectors, float(sigma))

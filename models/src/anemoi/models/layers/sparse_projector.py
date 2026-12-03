@@ -25,12 +25,13 @@ class SparseProjector(torch.nn.Module):
 
     - ``"torch"``: CSR matrix and ``torch.sparse.mm``, on any device.
     - ``"triton"``: padded table and the kernels in :mod:`anemoi.models.triton.sparse_projection`.
-      Uses less memory; the backward pass uses atomic adds, so it is not bitwise reproducible.
+      Uses less memory. The forward kernel adds up each output in a fixed order, so it gives the
+      same result on every run. The backward pass uses atomic adds, so gradients can differ in the
+      last bits between runs, also with deterministic algorithms switched on.
 
     With deterministic algorithms switched on (``torch.use_deterministic_algorithms``), the torch
     backend multiplies with a dense copy of the matrix, as ``torch.sparse.mm`` has no deterministic
-    implementation. The triton backend does the same when gradients are needed; its forward kernel
-    is deterministic on its own.
+    implementation. Its results and gradients then repeat exactly.
 
     The provider is passed to :meth:`forward`; the projector holds no state.
     """
@@ -85,22 +86,7 @@ class SparseProjector(torch.nn.Module):
                 f"(shape {tuple(x.shape)})."
             )
 
-        deterministic = torch.are_deterministic_algorithms_enabled()
-        if provider.backend == "triton" and deterministic and torch.is_grad_enabled() and x.requires_grad:
-            # The triton backward pass adds up the gradients in no fixed order, so a dense matrix made from
-            # the table is used instead, as for the torch backend below.
-            matrix = self._dense_from_table(*provider.get_table(device=x.device), num_sources, matrix_dtype or x.dtype)
-
-            def project(flat: torch.Tensor) -> torch.Tensor:
-                return self._project_flattened(flat, matrix)
-
-        elif provider.backend == "triton":
-            if not x.is_cuda:
-                raise ValueError(
-                    "The triton backend of the sparse projection needs the input on a GPU; build the model with "
-                    "the 'torch' backend, or switch a built model with "
-                    "anemoi.models.layers.graph_provider.use_torch_projections."
-                )
+        if provider.backend == "triton":
             from anemoi.models.triton.sparse_projection import project_triton
 
             neighbours, weights, row_lengths = provider.get_table(device=x.device)
@@ -112,7 +98,7 @@ class SparseProjector(torch.nn.Module):
             matrix = provider.get_edges(device=x.device)
             if matrix_dtype is not None:
                 matrix = matrix.to(dtype=matrix_dtype)
-            if deterministic:
+            if torch.are_deterministic_algorithms_enabled():
                 # The sparse matmul in torch has no deterministic implementation.
                 # When determinism is necessary, use a dense matmul. Make the matrix dense
                 # one time here, not one time for each chunk.
@@ -138,22 +124,6 @@ class SparseProjector(torch.nn.Module):
             ) from e
 
         return out.reshape(*input_shape[:-2], num_targets, input_shape[-1])
-
-    @staticmethod
-    def _dense_from_table(
-        neighbours: torch.Tensor,
-        weights: torch.Tensor,
-        row_lengths: torch.Tensor,
-        num_sources: int,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        """Dense ``[targets, sources]`` matrix holding the entries of a padded table."""
-        num_targets, width = neighbours.shape
-        filled = torch.arange(width, device=neighbours.device)[None, :] < row_lengths[:, None]
-        rows = torch.arange(num_targets, device=neighbours.device)[:, None].expand(num_targets, width)
-        matrix = torch.zeros(num_targets, num_sources, dtype=dtype, device=neighbours.device)
-        matrix[rows[filled], neighbours[filled].long()] = weights[filled].to(dtype)
-        return matrix
 
     def _project_flattened(self, x: torch.Tensor, projection_matrix: torch.Tensor) -> torch.Tensor:
         """Torch backend: project ``[flat_batch, input_nodes, channels]`` with ``projection_matrix``.

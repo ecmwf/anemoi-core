@@ -182,8 +182,6 @@ def test_smoothing_checks_its_arguments(neighbour_list) -> None:
         gaussian_smooth(x, neighbours, unit_vectors, 0.0, backend="torch")
     with pytest.raises(ValueError, match="points"):
         gaussian_smooth(x[:, :-1], neighbours, unit_vectors, 0.1, backend="torch")
-    with pytest.raises(ValueError, match="GPU"):
-        gaussian_smooth(x, neighbours, unit_vectors, 0.1, backend="triton")
 
 
 def test_torch_smoothing_of_a_field_with_zero_channels(neighbour_list: NeighbourListProvider) -> None:

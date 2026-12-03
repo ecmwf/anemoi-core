@@ -25,6 +25,7 @@ from anemoi.graphs.projection_helpers import DEFAULT_EDGE_WEIGHT_ATTRIBUTE
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources.gridded import GriddedSource
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
+from anemoi.training.losses import CRPS
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.multiscale import _NEIGHBOUR_LISTS
 from anemoi.training.losses.multiscale import MultiscaleLossWrapper
@@ -67,16 +68,28 @@ def _wrapper(
     multiscale_config: dict,
     checkpoint_scales: bool = False,
     sparse_projector_backend: str = "torch",
+    per_scale_loss: BaseLoss | None = None,
+    ignore_nans: bool = False,
 ) -> MultiscaleLossWrapper:
     return MultiscaleLossWrapper(
-        per_scale_loss=RecordingLoss(),
+        per_scale_loss=RecordingLoss() if per_scale_loss is None else per_scale_loss,
         weights=[1.0, 2.0, 3.0],
         multiscale_config=multiscale_config,
         graph_data=graph,
         data_node_name="data",
         checkpoint_scales=checkpoint_scales,
         sparse_projector_backend=sparse_projector_backend,
+        ignore_nans=ignore_nans,
     )
+
+
+def _inputs_with_nan_targets(num_points: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """An ensemble prediction and a target missing about one value in ten, with the mask of the missing values."""
+    generator = torch.Generator().manual_seed(0)
+    pred = torch.randn(1, 1, 2, num_points, 3, generator=generator)
+    target = torch.randn(1, 1, 1, num_points, 3, generator=generator)
+    missing = torch.rand(target.shape, generator=generator) < 0.1
+    return pred, target.masked_fill(missing, float("nan")), missing
 
 
 def _save_gaussian_matrix(graph: HeteroData, num_neighbours: int, sigma: float, path: Path) -> str:
@@ -122,6 +135,37 @@ def test_neighbour_list_gives_the_scales_of_the_smoothing_matrices(tmp_path: Pat
     for (pred_a, target_a), (pred_b, target_b) in zip(neighbour_list.loss.inputs, matrices.loss.inputs, strict=True):
         torch.testing.assert_close(pred_a, pred_b, rtol=1e-5, atol=1e-6)
         torch.testing.assert_close(target_a, target_b, rtol=1e-5, atol=1e-6)
+
+
+def test_neighbour_list_ignores_nan_targets_as_the_smoothing_matrices_do(tmp_path: Path) -> None:
+    """With NaN targets both modes give the same loss and gradient, which is 0 where the target is missing."""
+    graph = octahedral_graph(6)
+    neighbour_list = _wrapper(
+        graph,
+        {"num_nearest_neighbours": 16, "sigmas": list(SIGMAS)},
+        per_scale_loss=CRPS(ignore_nans=True),
+        ignore_nans=True,
+    )
+    matrices = _wrapper(
+        graph,
+        _file_config(graph, 16, tmp_path),
+        per_scale_loss=CRPS(ignore_nans=True),
+        ignore_nans=True,
+    )
+    pred, target, missing = _inputs_with_nan_targets(graph["data"].num_nodes)
+
+    results = []
+    for wrapper in (neighbour_list, matrices):
+        leaf = pred.clone().requires_grad_()
+        loss = wrapper(_view(leaf), _view(target))
+        loss.backward()
+        results.append((loss.detach(), leaf.grad))
+
+    (loss_neighbours, grad_neighbours), (loss_matrices, grad_matrices) = results
+    assert torch.isfinite(loss_neighbours)
+    torch.testing.assert_close(loss_neighbours, loss_matrices, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(grad_neighbours, grad_matrices, rtol=1e-5, atol=1e-6)
+    assert torch.all(grad_neighbours[missing.expand_as(pred)] == 0)
 
 
 @pytest.mark.parametrize("backend", ["triton", "torch"])
@@ -219,17 +263,25 @@ def test_gradients_reach_the_prediction() -> None:
     assert pred.grad is not None and torch.isfinite(pred.grad).all() and pred.grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("ignore_nans", [False, True])
 @pytest.mark.parametrize("mode", ["neighbour_list", "file"])
-def test_checkpointed_scales_give_the_same_loss_and_gradients(tmp_path: Path, mode: str) -> None:
+def test_checkpointed_scales_give_the_same_loss_and_gradients(tmp_path: Path, mode: str, ignore_nans: bool) -> None:
     graph = octahedral_graph(4)
     config = NEIGHBOUR_LIST_CONFIG if mode == "neighbour_list" else _file_config(graph, 9, tmp_path)
-    generator = torch.Generator().manual_seed(0)
-    pred = torch.randn(1, 1, 2, graph["data"].num_nodes, 2, generator=generator)
-    target = torch.randn(1, 1, 1, graph["data"].num_nodes, 2, generator=generator)
+    pred, target, _ = _inputs_with_nan_targets(graph["data"].num_nodes)
+    if not ignore_nans:
+        target = torch.nan_to_num(target)
 
     losses, gradients = [], []
     for checkpoint_scales in (False, True):
-        wrapper = _wrapper(graph, config, checkpoint_scales=checkpoint_scales)
+        per_scale_loss = CRPS(ignore_nans=True) if ignore_nans else None
+        wrapper = _wrapper(
+            graph,
+            config,
+            checkpoint_scales=checkpoint_scales,
+            per_scale_loss=per_scale_loss,
+            ignore_nans=ignore_nans,
+        )
         pred_leaf = pred.clone().requires_grad_()
         loss = wrapper(_view(pred_leaf), _view(target))
         loss.backward()
@@ -237,6 +289,7 @@ def test_checkpointed_scales_give_the_same_loss_and_gradients(tmp_path: Path, mo
         gradients.append(pred_leaf.grad)
 
     # Checkpointing does not change the forward computation.
+    assert torch.isfinite(losses[0])
     torch.testing.assert_close(losses[1], losses[0], rtol=0, atol=0)
     torch.testing.assert_close(gradients[1], gradients[0], rtol=1e-5, atol=1e-6)
 

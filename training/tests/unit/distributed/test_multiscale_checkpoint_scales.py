@@ -13,6 +13,7 @@ With checkpoint_scales the all-to-all exchanges run again in the backward pass, 
 that they line up across processes.
 """
 
+import itertools
 from datetime import timedelta
 from pathlib import Path
 
@@ -49,15 +50,16 @@ def _view(data: torch.Tensor) -> GriddedSource:
     )
 
 
-def _loss(graph: HeteroData, num_variables: int, checkpoint_scales: bool) -> MultiscaleLossWrapper:
+def _loss(graph: HeteroData, num_variables: int, checkpoint_scales: bool, ignore_nans: bool) -> MultiscaleLossWrapper:
     loss = MultiscaleLossWrapper(
-        per_scale_loss=CRPS(alpha=0.95, backend="naive"),
+        per_scale_loss=CRPS(alpha=0.95, backend="naive", ignore_nans=ignore_nans),
         weights=[1.0, 2.0, 3.0],
         multiscale_config={"num_nearest_neighbours": 9, "sigmas": list(SIGMAS)},
         sparse_projector_backend="torch",
         graph_data=graph,
         data_node_name="data",
         checkpoint_scales=checkpoint_scales,
+        ignore_nans=ignore_nans,
     )
     generator = torch.Generator().manual_seed(1)
     loss.add_scaler(TensorDim.GRID, torch.rand(graph["data"].num_nodes, generator=generator) + 0.5, name="node_weights")
@@ -82,14 +84,18 @@ def _check_against_one_process(rank: int, init_file: str) -> None:
         start = sum(grid_shard_sizes[:rank])
         grid_slice = slice(start, start + grid_shard_sizes[rank])
 
-        for num_variables in VARIABLE_COUNTS:
+        for num_variables, ignore_nans in itertools.product(VARIABLE_COUNTS, [False, True]):
             generator = torch.Generator().manual_seed(0)
             prediction = torch.randn(1, 1, NUM_MEMBERS, num_points, num_variables, generator=generator)
             target = torch.randn(1, 1, 1, num_points, num_variables, generator=generator)
+            if ignore_nans:
+                # Missing target values on both processes' parts of the grid.
+                missing = torch.rand(target.shape, generator=generator) < 0.1
+                target = target.masked_fill(missing, float("nan"))
 
             # The reference: one process scoring the whole grid.
             reference_prediction = prediction.clone().requires_grad_()
-            reference_loss = _loss(graph, num_variables, checkpoint_scales=False)(
+            reference_loss = _loss(graph, num_variables, checkpoint_scales=False, ignore_nans=ignore_nans)(
                 _view(reference_prediction),
                 _view(target),
             )
@@ -97,7 +103,7 @@ def _check_against_one_process(rank: int, init_file: str) -> None:
 
             for checkpoint_scales in [False, True]:
                 own = prediction[:, :, :, grid_slice].clone().requires_grad_()
-                value = _loss(graph, num_variables, checkpoint_scales)(
+                value = _loss(graph, num_variables, checkpoint_scales, ignore_nans)(
                     _view(own),
                     _view(target[:, :, :, grid_slice]),
                     group=model_group,
@@ -107,7 +113,11 @@ def _check_against_one_process(rank: int, init_file: str) -> None:
                 )
                 value.backward()
 
-                context = f"rank={rank}, num_variables={num_variables}, checkpoint_scales={checkpoint_scales}"
+                context = (
+                    f"rank={rank}, num_variables={num_variables}, checkpoint_scales={checkpoint_scales}, "
+                    f"ignore_nans={ignore_nans}"
+                )
+                assert torch.isfinite(value), context
                 torch.testing.assert_close(value, reference_loss, rtol=1e-5, atol=1e-6, msg=context)
                 torch.testing.assert_close(
                     own.grad,

@@ -178,3 +178,32 @@ def test_table_first_moved_in_inference_mode_can_be_used_in_training() -> None:
     SparseProjector()(x, provider).sum().backward()
 
     assert x.grad is not None
+
+
+@pytest.fixture
+def deterministic_algorithms():
+    """Switch on deterministic algorithms for one test."""
+    was_enabled = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    yield
+    torch.use_deterministic_algorithms(was_enabled)
+
+
+@pytest.mark.usefixtures("deterministic_algorithms")
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_deterministic_mode_keeps_the_kernel(requires_grad: bool) -> None:
+    """The kernel runs as usual and adds up each output in a fixed order, so the forward result repeats exactly."""
+    provider = uneven_provider(3000, 2000, seed=0, backend="triton")
+    x = torch.randn(4, provider.shape[1], 70, device="cuda").requires_grad_(requires_grad)
+
+    first = SparseProjector(num_chunks=2)(x, provider)
+    second = SparseProjector(num_chunks=2)(x, provider)
+    if requires_grad:
+        # The backward pass runs too, with its atomic adds.
+        first.sum().backward()
+    torch.use_deterministic_algorithms(False)
+    outside = SparseProjector(num_chunks=2)(x, provider)
+
+    assert torch.equal(first, second)
+    assert torch.equal(first, outside)
+    assert x.grad is not None if requires_grad else x.grad is None

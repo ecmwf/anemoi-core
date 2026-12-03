@@ -78,12 +78,6 @@ def test_forward_rejects_wrong_number_of_source_nodes(
         projector(torch.rand(2, 15, 4), provider)
 
 
-def test_triton_backend_needs_a_gpu() -> None:
-    provider = _make_provider(n_rows=8, n_cols=16, nnz=32, backend="triton")
-    with pytest.raises(ValueError, match="GPU"):
-        SparseProjector()(torch.rand(2, 16, 4), provider)
-
-
 @pytest.fixture
 def deterministic_algorithms():
     """Switch on deterministic algorithms for one test."""
@@ -93,11 +87,24 @@ def deterministic_algorithms():
     torch.use_deterministic_algorithms(was_enabled)
 
 
+@pytest.fixture
+def matmul_layouts(monkeypatch: pytest.MonkeyPatch) -> list[torch.layout]:
+    """Records the layout of every matrix the torch matmul of the projector is given."""
+    layouts = []
+    project_flattened = SparseProjector._project_flattened
+
+    def recording(self: SparseProjector, x: torch.Tensor, projection_matrix: torch.Tensor) -> torch.Tensor:
+        layouts.append(projection_matrix.layout)
+        return project_flattened(self, x, projection_matrix)
+
+    monkeypatch.setattr(SparseProjector, "_project_flattened", recording)
+    return layouts
+
+
 @pytest.mark.usefixtures("deterministic_algorithms")
-@pytest.mark.parametrize("backend", ["torch", "triton"])
-def test_deterministic_mode_projects_with_a_dense_matrix(backend: str) -> None:
-    """With deterministic algorithms and gradients, both backends give the projection and gradient of the matrix."""
-    provider = _make_provider(n_rows=8, n_cols=16, nnz=32, backend=backend)
+def test_deterministic_mode_projects_with_a_dense_matrix(matmul_layouts: list[torch.layout]) -> None:
+    """With deterministic algorithms, the torch backend multiplies with a dense copy of the matrix."""
+    provider = _make_provider(n_rows=8, n_cols=16, nnz=32)
     dense = _make_provider(n_rows=8, n_cols=16, nnz=32).get_edges().to_dense()
     x = torch.rand(2, 16, 4, requires_grad=True)
     reference_x = x.detach().clone().requires_grad_()
@@ -108,8 +115,20 @@ def test_deterministic_mode_projects_with_a_dense_matrix(backend: str) -> None:
     (out * upstream).sum().backward()
     (expected * upstream).sum().backward()
 
+    # One matmul per chunk, each with the dense matrix.
+    assert matmul_layouts == [torch.strided, torch.strided]
     torch.testing.assert_close(out, expected)
     torch.testing.assert_close(x.grad, reference_x.grad)
+
+
+def test_torch_backend_projects_with_the_csr_matrix_outside_deterministic_mode(
+    matmul_layouts: list[torch.layout],
+) -> None:
+    provider = _make_provider(n_rows=8, n_cols=16, nnz=32)
+
+    SparseProjector(autocast=False)(torch.rand(2, 16, 4), provider)
+
+    assert matmul_layouts == [torch.sparse_csr]
 
 
 def test_unknown_backend_is_rejected() -> None:

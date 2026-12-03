@@ -7,11 +7,11 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Helpers for building small projection subgraphs from compact configs.
+"""Helpers for building projection subgraphs and neighbour tables from compact configs.
 
-These are used by model/loss components (TruncatedConnection,
-MultiscaleLossWrapper) that own their own subgraphs rather than relying on
-projection edges merged into the main graph.
+TruncatedConnection builds its own projection subgraphs with these, and
+MultiscaleLossWrapper its neighbour table, rather than relying on projection
+edges merged into the main graph.
 """
 
 from __future__ import annotations
