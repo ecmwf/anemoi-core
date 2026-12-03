@@ -9,15 +9,16 @@
 
 
 import logging
+import math
 from abc import ABC
 from abc import abstractmethod
+from typing import Literal
 
 import torch
 from torch_geometric.data.storage import NodeStorage
 from torch_geometric.nn.conv import MessagePassing
 from torch_geometric.typing import Adj
 from torch_geometric.typing import PairTensor
-from torch_geometric.typing import Size
 from torch_geometric.utils import scatter
 
 from anemoi.graphs.edges.directional import compute_directions
@@ -30,21 +31,78 @@ LOGGER = logging.getLogger(__name__)
 
 
 class BaseEdgeAttributeBuilder(MessagePassing, NormaliserMixin, ABC):
-    """Base class for edge attribute builders."""
+    """Base class for creating edge attributes.
+
+    It uses the information provided in the config to describe how the attribute is computed.
+
+    It expects the following attributes to be defined:
+    - `name` defines the name of the edge attribute being created. This will be used to store the computed edge
+    attributes in the graph data structure (`:class:torch_geometric.data.HeteroData`).
+    - `node_attr_name` defines the name of the node attribute needed from the node storage object
+    (provided to `.forward()`) from which edge attributes are derived. The coordinates are stored in the `x` attribute
+    of the node storage. All the other node attributes are user-defined.
+
+    There are other arguments that can be specified too:
+    - `norm_by_group` specifies whether the edge attribute should be normalized by group. This is useful when
+    the graph has multiple groups of nodes and you want to normalize the edge attributes within each group separately.
+    - `dtype` specifies the data type of the edge attribute. The default is "torch.float32".
+    - `norm` specifies the normalization method to be applied to the edge attribute. The default is None, meaning
+    no normalization is applied. Options are:
+        - "unit-range": scales the edge attribute to the range [0, 1].
+        - "unit-std": standardizes the edge attribute to have zero mean and unit variance.
+        - "unit-max": scales the edge attribute by its maximum value.
+        - "l1": normalizes the edge attribute using the L1 norm.
+        - "l2": normalizes the edge attribute using the L2 norm.
+        - None: no normalization is applied.
+
+    The `_compute_edge_attribute` method must be implemented by subclasses to define how the edge attribute
+    is computed from the specified node features.
+
+    Methods
+    -------
+    forward(x: tuple[NodeStorage, NodeStorage], edge_index: Adj) -> torch.Tensor
+        Computes the edge attribute for the given source and target node features.
+
+    Example
+    -------
+        class DistanceAttributeBuilder(BaseEdgeAttributeBuilder):
+            name = "distance"
+            node_attr_name = "x"
+
+            def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+                return haversine_distance(x_i[:, 0], x_i[:, 1], x_j[:, 0], x_j[:, 1])
+    """
 
     node_attr_name: str = None
     norm_by_group: bool = False
 
-    def __init__(self, norm: str | None = None, dtype: str = "float32") -> None:
+    def __init__(self, name: str | None = None, norm: str | None = None, dtype: str = "float32") -> None:
         super().__init__()
+        if name is not None:
+            self.name = name
         self.norm = norm
         self.dtype = dtype
         self.device = get_distributed_device()
+
+        if self.name is None:
+            error_msg = f"Edge attribute builder {self.__class__.__name__} must define 'name' either as a class attribute or in __init__"
+            raise ValueError(error_msg)
+
         if self.node_attr_name is None:
             error_msg = f"Class {self.__class__.__name__} must define 'node_attr_name' either as a class attribute or in __init__"
-            raise TypeError(error_msg)
+            raise ValueError(error_msg)
 
-    def subset_node_information(self, source_nodes: NodeStorage, target_nodes: NodeStorage) -> PairTensor:
+    @property
+    def ndim(self) -> int:
+        """Number of output features produced per edge.
+
+        Used by the dynamic graph providers to size the edge feature dimension at construction time (before any edges
+        exist).
+        """
+        return 1
+
+    def _subset_node_information(self, source_nodes: NodeStorage, target_nodes: NodeStorage) -> PairTensor:
+        """Subset the relevant source and target node features needed for the edge attribute computation."""
         if self.node_attr_name in source_nodes:
             source_nodes_data = source_nodes[self.node_attr_name].to(self.device)
         else:
@@ -59,15 +117,30 @@ class BaseEdgeAttributeBuilder(MessagePassing, NormaliserMixin, ABC):
 
         return source_nodes_data, target_nodes_data
 
-    def forward(self, x: tuple[NodeStorage, NodeStorage], edge_index: Adj, size: Size = None) -> torch.Tensor:
-        x = self.subset_node_information(*x)
-        return self.propagate(edge_index.to(self.device), x=x, size=size)
+    def forward(self, x: tuple[NodeStorage, NodeStorage], edge_index: Adj) -> torch.Tensor:
+        """Compute the edge attribute for the given source and target node features.
+
+        Arguments
+        ---------
+        x: tuple[NodeStorage, NodeStorage]
+            A tuple containing the source and target node storages. These can be obtained by indexing a
+            :class:`HeteroData` object with the nodes name.
+        edge_index: Adj
+            The edge indices for which to compute the edge attributes.
+
+        Returns
+        -------
+        torch.Tensor (num_edges, num_edge_features)
+            The computed edge attributes for the given edges.
+        """
+        x = self._subset_node_information(*x)
+        return self.propagate(edge_index.to(self.device), x=x)
 
     @abstractmethod
-    def compute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor: ...
+    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor: ...
 
     def message(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
-        edge_features = self.compute(x_i, x_j)
+        edge_features = self._compute_edge_attribute(x_i, x_j)
 
         if edge_features.ndim == 1:
             edge_features = edge_features.unsqueeze(-1)
@@ -79,23 +152,48 @@ class BaseEdgeAttributeBuilder(MessagePassing, NormaliserMixin, ABC):
 
 
 class BasePositionalBuilder(BaseEdgeAttributeBuilder, ABC):
+    """Base class for positional edge attribute builders.
+
+    This class serves as a base for edge attribute builders that rely on positional information of nodes
+    (e.g., its coordinates).
+    """
+
     node_attr_name: str = "x"
     _idx_lat: int = 0
     _idx_lon: int = 1
 
 
 class EdgeLength(BasePositionalBuilder):
-    """Computes edge length for bipartite graphs."""
+    """Computes edge length.
 
-    def compute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+    Computes the haversine distance between the source and target nodes.
+    """
+
+    name: str = "edge_length"
+
+    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
         edge_length = haversine_distance(x_i, x_j)
         return edge_length
 
 
 class EdgeDirection(BasePositionalBuilder):
-    """Computes edge direction for bipartite graphs."""
+    """Computes edge direction.
 
-    def compute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+    Computes the direction vectors from the source to the target nodes for each edge.
+    """
+
+    name: str = "edge_direction"
+
+    @property
+    def ndim(self) -> int:
+        """Number of output features produced per edge.
+
+        Used by the dynamic graph providers to size the edge feature dimension at construction time (before any edges
+        exist).
+        """
+        return 2
+
+    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
         edge_dirs = compute_directions(source_coords=x_j, target_coords=x_i)
         return edge_dirs
 
@@ -110,20 +208,35 @@ class DirectionalHarmonics(EdgeDirection):
     ----------
     order : int
         The maximum order of harmonics to compute.
+    name : str
+        The name of the edge attribute that will be used to store the computed values in the :class:`HeteroData` graph.
     norm : str | None
         Normalisation method. Options: None, "l1", "l2", "unit-max", "unit-range", "unit-std".
 
     Methods
     -------
-    compute(x_i, x_j)
+    _compute_edge_attribute(x_i, x_j)
         Compute directional harmonics from edge directions.
     """
 
-    def __init__(self, order: int = 3, norm: str | None = None, dtype: str = "float32") -> None:
-        self.order = order
-        super().__init__(norm=norm, dtype=dtype)
+    name: str = "directional_harmonics"
 
-    def compute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+    def __init__(
+        self, order: int = 3, name: str | None = None, norm: str | None = None, dtype: str = "float32"
+    ) -> None:
+        self.order = order
+        super().__init__(name=name, norm=norm, dtype=dtype)
+
+    @property
+    def ndim(self) -> int:
+        """Number of output features produced per edge.
+
+        Used by the dynamic graph providers to size the edge feature dimension at construction time (before any edges
+        exist).
+        """
+        return 2 * self.order
+
+    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
         # Get the 2D direction vectors [dx, dy]
         edge_dirs = compute_directions(source_coords=x_j, target_coords=x_i)
 
@@ -145,6 +258,8 @@ class Azimuth(BasePositionalBuilder):
 
     Attributes
     ----------
+    name : str
+        The name of the edge attribute that will be used to store the computed values in the :class:`HeteroData` graph.
     norm : str | None
         Normalisation method. Options: None, "l1", "l2", "unit-max", "unit-range", "unit-std".
     invert : bool
@@ -152,7 +267,7 @@ class Azimuth(BasePositionalBuilder):
 
     Methods
     -------
-    compute(x_i, x_j)
+    _compute_edge_attribute(x_i, x_j)
         Compute edge lengths attributes.
 
     References
@@ -160,7 +275,9 @@ class Azimuth(BasePositionalBuilder):
     - https://www.movable-type.co.uk/scripts/latlong.html
     """
 
-    def compute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+    name: str = "azimuth"
+
+    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
         # Forward bearing. x_i, x_j must be radians.
         a11 = torch.cos(x_i[:, self._idx_lat]) * torch.sin(x_j[:, self._idx_lat])
         a12 = (
@@ -178,8 +295,8 @@ class Azimuth(BasePositionalBuilder):
 class BaseBooleanEdgeAttributeBuilder(BaseEdgeAttributeBuilder, ABC):
     """Base class for boolean edge attributes."""
 
-    def __init__(self) -> None:
-        super().__init__(norm=None, dtype="bool")
+    def __init__(self, name: str | None = None) -> None:
+        super().__init__(name=name, norm=None, dtype="bool")
 
 
 class BaseEdgeAttributeFromNodeBuilder(BaseBooleanEdgeAttributeBuilder, ABC):
@@ -187,13 +304,29 @@ class BaseEdgeAttributeFromNodeBuilder(BaseBooleanEdgeAttributeBuilder, ABC):
 
     nodes_axis: NodesAxis | None = None
 
-    def __init__(self, node_attr_name: str) -> None:
+    def __init__(self, node_attr_name: str, name: str | None = None) -> None:
         self.node_attr_name = node_attr_name
-        super().__init__()
+        if name is None:
+            name = f"{self.nodes_axis.name.lower()}_{self.node_attr_name}"
+        super().__init__(name=name)
         if self.nodes_axis is None:
             raise AttributeError(f"{self.__class__.__name__} class must set 'nodes_axis' attribute.")
 
-    def compute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+    @property
+    def ndim(self) -> int:
+        """Number of output features produced per edge.
+
+        Used by the dynamic graph providers to size the edge feature dimension at construction time (before any edges
+        exist).
+        """
+        # not supported for dynamic graphs
+        msg = (
+            f"{self.__class__.__name__}.ndim is not defined: its output width is data-dependent "
+            "and it is unsupported in dynamic graphs (build_graph does not provide node attributes)."
+        )
+        raise NotImplementedError(msg)
+
+    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
         node_attr = (x_j, x_i)[self.nodes_axis.value]
         assert node_attr is not None, (
             f"The node attribute specified for {self.node_attr_name} cannot be found in the nodes."
@@ -211,6 +344,72 @@ class AttributeFromTargetNode(BaseEdgeAttributeFromNodeBuilder):
     """Copy an attribute of the target node to the edge."""
 
     nodes_axis = NodesAxis.TARGET
+
+
+class Timedeltas(BaseEdgeAttributeBuilder):
+    """Propagate scaled runtime timedeltas from one endpoint to each edge."""
+
+    name: str = "timedeltas"
+    node_attr_name = "timedeltas"
+
+    def __init__(
+        self,
+        node_axis: Literal["source", "target"],
+        scale_seconds: float = 3600.0,
+        name: str | None = None,
+        dtype: str = "float32",
+    ) -> None:
+        if node_axis not in ("source", "target"):
+            raise ValueError(f"node_axis must be 'source' or 'target', got {node_axis!r}.")
+        if not math.isfinite(scale_seconds) or scale_seconds <= 0:
+            raise ValueError(f"scale_seconds must be positive and finite, got {scale_seconds}.")
+
+        torch_dtype = getattr(torch, dtype, None)
+        if not isinstance(torch_dtype, torch.dtype) or not torch_dtype.is_floating_point:
+            raise ValueError(f"dtype must name a floating-point torch dtype, got {dtype!r}.")
+
+        self.node_axis = node_axis
+        self.scale_seconds = float(scale_seconds)
+        self.torch_dtype = torch_dtype
+        super().__init__(name=name, norm=None, dtype=dtype)
+
+    def _get_endpoint_values(self, nodes: NodeStorage) -> torch.Tensor:
+        if self.node_attr_name not in nodes:
+            raise ValueError(
+                f"Timedeltas requires the selected {self.node_axis} nodes to contain a "
+                f"'{self.node_attr_name}' attribute."
+            )
+
+        timedeltas = nodes[self.node_attr_name]
+        if not isinstance(timedeltas, torch.Tensor):
+            raise TypeError(
+                f"The selected {self.node_axis} node '{self.node_attr_name}' attribute must be a torch.Tensor."
+            )
+        if timedeltas.ndim == 1:
+            timedeltas = timedeltas.unsqueeze(-1)
+        elif timedeltas.ndim != 2 or timedeltas.shape[1] != 1:
+            raise ValueError(
+                f"The selected {self.node_axis} node '{self.node_attr_name}' attribute must have shape "
+                f"(num_nodes,) or (num_nodes, 1), got {tuple(timedeltas.shape)}."
+            )
+        num_nodes = nodes.x.shape[0] if "x" in nodes else nodes.get("num_nodes")
+        if num_nodes is not None and timedeltas.shape[0] != num_nodes:
+            raise ValueError(
+                f"The selected {self.node_axis} node '{self.node_attr_name}' attribute has "
+                f"{timedeltas.shape[0]} values for {num_nodes} nodes."
+            )
+        return timedeltas.to(device=self.device, dtype=self.torch_dtype)
+
+    def _subset_node_information(self, source_nodes: NodeStorage, target_nodes: NodeStorage) -> PairTensor:
+        if self.node_axis == "source":
+            return self._get_endpoint_values(source_nodes), None
+        return None, self._get_endpoint_values(target_nodes)
+
+    def _compute_edge_attribute(self, x_i: torch.Tensor | None, x_j: torch.Tensor | None) -> torch.Tensor:
+        timedeltas = x_j if self.node_axis == "source" else x_i
+        if timedeltas is None:
+            raise ValueError(f"Timedeltas could not read the selected {self.node_axis} endpoint values.")
+        return timedeltas / self.scale_seconds
 
 
 class RadialBasisFeatures(EdgeLength):
@@ -238,6 +437,8 @@ class RadialBasisFeatures(EdgeLength):
         Controls how localized each basis function is around its center.
     epsilon : float, optional
         Small constant to avoid division by zero. Default is 1e-10.
+    name : str
+        The name of the edge attribute that will be used to store the computed values in the :class:`HeteroData` graph.
     dtype : str, optional
         Data type for computations. Default is "float32".
 
@@ -248,7 +449,7 @@ class RadialBasisFeatures(EdgeLength):
 
     Methods
     -------
-    compute(x_i, x_j)
+    _compute_edge_attribute(x_i, x_j)
         Compute raw edge distances (RBF computation happens in aggregate).
     aggregate(edge_features, index, ptr, dim_size)
         Compute RBF features with adaptive scaling and per-target-node normalization.
@@ -270,13 +471,24 @@ class RadialBasisFeatures(EdgeLength):
     - Farther edges → higher values at high-distance centers (0.75, 1.0)
     """
 
+    name: str = "rbf_lengths"
     norm_by_group: bool = True  # normalise the RBF features per destination node
+
+    @property
+    def ndim(self) -> int:
+        """Number of output features produced per edge.
+
+        Used by the dynamic graph providers to size the edge feature dimension at construction time (before any edges
+        exist).
+        """
+        return len(self.centers)
 
     def __init__(
         self,
         r_scale: float | None = None,
         centers: list[float] | None = None,
         sigma: float = 0.2,
+        name: str | None = None,
         norm: str = "l1",
         epsilon: float = 1e-10,
         dtype: str = "float32",
@@ -304,7 +516,7 @@ class RadialBasisFeatures(EdgeLength):
         )
 
         self.sigma = sigma
-        super().__init__(norm=norm, dtype=dtype)
+        super().__init__(name=name, norm=norm, dtype=dtype)
 
     def aggregate(self, edge_features: torch.Tensor, index: torch.Tensor, ptr=None, dim_size=None) -> torch.Tensor:
         """Aggregate edge features with per-node scaling and per-target-node normalization.
@@ -361,15 +573,28 @@ class RadialBasisFeatures(EdgeLength):
 
 
 class GaussianDistanceWeights(EdgeLength):
-    """Gaussian distance weights."""
+    """Gaussian distance weights.
 
+    These weight are normalized per target node.
+
+    Parameters
+    ----------
+    sigma : float
+        Standard deviation of the Gaussian function.
+    name : str | None, optional
+        Name of the edge attribute.
+    norm : str, optional
+        Normalization method for the edge attribute.
+    """
+
+    name: str = "gauss_weights"
     norm_by_group: bool = True  # normalise the gaussian weights by target node
 
-    def __init__(self, sigma: float = 1.0, norm: str = "l1", **kwargs) -> None:
+    def __init__(self, sigma: float = 1.0, name: str | None = None, norm: str = "l1") -> None:
         self.sigma = sigma
-        super().__init__(norm=norm)
+        super().__init__(name=name, norm=norm)
 
-    def compute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
-        dists = super().compute(x_i, x_j)
+    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+        dists = super()._compute_edge_attribute(x_i, x_j)
         gaussian_weights = torch.exp(-(dists**2) / (2 * self.sigma**2))
         return gaussian_weights
