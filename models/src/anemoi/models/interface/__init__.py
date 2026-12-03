@@ -25,8 +25,8 @@ from anemoi.models.data.sources import TabularSource
 from anemoi.models.preprocessing import Processors
 from anemoi.models.preprocessing.spatial import SpatialPreprocessor
 from anemoi.models.utils.config import get_multiple_datasets_config
-from anemoi.models.variable.variablevocabular import VariableVocabulary
 from anemoi.models.utils.graphs import build_graph
+from anemoi.models.variable.variablevocabular import VariableVocabulary
 from anemoi.utils.config import DotDict
 
 

@@ -142,6 +142,8 @@ def test_multi_domain_policy_accepts_heterogeneous_variables_when_enabled() -> N
     policy = MultiDomainLoadingPolicy(allow_heterogeneous_variables=True)
 
     policy.check_dataset_compatibility(_heterogeneous_dataset())
+
+
 DATASETS = ["era5", "cerra", "synop"]
 
 

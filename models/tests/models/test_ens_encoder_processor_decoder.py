@@ -9,15 +9,11 @@
 
 from types import SimpleNamespace
 
-import torch
-from torch import nn
-
-from anemoi.models.layers.input_transform import FlattenInputTransform
-from anemoi.models.layers.residual import SkipConnection
 import pytest
 import torch
 from torch import nn
 
+from anemoi.models.layers.input_transform import FlattenInputTransform
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
 from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
 

@@ -28,13 +28,12 @@ from anemoi.models.data.sources import BaseTemplate
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.bounding import build_boundings
-from anemoi.models.layers.graph import NamedNodesAttributes
-from anemoi.models.layers.input_transform import BaseInputTransform
-from anemoi.models.layers.target_features import DecodingTargetFeature
-from anemoi.models.layers.target_features import create_decoding_target_features
 from anemoi.models.layers.graph import NodeTrainableParameters
 from anemoi.models.layers.graph import StaticGraphGeometry
+from anemoi.models.layers.input_transform import BaseInputTransform
 from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
+from anemoi.models.layers.target_features import DecodingTargetFeature
+from anemoi.models.layers.target_features import create_decoding_target_features
 from anemoi.models.models.target_features import DecodingTargetFeature
 from anemoi.models.models.target_features import create_decoding_target_features
 from anemoi.models.models.target_features import time_steps_per_node
