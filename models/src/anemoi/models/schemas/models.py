@@ -214,6 +214,9 @@ class DecodersSchema(BaseModel):
         default_factory=lambda: ["encoded_data"]
     )
     "Whether to use the encoded latents from the encoder."
+    decoder_noise: bool = Field(default=True)
+    """With a decoder_noise_injector, whether this decoder is conditioned on the decoder noise (its layer norms
+    must then be ConditionalLayerNorm). Set false to keep a decoder unconditioned, e.g. a frozen pretrained one."""
     mapper: Union[
         GNNDecoderSchema,
         GraphTransformerDecoderSchema,

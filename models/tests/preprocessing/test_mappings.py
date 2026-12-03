@@ -65,6 +65,27 @@ def test_power_negative_input_raises() -> None:
         power_transform(torch.tensor([-0.1, 0.2], dtype=torch.float32), lambd=0.5)
 
 
+def test_power_passes_nan_through() -> None:
+    """Missing observations (NaN) are not out of domain: they stay NaN, the rest is transformed."""
+    x = torch.tensor([0.25, float("nan"), 0.0, 1.0], dtype=torch.float32)
+    y = power_transform(x.clone(), lambd=0.5)
+    assert torch.isnan(y[1])
+    assert torch.allclose(y[[0, 2, 3]], torch.tensor([0.5, 0.0, 1.0]))
+
+
+@pytest.mark.parametrize("lambd", [0.0, 0.5])
+def test_boxcox_passes_nan_through(lambd: float) -> None:
+    x = torch.tensor([0.5, float("nan"), 2.0], dtype=torch.float32)
+    y = boxcox_converter(x.clone(), lambd=lambd)
+    assert torch.isnan(y[1])
+    assert torch.isfinite(y[[0, 2]]).all()
+
+
+def test_boxcox_lambd_zero_non_positive_raises() -> None:
+    with pytest.raises(AssertionError):
+        boxcox_converter(torch.tensor([0.0, 1.0], dtype=torch.float32), lambd=0.0)
+
+
 def test_inverse_power_transform_clip_negative_parameter() -> None:
     """Test that inverse_power_transform accepts clip_negative parameter (for API symmetry).
 

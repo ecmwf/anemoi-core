@@ -13,6 +13,7 @@
 with the work split across ranks and on a single device.
 """
 
+import copy
 import os
 from functools import partial
 
@@ -225,12 +226,37 @@ def test_graph_processor_without_edges_is_rejected() -> None:
         _build(_config("processors"), None)
 
 
-def test_graph_transformer_processor_on_observations_is_rejected() -> None:
-    config = _config("processors")
-    grid_processor = OmegaConf.to_container(_stages(config, "grid")[2].processor)
-    _stages(config, "obs")[1].processor = grid_processor
-    with pytest.raises(NotImplementedError, match="needs one fixed edge set"):
-        _build(config, "processors", extra_edges=(("obs", "obs"),))
+def test_graph_transformer_processor_on_observations() -> None:
+    # The observation edges are built for each batch, so the processor on them is told that its edges change; the
+    # processors on fixed edges keep their plan for exchanging nodes between ranks.
+    model = _build(_config("obs_processors"), "obs_processors")
+
+    grid, obs = model.decoder["grid"], model.decoder["obs"]
+    assert isinstance(obs.stages[1], GraphTransformerProcessor)
+    assert isinstance(model.decoder_stage_graph_provider["obs"]["1"]["obs"], DynamicGraphProvider)
+    assert obs.stages[1].edges_change
+    assert not grid.stages[0].edges_change and not grid.stages[2].edges_change
+    assert not model.processor.edges_change
+    out = _run(model)
+    assert out["obs"].shape[-1] == model.output_dim["obs"]
+
+
+def test_processor_shared_by_datasets_with_different_edges_is_told_its_edges_change() -> None:
+    # A stage that runs on other node sets for another dataset of its decoder (several providers) gets other edges
+    # from one call to the next. The test fixtures cannot share a decoder between the grid and the observations
+    # (they have different numbers of outputs), so give the grid decoder's stage 2 a second provider and check again.
+    model = _build(_config("obs_processors"), "obs_processors")
+    grid, stage_edges = model.decoder["grid"], model.decoder_stage_graph_provider["grid"]
+    assert not grid.stages[2].edges_change
+
+    stage_edges["2"]["other_node_sets"] = copy.deepcopy(next(iter(stage_edges["2"].values())))
+    tabular = [name for name, is_static in model.is_dataset_static.items() if not is_static]
+    stage_edges.check_stage_layers(
+        "grid", grid, target_providers=model.decoder_graph_provider, tabular_datasets=tabular
+    )
+
+    assert grid.stages[2].edges_change
+    assert not grid.stages[0].edges_change
 
 
 def test_point_wise_mapper_must_stay_on_its_nodes() -> None:

@@ -98,9 +98,11 @@ the graph between the node sets they connect, and every stage uses its
 own edges, separate from those of the main processor. The mapper onto the
 target nodes uses the edges from the node set before it, so once a
 decoder passes through a mesh its ``hidden -> data`` edges are no longer
-used. A ``GraphTransformerProcessor`` needs one fixed edge set, so on
-the target nodes it is limited to decoders with a single gridded
-dataset. A ``TransformerProcessor`` or ``TransformerBackwardMapper``
+used. A processor can also run on target nodes whose edges are built
+for each batch, such as observation rows. In a model split across GPUs,
+a ``GraphTransformerProcessor`` on such edges, or on a stage shared by
+several datasets, rebuilds its plan for exchanging nodes between GPUs on
+every call. A ``TransformerProcessor`` or ``TransformerBackwardMapper``
 groups the rows by sample for its attention, so it cannot run on the
 nodes of a tabular dataset, whose number of observations varies between
 samples. The hierarchical model does not support staged decoders.

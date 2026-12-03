@@ -95,6 +95,10 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                     "noise_matrix or noise_edges_name."
                 )
             self.decoder_noise_injector = instantiate(decoder_noise_config, _recursive_=False)
+        # Decoders that take the decoder noise (decoder_noise: false keeps e.g. a frozen pretrained decoder as is)
+        self.noise_conditioned_decoders = {
+            name for name, config in model_config.decoders.items() if config.get("decoder_noise", True)
+        }
 
     def __setstate__(self, state: dict) -> None:
         """To ensure compatibility with older checkpoints, we set ``decoder_noise_injector`` to ``None``."""
@@ -297,7 +301,10 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             )
 
             mapper_kwargs, node_cond = None, None
-            if self.decoder_noise_injector is not None:
+            if (
+                self.decoder_noise_injector is not None
+                and self.dataset2decoder[dataset_name] in self.noise_conditioned_decoders
+            ):
                 device = target_data_latent.device
                 num_target_rows = sum(shard_sizes_data) if shard_sizes_data is not None else target_data_latent.shape[0]
                 target_noise = self.decoder_noise_injector.noise_for_rows(

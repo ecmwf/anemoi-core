@@ -33,6 +33,11 @@ A sharded batch reaches the observation graph in a different row order, so the p
 not depend on row order. Each model runs with pyg-lib's neighbour search and a cap above the number of
 observations, and with the scikit-learn search, which keeps the nearest neighbours, and a cap small
 enough that observations are dropped.
+
+The ``obs_processors`` decoders run a graph transformer on the observation rows, whose edges are built for each
+batch. A split graph transformer builds a plan for exchanging nodes between ranks from its edges, so
+``test_sharded_obs_processor_follows_changing_edges`` runs a batch with the same numbers of rows in other places
+first: a plan kept from that batch would give the second batch the wrong neighbours.
 """
 
 import os
@@ -92,6 +97,12 @@ MODELS = {
         "obs_predicted": True,
         "big_decoder": "mesh",
     },
+    # A graph transformer on the observation rows, whose edges are built for each batch.
+    "obs_processor_decoder": {
+        "model_class": AnemoiModelEncProcDec,
+        "obs_predicted": True,
+        "big_decoder": "obs_processors",
+    },
 }
 # Observation rows per input window and in the target window.
 OBS_ROWS = {
@@ -107,6 +118,7 @@ EMPTY_OBS_ROWS = [name for name in OBS_ROWS if name != "observed"]
 ENSEMBLE_MODEL = {"model_class": AnemoiEnsModelEncProcDec, "obs_predicted": True}
 ENSEMBLE_BIG_DECODER_MODEL = {**ENSEMBLE_MODEL, "big_decoder": "processors"}
 ENSEMBLE_MESH_DECODER_MODEL = {**ENSEMBLE_MODEL, "big_decoder": "mesh"}
+ENSEMBLE_OBS_PROCESSOR_DECODER_MODEL = {**ENSEMBLE_MODEL, "big_decoder": "obs_processors"}
 # Observation rows (per input window, target) of the two samples of a mixed batch.
 MIXED_BATCHES = {
     "both_observed": (OBS_ROWS["observed"], OBS_ROWS["observed"]),
@@ -183,10 +195,15 @@ def _graph_config(
             ],
         },
     )
-    if big_decoder == "processors":
+    if big_decoder in ("processors", "obs_processors"):
         # Connect neighbouring grid points for the decoder's output processor.
         config.edges.append(
             edges("grid", "grid", {"_target_": "anemoi.graphs.edges.KNNEdges", "num_nearest_neighbours": 4})
+        )
+    if big_decoder == "obs_processors":
+        # Connect neighbouring observations, for each batch, for the observation decoder's output processor.
+        config.edges.append(
+            edges("obs", "obs", {"_target_": "anemoi.graphs.edges.KNNEdges", "num_nearest_neighbours": 4})
         )
     if big_decoder == "mesh":
         # A finer mesh without data between the hidden mesh and the target nodes.
@@ -360,7 +377,9 @@ def _big_decoders(config: dict, block: dict, channels: int, layout: str) -> None
     """Turn both decoders into staged decoders that use fewer channels than the hidden mesh in places.
 
     With ``layout="processors"``, the grid decoder runs a graph transformer before and after its mapper.
-    Observation rows vary by sample, so their decoder runs an MLP on each row after mapping.
+    Observation rows vary by sample, so their decoder runs an MLP on each row after mapping. With
+    ``layout="obs_processors"``, it runs a graph transformer instead, on edges between observations built for each
+    batch.
 
     With ``layout="mesh"``, the grid decoder processes on the hidden mesh, maps onto a finer mesh without data,
     processes there, maps onto the grid and changes the width with a point-wise mapper. The observation decoder
@@ -384,7 +403,7 @@ def _big_decoders(config: dict, block: dict, channels: int, layout: str) -> None
         "trainable_size": 2,
         "num_layers": 2,
     }
-    if layout == "processors":
+    if layout in ("processors", "obs_processors"):
         grid_stages = [
             {"processor": deepcopy(config["processor"])},
             {"mapper": grid_mapper, "nodes": "target"},
@@ -409,6 +428,9 @@ def _big_decoders(config: dict, block: dict, channels: int, layout: str) -> None
                 }
             },
         ]
+        if layout == "obs_processors":
+            # Edges built for each batch carry no learned features.
+            obs_stages[1] = {"processor": {**deepcopy(narrow_processor), "trainable_size": 0}}
     else:
         narrow_mapper = {
             **grid_mapper,
@@ -582,12 +604,14 @@ def _synthetic_batches(
     model: torch.nn.Module,
     obs_rows_per_window: tuple[int, ...] = OBS_ROWS_PER_WINDOW,
     obs_target_rows: int = OBS_TARGET_ROWS,
+    seed: int = 2,
 ) -> dict[str, Batch]:
     """Inputs, target forcings and the noisy target of one sample, on the whole grid.
 
-    The target forcings and the noisy target cover the predicted datasets only.
+    The target forcings and the noisy target cover the predicted datasets only. Another ``seed`` gives other values
+    and other observation positions, with the same numbers of rows.
     """
-    generator = torch.Generator().manual_seed(2)
+    generator = torch.Generator().manual_seed(seed)
     with_grid = model.test_grid_coordinates is not None
     # radians, as the graph stores them; a model without the grid gets a batch without it
     grid_coordinates = model.test_grid_coordinates.float() if with_grid else torch.zeros(NUM_GRID_POINTS, 2)
@@ -706,8 +730,22 @@ def _run_whole_model(model: dict, obs_rows: dict, max_obs_neighbours: int) -> tu
 
 
 def _check_sharded_model(
-    *, rank, world_size, device, group, model, keep_batch_sharded, neighbour_search, obs_rows=OBS_ROWS["observed"]
+    *,
+    rank,
+    world_size,
+    device,
+    group,
+    model,
+    keep_batch_sharded,
+    neighbour_search,
+    obs_rows=OBS_ROWS["observed"],
+    earlier_batch_seed=None,
 ):
+    """Compare the sharded model with the whole model on one batch.
+
+    With ``earlier_batch_seed``, the sharded model first runs a batch made with that seed, which has the same numbers
+    of rows in other places, so that anything it keeps from that batch's edges would show in the compared batch.
+    """
     del device  # CPU only: the Triton kernels have no float64 path
     # Read by anemoi-graphs whenever it builds a graph: the graph stays on the CPU, also on a GPU node.
     os.environ["ANEMOI_GRAPHS_FORCE_CPU"] = "1"
@@ -741,6 +779,12 @@ def _check_sharded_model(
     _loss(reference_out, weights, rows=None).backward()
 
     # Sharded: the same weights, the batch whole or split across the group.
+    if earlier_batch_seed is not None:
+        earlier = _synthetic_batches(reference_model, **obs_rows, seed=earlier_batch_seed)
+        if keep_batch_sharded:
+            earlier = {key: _shard_batch(batch, rank, world_size, group) for key, batch in earlier.items()}
+        with torch.no_grad():
+            _forward(sharded_model, earlier, transport, group=group)
     rows = None
     if keep_batch_sharded:
         batches = {key: _shard_batch(batch, rank, world_size, group) for key, batch in batches.items()}
@@ -813,7 +857,7 @@ def test_sharded_model_with_empty_observations_matches_whole_model(
 
 @pytest.mark.distributed
 @pytest.mark.parametrize("keep_batch_sharded", [False, True], ids=["batch_gathered", "batch_sharded"])
-@pytest.mark.parametrize("layout", ["processors", "mesh"])
+@pytest.mark.parametrize("layout", ["processors", "mesh", "obs_processors"])
 def test_sharded_ensemble_decoder_noise_matches_whole_model(
     distributed_backend, distributed_world_size, keep_batch_sharded, layout
 ):
@@ -833,6 +877,37 @@ def test_sharded_ensemble_decoder_noise_matches_whole_model(
         model={**ENSEMBLE_MODEL, "big_decoder": layout, "decoder_noise_std": 1.0},
         keep_batch_sharded=keep_batch_sharded,
         neighbour_search=NEIGHBOUR_SEARCH["pyg_all_neighbours"],
+    )
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("keep_batch_sharded", [False, True], ids=["batch_gathered", "batch_sharded"])
+@pytest.mark.parametrize("model", ["obs_processor_decoder", "ensemble_obs_processor_decoder"])
+def test_sharded_obs_processor_follows_changing_edges(
+    distributed_backend, distributed_world_size, keep_batch_sharded, model
+):
+    """A split graph transformer on observation rows uses the edges of the batch it runs on.
+
+    Its plan for exchanging nodes between ranks depends on which rows the edges connect. The sharded model first runs
+    a batch with the same numbers of rows on every rank in other places, so the split sizes match, and must then
+    match the whole model on the second batch. The ensemble case draws decoder noise for each row, as the big
+    decoder does in training.
+    """
+    if distributed_backend != "gloo":
+        pytest.skip("Float64 comparison runs on CPU only.")
+    spec = (
+        {**ENSEMBLE_OBS_PROCESSOR_DECODER_MODEL, "decoder_noise_std": 1.0}
+        if model.startswith("ensemble")
+        else MODELS[model]
+    )
+    _run_distributed_test(
+        _check_sharded_model,
+        backend=distributed_backend,
+        world_size=distributed_world_size,
+        model=spec,
+        keep_batch_sharded=keep_batch_sharded,
+        neighbour_search=NEIGHBOUR_SEARCH["pyg_all_neighbours"],
+        earlier_batch_seed=5,
     )
 
 
@@ -961,6 +1036,8 @@ def _assert_gradients_add_up(joined: dict, parts: list[dict]) -> None:
         "ensemble",
         "ensemble_big_decoder",
         "ensemble_mesh_decoder",
+        "obs_processor_decoder",
+        "ensemble_obs_processor_decoder",
     ],
 )
 def test_mixed_batch_matches_single_samples(model, batch_rows) -> None:
@@ -975,6 +1052,7 @@ def test_mixed_batch_matches_single_samples(model, batch_rows) -> None:
         "ensemble": ENSEMBLE_MODEL,
         "ensemble_big_decoder": ENSEMBLE_BIG_DECODER_MODEL,
         "ensemble_mesh_decoder": ENSEMBLE_MESH_DECODER_MODEL,
+        "ensemble_obs_processor_decoder": ENSEMBLE_OBS_PROCESSOR_DECODER_MODEL,
     }
     spec = ensemble_models.get(model) or MODELS[model]
     network = _build_model(
@@ -1008,7 +1086,9 @@ def test_mixed_batch_matches_single_samples(model, batch_rows) -> None:
 
 
 @pytest.mark.parametrize(
-    "big_decoder", [None, "processors", "mesh"], ids=["plain_decoder", "big_decoder", "mesh_decoder"]
+    "big_decoder",
+    [None, "processors", "mesh", "obs_processors"],
+    ids=["plain_decoder", "big_decoder", "mesh_decoder", "obs_processor_decoder"],
 )
 @pytest.mark.parametrize("obs_rows", list(OBS_ROWS))
 def test_ensemble_members_match_single_members(obs_rows, big_decoder) -> None:

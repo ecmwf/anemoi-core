@@ -133,11 +133,12 @@ class StagedDecoderEdges(torch.nn.ModuleDict):
     ) -> None:
         """Check that each stage has the edges and the nodes its layer needs.
 
-        A layer that reads edges needs them in the graph, and a layer that needs one fixed edge set gets a single
-        static one. A layer that keeps its nodes (the point-wise mapper) stays on one node set. A layer whose
-        attention needs the same number of rows in every sample does not run on a tabular dataset's nodes.
-        ``target_providers`` holds the providers of the mappers onto the target nodes, by dataset;
-        ``tabular_datasets`` names the datasets whose nodes change from sample to sample.
+        A layer that reads edges needs them in the graph. A processor whose edges change, because they are built per
+        batch or differ between the datasets of the decoder, is told so (``edges_change``), so that it rebuilds
+        what it keeps from its edges on every call. A layer that keeps its nodes (the point-wise mapper) stays on
+        one node set. A layer whose attention needs the same number of rows in every sample does not run on a
+        tabular dataset's nodes. ``target_providers`` holds the providers of the mappers onto the target nodes, by
+        dataset; ``tabular_datasets`` names the datasets whose nodes change from sample to sample.
         """
         for dataset_name, stages in self.routes.items():
             for stage in stages:
@@ -150,13 +151,11 @@ class StagedDecoderEdges(torch.nn.ModuleDict):
                     layer, provider, f"Stage {stage.index} of decoder '{decoder_name}'", stage.src, stage.dst
                 )
                 label = f"Stage {stage.index} of decoder '{decoder_name}' is a {type(layer).__name__}"
-                if getattr(layer, "needs_fixed_edges", False) and (
+                if hasattr(layer, "edges_change") and (
                     len(providers) > 1 or isinstance(provider, DynamicGraphProvider)
                 ):
-                    raise NotImplementedError(
-                        f"{label}, which needs one fixed edge set: run it on static nodes shared by all datasets "
-                        "of the decoder, or on the target nodes of a decoder with a single gridded dataset."
-                    )
+                    # e.g. a split GraphTransformerProcessor then builds its halo plan for every call's edges
+                    layer.edges_change = True
                 if getattr(layer, "keeps_nodes", False) and stage.src != stage.dst:
                     raise ValueError(
                         f"{label}, which keeps the nodes it is given, but maps from {stage.src!r} to "

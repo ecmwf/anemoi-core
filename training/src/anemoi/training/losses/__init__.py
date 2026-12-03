@@ -29,6 +29,7 @@ from .spectral import LogSpectralDistance
 from .spectral import PowerSpectrumLoss
 from .spectral import SpectralAMSELoss
 from .spectral import SpectralCRPSLoss
+from .tabular_edge_crps import TabularEdgeCRPSLoss
 from .variable_mapper import LossVariableMapper
 
 __all__ = [
@@ -53,6 +54,7 @@ __all__ = [
     "RMSELoss",
     "SpectralAMSELoss",
     "SpectralCRPSLoss",
+    "TabularEdgeCRPSLoss",
     "TimeAggregateLossWrapper",
     "get_loss_function",
 ]

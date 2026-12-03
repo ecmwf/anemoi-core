@@ -62,11 +62,12 @@ class BaseProcessor(nn.Module, ABC):
 
     # Whether the processor reads edges between the nodes it runs on.
     uses_edges: bool = False
-    # Whether the processor needs one fixed edge set: it reuses its plan for exchanging nodes between GPUs
-    # whenever the split sizes match, and that plan depends on which nodes the edges connect.
-    needs_fixed_edges: bool = False
     # Whether every sample must have the same number of rows, which rules out observation nodes.
     needs_equal_rows_per_sample: bool = False
+    # Whether its edges can change from one call to the next: per batch, or per dataset when several datasets share
+    # the processor. Set on the instance by the model that owns it (see StagedDecoderEdges.check_stage_layers); a
+    # processor that keeps state built from its edges then rebuilds it on every call.
+    edges_change: bool = False
 
     def __init__(
         self,
@@ -477,7 +478,6 @@ class GraphTransformerProcessor(BaseProcessor):
     """Processor."""
 
     uses_edges = True
-    needs_fixed_edges = True
 
     def __init__(
         self,
@@ -582,8 +582,12 @@ class GraphTransformerProcessor(BaseProcessor):
     ) -> Optional[HaloInfo]:
         """Return one halo plan shared by all processor layers.
 
-        The plan is kept for as long as the shard sizes stay the same, so the
-        processor graph must not change between calls.
+        The plan depends on which nodes the edges connect, but it is reused
+        whenever the shard sizes match. So it is kept between calls only while
+        the edges are fixed; with ``edges_change`` set, it is built afresh for
+        the edges of every call. Building it is collective, and every rank of
+        the group has the same ``edges_change``, so all of them take the same
+        branch.
         """
         if self.shard_strategy != "edges" or not model_is_distributed(model_comm_group):
             return None
@@ -599,10 +603,15 @@ class GraphTransformerProcessor(BaseProcessor):
         assert shard_info.edges_are_sharded(), "Halo strategy requires edges to be sharded"
 
         cache_specs = halo_cache_specs(shard_info, model_comm_group)
-        if self._cached_halo_info is not None and self._cached_halo_cache_specs == cache_specs:
+        if (
+            not self.edges_change
+            and self._cached_halo_info is not None
+            and self._cached_halo_cache_specs == cache_specs
+        ):
             return self._cached_halo_info
 
-        LOGGER.info(f"Building halo info for {self.__class__.__name__} with shard strategy 'edges'")
+        if not self.edges_change:
+            LOGGER.info(f"Building halo info for {self.__class__.__name__} with shard strategy 'edges'")
 
         bipartite_shard_info = BipartiteGraphShardInfo(
             src_nodes=shard_info.nodes,
@@ -623,8 +632,9 @@ class GraphTransformerProcessor(BaseProcessor):
             debug=ANEMOI_DEBUG_SHARDING,
         )
 
-        self._cached_halo_info = halo_info
-        self._cached_halo_cache_specs = cache_specs
+        if not self.edges_change:
+            self._cached_halo_info = halo_info
+            self._cached_halo_cache_specs = cache_specs
         return halo_info
 
     def forward(

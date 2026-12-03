@@ -20,6 +20,7 @@ from pydantic import Discriminator
 from pydantic import Field
 from pydantic import NonNegativeFloat
 from pydantic import NonNegativeInt
+from pydantic import PositiveFloat
 from pydantic import PositiveInt
 from pydantic import Tag
 from pydantic import field_validator
@@ -382,6 +383,22 @@ class GraphEdgeCRPSLossSchema(GraphScoreLossSchema):
     alpha: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
+class TabularEdgeCRPSLossSchema(EnsembleScoreLossSchema):
+    """Neighbourhood (edge) CRPS for tabular observations, see ``TabularEdgeCRPSLoss``."""
+
+    target_: Literal["anemoi.training.losses.TabularEdgeCRPSLoss"] = Field(..., alias="_target_")
+    alpha: float = Field(default=0.95, ge=0.0, le=1.0)
+    "Fair (1) to standard (0) CRPS interpolation."
+    num_neighbours: PositiveInt = 8
+    "Maximum number of neighbours per report."
+    min_distance_km: NonNegativeFloat = 2.0
+    "Neighbours at this distance or closer are left out (co-located reports)."
+    max_distance_km: PositiveFloat = 150.0
+    "Neighbours farther than this are left out."
+    ignore_nans: bool = True
+    "Must be true: observations are missing for many variables."
+
+
 class GraphEdgeEnergyScoreLossSchema(GraphScoreLossSchema):
     target_: Literal["anemoi.training.losses.GraphEdgeEnergyScoreLoss"] = Field(..., alias="_target_")
     loss_graph: GraphScoreGraphSchema
@@ -649,6 +666,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.EnergyScoreLoss": "energy_score",
     "anemoi.training.losses.GraphVariogramScoreLoss": "graph_variogram_score",
     "anemoi.training.losses.GraphEdgeCRPSLoss": "graph_edge_crps",
+    "anemoi.training.losses.TabularEdgeCRPSLoss": "tabular_edge_crps",
     "anemoi.training.losses.GraphEdgeEnergyScoreLoss": "graph_edge_energy_score",
     "anemoi.training.losses.FourierCorrelationLoss": "spectral",
     "anemoi.training.losses.LogSpectralDistance": "spectral",
@@ -690,6 +708,7 @@ class CombinedLossSchema(BaseLossSchema):
             | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
             | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
             | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
+            | Annotated[TabularEdgeCRPSLossSchema, Tag("tabular_edge_crps")]
             | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
             | Annotated[SpectralLossSchema, Tag("spectral")]
             | Annotated[MultiScaleLossSchema, Tag("multiscale")]
@@ -751,6 +770,7 @@ LossSchemas = Annotated[
     | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
     | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
     | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
+    | Annotated[TabularEdgeCRPSLossSchema, Tag("tabular_edge_crps")]
     | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
     | Annotated[SpectralLossSchema, Tag("spectral")]
     | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")]
@@ -860,8 +880,8 @@ class BaseTrainingSchema(BaseModel):
     "Config for gradient clipping."
     strategy: StrategySchemas
     "Strategy to use."
-    training_loss: DatasetDict[LossSchemas]
-    "Training loss configuration."
+    training_loss: DatasetDict[LossSchemas | None]
+    "Training loss configuration. A dataset set to null gets no loss and no metrics (e.g. a frozen, input-only one)."
     weight_averaging: WeightAveragingSchema | None = Field(default=None)
     "Config for weight averaging (SWA or EMA). Set to null to disable."
     loss_gradient_scaling: bool = False

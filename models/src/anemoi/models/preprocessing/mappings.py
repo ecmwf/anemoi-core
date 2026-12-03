@@ -96,14 +96,15 @@ def boxcox_converter(x, lambd=0.5, clip_negative=False):
         Whether to clip negative values to 0. Default is False.
     """
 
-    # Check domain of input
+    # Check domain of input. NaNs (missing observations) pass through: only out-of-domain values fail.
     if lambd == 0:
-        assert x.gt(0.0).all(), "input x must be strictly positive for parameter lambd == 0"
+        assert not x.le(0.0).any(), "input x must be strictly positive for parameter lambd == 0"
     else:
         if clip_negative:
             x = torch.clamp_(x, min=0.0)
         else:
-            assert x.ge(0.0).all(), (
+            has_negative = bool(x.lt(0.0).any())
+            assert not has_negative, (
                 "input x must me greater or equal to 0, or use with clip_negative=True to clip negative values to 0"
             )
 
@@ -141,7 +142,9 @@ def power_transform(x, lambd=0.33, clip_negative=False, tangent_linear_above_one
     if clip_negative:
         x = torch.clamp_(x, min=0.0)
     else:
-        assert x.ge(0.0).all(), (
+        # NaNs (missing observations) pass through: only negative values fail.
+        has_negative = bool(x.lt(0.0).any())
+        assert not has_negative, (
             "Power transform input x must satisfy x >= 0, or use with clip_negative=True to clip negative values to 0."
         )
     if tangent_linear_above_one:
