@@ -51,4 +51,4 @@ jobs:
             ${{ inputs.pytest_cmd }}
             deactivate
           sbatch_options: ${{ inputs.sbatch_options }}
-          troika_user: ${{ secrets.HPC_CI_INTEGRATION_USER }}
+          troika_user: citester
