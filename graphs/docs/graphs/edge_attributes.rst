@@ -55,6 +55,28 @@ latitude and longitude coordinates of the source and target nodes.
    same version of `anemoi-graphs` is used for both training and
    inference/finetuning to avoid compatibility issues.
 
+**********************
+ Local edge direction
+**********************
+
+The `local edge direction` is a 2D unit vector (east, north) pointing
+from the target node towards the source node, measured against the
+target node's own east and north. These are the axes of the wind
+components, and an edge with the same compass bearing gets the same
+vector at every longitude. `EdgeDirection` measures the direction
+against axes fixed at the North Pole instead, so its vector for the same
+bearing turns with the target node's longitude.
+
+.. code:: yaml
+
+   edges:
+     - source_name: ...
+       target_name: ...
+       edge_builders: ...
+       attributes:
+         edge_dirs:
+            _target_: anemoi.graphs.edges.attributes.EdgeDirectionLocal
+
 ***********************
  Directional Harmonics
 ***********************

@@ -16,6 +16,7 @@ from anemoi.graphs.edges.attributes import AttributeFromSourceNode
 from anemoi.graphs.edges.attributes import AttributeFromTargetNode
 from anemoi.graphs.edges.attributes import DirectionalHarmonics
 from anemoi.graphs.edges.attributes import EdgeDirection
+from anemoi.graphs.edges.attributes import EdgeDirectionLocal
 from anemoi.graphs.edges.attributes import EdgeLength
 from anemoi.graphs.edges.attributes import GaussianDistanceWeights
 from anemoi.graphs.edges.attributes import RadialBasisFeatures
@@ -23,15 +24,35 @@ from anemoi.graphs.edges.attributes import RadialBasisFeatures
 TEST_EDGES = ("test_nodes", "to", "test_nodes")
 
 
+@pytest.mark.parametrize("edge_attr_cls", [EdgeDirection, EdgeDirectionLocal])
 @pytest.mark.parametrize("norm", ["l1", "l2", "unit-max", "unit-std", "unit-range"])
-def test_directional_features(graph_nodes_and_edges, norm):
+def test_directional_features(edge_attr_cls, graph_nodes_and_edges, norm):
     """Test EdgeDirection compute method."""
-    edge_attr_builder = EdgeDirection(norm=norm)
+    edge_attr_builder = edge_attr_cls(norm=norm)
     edge_index = graph_nodes_and_edges[TEST_EDGES].edge_index
     source_nodes = graph_nodes_and_edges[TEST_EDGES[0]]
     target_nodes = graph_nodes_and_edges[TEST_EDGES[2]]
     edge_attr = edge_attr_builder(x=(source_nodes, target_nodes), edge_index=edge_index)
     assert isinstance(edge_attr, torch.Tensor)
+
+
+@pytest.mark.parametrize("lat", [-80.0, -30.0, 0.0, 45.0, 85.0])
+@pytest.mark.parametrize("lon", [-180.0, -90.0, 0.0, 30.0, 135.0])
+def test_local_edge_direction_is_east_and_north_at_the_target(lat, lon):
+    """A source a small step away along a bearing gives (sin, cos) of that bearing, at any position."""
+    bearings = torch.deg2rad(torch.arange(0.0, 360.0, 30.0, dtype=torch.float64))
+    step = 1e-5
+    target = torch.deg2rad(torch.tensor([[lat, lon]], dtype=torch.float64)).repeat(len(bearings), 1)
+    offset = torch.stack(
+        [step * torch.cos(bearings), step * torch.sin(bearings) / torch.cos(target[:, 0])],
+        dim=1,
+    )
+    source = target + offset
+
+    edge_dirs = EdgeDirectionLocal()._compute_edge_attribute(x_i=target, x_j=source)
+
+    expected = torch.stack([torch.sin(bearings), torch.cos(bearings)], dim=1)
+    torch.testing.assert_close(edge_dirs, expected, atol=1e-4, rtol=0)
 
 
 @pytest.mark.parametrize("edge_attr_cls", [EdgeLength, GaussianDistanceWeights])

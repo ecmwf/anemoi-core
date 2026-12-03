@@ -151,6 +151,21 @@ class BaseEdgeAttributeBuilder(MessagePassing, NormaliserMixin, ABC):
         return self.normalise(edge_features, index, dim_size)
 
 
+def bearing_components(
+    x_i: torch.Tensor, x_j: torch.Tensor, idx_lat: int = 0, idx_lon: int = 1
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """North and east parts of the bearing from each x_i towards its x_j, at x_i.
+
+    Positions are latitude and longitude in radians. Both parts are scaled by the same positive
+    number, so atan2(east, north) is the compass bearing, clockwise from north.
+    """
+    lat_i, lat_j = x_i[:, idx_lat], x_j[:, idx_lat]
+    dlon = x_j[:, idx_lon] - x_i[:, idx_lon]
+    north = torch.cos(lat_i) * torch.sin(lat_j) - torch.sin(lat_i) * torch.cos(lat_j) * torch.cos(dlon)
+    east = torch.sin(dlon) * torch.cos(lat_j)
+    return north, east
+
+
 class BasePositionalBuilder(BaseEdgeAttributeBuilder, ABC):
     """Base class for positional edge attribute builders.
 
@@ -196,6 +211,31 @@ class EdgeDirection(BasePositionalBuilder):
     def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
         edge_dirs = compute_directions(source_coords=x_j, target_coords=x_i)
         return edge_dirs
+
+
+class EdgeDirectionLocal(BasePositionalBuilder):
+    """Computes the edge direction as east and north components at the target node.
+
+    The direction points from the target node towards the source node and has length 1. It is
+    measured against the target node's own east and north, the axes in which wind components are
+    given, so it is the same for an edge of the same bearing at any longitude.
+    """
+
+    name: str = "edge_direction_local"
+
+    @property
+    def ndim(self) -> int:
+        """Number of output features produced per edge.
+
+        Used by the dynamic graph providers to size the edge feature dimension at construction time (before any edges
+        exist).
+        """
+        return 2
+
+    def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
+        north, east = bearing_components(x_i, x_j, self._idx_lat, self._idx_lon)
+        length = torch.clamp(torch.sqrt(east**2 + north**2), min=1e-12)
+        return torch.stack([east / length, north / length], dim=1)
 
 
 class DirectionalHarmonics(EdgeDirection):
@@ -278,18 +318,8 @@ class Azimuth(BasePositionalBuilder):
     name: str = "azimuth"
 
     def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
-        # Forward bearing. x_i, x_j must be radians.
-        a11 = torch.cos(x_i[:, self._idx_lat]) * torch.sin(x_j[:, self._idx_lat])
-        a12 = (
-            torch.sin(x_i[:, self._idx_lat])
-            * torch.cos(x_j[:, self._idx_lat])
-            * torch.cos(x_j[..., self._idx_lon] - x_i[..., self._idx_lon])
-        )
-        a1 = a11 - a12
-        a2 = torch.sin(x_j[..., self._idx_lon] - x_i[..., self._idx_lon]) * torch.cos(x_j[:, self._idx_lat])
-        edge_dirs = torch.atan2(a2, a1)
-
-        return edge_dirs
+        north, east = bearing_components(x_i, x_j, self._idx_lat, self._idx_lon)
+        return torch.atan2(east, north)
 
 
 class BaseBooleanEdgeAttributeBuilder(BaseEdgeAttributeBuilder, ABC):

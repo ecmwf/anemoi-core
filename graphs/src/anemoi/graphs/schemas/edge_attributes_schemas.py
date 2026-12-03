@@ -20,6 +20,7 @@ from anemoi.utils.schemas import BaseModel
 class ImplementedEdgeAttributeSchema(str, Enum):
     edge_length = "anemoi.graphs.edges.attributes.EdgeLength"
     edge_dirs = "anemoi.graphs.edges.attributes.EdgeDirection"
+    edge_dirs_local = "anemoi.graphs.edges.attributes.EdgeDirectionLocal"
     directional_harmonics = "anemoi.graphs.edges.attributes.DirectionalHarmonics"
     azimuth = "anemoi.graphs.edges.attributes.Azimuth"
     gaussian_weights = "anemoi.graphs.edges.attributes.GaussianDistanceWeights"
