@@ -18,13 +18,12 @@ from scipy.spatial import QhullError
 from torch_geometric.data.storage import NodeStorage
 
 from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
-from anemoi.graphs.edges.builders.masking import NodeMaskingMixin
 from anemoi.graphs.generate.transforms import latlon_rad_to_cartesian_np
 
 LOGGER = logging.getLogger(__name__)
 
 
-class SphericalDelaunayEdges(BaseEdgeConnectionBuilder, NodeMaskingMixin):
+class SphericalDelaunayEdges(BaseEdgeConnectionBuilder):
     """Same-level mesh edges from a spherical Delaunay triangulation.
 
     Intended for node sets without a regular structure, such as
@@ -39,6 +38,11 @@ class SphericalDelaunayEdges(BaseEdgeConnectionBuilder, NodeMaskingMixin):
     et al., "Njord: A Probabilistic Graph Neural Network for Ensemble Ocean
     Forecasting".
 
+    The triangulation always covers the whole node set. Each triangle side gives
+    an edge in each direction, and the masks then filter the directed edges: an
+    edge is kept if it starts at a node in the source mask and ends at a node in
+    the target mask. The two masks can differ, and can even be disjoint.
+
     Parameters
     ----------
     source_name : str
@@ -46,16 +50,17 @@ class SphericalDelaunayEdges(BaseEdgeConnectionBuilder, NodeMaskingMixin):
     target_name : str
         The name of the target nodes. Must match `source_name`.
     source_mask_attr_name : str | None
-        The name of the source mask attribute to filter edge connections.
+        The name of the mask attribute that the edges must start at.
     target_mask_attr_name : str | None
-        The name of the target mask attribute to filter edge connections.
+        The name of the mask attribute that the edges must end at.
     """
 
     def __init__(
         self,
         source_name: str,
         target_name: str,
-        **kwargs,
+        source_mask_attr_name: str | None = None,
+        target_mask_attr_name: str | None = None,
     ) -> None:
         if source_name != target_name:
             raise ValueError(
@@ -64,7 +69,7 @@ class SphericalDelaunayEdges(BaseEdgeConnectionBuilder, NodeMaskingMixin):
                 f"between sets."
             )
 
-        super().__init__(source_name, target_name, **kwargs)
+        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name)
 
     def compute_edge_index_from_coords(self, source_coords: torch.Tensor, target_coords: torch.Tensor) -> torch.Tensor:
         """Compute the edge index directly from the coordinates of the nodes.
@@ -106,14 +111,22 @@ class SphericalDelaunayEdges(BaseEdgeConnectionBuilder, NodeMaskingMixin):
         return np.unique(np.sort(pairs, axis=1), axis=0)
 
     def compute_edge_index(self, source_nodes: NodeStorage, target_nodes: NodeStorage) -> torch.Tensor:
-        """Compute the edge indices based on Delaunay triangulation of the given nodes."""
-        latlons, _ = self.get_node_coordinates(source_nodes, target_nodes)
-        xyz = latlon_rad_to_cartesian_np(latlons.detach().cpu().numpy().astype(np.float64))
+        """Compute the edge indices based on Delaunay triangulation of the given nodes.
+
+        The whole node set is triangulated, and the directed edges are then filtered
+        with the source and target masks.
+        """
+        xyz = latlon_rad_to_cartesian_np(source_nodes.x.detach().cpu().numpy().astype(np.float64))
 
         pairs = self._get_delaunay_pairs(xyz)
 
         # Edges are directed in anemoi. Add both directions.
         edge_index = np.concatenate([pairs.T, pairs[:, ::-1].T], axis=1)
 
-        edge_index = torch.from_numpy(np.ascontiguousarray(edge_index))
-        return self.undo_masking_edge_index(edge_index, source_nodes, target_nodes)
+        keep = np.ones(edge_index.shape[1], dtype=bool)
+        if self.source_mask_attr_name is not None:
+            keep &= source_nodes[self.source_mask_attr_name].squeeze(-1).cpu().numpy()[edge_index[0]]
+        if self.target_mask_attr_name is not None:
+            keep &= target_nodes[self.target_mask_attr_name].squeeze(-1).cpu().numpy()[edge_index[1]]
+
+        return torch.from_numpy(np.ascontiguousarray(edge_index[:, keep]))

@@ -19,13 +19,14 @@ EDGES_NAME = ("test_nodes", "to", "test_nodes")
 
 @pytest.fixture
 def graph_with_scattered_nodes() -> HeteroData:
-    """Graph with 100 nodes scattered over the globe, half of them masked in."""
+    """Graph with 100 nodes scattered over the globe, with two disjoint interleaved masks."""
     rng = np.random.default_rng(42)
     num_nodes = 100
     coords = np.stack([np.arcsin(rng.uniform(-1, 1, num_nodes)), rng.uniform(-np.pi, np.pi, num_nodes)], axis=1)
     graph = HeteroData()
     graph["test_nodes"].x = torch.tensor(coords, dtype=torch.float32)
-    graph["test_nodes"].mask = torch.tensor([True] * 50 + [False] * 50).unsqueeze(-1)
+    graph["test_nodes"].even = (torch.arange(num_nodes) % 2 == 0).unsqueeze(-1)
+    graph["test_nodes"].odd = ~graph["test_nodes"].even
     return graph
 
 
@@ -54,16 +55,28 @@ def test_delaunay(graph_with_scattered_nodes: HeteroData):
     assert all(src != dst for src, dst in edges)
 
 
-def test_delaunay_with_mask(graph_with_scattered_nodes: HeteroData):
-    """Test SphericalDelaunayEdges only connects the nodes inside the mask."""
-    graph = SphericalDelaunayEdges("test_nodes", "test_nodes", source_mask_attr_name="mask").update_graph(
-        graph_with_scattered_nodes
-    )
+@pytest.mark.parametrize(
+    ("source_mask", "target_mask"),
+    [("even", None), (None, "even"), ("even", "even"), ("even", "odd"), ("odd", "even")],
+)
+def test_delaunay_with_mask(graph_with_scattered_nodes: HeteroData, source_mask: str | None, target_mask: str | None):
+    """Test SphericalDelaunayEdges keeps the triangulation edges that start in the source mask and end in the target mask."""
+    nodes = graph_with_scattered_nodes["test_nodes"]
+    all_edge_index = SphericalDelaunayEdges("test_nodes", "test_nodes").compute_edge_index(nodes, nodes)
+    expected = {
+        (src, dst)
+        for src, dst in all_edge_index.T.tolist()
+        if (source_mask is None or nodes[source_mask][src].item())
+        and (target_mask is None or nodes[target_mask][dst].item())
+    }
 
-    mask = graph["test_nodes"].mask.squeeze()
-    edge_index = graph[EDGES_NAME].edge_index.long()
-    assert edge_index.shape[1] > 0
-    assert mask[edge_index].all(), "Edges should not touch the nodes masked out."
+    graph = SphericalDelaunayEdges(
+        "test_nodes", "test_nodes", source_mask_attr_name=source_mask, target_mask_attr_name=target_mask
+    ).update_graph(graph_with_scattered_nodes)
+
+    edges = {tuple(edge) for edge in graph[EDGES_NAME].edge_index.T.tolist()}
+    assert len(expected) > 0
+    assert edges == expected
 
 
 def test_fail_too_few_nodes():
@@ -74,8 +87,7 @@ def test_fail_too_few_nodes():
 
 def test_fail_degenerate_nodes():
     """Test SphericalDelaunayEdges fails with a clear message on coplanar nodes."""
-    equator = np.stack(
-        [np.cos(np.linspace(0, 2 * np.pi, 10)), np.sin(np.linspace(0, 2 * np.pi, 10)), np.zeros(10)], axis=1
-    )
+    angles = np.linspace(0, 2 * np.pi, 10, endpoint=False)
+    equator = np.stack([np.cos(angles), np.sin(angles), np.zeros(10)], axis=1)
     with pytest.raises(ValueError, match="degenerate"):
         SphericalDelaunayEdges._get_delaunay_pairs(equator)
