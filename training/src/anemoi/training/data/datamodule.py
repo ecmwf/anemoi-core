@@ -94,6 +94,7 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
         check_tendency_reference(
             references,
             {name: dataset_config.get("tendency_statistics_file") for name, dataset_config in data_config.items()},
+            {name: dataset_config.get("forcing") or [] for name, dataset_config in data_config.items()},
         )
 
         stats_by_dataset: dict[str, dict | None] = {}

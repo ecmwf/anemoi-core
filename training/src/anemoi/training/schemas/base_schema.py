@@ -386,8 +386,9 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
             check_tendency_reference(
                 tendency_reference,
                 {name: dataset.tendency_statistics_file for name, dataset in datasets.items()},
+                {name: dataset.forcing for name, dataset in datasets.items()},
             )
-        except ValueError as error:
+        except (ValueError, NotImplementedError) as error:
             # The message goes in the context: braces in a message template would be read as placeholders.
             error_type, template = "invalid_tendency_reference", "{message}"
             raise PydanticCustomError(error_type, template, {"message": str(error)}) from error

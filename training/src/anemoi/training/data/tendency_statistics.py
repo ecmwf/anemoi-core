@@ -15,6 +15,7 @@ import numpy as np
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
 TENDENCY_STATISTICS_KEYS = ("mean", "minimum", "maximum", "stdev")
 
@@ -57,11 +58,12 @@ def load_tendency_statistics(path: str, variables: list[str]) -> dict[str, np.nd
 def check_tendency_reference(
     tendency_reference: Mapping[str, str],
     tendency_statistics_files: Mapping[str, str | None],
+    forcings: Mapping[str, Sequence[str]],
 ) -> None:
     """Check ``model.tendency_reference`` against the configured datasets.
 
     This ensures that all referenced datasets exist and that datasets with a reference from another
-    dataset have a corresponding tendency statistics file. The model checks the rest at construction.
+    dataset have a corresponding tendency statistics file and at least one forcing.
     """
     datasets = list(tendency_statistics_files)
     unknown = sorted({*tendency_reference, *tendency_reference.values()} - set(datasets))
@@ -76,3 +78,14 @@ def check_tendency_reference(
             "(model.tendency_reference) and need data.datasets.<name>.tendency_statistics_file."
         )
         raise ValueError(msg)
+    # Such a dataset has no prognostics (the model rejects them), so its forcings are its only inputs.
+    without_inputs = sorted(target for target in other_references if not forcings.get(target))
+    if without_inputs:
+        msg = (
+            f"Datasets {without_inputs} take their tendency reference from another dataset and have no input "
+            "variables (data.datasets.<name>.forcing is empty). This is not supported: training would work, but "
+            "anemoi-inference cannot run such a checkpoint, as it reads a dataset's grid from its inputs. Add a "
+            "forcing (e.g. lsm or the sin/cos of latitude and longitude). If you would like to run a training "
+            "without forcings, this will need a fix in anemoi-inference."
+        )
+        raise NotImplementedError(msg)
