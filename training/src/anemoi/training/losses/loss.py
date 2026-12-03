@@ -133,15 +133,18 @@ def _wrap_inside_variable_mapper(
     The filter is moved outside the new wrapper, so the wrapper only smooths or aggregates the
     selected variables, not the full target (e.g. DATA_FULL with forcings). Done at every wrapper,
     this keeps the filter outermost however the wrappers are nested. The scalers are already
-    filtered and attached to the shared inner loss.
+    filtered and attached to the shared inner loss. A checkpoint around the filter moves inside
+    with it, so it still recomputes the inner loss.
     """
-    if not isinstance(inner_loss, LossVariableMapper):
+    checkpointed = isinstance(inner_loss, CheckpointedLoss) and isinstance(inner_loss.loss, LossVariableMapper)
+    mapper = inner_loss.loss if checkpointed else inner_loss
+    if not isinstance(mapper, LossVariableMapper):
         return build_wrapper(inner_loss)
 
-    wrapper = build_wrapper(inner_loss.loss)
-    inner_loss.loss = wrapper
-    inner_loss.supports_sharding = wrapper.supports_sharding
-    return inner_loss
+    wrapper = build_wrapper(CheckpointedLoss(mapper.loss) if checkpointed else mapper.loss)
+    mapper.loss = wrapper
+    mapper.supports_sharding = wrapper.supports_sharding
+    return mapper
 
 
 def _build_wrapped_loss(
@@ -197,7 +200,8 @@ def get_loss_function(
     config : DictConfig
         Loss function configuration, should include `scalers` if scalers are to be added to the loss function.
         With `gradient_checkpointing: true` the loss is wrapped in a `CheckpointedLoss`, which recomputes it in the
-        backward pass. The variable selection stays outside it.
+        backward pass, variable selection included. Inside a multiscale or time-aggregate wrapper the selection
+        stays outside the wrapper and the checkpoint covers the loss inside it.
     scalers : TENSOR_SPEC, optional,
         Scalers which can be added to the loss function. Defaults to None., by default None
         If a scaler is to be added to the loss, ensure it is in `scalers` in the loss config.
@@ -235,7 +239,7 @@ def get_loss_function(
         **kwargs,
     )
     if recompute_in_backward:
-        loss_function = _wrap_inside_variable_mapper(loss_function, CheckpointedLoss)
+        loss_function = CheckpointedLoss(loss_function)
     return loss_function
 
 

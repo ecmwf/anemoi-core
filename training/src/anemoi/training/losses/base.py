@@ -21,6 +21,7 @@ from typing import Literal
 
 import torch
 from torch import nn
+from torch.autograd.graph import saved_tensors_hooks
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch.utils.checkpoint import checkpoint
 
@@ -499,7 +500,16 @@ class CheckpointedLoss(BaseLossWrapper):
         return self.loss.name
 
     def forward(self, pred: "Source", target: "Source", *args: Any, **kwargs: Any) -> torch.Tensor:
-        return checkpoint(self.loss, pred, target, *args, use_reentrant=False, **kwargs)
+        # Inside a checkpointed parent (the training module checkpoints the whole loss computation), the
+        # parent would store what this checkpoint keeps for its rerun, and rebuild it in the backward pass
+        # by rerunning the whole parent, every other loss included. Kept as they are, the parent has
+        # nothing to rerun. The inputs themselves are held by the checkpoint either way.
+        with saved_tensors_hooks(_keep_as_is, _keep_as_is):
+            return checkpoint(self.loss, pred, target, *args, use_reentrant=False, **kwargs)
+
+
+def _keep_as_is(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor
 
 
 class FunctionalLoss(BaseLoss):

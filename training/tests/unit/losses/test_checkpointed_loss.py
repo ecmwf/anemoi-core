@@ -90,11 +90,14 @@ def _value_and_grad(loss: torch.nn.Module, outer_checkpoint: bool) -> tuple[torc
     return value.detach(), pred.grad
 
 
-def test_checkpoint_key_wraps_the_loss_inside_the_variable_selection() -> None:
-    data_indices = IndexCollection(
+def _data_indices() -> IndexCollection:
+    return IndexCollection(
         DictConfig({"forcing": ["forcing"], "diagnostic": [], "target": ["imerg"]}),
         {"tp": 0, "forcing": 1, "imerg": 2},
     )
+
+
+def test_checkpoint_key_wraps_the_loss_and_its_variable_selection() -> None:
     loss = get_loss_function(
         DictConfig(
             {
@@ -106,16 +109,40 @@ def test_checkpoint_key_wraps_the_loss_inside_the_variable_selection() -> None:
             },
         ),
         scalers={"dynamic": (VARIABLE, torch.tensor([2.0, 7.0, 11.0]))},
-        data_indices=data_indices,
+        data_indices=_data_indices(),
     )
 
-    assert isinstance(loss, LossVariableMapper)
-    assert isinstance(loss.loss, CheckpointedLoss)
+    # The selected copies of prediction and target are rebuilt in the backward pass instead of kept.
+    assert isinstance(loss, CheckpointedLoss)
+    assert isinstance(loss.loss, LossVariableMapper)
     assert isinstance(loss.loss.loss, MSELoss)
-    assert loss.loss.name == loss.loss.loss.name
-    # The scaler was attached to the leaf loss and is shared with the wrappers around it.
-    assert loss.loss.scaler is loss.loss.loss.scaler
-    assert "dynamic" in loss.loss.loss.scaler
+    assert loss.name == loss.loss.name
+    # The scaler was filtered to the selected variable, attached to the leaf loss and shared with the wrappers.
+    assert loss.scaler is loss.loss.loss.scaler
+    torch.testing.assert_close(loss.loss.loss.scaler.tensors["dynamic"][1], torch.tensor([2.0]))
+
+
+def test_checkpoint_inside_a_wrapper_keeps_the_variable_selection_outermost() -> None:
+    loss = get_loss_function(
+        DictConfig(
+            {
+                "_target_": "anemoi.training.losses.aggregate.TimeAggregateLossWrapper",
+                "time_aggregation_types": ["diff"],
+                "loss_fn": {
+                    "_target_": "anemoi.training.losses.MSELoss",
+                    "predicted_variables": ["tp"],
+                    "target_variables": ["imerg"],
+                    "gradient_checkpointing": True,
+                },
+            },
+        ),
+        data_indices=_data_indices(),
+    )
+
+    # The wrapper aggregates only the selected variables, and the checkpoint covers the loss inside it.
+    assert isinstance(loss, LossVariableMapper)
+    assert isinstance(loss.loss.loss, CheckpointedLoss)
+    assert isinstance(loss.loss.loss.loss, MSELoss)
 
 
 def test_checkpoint_key_defaults_to_no_wrapper() -> None:
@@ -165,8 +192,8 @@ def test_checkpointed_sub_losses_give_the_same_value_and_gradient(
         (False, False, 1),
         (True, False, 2),
         (False, True, 2),
-        # Forward, rerun of the outer checkpoint, then the rerun of the sub-loss itself in the backward pass.
-        (True, True, 3),
+        # The outer checkpoint has nothing of its own to rebuild, so only the sub-loss reruns.
+        (True, True, 2),
     ],
 )
 def test_checkpointed_sub_losses_are_recomputed_in_the_backward_pass(
@@ -190,10 +217,6 @@ def test_checkpointed_sub_losses_are_recomputed_in_the_backward_pass(
 
 
 def test_check_loss_tree_finds_variable_selection_inside_checkpointed_combined_loss() -> None:
-    data_indices = IndexCollection(
-        DictConfig({"forcing": ["forcing"], "diagnostic": [], "target": ["imerg"]}),
-        {"tp": 0, "forcing": 1, "imerg": 2},
-    )
     loss = get_loss_function(
         DictConfig(
             {
@@ -208,7 +231,7 @@ def test_check_loss_tree_finds_variable_selection_inside_checkpointed_combined_l
                 ],
             },
         ),
-        data_indices=data_indices,
+        data_indices=_data_indices(),
     )
 
     check_loss_tree_variable_units(loss, {"tp": {"units": "kg m**-2"}, "imerg": {"units": "kg m**-2"}})

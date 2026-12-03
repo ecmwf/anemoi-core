@@ -10,7 +10,7 @@ datasets:
     multiscale_config: null  # null = single scale, no smoothing
     weights: [1.0]
     # recompute this loss in the backward pass instead of keeping its intermediate results;
-    # set on per_scale_loss, each scale is recomputed on its own, one scale at a time
+    # set on per_scale_loss instead, each scale is recomputed on its own, which keeps the least in memory
     gradient_checkpointing: False
     per_scale_loss:
       _target_: anemoi.training.losses.CRPS
