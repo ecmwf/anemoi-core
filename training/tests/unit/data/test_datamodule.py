@@ -167,26 +167,6 @@ def test_tendency_statistics_file_replaces_tendency_statistics_for_every_lead_ti
     reader.statistics_tendencies.assert_not_called()
 
 
-def test_reference_from_another_dataset_needs_tendency_statistics_file(mocker: MockFixture) -> None:
-    """Tendencies against another dataset cannot use the dataset's own tendency statistics."""
-    datamodule = _make_datamodule(Forecaster(multistep_input=1, multistep_output=1, timestep="6h"))
-    _attach_statistics_reader(datamodule, mocker)
-    datamodule.config.data.datasets.lres = {}
-    datamodule.config.model.tendency_reference = {"data": "lres"}
-
-    with pytest.raises(ValueError, match=r"Datasets \['data'\] take their tendency reference from another dataset"):
-        _ = datamodule.statistics_tendencies
-
-
-def test_tendency_reference_to_an_unknown_dataset_is_rejected(mocker: MockFixture) -> None:
-    datamodule = _make_datamodule(Forecaster(multistep_input=1, multistep_output=1, timestep="6h"))
-    _attach_statistics_reader(datamodule, mocker)
-    datamodule.config.model.tendency_reference = {"hres": "data"}
-
-    with pytest.raises(ValueError, match=r"model.tendency_reference names \['hres'\], which are not datasets"):
-        _ = datamodule.statistics_tendencies
-
-
 @pytest.mark.parametrize(
     "rollout",
     [

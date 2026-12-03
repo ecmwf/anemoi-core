@@ -380,14 +380,16 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
         if not tendency_reference:
             return self
         from anemoi.training.data.tendency_statistics import check_tendency_reference
+        from anemoi.training.utils.inference_support import check_inference_support
 
         datasets = self.data.datasets or {}
         try:
             check_tendency_reference(
                 tendency_reference,
                 {name: dataset.tendency_statistics_file for name, dataset in datasets.items()},
-                {name: dataset.forcing for name, dataset in datasets.items()},
             )
+            # Such a dataset has no prognostics (the model rejects them), so its forcings are its only inputs.
+            check_inference_support(tendency_reference, {name: dataset.forcing for name, dataset in datasets.items()})
         except (ValueError, NotImplementedError) as error:
             # The message goes in the context: braces in a message template would be read as placeholders.
             error_type, template = "invalid_tendency_reference", "{message}"

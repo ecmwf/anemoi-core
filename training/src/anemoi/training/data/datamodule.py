@@ -25,7 +25,6 @@ from anemoi.training.data.loading import DataLoadingPolicy
 from anemoi.training.data.multidataset import MultiDataset
 from anemoi.training.data.readers import create_reader
 from anemoi.training.data.relative_time_indices import compute_relative_date_indices
-from anemoi.training.data.tendency_statistics import check_tendency_reference
 from anemoi.training.data.tendency_statistics import load_tendency_statistics
 from anemoi.training.schemas.base_schema import BaseSchema
 from anemoi.training.tasks.base import BaseTask
@@ -83,19 +82,10 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
         """Return tendency statistics from all training datasets.
 
         A dataset that sets ``data.datasets.<name>.tendency_statistics_file`` takes them from that file, the
-        same for every lead time; the others from their reader. A dataset that takes its tendency
-        reference from another dataset (``model.tendency_reference``) must set the file: its own
-        tendency statistics describe changes over time, not differences to the other dataset.
+        same for every lead time; the others from their reader.
         """
         lead_times = [frequency_to_string(step) for step in self.task.get_output_offsets()]
         data_config = get_multiple_datasets_config(self.config.data)
-
-        references = self.config.model.get("tendency_reference") or {}
-        check_tendency_reference(
-            references,
-            {name: dataset_config.get("tendency_statistics_file") for name, dataset_config in data_config.items()},
-            {name: dataset_config.get("forcing") or [] for name, dataset_config in data_config.items()},
-        )
 
         stats_by_dataset: dict[str, dict | None] = {}
         for dataset_name, reader in self.ds_train.data_readers.items():

@@ -50,7 +50,6 @@ def test_a_file_without_a_statistic_is_rejected(tmp_path: Path) -> None:
 
 
 FILES = {"lres": None, "hres": "hres_minus_lres.npz"}
-FORCINGS = {"lres": ["2t"], "hres": ["lsm"]}
 
 
 @pytest.mark.parametrize(
@@ -59,7 +58,7 @@ FORCINGS = {"lres": ["2t"], "hres": ["lsm"]}
     ids=["none", "other_dataset", "itself", "itself_without_file"],
 )
 def test_valid_tendency_references_pass(tendency_reference: dict[str, str]) -> None:
-    check_tendency_reference(tendency_reference, FILES, FORCINGS)
+    check_tendency_reference(tendency_reference, FILES)
 
 
 @pytest.mark.parametrize(
@@ -73,9 +72,4 @@ def test_valid_tendency_references_pass(tendency_reference: dict[str, str]) -> N
 )
 def test_invalid_tendency_references_are_rejected(tendency_reference: dict[str, str], message: str) -> None:
     with pytest.raises(ValueError, match=message):
-        check_tendency_reference(tendency_reference, FILES, FORCINGS)
-
-
-def test_dataset_without_inputs_and_a_reference_from_another_dataset_is_not_supported() -> None:
-    with pytest.raises(NotImplementedError, match=r"\['hres'\] .*no input variables.*not supported.*anemoi-inference"):
-        check_tendency_reference({"hres": "lres"}, FILES, {**FORCINGS, "hres": []})
+        check_tendency_reference(tendency_reference, FILES)

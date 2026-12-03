@@ -3054,6 +3054,45 @@ def test_tendency_prediction_mode_requires_tendency_model() -> None:
         mode._resolve_tendency_statistics()
 
 
+def _downscaler_tend_model(hres_forcing: list[str]) -> AnemoiTransportTendModelEncProcDec:
+    """A tendency model predicting ``hres`` as tendencies against ``lres``."""
+    model = AnemoiTransportTendModelEncProcDec.__new__(AnemoiTransportTendModelEncProcDec)
+    torch.nn.Module.__init__(model)
+    model.tendency_reference = {"hres": "lres"}
+    model.data_indices = {
+        "lres": _make_minimal_index_collection({"2t": 0}, forcing=["2t"]),
+        "hres": _make_minimal_index_collection(
+            {name: index for index, name in enumerate([*hres_forcing, "2t"])},
+            forcing=hres_forcing,
+            diagnostic=["2t"],
+        ),
+    }
+    return model
+
+
+def test_tendency_prediction_mode_reference_from_another_dataset_needs_tendency_statistics_file() -> None:
+    """Checked by the training module, so also without config validation."""
+    mode = TendencyPredictionMode.__new__(TendencyPredictionMode)
+    mode.module = SimpleNamespace(
+        model=SimpleNamespace(model=_downscaler_tend_model(hres_forcing=["lsm"])),
+        statistics_tendencies=None,
+        config={"data": {"datasets": {"lres": {}, "hres": {}}}},
+    )
+
+    with pytest.raises(ValueError, match=r"\['hres'\] take their tendency reference.*tendency_statistics_file"):
+        mode._resolve_tendency_statistics()
+
+
+def test_transport_training_rejects_a_reference_from_another_dataset_without_inputs() -> None:
+    """A limitation of anemoi-inference, checked by the training module, so also without config validation."""
+    model = _downscaler_tend_model(hres_forcing=[])
+    module = TransportTraining.__new__(TransportTraining)
+    module.__dict__.update(model=SimpleNamespace(model=model), data_indices=model.data_indices)
+
+    with pytest.raises(NotImplementedError, match=r"\['hres'\] .*no input variables.*anemoi-inference"):
+        module._check_inference_support()
+
+
 def test_flow_matching_training_compute_dataset_loss_metrics_uses_data_full_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

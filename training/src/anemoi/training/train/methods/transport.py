@@ -18,6 +18,7 @@ from torch.utils.checkpoint import checkpoint
 from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
 from anemoi.models.transport.objectives import EDMDiffusionModelObjective
 from anemoi.models.transport.objectives import FlowMatchingModelObjective
+from anemoi.training.data.tendency_statistics import check_tendency_reference
 from anemoi.training.diagnostics.callbacks.plot_adapter import EnsemblePlotAdapterWrapper
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.methods.edm_diffusion import EDMDiffusionTransportObjective
@@ -26,6 +27,7 @@ from anemoi.training.train.methods.transport_base import PreparedPredictionTarge
 from anemoi.training.train.methods.transport_base import TransportObjective
 from anemoi.training.train.step_output import TrainingStepOutput
 from anemoi.training.utils.index_space import IndexSpace
+from anemoi.training.utils.inference_support import check_inference_support
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -131,6 +133,7 @@ class TendencyPredictionMode(PredictionMode):
                 f"(AnemoiTransportTendModelEncProcDec), got {type(self._tendency_model).__name__}."
             )
             raise TypeError(msg)
+        self._check_tendency_references()
         statistics = self.module.statistics_tendencies
         if statistics is None:
             msg = "Tendency statistics are required for tendency-based transport models."
@@ -152,6 +155,17 @@ class TendencyPredictionMode(PredictionMode):
                 )
                 raise ValueError(msg) from error
         return resolved
+
+    def _check_tendency_references(self) -> None:
+        """Check that a dataset with a tendency reference from another dataset has a statistics file.
+
+        Such a dataset needs ``data.datasets.<name>.tendency_statistics_file``: its reader's tendency
+        statistics describe changes over time, not differences to the other dataset.
+        """
+        check_tendency_reference(
+            self._tendency_model.tendency_reference,
+            {name: self._tendency_statistics_file(name) for name in self._tendency_model.data_indices},
+        )
 
     def _tendency_statistics_file(self, dataset_name: str) -> str | None:
         """The configured tendency statistics file of ``dataset_name``, if any."""
@@ -265,11 +279,19 @@ class TransportTraining(BaseTrainingModule):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._validate_single_step_task()
+        self._check_inference_support()
         # The model decides both: its class says whether it predicts states or tendencies, and its
         # objective says how the target is made noisy.
         self._prediction_mode = self._get_prediction_mode_cls()(self)
         self._transport_objective = self._get_transport_objective_cls()(self)
         self._transport_objective.check_losses(self.loss)
+
+    def _check_inference_support(self) -> None:
+        """Reject configurations that train but that anemoi-inference cannot run, also without config validation."""
+        check_inference_support(
+            getattr(self.model.model, "tendency_reference", None) or {},
+            {name: list(indices.model.input.name_to_index) for name, indices in self.data_indices.items()},
+        )
 
     def _validate_single_step_task(self) -> None:
         """Reject rollout configs: transport steps train and validate on the first rollout step only."""
