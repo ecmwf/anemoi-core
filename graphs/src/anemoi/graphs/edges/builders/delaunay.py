@@ -17,14 +17,14 @@ from scipy.spatial import ConvexHull
 from scipy.spatial import QhullError
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
+from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
 from anemoi.graphs.edges.builders.masking import NodeMaskingMixin
 from anemoi.graphs.generate.transforms import latlon_rad_to_cartesian_np
 
 LOGGER = logging.getLogger(__name__)
 
 
-class SphericalDelaunayEdges(BaseEdgeBuilder, NodeMaskingMixin):
+class SphericalDelaunayEdges(BaseEdgeConnectionBuilder, NodeMaskingMixin):
     """Same-level mesh edges from a spherical Delaunay triangulation.
 
     Intended for node sets without a regular structure, such as
