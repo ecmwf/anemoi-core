@@ -17,9 +17,6 @@ import torch
 
 from anemoi.models.transport.paths import karras_sigma_from_unit_time
 
-# Small tolerance used when a sigma schedule provides an explicit final noise value.
-DEFAULT_FINAL_SIGMA_EPS = 1e-10
-
 
 class SamplingSchedule(ABC):
     """Base class for inference schedules passed to transport samplers."""
@@ -92,24 +89,13 @@ class SigmaSchedule(SamplingSchedule):
 
     def _validate_schedule(self, values: torch.Tensor) -> None:
         super()._validate_schedule(values)
-        if values.numel() == self.num_steps + 1:
-            last = values[-1].item()
-            if last < 0 or last > DEFAULT_FINAL_SIGMA_EPS:
-                raise ValueError("Sigma schedule with an explicit final value must end at zero.")
-
-    def _finalize_schedule(self, values: torch.Tensor) -> torch.Tensor:
-        if values.numel() == self.num_steps + 1:
-            if values[-1].item() != 0.0:
-                values = values.clone()
-                values[-1] = 0.0
-            return values
-
         if values.numel() != self.num_steps:
             raise ValueError(
-                f"Sigma schedule must contain {self.num_steps} values before the final zero, "
-                f"or {self.num_steps + 1} including it; got {values.numel()}.",
+                f"Sigma schedule must contain {self.num_steps} values before the final zero; got {values.numel()}.",
             )
 
+    def _finalize_schedule(self, values: torch.Tensor) -> torch.Tensor:
+        """Append the final zero noise level, where the sampler returns its clean estimate."""
         return torch.cat((values, values.new_zeros(1)))
 
 
@@ -164,16 +150,6 @@ class LinearSigmaSchedule(SigmaSchedule):
 class CosineSigmaSchedule(SigmaSchedule):
     """Cosine EDM sigma schedule."""
 
-    def __init__(
-        self,
-        sigma_max: float,
-        sigma_min: float,
-        num_steps: int,
-        s: float = 0.008,
-    ) -> None:
-        super().__init__(sigma_max=sigma_max, sigma_min=sigma_min, num_steps=num_steps)
-        self.s = float(s)
-
     def _build_schedule(
         self,
         device: torch.device = None,
@@ -183,7 +159,6 @@ class CosineSigmaSchedule(SigmaSchedule):
             torch.linspace(0.0, 1.0, self.num_steps, device=device, dtype=dtype_compute),
             sigma_max=self.sigma_max,
             sigma_min=self.sigma_min,
-            s=self.s,
         )
 
 
@@ -200,6 +175,103 @@ class ExponentialSigmaSchedule(SigmaSchedule):
             sigma_max=self.sigma_max,
             sigma_min=self.sigma_min,
         )
+
+
+class PiecewiseSigmaSchedule(SigmaSchedule):
+    """Two-segment EDM schedule with a denser low-noise region.
+
+    The first ``num_steps_high`` solver steps go from ``sigma_max`` down to
+    ``sigma_transition``. The remaining ``num_steps - num_steps_high`` steps go on
+    down to ``sigma_min`` and include the terminal step to zero, so at least two
+    steps must be left for them. :class:`SigmaSchedule` appends the terminal zero.
+
+    Each segment is either ``"exponential"`` or ``"karras"``. ``rho_high`` and
+    ``rho_low`` set the Karras ``rho`` of their segment, 7.0 when left out, and
+    may only be given for a Karras segment.
+    """
+
+    def __init__(
+        self,
+        sigma_max: float,
+        sigma_min: float,
+        num_steps: int,
+        sigma_transition: float,
+        num_steps_high: int,
+        high_schedule_type: str = "exponential",
+        low_schedule_type: str = "karras",
+        rho_high: float | None = None,
+        rho_low: float | None = None,
+    ) -> None:
+        super().__init__(sigma_max=sigma_max, sigma_min=sigma_min, num_steps=num_steps)
+        self.sigma_transition = float(sigma_transition)
+        if not self.sigma_min < self.sigma_transition < self.sigma_max:
+            raise ValueError("sigma_transition must be strictly between sigma_min and sigma_max.")
+
+        if self.num_steps < 3:
+            raise ValueError(f"The piecewise schedule needs num_steps of at least 3; got {self.num_steps}.")
+        self.num_steps_high = int(num_steps_high)
+        self.num_steps_low = self.num_steps - self.num_steps_high
+        if self.num_steps_high < 1 or self.num_steps_low < 2:
+            raise ValueError(
+                f"num_steps_high must be between 1 and num_steps - 2 ({self.num_steps - 2}); "
+                f"got {self.num_steps_high}.",
+            )
+
+        self.high_schedule_type = high_schedule_type
+        self.low_schedule_type = low_schedule_type
+        self.rho_high = self._segment_rho("high", high_schedule_type, rho_high)
+        self.rho_low = self._segment_rho("low", low_schedule_type, rho_low)
+
+    @staticmethod
+    def _segment_rho(segment: str, schedule_type: str, rho: float | None) -> float | None:
+        """Check the type of one segment and return its Karras ``rho``, or None for an exponential segment."""
+        if schedule_type == "exponential":
+            if rho is not None:
+                raise ValueError(f"rho_{segment} only applies to a karras {segment} segment, not an exponential one.")
+            return None
+        if schedule_type == "karras":
+            return 7.0 if rho is None else float(rho)
+        raise ValueError(f"Unsupported {segment}_schedule_type: {schedule_type!r}.")
+
+    @staticmethod
+    def _build_segment(
+        schedule_type: str,
+        sigma_start: float,
+        sigma_end: float,
+        num_points: int,
+        rho: float | None,
+        device: torch.device | None,
+        dtype_compute: torch.dtype,
+    ) -> torch.Tensor:
+        unit_time = torch.linspace(0.0, 1.0, num_points, device=device, dtype=dtype_compute)
+        if schedule_type == "exponential":
+            return exponential_sigma_from_unit_time(unit_time, sigma_max=sigma_start, sigma_min=sigma_end)
+        return karras_sigma_from_unit_time(unit_time, sigma_max=sigma_start, sigma_min=sigma_end, rho=rho)
+
+    def _build_schedule(
+        self,
+        device: torch.device = None,
+        dtype_compute: torch.dtype = torch.float64,
+    ) -> torch.Tensor:
+        high = self._build_segment(
+            self.high_schedule_type,
+            self.sigma_max,
+            self.sigma_transition,
+            self.num_steps_high + 1,
+            self.rho_high,
+            device,
+            dtype_compute,
+        )
+        low = self._build_segment(
+            self.low_schedule_type,
+            self.sigma_transition,
+            self.sigma_min,
+            self.num_steps_low,
+            self.rho_low,
+            device,
+            dtype_compute,
+        )
+        return torch.cat((high, low[1:]))
 
 
 class TimeSchedule(SamplingSchedule):
@@ -322,16 +394,11 @@ class ExponentialSigmaTrainingDistribution(SigmaTrainingDistribution):
 class CosineSigmaTrainingDistribution(SigmaTrainingDistribution):
     """Continuous cosine sigma distribution."""
 
-    def __init__(self, sigma_max: float, sigma_min: float, s: float = 0.008) -> None:
-        super().__init__(sigma_max=sigma_max, sigma_min=sigma_min)
-        self.s = float(s)
-
     def _sigma_from_unit_time(self, unit_time: torch.Tensor) -> torch.Tensor:
         return cosine_sigma_from_unit_time(
             unit_time,
             sigma_max=self.sigma_max,
             sigma_min=self.sigma_min,
-            s=self.s,
         )
 
 
@@ -366,16 +433,16 @@ def cosine_sigma_from_unit_time(
     *,
     sigma_max: float,
     sigma_min: float,
-    s: float = 0.008,
 ) -> torch.Tensor:
-    """Map unit time to the cosine EDM sigma path."""
-    theta_max = math.atan(sigma_max)
-    theta_min = math.atan(sigma_min)
-    t_max = (2 * theta_max / math.pi) * (1 + s) - s
-    t_min = (2 * theta_min / math.pi) * (1 + s) - s
-    t = t_max + unit_time * (t_min - t_max)
-    alpha_bar = torch.cos((t + s) / (1 + s) * torch.pi / 2) ** 2
-    return torch.sqrt((1 - alpha_bar) / alpha_bar)
+    """Map unit time to the cosine EDM sigma path.
+
+    The cosine noise schedule of Nichol and Dhariwal (2021), written as a noise level: sigma = tan(angle), with
+    the angle running linearly from atan(sigma_max) to atan(sigma_min). Its offset ``s`` cancels out once the
+    path is pinned to sigma_max and sigma_min.
+    """
+    angle_max = math.atan(sigma_max)
+    angle_min = math.atan(sigma_min)
+    return torch.tan(angle_max + unit_time * (angle_min - angle_max))
 
 
 def _validate_condition_shape(shape: dict[str, tuple[int, ...]]) -> tuple[int, int]:
@@ -400,6 +467,7 @@ SIGMA_SCHEDULES = {
     "linear": LinearSigmaSchedule,
     "cosine": CosineSigmaSchedule,
     "exponential": ExponentialSigmaSchedule,
+    "piecewise": PiecewiseSigmaSchedule,
 }
 
 TIME_SCHEDULES = {

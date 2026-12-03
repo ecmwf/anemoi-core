@@ -33,6 +33,7 @@ from pytorch_lightning.utilities import rank_zero_only
 
 from anemoi.models.data import Batch
 from anemoi.models.data import Source
+from anemoi.training.diagnostics.callbacks.plot_adapter import PlotStep
 from anemoi.training.diagnostics.evaluation.geospatial.focus_area import build_spatial_mask
 from anemoi.training.diagnostics.evaluation.plotting.graph import graph_plot_fn as _default_graph_plot_fn
 from anemoi.training.diagnostics.evaluation.plotting.loss import loss_plot_fn as _default_loss_plot_fn
@@ -637,7 +638,7 @@ class BasePlotAdditionalMetrics(BasePerBatchPlotCallback):
         feature_indices = pl_module.data_indices[dataset_name].data.output.full
         selected = batch.select(variables={dataset_name: feature_indices})
         input_view = pl_module.preprocess_targets(selected)[dataset_name].map_data(lambda t: t.detach().cpu())
-        data = self.post_processors[dataset_name](input_view, in_place=False).data[self.sample_idx]
+        data = self.post_processors[dataset_name](input_view, in_place=False).values[self.sample_idx]
 
         output_tensor = self.process_output_tensor(pl_module, dataset_name, outputs.predictions, members=members)
 
@@ -667,7 +668,7 @@ class BasePlotAdditionalMetrics(BasePerBatchPlotCallback):
                 Source,
             ), f"Expected a prediction of type Source, got {type(prediction)}."
             aligned = self._align_output_metadata(prediction, output_indices_full)
-            processed = post_processor(aligned.map_data(lambda t: t.detach().cpu()), in_place=False).data
+            processed = post_processor(aligned.map_data(lambda t: t.detach().cpu()), in_place=False).values
             # Gridded views wrap a single ``(batch, ...)`` tensor; tabular/obs views wrap a
             # list of per-sample tensors. Select the requested sample, keeping a leading
             # size-1 axis so per-step outputs can be concatenated along dim 0.
@@ -702,7 +703,7 @@ class BasePlotAdditionalMetrics(BasePerBatchPlotCallback):
     @staticmethod
     def _align_output_metadata(view: Source, output_indices_full: Any) -> Source:
         """Re-slice a prediction view's metadata to its (model-output) variables."""
-        data0 = view.data[0] if view.is_tabular else view.data
+        data0 = view.values[0] if view.is_tabular else view.values
         var_width = data0.shape[view.layout.variables]
         if len(view.variables) == var_width:
             return view
@@ -719,12 +720,14 @@ class BasePlotAdditionalMetrics(BasePerBatchPlotCallback):
         dataset_name: str,
         outputs: TrainingStepOutput,
         batch: Batch,
+        plot_step: PlotStep,
         auxiliary_output: dict[str, Any] | None = None,
         members: int | list[int] | None = 0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-        """Build the plotting fields and coordinates for a tabular observation dataset.
+        """Build the plotting fields and coordinates of one figure for a tabular observation dataset.
 
-        We extract the fields directly from the per-dataset Source using select_time.
+        Each panel holds the observations of a single time window: the input window,
+        the target window and the matching prediction, as chosen by ``plot_step``.
 
         Parameters
         ----------
@@ -736,8 +739,11 @@ class BasePlotAdditionalMetrics(BasePerBatchPlotCallback):
             Validation output containing prediction views.
         batch : Batch
             Validation batch containing sparse inputs and targets.
+        plot_step : PlotStep
+            Input time, target time and prediction to show, from the task's plot adapter.
         auxiliary_output : dict[str, Any] | None, optional
-            Optional conditioned-target views to include in the plot.
+            Optional conditioned-target views to include in the plot. They belong to the
+            first prediction step, so they are shown only in its figures.
         members : int | list[int] | None, optional
             Prediction members to show; None retains all members. Inputs and targets show member zero.
 
@@ -747,12 +753,6 @@ class BasePlotAdditionalMetrics(BasePerBatchPlotCallback):
             Shape: (input_latlons, output_latlons, x, y_true, y_pred, auxiliary).
         """
         feature_indices = pl_module.data_indices[dataset_name].data.output.full
-        task = pl_module.task
-
-        # Analysis-time input step (last input index) and the first validation output step.
-        input_indices = list(task.get_batch_input_indices())
-        step_kwargs = next(iter(task.steps("validation")))
-        output_indices = task.get_batch_output_indices(**step_kwargs)
 
         def _select_member(field: torch.Tensor, view: Source) -> torch.Tensor:
             """Reduce a sparse-obs sample to (grid, vars) by taking one ensemble member (index-0)."""
@@ -771,34 +771,38 @@ class BasePlotAdditionalMetrics(BasePerBatchPlotCallback):
             return field.squeeze(axis) if field.shape[axis] == 1 else field.movedim(axis, 0)
 
         def _field_and_coords(sub_view: Source) -> tuple[np.ndarray, np.ndarray]:
-            field = _select_member(sub_view.data[self.sample_idx], sub_view)  # (grid, vars)
+            field = _select_member(sub_view.values[self.sample_idx], sub_view)  # (grid, vars)
             coords = sub_view.coordinates[self.sample_idx]
             return field.detach().cpu().numpy(), np.rad2deg(coords.detach().cpu().numpy())
 
-        # Input panel: observations at the analysis (last input) timestep.
-        input_batch = batch.select(time={dataset_name: input_indices[-1]}, variables={dataset_name: feature_indices})
-        input_view = input_batch[dataset_name]
-        x, input_latlons = _field_and_coords(input_view)
+        input_batch = batch.select(
+            time={dataset_name: plot_step.input_index},
+            variables={dataset_name: feature_indices},
+        )
+        x, input_latlons = _field_and_coords(input_batch[dataset_name])
 
-        # Target panel: observations at the output timesteps.
-        target_batch = batch.select(time={dataset_name: output_indices}, variables={dataset_name: feature_indices})
-        target_view = target_batch[dataset_name]
-        y_true, output_latlons = _field_and_coords(target_view)
+        target_batch = batch.select(
+            time={dataset_name: plot_step.target_index},
+            variables={dataset_name: feature_indices},
+        )
+        y_true, output_latlons = _field_and_coords(target_batch[dataset_name])
 
         def _output_field(output: Batch | Source) -> np.ndarray:
             output_view = output[dataset_name] if isinstance(output, Batch) else output
+            # The prediction holds every output time; keep the one this figure shows,
+            # which sits at the same observation locations as the target window.
+            output_view = output_view.select_time(plot_step.output_step)
             output_view = self._align_output_metadata(output_view, feature_indices)
             output_view = self.post_processors[dataset_name](
                 output_view.map_data(lambda t: t.detach().cpu()),
                 in_place=False,
             )
-            return _select_pred_members(output_view.data[self.sample_idx], output_view).numpy()
+            return _select_pred_members(output_view.values[self.sample_idx], output_view).numpy()
 
-        # Prediction (already at the output/target observation locations).
-        y_pred = _output_field(outputs.predictions[0][dataset_name])
+        y_pred = _output_field(outputs.predictions[plot_step.prediction_step][dataset_name])
 
         auxiliary = None
-        if auxiliary_output is not None and dataset_name in auxiliary_output:
+        if auxiliary_output is not None and dataset_name in auxiliary_output and plot_step.prediction_step == 0:
             auxiliary = _output_field(auxiliary_output[dataset_name])
 
         return input_latlons, output_latlons, x, y_true, y_pred, auxiliary
@@ -972,7 +976,7 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
         parameters : list[str]
             Parameters to plot.
         with_auxiliary : bool, optional
-            Forward the optional auxiliary tensor (e.g. corrupted targets) to
+            Forward the optional auxiliary tensor (e.g. noisy targets) to
             ``plot_fn``, by default False.
         members : int | list[int] | None, optional
             Ensemble members to select. None selects all of them. Left unset,
@@ -1074,57 +1078,58 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
             local_rank = pl_module.local_rank
 
             if _is_sparse_dataset(batch, dataset_name):
-                input_latlons, output_latlons, x, y_true, y_pred, auxiliary = self._sparse_sample(
-                    pl_module,
-                    dataset_name,
-                    outputs,
-                    batch,
-                    auxiliary_output=auxiliary_output,
-                    members=self._get_process_members(pl_module),
-                )
-                input_latlons, x = self.focus_mask.apply(
-                    pl_module.model.graph_data,
-                    input_latlons,
-                    x,
-                )
-                if auxiliary is not None:
-                    output_latlons, y_true, y_pred, auxiliary = self.focus_mask.apply(
-                        pl_module.model.graph_data,
-                        output_latlons,
-                        y_true,
-                        y_pred,
-                        auxiliary,
-                    )
-                else:
-                    output_latlons, y_true, y_pred = self.focus_mask.apply(
-                        pl_module.model.graph_data,
-                        output_latlons,
-                        y_true,
-                        y_pred,
-                    )
-                fig = self.plot_fn(
-                    **spatial_inputs,
-                    x=x,
-                    y_true=y_true,
-                    y_pred=y_pred,
-                    latlons=input_latlons,
-                    auxiliary=auxiliary,
-                    sparse=True,
-                    output_latlons=output_latlons,
-                    settings=self.plotting_settings,
-                )
-                if fig is None:
-                    # plot_fn does not support sparse observations (e.g. spectrum / histogram).
-                    LOGGER.warning(
-                        "%s: skipping sparse dataset %r (plot_fn does not support scattered observations).",
-                        type(self).__name__,
+                # One figure per input/target pair the task plots, tagged like the gridded figures.
+                for plot_step in pl_module.plot_adapter.plot_steps():
+                    input_latlons, output_latlons, x, y_true, y_pred, auxiliary = self._sparse_sample(
+                        pl_module,
                         dataset_name,
+                        outputs,
+                        batch,
+                        plot_step,
+                        auxiliary_output=auxiliary_output,
+                        members=self._get_process_members(pl_module),
                     )
-                    continue
-                step_kwargs = next(iter(pl_module.task.steps("validation")))
-                tag_suffix = f"rstep{step_kwargs.get('rollout_step', 0):02d}_out00"
-                tag, exp_log_tag = self._figure_tags(dataset_name, tag_suffix, batch_idx, local_rank)
-                self._output_figure(logger, fig, epoch=epoch, tag=tag, exp_log_tag=exp_log_tag)
+                    input_latlons, x = self.focus_mask.apply(
+                        pl_module.model.graph_data,
+                        input_latlons,
+                        x,
+                    )
+                    if auxiliary is not None:
+                        output_latlons, y_true, y_pred, auxiliary = self.focus_mask.apply(
+                            pl_module.model.graph_data,
+                            output_latlons,
+                            y_true,
+                            y_pred,
+                            auxiliary,
+                        )
+                    else:
+                        output_latlons, y_true, y_pred = self.focus_mask.apply(
+                            pl_module.model.graph_data,
+                            output_latlons,
+                            y_true,
+                            y_pred,
+                        )
+                    fig = self.plot_fn(
+                        **spatial_inputs,
+                        x=x,
+                        y_true=y_true,
+                        y_pred=y_pred,
+                        latlons=input_latlons,
+                        auxiliary=auxiliary,
+                        sparse=True,
+                        output_latlons=output_latlons,
+                        settings=self.plotting_settings,
+                    )
+                    if fig is None:
+                        # plot_fn does not support sparse observations (e.g. spectrum / histogram).
+                        LOGGER.warning(
+                            "%s: skipping sparse dataset %r (plot_fn does not support scattered observations).",
+                            type(self).__name__,
+                            dataset_name,
+                        )
+                        break
+                    tag, exp_log_tag = self._figure_tags(dataset_name, plot_step.tag, batch_idx, local_rank)
+                    self._output_figure(logger, fig, epoch=epoch, tag=tag, exp_log_tag=exp_log_tag)
                 continue
 
             data_latlons, data, output_tensor = self.process(

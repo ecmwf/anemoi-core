@@ -8,11 +8,13 @@
 # nor does it submit to any jurisdiction.
 
 
+import functools
 import logging
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from typing import ClassVar
 from typing import Optional
 
 import einops
@@ -37,8 +39,8 @@ from anemoi.models.models.encoder_processor_decoder import gathered_batch_sizes
 from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
 from anemoi.models.transport import EdmSettings
 from anemoi.models.transport import NoiseConditioningSettings
-from anemoi.models.transport import gaussian_source
 from anemoi.models.transport import get_transport_model_objective
+from anemoi.models.transport.objectives import condition_batch_shape
 from anemoi.utils.config import DotDict
 
 if TYPE_CHECKING:
@@ -82,6 +84,9 @@ def _second_blocks(joined: torch.Tensor, first_sizes: Sequence[int], second_size
 class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
     """Encoder-processor-decoder model conditioned on diffusion noise level or flow-matching time."""
 
+    # What the model learns, which sets how training prepares its targets: the future state itself.
+    prediction_mode: ClassVar[str] = "state"
+
     def __init__(
         self,
         *,
@@ -99,11 +104,10 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         transport_params = model_config.model.transport
         self.noise_conditioning = NoiseConditioningSettings.from_config(transport_params)
         self.edm = EdmSettings.from_config(transport_params)
-        self.training_condition = dict(transport_params.get("training_condition", {}))
         self.noise_channels = self.noise_conditioning.channels
         self.noise_cond_dim = self.noise_conditioning.cond_dim
         self.inference_defaults = transport_params.get("inference_defaults", {})
-        self.transport_model_objective = get_transport_model_objective(transport_params.objective)
+        self.transport_model_objective = get_transport_model_objective(transport_params.objective, self.edm)
 
         super().__init__(
             model_config=model_config,
@@ -135,7 +139,7 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         if dataset_name not in self.dataset2decoder:
             # A dataset the model only reads is encoded from its input history alone.
             return input_dim
-        input_dim += super()._calculate_output_dim(dataset_name)  # corrupted target
+        input_dim += super()._calculate_output_dim(dataset_name)  # noisy target
         if not self.is_dataset_static.get(dataset_name, True):
             input_dim += 1  # flag: 1 on a noisy-target row, 0 on a history row
         return input_dim
@@ -147,7 +151,7 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         if "encoded_data" not in self._decoder_target_feature_names(dataset_name):
             # In addition to the deterministic decoder inputs (output-time
             # target features), the transport decoder
-            # consumes the corrupted target values at the target locations.
+            # consumes the noisy target values at the target locations.
             target_dim += super()._calculate_output_dim(dataset_name)
         return target_dim
 
@@ -165,12 +169,14 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
     def _assemble_transport_input(
         self,
         x: "Source",
-        y_noised: "Source",
+        noisy_target: "Source",
         batch_size: int,
         model_comm_group: ProcessGroup | None = None,
         dataset_name: str | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, None, ShardSizes, tuple[int, ...] | None, torch.Tensor | None]:
-        """Build the encoder rows of one dataset from its history ``x`` and its noisy target ``y_noised``.
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor | None, ShardSizes, tuple[int, ...] | None, torch.Tensor | None
+    ]:
+        """Build the encoder rows of one dataset from its history ``x`` and its noisy target ``noisy_target``.
 
         A gridded dataset has the same nodes at input and target time, so each row holds both:
         ``[history | noisy target | coordinates | ...]``. A tabular dataset has different nodes, so
@@ -180,14 +186,14 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         assert dataset_name is not None, "dataset_name must be provided when using multiple datasets."
 
         x_flat = x.flatten()
-        y_noised_flat = y_noised.flatten()
+        noisy_target_flat = noisy_target.flatten()
         if x.is_tabular:
-            nodes, values, flag = self._history_and_noisy_target_rows(x_flat, y_noised_flat)
+            nodes, values, flag = self._history_and_noisy_target_rows(x_flat, noisy_target_flat)
         else:
-            if not torch.equal(x_flat.coordinates, y_noised_flat.coordinates):
-                raise AssertionError("Input and conditioned target coordinates must match for gridded transport data.")
+            if not torch.equal(x_flat.coordinates, noisy_target_flat.coordinates):
+                raise AssertionError("Input and noisy target coordinates must match for gridded transport data.")
             nodes = x_flat
-            values = torch.cat([x_flat.data.to(y_noised_flat.data.dtype), y_noised_flat.data], dim=-1)
+            values = torch.cat([x_flat.values.to(noisy_target_flat.values.dtype), noisy_target_flat.values], dim=-1)
             flag = None
 
         grid_shard_sizes = nodes.shard_sizes
@@ -215,6 +221,16 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             inputs.append(flag)
         x_data_latent = torch.cat(inputs, dim=-1)
 
+        # A residual connection, when the dataset configures one, is added to the prognostic outputs.
+        x_skip = None
+        if dataset_name in self.residual:
+            x_skip = self.residual[dataset_name](
+                x.values,
+                grid_shard_sizes=grid_shard_sizes,
+                model_comm_group=model_comm_group,
+                n_step_output=self.n_step_output[dataset_name],
+            )
+
         # Gather the coordinates so the encoder graph is built on all nodes, as in the base model.
         batch_sizes = gathered_batch_sizes(nodes.batch_sizes, grid_shard_sizes)
         data_coords = nodes.coordinates
@@ -227,7 +243,7 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         return (
             data_coords,
             x_data_latent,
-            None,
+            x_skip,
             grid_shard_sizes,
             batch_sizes,
             timedeltas,
@@ -235,54 +251,44 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
 
     @staticmethod
     def _history_and_noisy_target_rows(
-        x_flat: FlatSource, y_noised_flat: FlatSource
+        x_flat: FlatSource, noisy_target_flat: FlatSource
     ) -> tuple[FlatSource, torch.Tensor, torch.Tensor]:
         """Stack a tabular dataset's history nodes and noisy-target nodes, block by block.
 
         Returns the stacked nodes, their values ``[history | noisy target]`` with zeros in the
         part a row does not have, and the flag column (1 on noisy-target rows).
         """
-        history = x_flat.data.to(y_noised_flat.data.dtype)
-        noisy_target = y_noised_flat.data
+        history = x_flat.values.to(noisy_target_flat.values.dtype)
+        noisy_target = noisy_target_flat.values
         n_history, n_target = history.shape[0], noisy_target.shape[0]
         history_rows = torch.cat([history, history.new_zeros(n_history, noisy_target.shape[-1])], dim=-1)
         target_rows = torch.cat([noisy_target.new_zeros(n_target, history.shape[-1]), noisy_target], dim=-1)
 
-        history_sizes, target_sizes = x_flat.batch_sizes, y_noised_flat.batch_sizes
+        history_sizes, target_sizes = x_flat.batch_sizes, noisy_target_flat.batch_sizes
         values = _join_blocks(history_rows, history_sizes, target_rows, target_sizes)
         flag = _join_blocks(history.new_zeros(n_history, 1), history_sizes, history.new_ones(n_target, 1), target_sizes)
 
-        if (x_flat.shard_sizes is None) != (y_noised_flat.shard_sizes is None):
+        if (x_flat.shard_sizes is None) != (noisy_target_flat.shard_sizes is None):
             raise ValueError("The history and the noisy target of a tabular dataset must be sharded alike.")
         shard_sizes = None
         if x_flat.shard_sizes is not None:
-            shard_sizes = [a + b for a, b in zip(x_flat.shard_sizes, y_noised_flat.shard_sizes, strict=True)]
+            shard_sizes = [a + b for a, b in zip(x_flat.shard_sizes, noisy_target_flat.shard_sizes, strict=True)]
 
         nodes = FlatSource(
-            data=None,
-            coordinates=_join_blocks(x_flat.coordinates, history_sizes, y_noised_flat.coordinates, target_sizes),
-            device=y_noised_flat.device,
+            values=None,
+            coordinates=_join_blocks(x_flat.coordinates, history_sizes, noisy_target_flat.coordinates, target_sizes),
+            device=noisy_target_flat.device,
             shard_sizes=shard_sizes,
             batch_sizes=tuple(a + b for a, b in zip(history_sizes, target_sizes, strict=True)),
-            timedeltas=_join_blocks(x_flat.timedeltas, history_sizes, y_noised_flat.timedeltas, target_sizes),
+            timedeltas=_join_blocks(x_flat.timedeltas, history_sizes, noisy_target_flat.timedeltas, target_sizes),
         )
         return nodes, values, flag
 
     def _assemble_output(self, x_out: torch.Tensor, x_skip, target: "Source", dtype: torch.dtype, dataset_name: str):
-        # The transport network predicts the conditioned target itself, so the output takes its shape and variables.
-        del x_skip
-        del dataset_name
-        return target.template().unflatten(x_out.to(dtype=torch.promote_types(dtype, torch.float32)))
-
-    def _make_noise_emb(self, noise_emb: torch.Tensor, repeat: int) -> torch.Tensor:
-        assert noise_emb.ndim == 5, "noise_emb must be (batch, time, ensemble, 1, channels)."
-        out = einops.repeat(
-            noise_emb,
-            "batch time ensemble noise_level vars -> batch time ensemble (repeat noise_level) vars",
-            repeat=repeat,
-        )
-        out = einops.rearrange(out, "batch time ensemble grid vars -> (batch ensemble grid) (time vars)")
-        return out
+        # The transport network predicts the noisy target itself, so the output takes its shape and variables.
+        # A configured residual connection is added to its prognostic variables, as in the base model.
+        pred = target.template().unflatten(x_out.to(dtype=torch.promote_types(dtype, torch.float32)))
+        return self._add_residual(pred, x_skip, dataset_name)
 
     def _embed_noise_conditioning(self, sigma: torch.Tensor) -> torch.Tensor:
         """Embed the noise level or time, and pass it through the conditioning MLP.
@@ -300,119 +306,117 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             embedding = embedding.to(torch.get_autocast_dtype(device_type))
         return embedding
 
-    def _make_noise_emb_for_view(self, noise_emb: torch.Tensor, view: "Source") -> torch.Tensor:
-        """Repeat noise embeddings over the actual flattened nodes in a source view."""
-        if not view.is_tabular:
-            grid_size = view.data.shape[view.layout.axis("grid", ndim=view.data.ndim)]
-            return self._make_noise_emb(noise_emb, repeat=grid_size)
+    def _embed_condition_per_member(self, condition: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Embed the noise level or time once, as one row per ``(sample, member)``.
 
-        noise_base = noise_emb[:, 0, :, 0, :]
-        if noise_base.shape[1] != view.ensemble_size:
-            raise ValueError("Sparse transport noise embeddings must match the source view's ensemble size.")
-        chunks = []
-        for sample_index, sample in enumerate(view.data):
-            num_nodes = sample.shape[view.layout.axis("grid", ndim=sample.ndim)]
-            # Flatten in the same (sample, member, node) order as TabularSource.
-            sample_noise = noise_base[sample_index, :, None, :].expand(-1, num_nodes, -1)
-            chunks.append(sample_noise.reshape(-1, noise_base.shape[-1]).to(sample.device))
-        return torch.cat(chunks, dim=0)
+        Transport uses one noise level or time per sample and ensemble member, shared across datasets and
+        output steps. The training objectives build the condition that way, so it is read from the first
+        dataset. The rows run sample by sample and, within a sample, member by member: the order in which
+        the sources flatten their nodes.
+        """
+        condition_batch_shape(condition)
+        condition_base = next(iter(condition.values()))[:, 0, :, 0]
+        embedding = self._embed_noise_conditioning(condition_base)
+        return embedding.reshape(-1, embedding.shape[-1])
 
-    def _assert_condition_shapes(self, condition: dict[str, torch.Tensor]) -> tuple[int, int]:
-        dataset_names = list(condition)
-        condition_ref = condition[dataset_names[0]]
-        assert condition_ref.ndim == 5, "Expected condition to have shape (batch, 1, ensemble, 1, 1)."
-        batch_size, _, ensemble_size = condition_ref.shape[:3]
-        for dataset_name in dataset_names:
-            condition_shape = condition[dataset_name].shape
-            assert len(condition_shape) == 5, (
-                f"Expected condition to have shape (batch, 1, ensemble, 1, 1) for '{dataset_name}'."
+    @staticmethod
+    def _repeat_rows(rows: torch.Tensor, block_sizes: Sequence[int]) -> torch.Tensor:
+        """Repeat row ``i`` ``block_sizes[i]`` times, giving one conditioning vector per node or edge."""
+        if len(block_sizes) != rows.shape[0]:
+            msg = (
+                f"Expected one block size per (sample, member) row, got {len(block_sizes)} block sizes "
+                f"for {rows.shape[0]} rows."
             )
-            assert condition_shape[1] == condition_shape[3] == condition_shape[4] == 1, (
-                f"Expected condition to have shape (batch, 1, ensemble, 1, 1) for '{dataset_name}'."
-            )
-            assert condition_shape[0] == batch_size and condition_shape[2] == ensemble_size, (
-                "Batch or ensemble dimension mismatch across datasets for conditioned inputs."
-            )
-        return batch_size, ensemble_size
+            raise ValueError(msg)
+        counts = torch.as_tensor(list(block_sizes), device=rows.device)
+        return torch.repeat_interleave(rows, counts, dim=0)
 
-    def _noise_emb_over_view(
-        self, noise_cond: torch.Tensor, view: "Source", shard_sizes: ShardSizes = None
-    ) -> torch.Tensor:
-        """Repeat the noise embedding over every node of ``view``, also the nodes held by other ranks."""
-        if shard_sizes is not None and len(shard_sizes) > 1:
-            # Model sharding permits one sample/member, so all nodes share one embedding.
-            return self._make_noise_emb(noise_cond, repeat=sum(shard_sizes))
-        return self._make_noise_emb_for_view(noise_cond, view)
-
-    def _generate_noise_conditioning(
+    def _node_conditioning(
         self,
-        noise_cond: torch.Tensor,
-        dataset_name: str,
-        data_view: "Source",
-        data_shard_sizes: ShardSizes = None,
-        edge_conditioning: bool = False,
-    ) -> tuple[torch.Tensor, ...]:
-        hidden_name = self.dataset2hidden[dataset_name]
-
-        c_data = self._noise_emb_over_view(noise_cond, data_view, data_shard_sizes)
-        c_hidden = self._make_noise_emb(noise_cond, repeat=self.graph_geometry.num_nodes[hidden_name])
-
-        if edge_conditioning:  # currently unused, but available if graph edges need conditioning later
-            c_data_to_hidden = self._make_noise_emb(
-                noise_cond,
-                repeat=self.graph_geometry.num_edges[(dataset_name, "to", hidden_name)],
-            )
-            c_hidden_to_data = self._make_noise_emb(
-                noise_cond,
-                repeat=self.graph_geometry.num_edges[(hidden_name, "to", dataset_name)],
-            )
-            c_hidden_to_hidden = self._make_noise_emb(
-                noise_cond,
-                repeat=self.graph_geometry.num_edges[(hidden_name, "to", hidden_name)],
-            )
+        rows: torch.Tensor,
+        view: "Source",
+        model_comm_group: Optional[ProcessGroup],
+    ) -> torch.Tensor:
+        """Conditioning over the nodes of ``view``, split across the model group like them."""
+        shard_sizes, batch_sizes = view.template().flat_sizes()
+        if shard_sizes is not None and len(shard_sizes) > 1:
+            # Model sharding permits one sample and member, so the nodes of all ranks form one block.
+            block_sizes = [sum(shard_sizes)] * rows.shape[0]
+        elif view.is_tabular:
+            block_sizes = batch_sizes
         else:
-            c_data_to_hidden = None
-            c_hidden_to_data = None
-            c_hidden_to_hidden = None
+            grid_size = view.values.shape[view.layout.axis("grid", ndim=view.values.ndim)]
+            block_sizes = [grid_size] * rows.shape[0]
+        conditioning = self._repeat_rows(rows, block_sizes)
+        if shard_sizes is not None:
+            conditioning = shard_tensor(conditioning, 0, shard_sizes, model_comm_group)
+        return conditioning
 
-        return c_data, c_hidden, c_data_to_hidden, c_hidden_to_data, c_hidden_to_hidden
+    def _hidden_conditioning(
+        self,
+        rows: torch.Tensor,
+        hidden_name: str,
+        model_comm_group: Optional[ProcessGroup],
+    ) -> torch.Tensor:
+        """Conditioning over all nodes of the hidden mesh ``hidden_name``, split evenly across the model group."""
+        conditioning = self._repeat_rows(rows, [self.graph_geometry.num_nodes[hidden_name]] * rows.shape[0])
+        shard_sizes = get_shard_sizes(conditioning, 0, model_comm_group=model_comm_group)
+        return shard_tensor(conditioning, 0, shard_sizes, model_comm_group)
+
+    def _edge_conditioning(
+        self,
+        rows: torch.Tensor,
+        dataset_name: str,
+        hidden_name: str,
+    ) -> dict[tuple[str, str, str], torch.Tensor]:
+        """Conditioning over the encoder, decoder and processor edges of ``dataset_name``.
+
+        The current mappers and processor condition their nodes only; this serves layers that condition
+        their edges.
+        """
+        edge_sets = (
+            (dataset_name, "to", hidden_name),
+            (hidden_name, "to", dataset_name),
+            (hidden_name, "to", hidden_name),
+        )
+        return {
+            edges: self._repeat_rows(rows, [self.graph_geometry.num_edges[edges]] * rows.shape[0])
+            for edges in edge_sets
+        }
 
     def _build_conditioning_kwargs(
         self,
         x: Batch,
-        conditioned_target: Batch,
+        noisy_target: Batch,
         condition: dict[str, torch.Tensor],
         model_comm_group: Optional[ProcessGroup] = None,
     ) -> tuple[dict[str, dict], dict[str, torch.Tensor], dict[str, dict]]:
-        self._assert_condition_shapes(condition)
-        dataset_names = list(conditioned_target.keys())
+        rows = self._embed_condition_per_member(condition)
 
-        # Transport assumes one noise level or time per sample and
-        # ensemble member, shared across datasets. The training objectives build
-        # the condition that way, so we can read it from the first dataset,
-        # embed it once, and repeat it over each dataset's graph nodes below.
-        condition_base = condition[dataset_names[0]][:, 0, :, 0]
-        # The same transport noise/time embedding is shared across all output steps.
-        noise_cond = self._embed_noise_conditioning(condition_base)[:, None, :, None, :]
+        # The hidden-node conditioning is built once per hidden mesh and shared by the datasets using it.
+        hidden_conditioning: dict[str, torch.Tensor] = {}
+
+        def conditioning_of_hidden(hidden_name: str) -> torch.Tensor:
+            if hidden_name not in hidden_conditioning:
+                hidden_conditioning[hidden_name] = self._hidden_conditioning(rows, hidden_name, model_comm_group)
+            return hidden_conditioning[hidden_name]
 
         fwd_mapper_kwargs, bwd_mapper_kwargs = {}, {}
-        for dataset_name in dataset_names:
-            target_view = conditioned_target[dataset_name]
-            c_target, c_hidden = self._view_conditioning(noise_cond, dataset_name, target_view, model_comm_group)
-            c_hidden_shard_sizes = get_shard_sizes(c_hidden, 0, model_comm_group=model_comm_group)
-            c_hidden = shard_tensor(c_hidden, 0, c_hidden_shard_sizes, model_comm_group)
+        for dataset_name, target_view in noisy_target.items():
+            c_target = self._node_conditioning(rows, target_view, model_comm_group)
+            c_hidden = conditioning_of_hidden(self.dataset2hidden[dataset_name])
 
             # Conditioning enters each mapper with the same node layout as its features: the encoder
             # of a tabular dataset sees its history nodes and its noisy-target nodes, block by block.
             c_encoder = c_target
             if dataset_name in x and x[dataset_name].is_tabular:
                 history_view = x[dataset_name]
-                c_history = self._data_node_conditioning(noise_cond, history_view, model_comm_group)
+                c_history = self._node_conditioning(rows, history_view, model_comm_group)
                 c_encoder = _join_blocks(
                     c_history,
-                    history_view.template().flatten().batch_sizes,
+                    history_view.template().flat_sizes()[1],
                     c_target,
-                    target_view.template().flatten().batch_sizes,
+                    target_view.template().flat_sizes()[1],
                 )
 
             fwd_mapper_kwargs[dataset_name] = {"cond": (c_encoder, c_hidden)}
@@ -420,73 +424,41 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
 
         # A dataset the model only reads has no noisy target: its encoder sees its history nodes alone.
         for dataset_name, history_view in x.items():
-            if dataset_name in conditioned_target:
+            if dataset_name in noisy_target:
                 continue
-            c_history = self._data_node_conditioning(noise_cond, history_view, model_comm_group)
-            fwd_mapper_kwargs[dataset_name] = {"cond": (c_history, c_hidden)}
+            c_history = self._node_conditioning(rows, history_view, model_comm_group)
+            fwd_mapper_kwargs[dataset_name] = {
+                "cond": (c_history, conditioning_of_hidden(self.dataset2hidden[dataset_name])),
+            }
 
-        processor_kwargs = {"cond": c_hidden}
+        dataset_names = list(dict.fromkeys([*x.keys(), *noisy_target.keys()]))
+        processor_kwargs = {"cond": conditioning_of_hidden(self._get_active_hidden_name(dataset_names))}
         return fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs
-
-    def _view_conditioning(
-        self,
-        noise_cond: torch.Tensor,
-        dataset_name: str,
-        view: "Source",
-        model_comm_group: Optional[ProcessGroup],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Noise conditioning over the nodes of ``view`` (split like them) and over all hidden nodes."""
-        shard_sizes = view.template().flatten().shard_sizes
-        c_data, c_hidden, _, _, _ = self._generate_noise_conditioning(
-            noise_cond,
-            dataset_name=dataset_name,
-            data_view=view,
-            data_shard_sizes=shard_sizes,
-            edge_conditioning=False,
-        )
-        if shard_sizes is not None:
-            c_data = shard_tensor(c_data, 0, shard_sizes, model_comm_group)
-        return c_data, c_hidden
-
-    def _data_node_conditioning(
-        self,
-        noise_cond: torch.Tensor,
-        view: "Source",
-        model_comm_group: Optional[ProcessGroup],
-    ) -> torch.Tensor:
-        """Noise conditioning over the nodes of ``view`` only, split like them."""
-        shard_sizes = view.template().flatten().shard_sizes
-        c_data = self._noise_emb_over_view(noise_cond, view, shard_sizes)
-        if shard_sizes is not None:
-            c_data = shard_tensor(c_data, 0, shard_sizes, model_comm_group)
-        return c_data
 
     def forward(
         self,
         x: Batch,
-        conditioned_target: Batch,
+        noisy_target: Batch,
         condition: dict[str, torch.Tensor],
         model_comm_group: Optional[ProcessGroup] = None,
-        target_forcing: Optional[Batch] = None,
+        target_forcings: Optional[Batch] = None,
         **kwargs,
     ) -> Batch:
-        return self.transport_model_objective.forward(
-            self,
-            x,
-            conditioned_target,
-            condition,
+        network = functools.partial(
+            self._forward_transport_network,
             model_comm_group=model_comm_group,
-            target_forcing=target_forcing,
+            target_forcings=target_forcings,
             **kwargs,
         )
+        return self.transport_model_objective.forward(network, x, noisy_target, condition)
 
     def _forward_transport_network(
         self,
         batch: Batch,
-        conditioned_target: Batch,
+        noisy_target: Batch,
         condition: dict[str, torch.Tensor],
         model_comm_group: Optional[ProcessGroup] = None,
-        target_forcing: Optional[Batch] = None,
+        target_forcings: Optional[Batch] = None,
         **kwargs,
     ) -> Batch:
         # Multi-dataset case
@@ -503,7 +475,7 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
 
         # Embed the current noise level or time and pass it to the conditional layers.
         fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs = self._build_conditioning_kwargs(
-            batch, conditioned_target, condition, model_comm_group=model_comm_group
+            batch, noisy_target, condition, model_comm_group=model_comm_group
         )
 
         # Process each dataset through its corresponding encoder
@@ -531,10 +503,10 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
                 if dataset_name not in batch:
                     continue
 
-                if dataset_name in conditioned_target:
+                if dataset_name in noisy_target:
                     assembled = self._assemble_transport_input(
                         batch[dataset_name],
-                        conditioned_target[dataset_name],
+                        noisy_target[dataset_name],
                         batch_size=bse,
                         model_comm_group=model_comm_group,
                         dataset_name=dataset_name,
@@ -577,11 +549,11 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
 
         # Decoder features read the encoded rows of a tabular dataset at its target nodes only.
         for dataset_name, encoded in x_data_latent_dict.items():
-            if batch[dataset_name].is_tabular and dataset_name in conditioned_target:
+            if batch[dataset_name].is_tabular and dataset_name in noisy_target:
                 x_data_latent_dict[dataset_name] = _second_blocks(
                     encoded,
-                    batch[dataset_name].template().flatten().batch_sizes,
-                    conditioned_target[dataset_name].template().flatten().batch_sizes,
+                    batch[dataset_name].template().flat_sizes()[1],
+                    noisy_target[dataset_name].template().flat_sizes()[1],
                 )
 
         # Combine all dataset latents
@@ -616,25 +588,26 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             x_latent_proc = x_latent_proc + x_latent
 
         # Decoder
-        out_batch = conditioned_target
+        out_batch = noisy_target
         for dataset_name in self.target_datasets:
             target_feature_names = self._decoder_target_feature_names(dataset_name)
-            decoder_target_view = conditioned_target[dataset_name]
+            decoder_target_view = noisy_target[dataset_name]
             if "target_forcings" in target_feature_names:
-                if target_forcing is None or dataset_name not in target_forcing:
+                if target_forcings is None or dataset_name not in target_forcings:
                     msg = (
                         f"Dataset '{dataset_name}' configures the 'target_forcings' decoder feature; "
-                        "a 'target_forcing' batch with the output-time forcings is required."
+                        "a 'target_forcings' batch with the output-time forcings is required."
                     )
                     raise ValueError(msg)
-                decoder_target_view = target_forcing[dataset_name]
+                decoder_target_view = target_forcings[dataset_name]
 
             target_coords, target_data_latent, shard_sizes_target, target_batch_sizes, target_timedeltas = (
                 self._assemble_target(
                     batch[dataset_name],
                     x_data_latent_dict.get(dataset_name),
                     decoder_target_view,
-                    conditioned_target[dataset_name],
+                    # Only the layout of the target nodes is read here (coordinates, sizes, time offsets).
+                    noisy_target[dataset_name].template(),
                     batch_size=bse,
                     model_comm_group=model_comm_group,
                     dataset_name=dataset_name,
@@ -642,7 +615,7 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             )
             if "encoded_data" not in target_feature_names:
                 # The transport decoder also takes the noisy target at the target nodes.
-                conditioned_target_data = conditioned_target[dataset_name].flatten().data
+                conditioned_target_data = noisy_target[dataset_name].flatten().values
                 conditioned_target_data = conditioned_target_data.to(
                     device=target_data_latent.device,
                     dtype=target_data_latent.dtype,
@@ -664,7 +637,7 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
                 mapper_kwargs=bwd_mapper_kwargs[dataset_name],
             )
 
-            target_view = conditioned_target[dataset_name]
+            target_view = noisy_target[dataset_name]
             out_view = self._assemble_output(
                 x_out,
                 x_skip_dict.get(dataset_name),
@@ -720,40 +693,40 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         positions = [name_to_index[name] for name in variables]
         return {key: values[positions] for key, values in self.statistics[dataset_name].items()}
 
-    def _sampling_template(self, target_template: dict[str, "BaseTemplate"], x: Batch) -> Batch:
-        """Describe the sampled field: the template's nodes, layout and sizes, with the model's output variables.
+    def _sampling_templates(self, target_template: dict[str, "BaseTemplate"], x: Batch) -> dict[str, "BaseTemplate"]:
+        """Describe the sampled fields: the templates' nodes, layout and sizes, with the model's output variables.
 
-        Only decoded datasets are sampled. The payloads are zero-stride views in the output width;
-        only their shape, dtype and device are read. They take the dtype and device of the matching
-        input, and the template's nodes are moved to that device.
+        Only decoded datasets are sampled. The templates' nodes are moved to the device of the matching input.
         """
-        sources = {}
+        templates = {}
         for name, template in target_template.items():
             if name not in self.target_datasets:
                 continue
             template = _template_to(
-                template.with_variables(
-                    self._sampling_variables(name),
-                    self._sampling_statistics(name),
-                ),
+                template.with_variables(self._sampling_variables(name), self._sampling_statistics(name)),
                 x[name].device,
             )
-            flat = template.flatten()
-            payload = torch.zeros((), dtype=x[name].dtype, device=flat.device).expand(
-                flat.coordinates.shape[0], self._calculate_output_dim(name)
-            )
-            sources[name] = template.unflatten(payload)
-        return Batch(sources)
+            # A gridded node carries every output step; a tabular node carries one.
+            steps = template.time_size if template.coordinates_are_static else 1
+            if steps * template.n_variables != self._calculate_output_dim(name):
+                msg = (
+                    f"The target template of {name!r} describes {steps} step(s) of {template.n_variables} "
+                    f"variable(s) per node, but the model outputs {self._calculate_output_dim(name)} values per node."
+                )
+                raise ValueError(msg)
+            templates[name] = template
+        return templates
 
-    def build_sampling_source(
+    def draw_sampling_noise(
         self,
         x: Batch,
         *,
         target_template: dict[str, "BaseTemplate"],
         model_comm_group: Optional[ProcessGroup] = None,
     ) -> Batch:
-        """Build the starting/source field used by transport sampling, in model-output space."""
-        return gaussian_source(self._sampling_template(target_template, x), model_comm_group)
+        """Draw the Gaussian noise sampling starts from, in model-output space and in the dtype of the inputs."""
+        templates = self._sampling_templates(target_template, x)
+        return Batch({name: template.randn(x[name].dtype, model_comm_group) for name, template in templates.items()})
 
     def predict_step(
         self,
@@ -799,7 +772,9 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             Per-dataset tendency statistics, used by tendency models to convert
             the sampled tendencies into states.
         **kwargs
-            Additional sampling parameters.
+            Further keyword arguments from the inference runner (e.g. ``fcstep``, ``step``, ``date``), which the
+            transport models do not use. Sampler and schedule settings go in ``sampler_params`` and
+            ``schedule_params``.
 
         Returns
         -------
@@ -822,8 +797,7 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
                 model_comm_group=model_comm_group,
                 schedule_params=schedule_params,
                 sampler_params=sampler_params,
-                target_forcing=target_forcing,
-                **kwargs,
+                target_forcings=target_forcing,
             )
             y_hat = self._sampled_to_physical(
                 sampled,
@@ -849,17 +823,23 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         model_comm_group: Optional[ProcessGroup] = None,
         schedule_params: Optional[dict] = None,
         sampler_params: Optional[dict] = None,
-        **kwargs,
+        target_forcings: Optional[Batch] = None,
     ) -> Batch:
-        """Run the sampler selected by the transport objective."""
+        """Run the sampler selected by the transport objective, from freshly drawn noise."""
+        noise = self.draw_sampling_noise(x, target_template=target_template, model_comm_group=model_comm_group)
+        network = functools.partial(
+            self._forward_transport_network,
+            model_comm_group=model_comm_group,
+            target_forcings=target_forcings,
+        )
         return self.transport_model_objective.sample(
-            self,
+            network,
             x,
-            target_template=target_template,
+            noise,
+            self.inference_defaults,
             model_comm_group=model_comm_group,
             schedule_params=schedule_params,
             sampler_params=sampler_params,
-            **kwargs,
         )
 
     def fill_metadata(self, md_dict) -> None:
@@ -868,6 +848,8 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
 
 class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
     """Transport model that predicts tendencies and converts them back to state fields."""
+
+    prediction_mode: ClassVar[str] = "tendency"
 
     def __init__(
         self,
@@ -902,7 +884,7 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
     def _assemble_transport_input(
         self,
         x: "Source",
-        y_noised: "Source",
+        noisy_target: "Source",
         batch_size: int,
         model_comm_group: ProcessGroup | None = None,
         dataset_name: str | None = None,
@@ -911,19 +893,19 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
     ]:
         assert dataset_name is not None, "dataset_name must be provided when using multiple datasets."
 
-        if x.is_tabular or y_noised.is_tabular:
+        if x.is_tabular or noisy_target.is_tabular:
             raise NotImplementedError("Tendency transport is not implemented for sparse observation datasets.")
 
         (
             data_coords,
             x_data_latent,
-            _x_skip,
+            residual,
             shard_sizes_data,
             batch_sizes,
             timedeltas,
         ) = super()._assemble_transport_input(
             x,
-            y_noised,
+            noisy_target,
             batch_size,
             model_comm_group=model_comm_group,
             dataset_name=dataset_name,
@@ -931,12 +913,10 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
 
         x_skip = None
         if self.condition_on_residual:
-            x_skip = self.residual[dataset_name](
-                x.data,
-                shard_sizes_data,
-                model_comm_group,
-                n_step_output=self.n_step_output[dataset_name],
-            )[..., self._internal_input_idx[dataset_name]]
+            if residual is None:
+                msg = f"condition_on_residual needs a residual connection for dataset '{dataset_name}'."
+                raise ValueError(msg)
+            x_skip = residual[..., self._internal_input_idx[dataset_name]]
             assert x_skip.ndim == 5, "Residual must be (batch, time, ensemble, grid, vars)."
             x_skip = einops.rearrange(x_skip, "batch time ensemble grid vars -> (batch ensemble) grid (time vars)")
             x_data_latent = torch.cat(
@@ -944,6 +924,11 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             )
 
         return data_coords, x_data_latent, x_skip, shard_sizes_data, batch_sizes, timedeltas
+
+    def _assemble_output(self, x_out: torch.Tensor, x_skip, target: "Source", dtype: torch.dtype, dataset_name: str):
+        # The network predicts the tendency. The residual connection conditions the encoder and gives the
+        # reference state the tendency is added to, so it is left out of the output.
+        return super()._assemble_output(x_out, None, target, dtype, dataset_name)
 
     def tendency_statistics(self, dataset_name: str, statistics_tendencies: Optional[Mapping]) -> list[Mapping]:
         """Return the tendency statistics of each output step of ``dataset_name``, in lead-time order.
@@ -1015,15 +1000,15 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         only reads have no tendency and get no reference.
         """
         predicted = {name: source for name, source in x.items() if name in self.target_datasets}
-        truncated = self.apply_reference_state_truncation(
-            {name: source.data for name, source in predicted.items()},
+        truncated = self.apply_residual_connections(
+            {name: source.values for name, source in predicted.items()},
             grid_shard_sizes,
             model_comm_group,
         )
         return x.with_sources(
             {
                 name: source.clone(
-                    data=truncated[name][:, -1:],
+                    values=truncated[name][:, -1:],
                     **source._select_variable_metadata(self.data_indices[name].model.input.prognostic),
                 )
                 for name, source in predicted.items()
@@ -1086,21 +1071,21 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             in_place=False,
             skip_imputation=True,
             skip_output_constraints=True,
-        ).data
+        ).values
 
         steps = []
         for step, statistics in enumerate(tendency_statistics):
             step_state = state_physical.select(time=[step])
-            tendency = step_state.clone(data=step_state.data - reference_physical.to(step_state.data.dtype))
+            tendency = step_state.clone(values=step_state.values - reference_physical.to(step_state.values.dtype))
             normalised = pre_processors(
                 self._as_tendency(dataset_name, tendency, statistics),
                 in_place=True,
                 skip_imputation=True,
                 tendency=True,
-            ).data
-            step_output = state.select(time=[step]).data
+            ).values
+            step_output = state.select(time=[step]).values
             steps.append(step_output.index_copy(-1, prognostic, normalised.to(step_output.dtype)))
-        return state.clone(data=torch.cat(steps, dim=1))
+        return state.clone(values=torch.cat(steps, dim=1))
 
     def add_tendency_to_state(
         self,
@@ -1158,15 +1143,17 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             in_place=False,
             skip_imputation=True,
             skip_output_constraints=True,
-        ).data
+        ).values
 
         steps = []
         for step, statistics in enumerate(tendency_statistics):
             step_view = tendency.select(time=[step])
             step_tendency = self._as_tendency(dataset_name, step_view.select_variables(tendency_positions), statistics)
-            prognostic_state = post_processors(step_tendency, in_place=False, skip_imputation=True, tendency=True).data
+            prognostic_state = post_processors(
+                step_tendency, in_place=False, skip_imputation=True, tendency=True
+            ).values
             prognostic_state = prognostic_state + reference_physical.to(prognostic_state.dtype)
-            physical = prognostic_state.new_empty(step_view.data.shape)
+            physical = prognostic_state.new_empty(step_view.values.shape)
             physical.index_copy_(-1, prognostic, prognostic_state)
             if diagnostic_positions:
                 diagnostic_state = post_processors(
@@ -1174,11 +1161,11 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
                     in_place=False,
                     skip_imputation=True,
                     skip_output_constraints=True,
-                ).data
+                ).values
                 physical.index_copy_(-1, diagnostic, diagnostic_state.to(physical.dtype))
             steps.append(physical)
 
-        state = tendency.clone(data=torch.cat(steps, dim=1))
+        state = tendency.clone(values=torch.cat(steps, dim=1))
         if pre_processors is not None:
             state = pre_processors(
                 state, in_place=True, skip_imputation=True, skip_output_constraints=True, clip_to_domain=True
@@ -1238,7 +1225,7 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             {dataset_name: to_physical(dataset_name, tendency) for dataset_name, tendency in sampled.items()},
         )
 
-    def apply_reference_state_truncation(
+    def apply_residual_connections(
         self,
         x: dict[str, torch.Tensor],
         grid_shard_sizes: DatasetShardSizes | None,

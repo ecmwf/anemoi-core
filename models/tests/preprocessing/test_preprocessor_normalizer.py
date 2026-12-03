@@ -39,7 +39,7 @@ def make_gridded_view(payload: torch.Tensor, variables=VARIABLES, statistics=STA
     layout = TensorLayout(batch=0, time=1, grid=2, variables=3)
     return GriddedSource(
         name="gridded",
-        data=data,
+        values=data,
         variables=list(variables),
         statistics=statistics,
         coordinates=torch.zeros(points, 2),
@@ -52,7 +52,7 @@ def make_tabular_view(payload: torch.Tensor, variables=VARIABLES, statistics=STA
     layout = TensorLayout(grid=0, variables=1)
     return TabularSource(
         name="tabular",
-        data=[payload.clone()],
+        values=[payload.clone()],
         variables=list(variables),
         statistics=statistics,
         coordinates=[torch.zeros(t.shape[0], 2) for t in [payload]],
@@ -64,11 +64,11 @@ def make_tabular_view(payload: torch.Tensor, variables=VARIABLES, statistics=STA
 
 def view_data_2d(view) -> torch.Tensor:
     """Extract the (points, variables) payload back out of either view kind."""
-    if isinstance(view.data, list):
-        return view.data[0]
-    points = view.data.shape[view.layout.grid]
-    num_vars = view.data.shape[view.layout.variables]
-    return view.data.reshape(points, num_vars)
+    if isinstance(view.values, list):
+        return view.values[0]
+    points = view.values.shape[view.layout.grid]
+    num_vars = view.values.shape[view.layout.variables]
+    return view.values.reshape(points, num_vars)
 
 
 @pytest.fixture(params=["gridded", "tabular"])
@@ -151,10 +151,15 @@ def test_norm_parameters_cache_is_statistics_aware(input_normalizer) -> None:
     torch.testing.assert_close(other_add, expected_add)
 
 
-def test_norm_parameters_are_rounded_once_from_float64() -> None:
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"))],
+)
+def test_norm_parameters_are_rounded_once_from_float64(device: str) -> None:
     """The parameters are computed from the float64 statistics and rounded to float32 once.
 
-    Rounding the statistics to float32 first changes the last bit of many parameters.
+    Rounding the statistics to float32 first changes the last bit of many parameters. The result is the
+    same on every device.
     """
     rng = np.random.default_rng(0)
     n = 100
@@ -162,13 +167,14 @@ def test_norm_parameters_are_rounded_once_from_float64() -> None:
     name_to_index = {f"v{i}": i for i in range(n)}
     normalizer = InputNormalizer(config=DictConfig({"default": "mean-std"}))
 
-    mul, add = normalizer.get_norm_parameters(statistics, name_to_index, torch.device("cpu"))
+    mul, add = normalizer.get_norm_parameters(statistics, name_to_index, torch.device(device))
 
+    assert mul.device.type == add.device.type == device
     assert mul.dtype == add.dtype == torch.float32
     expected_mul = torch.from_numpy((1.0 / statistics["stdev"]).astype(np.float32))
     expected_add = torch.from_numpy((-statistics["mean"] / statistics["stdev"]).astype(np.float32))
-    assert torch.equal(mul, expected_mul)
-    assert torch.equal(add, expected_add)
+    assert torch.equal(mul.cpu(), expected_mul)
+    assert torch.equal(add.cpu(), expected_add)
 
 
 def test_normalizer_not_inplace(input_normalizer, make_view, base_payload) -> None:
@@ -273,7 +279,7 @@ def test_tabular_multiple_tensors(input_normalizer, normalized_payload) -> None:
     payload_b = payload_a.clone()
     view = TabularSource(
         name="tabular",
-        data=[payload_a, payload_b],
+        values=[payload_a, payload_b],
         variables=list(VARIABLES),
         statistics=STATISTICS,
         coordinates=[torch.zeros(t.shape[0], 2) for t in [payload_a, payload_b]],
@@ -282,8 +288,8 @@ def test_tabular_multiple_tensors(input_normalizer, normalized_payload) -> None:
         boundaries=[(slice(0, t.shape[0]),) for t in [payload_a, payload_b]],
     )
     out = input_normalizer(view, in_place=False)
-    assert len(out.data) == 2
-    for tensor in out.data:
+    assert len(out.values) == 2
+    for tensor in out.values:
         assert torch.allclose(tensor, normalized_payload)
 
 

@@ -24,6 +24,7 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import torch
 
 from anemoi.models.data.layout import TensorLayout
@@ -34,6 +35,7 @@ sample_registry = Registry(__name__)
 
 # Imported after the registry is defined: each kind registers itself on import.
 from anemoi.models.data.sample.base import BaseSample  # noqa: E402
+from anemoi.models.data.sample.base import host_float32  # noqa: E402
 from anemoi.models.data.sample.gridded import GriddedSample  # noqa: E402
 from anemoi.models.data.sample.tabular import TabularSample  # noqa: E402
 
@@ -46,6 +48,27 @@ __all__ = [
 ]
 
 
+def _layout_with_axes(
+    layout: TensorLayout | Sequence[str],
+    sample_cls: type[BaseSample],
+    data_type: str,
+) -> TensorLayout:
+    """Return ``layout`` as a :class:`TensorLayout`, checking that it names the kind's required axes.
+
+    The required axes are checked against the names given: :meth:`TensorLayout.from_tuple`
+    places ``grid`` and ``variables`` even when they are not named.
+    """
+    names = layout.axis_names if isinstance(layout, TensorLayout) else tuple(layout)
+    missing = [name for name in sample_cls.REQUIRED_AXES if name not in names]
+    if missing:
+        msg = (
+            f"A {data_type!r} layout must name the axes {list(sample_cls.REQUIRED_AXES)}; {names} lacks {missing}. "
+            f"It may leave out {list(sample_cls.OPTIONAL_AXES)}, which then have size 1."
+        )
+        raise ValueError(msg)
+    return layout if isinstance(layout, TensorLayout) else TensorLayout.from_tuple(*names)
+
+
 def create_batched_struct(
     *,
     data_type: str,
@@ -53,8 +76,9 @@ def create_batched_struct(
     layout: TensorLayout | Sequence[str],
     latitudes: Any,
     longitudes: Any,
-    data: torch.Tensor | None = None,
+    values: torch.Tensor | None = None,
     statistics: Mapping[str, Any] | None = None,
+    device: torch.device | None = None,
     **kwargs: Any,
 ) -> BaseSample | BaseTemplate:
     """Validate the inputs and build the sample, or template, of the kind registered as ``data_type``.
@@ -62,7 +86,7 @@ def create_batched_struct(
     This is the single entry point used by the data readers and by
     :meth:`~anemoi.models.interface.AnemoiModelInterface.predict_step`. The fields
     common to every kind are checked and converted here; the rest is handed to the
-    kind's :meth:`BaseSample.from_validated` or, without ``data``, to its
+    kind's :meth:`BaseSample.from_validated` or, without ``values``, to its
     :meth:`BaseSample.template_from_validated`.
 
     Parameters
@@ -72,16 +96,22 @@ def create_batched_struct(
     variables : Sequence[str]
         Variable names along the layout's ``variables`` axis, in order.
     layout : TensorLayout or Sequence[str]
-        The per-sample layout (no batch axis), or its axis names in order. Any axis
-        order is accepted: ``data`` is permuted to the canonical order of
-        :attr:`TensorLayout.AXES`, and the sample or template carries the canonical layout.
+        The per-sample layout (no batch axis), or its axis names in order. It names
+        exactly the axes of ``values``. It must name the kind's
+        :attr:`~BaseSample.REQUIRED_AXES` and may leave out its
+        :attr:`~BaseSample.OPTIONAL_AXES` (e.g. ``ensemble``), which are then inserted
+        with size 1. Any axis order is accepted: ``values`` is put in the canonical order
+        of :attr:`TensorLayout.AXES`, and the sample or template carries the canonical
+        layout, optional axes included.
     latitudes, longitudes : array-like
         ``(N,)`` coordinates in **degrees**; converted to radians here.
-    data : torch.Tensor, optional
-        The sample's data. ``None`` to build a template that only describes the
+    values : torch.Tensor, optional
+        The sample's values. ``None`` to build a template that only describes the
         geometry, e.g. an inference target.
     statistics : Mapping[str, Any], optional
         Per-statistic arrays over the variable axis.
+    device : torch.device, optional
+        Device of a template's geometry; a sample's follows its ``values``.
     **kwargs
         Arguments specific to the kind: ``grid_size`` (samples only) and ``shard_sizes``
         for gridded data; ``timedeltas``, ``boundaries`` (slices or ``(start, stop)``
@@ -94,38 +124,40 @@ def create_batched_struct(
     Returns
     -------
     BaseSample or BaseTemplate
-        The sample of the registered kind or, without ``data``, the kind's
+        The sample of the registered kind or, without ``values``, the kind's
         :attr:`BaseSample.template_type`, built from the same validated geometry.
     """
     sample_cls = sample_registry.lookup(data_type)
 
-    device = data.device if data is not None else None
+    device = values.device if values is not None else device
 
-    latitudes = _as_radians(latitudes, device)
-    longitudes = _as_radians(longitudes, device)
+    # Degrees to radians in float64, rounded once to float32, as the graph builders do.
+    latitudes = host_float32(latitudes, np.deg2rad)
+    longitudes = host_float32(longitudes, np.deg2rad)
     if latitudes.shape != longitudes.shape:
         msg = (
             f"latitudes {tuple(latitudes.shape)} and longitudes {tuple(longitudes.shape)} "
             "must describe the same points."
         )
         raise ValueError(msg)
-    coordinates = torch.stack((latitudes, longitudes), dim=-1)
+    coordinates = torch.from_numpy(np.stack((latitudes, longitudes), axis=-1)).to(device)
     num_points = coordinates.shape[0]
 
-    if not isinstance(layout, TensorLayout):
-        layout = TensorLayout.from_tuple(*layout)
+    layout = _layout_with_axes(layout, sample_cls, data_type)
     variables = list(variables)
 
-    # Callers may order the axes freely; everything downstream sees the canonical order.
-    if data is not None:
-        if data.ndim != layout.ndim:
-            msg = f"data of shape {tuple(data.shape)} does not match the layout {layout!r}."
-            raise ValueError(msg)
-        if not layout.is_canonical:
-            data = data.permute(layout.canonical_permutation).contiguous()
-    layout = layout.canonical()
+    # Callers may order the axes freely and leave out the optional ones; everything downstream
+    # sees the canonical order with every optional axis present.
+    internal = TensorLayout.from_tuple(
+        *(name for name in TensorLayout.AXES if layout.has_axis(name) or name in sample_cls.OPTIONAL_AXES),
+    )
+    if values is not None:
+        conformed = layout.conform_to(values, internal)
+        # Only a reordered tensor is copied; a reader's tensor already in this layout is kept as is.
+        values = values if conformed is values else conformed.contiguous()
+    layout = internal
 
-    if data is None:
+    if values is None:
         return sample_cls.template_from_validated(
             n_points=num_points,
             device=device,
@@ -136,31 +168,22 @@ def create_batched_struct(
             **kwargs,
         )
 
-    n_vars = data.shape[layout.axis("variables", ndim=data.ndim)]
+    n_vars = values.shape[layout.axis("variables", ndim=values.ndim)]
     if n_vars != len(variables):
-        msg = f"data carries {n_vars} variables but {len(variables)} names were given."
+        msg = f"values carries {n_vars} variables but {len(variables)} names were given."
         raise ValueError(msg)
-    n_grid = data.shape[layout.axis("grid", ndim=data.ndim)]
+    n_grid = values.shape[layout.axis("grid", ndim=values.ndim)]
     if n_grid != num_points:
-        msg = f"data carries {n_grid} points but {num_points} coordinates were given."
+        msg = f"values carries {n_grid} points but {num_points} coordinates were given."
         raise ValueError(msg)
 
     return sample_cls.from_validated(
         n_points=num_points,
         device=device,
-        data=data,
+        values=values,
         variables=variables,
         layout=layout,
         coordinates=coordinates,
         statistics={} if statistics is None else statistics,
         **kwargs,
     )
-
-
-def _as_radians(degrees: Any, device: torch.device | None) -> torch.Tensor:
-    """Return ``degrees`` as a flat float32 tensor in radians.
-
-    Converted in float64 and rounded once to float32, as the graph builders do.
-    """
-    radians = torch.deg2rad(torch.as_tensor(degrees, dtype=torch.float64, device=device).reshape(-1))
-    return radians.to(torch.float32)

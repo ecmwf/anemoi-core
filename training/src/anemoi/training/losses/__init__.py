@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 from .aggregate import TimeAggregateLossWrapper
+from .bce import BinaryCrossEntropyLoss
 from .combined import CombinedLoss
 from .energy_score import EnergyScoreLoss
 from .graph_edge_crps import GraphEdgeCRPSLoss
@@ -29,10 +30,10 @@ from .spectral import PowerSpectrumLoss
 from .spectral import SpectralAMSELoss
 from .spectral import SpectralCRPSLoss
 from .variable_mapper import LossVariableMapper
-from .weighted_mse import WeightedMSELoss
 
 __all__ = [
     "CRPS",
+    "BinaryCrossEntropyLoss",
     "CombinedLoss",
     "EnergyScoreLoss",
     "FourierCorrelationLoss",
@@ -53,6 +54,5 @@ __all__ = [
     "SpectralAMSELoss",
     "SpectralCRPSLoss",
     "TimeAggregateLossWrapper",
-    "WeightedMSELoss",
     "get_loss_function",
 ]

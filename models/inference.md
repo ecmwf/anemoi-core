@@ -155,7 +155,7 @@ model.predict_step(
 | Model | `predict_step` | Extra keyword arguments |
 |---|---|---|
 | Deterministic and ensemble (`AnemoiModelEncProcDec` and subclasses) | `BaseGraphModel.predict_step` (`models/base.py`): pre-process, `forward`, post-process, gather | none; remaining `kwargs` go to the pre-processors and `forward` |
-| Transport, state (`AnemoiTransportModelEncProcDec`) | samples with the transport objective, then post-processes | `schedule_params`, `sampler_params` (override the checkpoint's `inference_defaults`); remaining `kwargs` go to the sampler |
+| Transport, state (`AnemoiTransportModelEncProcDec`) | samples with the transport objective, then post-processes | `schedule_params`, `sampler_params` (override the checkpoint's `inference_defaults`; settings that only another schedule or sampler type takes, such as the Karras `rho`, are left out); other keyword arguments from the runner, such as `fcstep`, are not used |
 | Transport, tendency (`AnemoiTransportTendModelEncProcDec`) | as above; the sampled tendencies are added to the latest input state | needs `statistics_tendencies` (passed by the interface); output constraints and remappings apply to the rebuilt states, not to the tendencies |
 
 All return a `Batch` on the template's nodes, post-processed and, with `gather_out=True`, gathered across
@@ -292,8 +292,8 @@ raises a `RuntimeError`. Give the model the training graph once, after loading, 
 
 ```python
 model = torch.load(path, map_location="cpu", weights_only=False)
-model.model.restore_graph_geometry(graph)  # the training graph file, or rebuilt with anemoi-graphs from
-# the checkpoint's metadata["config"]["graph"]
+# graph: the training graph file, or rebuilt with anemoi-graphs from the checkpoint's metadata["config"]["graph"]
+model.model.restore_graph_geometry(graph)
 ```
 
 Older checkpoints, which still carry the graph, build the geometry from it on load.

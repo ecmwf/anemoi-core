@@ -230,9 +230,11 @@ class ReweightedGraphNodeAttributeScalerSchema(BaseModel):
 
 class SpectralDimensionScalerSchema(BaseModel):
     target_: Literal["anemoi.training.losses.scalers.SpectralDimensionScaler"] = Field(..., alias="_target_")
-    n_spectral_modes: PositiveInt = Field(example=193)
-    "Number of total wavenumbers (L dimension). For SHT-based losses this is ``truncation + 1``."
-    spectral_dims: PositiveInt | None = Field(default=None, example=193)
+    n_spectral_modes: PositiveInt = Field(example=192)
+    "Number of modes to average over. For SHT-based losses this is ``truncation + 1`` for PowerSpectrumLoss and "
+    "SpectralAMSELoss, and ``(truncation + 1)**2`` for SpectralCRPSLoss, LogSpectralDistance and "
+    "FourierCorrelationLoss."
+    spectral_dims: PositiveInt | None = Field(default=None, example=192)
     "Length of the spectral dimension as seen by the loss. Defaults to ``n_spectral_modes``. "
     "Set explicitly for losses that keep the full (L, M) dimension flattened."
     norm: Literal["unit-sum", "unit-mean", "l1"] | None = Field(default=None, example=None)
@@ -257,10 +259,10 @@ class ImplementedLossesUsingBaseLossSchema(StrEnum):
     crps = "anemoi.training.losses.CRPS"
     rmse = "anemoi.training.losses.RMSELoss"
     mse = "anemoi.training.losses.MSELoss"
-    weighted_mse = "anemoi.training.losses.WeightedMSELoss"
     mae = "anemoi.training.losses.MAELoss"
     logcosh = "anemoi.training.losses.LogCoshLoss"
     huber = "anemoi.training.losses.HuberLoss"
+    bce = "anemoi.training.losses.BinaryCrossEntropyLoss"
     fcl = "anemoi.training.losses.FourierCorrelationLoss"
     lsd = "anemoi.training.losses.LogSpectralDistance"
     logfft2d = "anemoi.training.losses.LogFFT2Distance"
@@ -542,6 +544,17 @@ class HuberLossSchema(BaseLossSchema):
     "Threshold for Huber loss."
 
 
+class BinaryCrossEntropyLossSchema(BaseLossSchema):
+    focal_gamma: float = Field(default=0.0, ge=0.0)
+    "Focusing parameter of the focal term, 0 gives the plain binary cross-entropy."
+    alpha: float | None = Field(default=None, ge=0.0, le=1.0)
+    "Weight alpha on positives and 1 - alpha on negatives, no class balancing if not set."
+    pos_weight: float = Field(default=1.0, gt=0.0)
+    "Extra factor on the positive term."
+    eps: float = Field(default=1e-6, gt=0.0, lt=0.5)
+    "Predictions are clamped to [eps, 1 - eps]."
+
+
 class SpectralProjectionConfigSchema(BaseModel):
     """Configuration for sparse projection applied before the spectral transform.
 
@@ -644,6 +657,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.PowerSpectrumLoss": "spectral",
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
     "anemoi.training.losses.HuberLoss": "huber",
+    "anemoi.training.losses.BinaryCrossEntropyLoss": "bce",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
 }
 
@@ -670,6 +684,7 @@ class CombinedLossSchema(BaseLossSchema):
         Annotated[
             Annotated[BaseLossSchema, Tag("base")]
             | Annotated[HuberLossSchema, Tag("huber")]
+            | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
             | Annotated[CRPSSchema, Tag("crps")]
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
             | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
@@ -729,6 +744,7 @@ class CombinedLossSchema(BaseLossSchema):
 LossSchemas = Annotated[
     Annotated[BaseLossSchema, Tag("base")]
     | Annotated[HuberLossSchema, Tag("huber")]
+    | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
     | Annotated[CombinedLossSchema, Tag("combined")]
     | Annotated[CRPSSchema, Tag("crps")]
     | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
@@ -788,15 +804,6 @@ StrategySchemas = BaseDDPStrategySchema | DDPEnsGroupStrategyStrategySchema | Si
 VariableGroupType = dict[str, str | list[str] | dict[str, str | bool | list[str | int]]] | None
 
 
-class UpdateDsStatsOnCkptLoadSchema(BaseModel):
-    """Configuration for updating processor statistics on checkpoint load."""
-
-    states: bool = Field(default=False, example=False)
-    "Rebuild state pre/post-processing statistics from the current dataset."
-    tendencies: bool = Field(default=True, example=True)
-    "Rebuild tendency pre/post-processing statistics from the current dataset."
-
-
 class CheckpointPipelineSchema(BaseModel):
     """Declarative checkpoint pipeline consumed by ``build_checkpoint_pipeline``.
 
@@ -829,8 +836,6 @@ class BaseTrainingSchema(BaseModel):
     " whose variable set is a superset of the current dataset's is accepted instead of raising,"
     " provided the shared variables keep the same relative order; the variable-dependent layers"
     " are re-initialised for the reduced set. Default False keeps the strict variable-order check."
-    update_ds_stats_on_ckpt_load: UpdateDsStatsOnCkptLoadSchema = Field(default_factory=UpdateDsStatsOnCkptLoadSchema)
-    "Rebuild pre/post-processing statistics from the current dataset when loading a checkpoint."
     checkpoint: CheckpointPipelineSchema | None = Field(default=None)
     "Checkpoint pipeline configuration consumed by build_checkpoint_pipeline: an"
     " acquisition source under `source`, a loading strategy under `loading`, and/or an"
@@ -843,6 +848,9 @@ class BaseTrainingSchema(BaseModel):
     "Precision"
     preferred_blas_backend: str | None = Field(default=None)
     "Optionally override PyTorch's default BLAS backend."
+    float32_matmul_precision: Literal["highest", "high", "medium"] = Field(default="high")
+    "Precision of float32 matrix products, passed to torch.set_float32_matmul_precision. With 'high', the products"
+    " may use TF32."
     accum_grad_batches: PositiveInt = Field(default=1)
     """Accumulates gradients over k batches before stepping the optimizer.
     K >= 1 (if K == 1 then no accumulation). The effective bacthsize becomes num-device * k."""
@@ -915,16 +923,16 @@ class EnsembleTrainingSchema(BaseTrainingSchema):
 
 
 class TransportTrainingConfigSchema(BaseModel):
-    prediction_mode: Literal["state", "tendency"] = "state"
-    "Endpoint semantics for the transport objective."
-    objective: Literal["edm_diffusion", "flow_matching"] = "edm_diffusion"
-    "Transport objective used to perturb targets and train the model."
+    training_condition: dict = Field(..., examples=[{"distribution": "karras", "sigma_max": 100.0}])
+    """Distribution of the noise level (EDM) or time (flow matching) drawn once per sample and member during
+    training: ``distribution`` names a registered distribution, the other keys are its settings. The objective
+    and the prediction mode come from the model."""
 
 
 class TransportTrainingSchema(BaseTrainingSchema):
     method: TransportTrainingMethodSchema
     "Training method."
-    transport: TransportTrainingConfigSchema = Field(default_factory=TransportTrainingConfigSchema)
+    transport: TransportTrainingConfigSchema
     "Transport training configuration."
 
 

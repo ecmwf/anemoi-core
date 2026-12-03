@@ -173,7 +173,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             for attribute_name, attribute_config in (node_config.get("attributes") or {}).items():
                 if attribute_config.get("_target_") != timedelta_target:
                     continue
-                runtime_attributes[attribute_name] = instantiate(attribute_config)
+                runtime_attributes[attribute_name] = instantiate(attribute_config, name=attribute_name)
 
             if runtime_attributes:
                 self.dynamic_node_attributes[dataset_name] = runtime_attributes
@@ -434,7 +434,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         if dataset_name in self.residual:
             x_skip = self.residual[dataset_name](
-                x.data,
+                x.values,
                 grid_shard_sizes=grid_shard_sizes,
                 model_comm_group=model_comm_group,
                 n_step_output=self.n_step_output[dataset_name],
@@ -442,10 +442,10 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         else:
             x_skip = None
 
-        inputs = [x_flat.data, latlons_to_sincos(x_flat.coordinates)]
+        inputs = [x_flat.values, latlons_to_sincos(x_flat.coordinates)]
         dynamic_node_attributes = self._encode_dynamic_node_attributes(dataset_name, x_flat)
         if dynamic_node_attributes is not None:
-            inputs.append(dynamic_node_attributes.to(device=x_flat.data.device, dtype=x_flat.data.dtype))
+            inputs.append(dynamic_node_attributes.to(device=x_flat.values.device, dtype=x_flat.values.dtype))
 
         if dataset_name in self.node_attributes:
             trainable_parameters = self.node_attributes(dataset_name, batch_size=batch_size)
@@ -574,23 +574,24 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         # The decoder output becomes a source shaped and named like the template.
         pred = template.unflatten(x_out.to(torch.promote_types(dtype, torch.float32)))
-
-        if x_skip is not None:
-            assert x_skip.ndim == 5, (
-                f"Residual must be (batch, time, ensemble, grid, variables), but got shape {x_skip.shape}"
-            )
-            assert x_skip.shape[1] == pred.data.shape[1], (
-                f"Residual time dimension ({x_skip.shape[1]}) must match output time dimension ({pred.data.shape[1]})."
-            )
-            new_data = pred.data.clone()
-            new_data[..., self._internal_output_idx[dataset_name]] += x_skip[
-                ..., self._internal_input_idx[dataset_name]
-            ]
-            pred = pred.clone(data=new_data)
-
+        pred = self._add_residual(pred, x_skip, dataset_name)
         pred = self.boundings[dataset_name](pred)
 
         return pred
+
+    def _add_residual(self, pred: "Source", x_skip: torch.Tensor | None, dataset_name: str) -> "Source":
+        """Add the residual connection to the prognostic variables of ``pred``; the diagnostics stay as they are."""
+        if x_skip is None:
+            return pred
+        assert x_skip.ndim == 5, (
+            f"Residual must be (batch, time, ensemble, grid, variables), but got shape {x_skip.shape}"
+        )
+        assert x_skip.shape[1] == pred.values.shape[1], (
+            f"Residual time dimension ({x_skip.shape[1]}) must match output time dimension ({pred.values.shape[1]})."
+        )
+        new_data = pred.values.clone()
+        new_data[..., self._internal_output_idx[dataset_name]] += x_skip[..., self._internal_input_idx[dataset_name]]
+        return pred.clone(values=new_data)
 
     def _assert_valid_sharding(
         self,
@@ -837,8 +838,8 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         Parameters
         ----------
         batch : Batch
-            Typed batch envelope. ``batch.data`` carries the per-dataset input
-            tensors; ``batch.coordinates`` carries the per-dataset coordinate
+            Typed batch envelope. Each source's ``values`` carries the per-dataset input
+            tensors; its ``coordinates`` carry the per-dataset coordinate
             tensors used by dynamic graph providers / node attributes. Per-dataset
             grid sharding is carried by the batch and read through the source
             views (``view.flatten().shard_sizes``).

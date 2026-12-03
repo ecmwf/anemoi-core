@@ -8,7 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 
-import datetime
+import datetime as dt
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,7 @@ class Frequency(RootModel):
     root: Any
 
     @computed_field
-    def as_timedelta(self) -> datetime.timedelta:
+    def as_timedelta(self) -> dt.timedelta:
         return frequency_to_timedelta(self.root)
 
     @computed_field

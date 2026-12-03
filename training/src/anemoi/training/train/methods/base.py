@@ -502,7 +502,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         # holds a reference to this dict, so a replacement (a migration may return a
         # new object) is written back in place rather than rebound.
         trainer = getattr(self, "_trainer", None)
-        corrected = apply_checkpoint_corrections(checkpoint, self, self.config)
+        corrected = apply_checkpoint_corrections(checkpoint, self)
         if corrected is not checkpoint:
             checkpoint.clear()
             checkpoint.update(corrected)
@@ -769,7 +769,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         indices = [i for i, name in enumerate(source.variables) if name in variables]
         if not indices:
             return None
-        samples = source.data if source.is_tabular else [source.data]
+        samples = source.values if source.is_tabular else [source.values]
         nan_per_variable = torch.zeros(len(indices), dtype=torch.bool, device=samples[0].device)
         for sample in samples:
             variables_axis = source.layout.axis("variables", ndim=sample.ndim)
@@ -1411,11 +1411,25 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         step_output = self._step(batch)
         train_loss = step_output.loss
 
+        # The per-step value is logged without synchronisation, because a blocking
+        # all-reduce at every step slows down training at large rank counts.
+        # The epoch value is synchronised once per epoch.
+        name = "train_" + self._get_loss_name() + "_loss"
         self.log(
-            "train_" + self._get_loss_name() + "_loss",
+            name + "_step",
+            train_loss,
+            on_epoch=False,
+            on_step=True,
+            prog_bar=True,
+            logger=self.logger_enabled,
+            batch_size=batch.batch_size,
+            sync_dist=False,
+        )
+        self.log(
+            name + "_epoch",
             train_loss,
             on_epoch=True,
-            on_step=True,
+            on_step=False,
             prog_bar=True,
             logger=self.logger_enabled,
             batch_size=batch.batch_size,

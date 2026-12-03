@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-import datetime
+import datetime as dt
 import logging
 from types import SimpleNamespace
 
@@ -34,8 +34,8 @@ class _ConcatenatedTabularDataset:
         self,
         datasets: list,
         dates: list[np.ndarray],
-        start: datetime.datetime | int | None,
-        end: datetime.datetime | int | None,
+        start: dt.datetime | int | None,
+        end: dt.datetime | int | None,
     ) -> None:
         self.datasets = datasets
         self._lengths = np.asarray([len(value) for value in dates], dtype=np.int64)
@@ -123,8 +123,8 @@ class TabularDataReader(BaseAnemoiReader):
     def __init__(
         self,
         dataset_config: str | dict,
-        start: datetime.datetime | int | None = None,
-        end: datetime.datetime | int | None = None,
+        start: dt.datetime | int | None = None,
+        end: dt.datetime | int | None = None,
         row_filters: dict[str, list[int | float]] | None = None,
         max_rows_per_window: int | None = None,
     ) -> None:
@@ -193,7 +193,7 @@ class TabularDataReader(BaseAnemoiReader):
         """Observations do not have supporting_arrays."""
         return {}
 
-    def statistics_tendencies(self, timestep: int | str | datetime.timedelta) -> None:
+    def statistics_tendencies(self, timestep: int | str | dt.timedelta) -> None:
         """Observation datasets do not have tendency statistics."""
         del timestep
         return
@@ -277,7 +277,7 @@ class TabularDataReader(BaseAnemoiReader):
 
         return create_batched_struct(
             data_type=self.data_type,
-            data=data.unsqueeze(0),  # add a leading, size-1 ensemble axis
+            values=data.unsqueeze(0),  # add a leading, size-1 ensemble axis
             variables=self.variables,
             layout=self.layout,
             statistics=self.statistics,
