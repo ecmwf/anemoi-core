@@ -63,7 +63,11 @@ jobs:
     name: build-env
     needs: validate-inputs
     runs-on: hpc
-    container: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
+    container:
+      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
+      credentials:
+        username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
+        password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
     timeout-minutes: 120
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
@@ -76,11 +80,14 @@ jobs:
             # here and reused by each test, then removed by cleanup-env or sweep-stale-envs.
             WORKDIR="$PERM/TESTING/integration-venvs/${{ github.run_id }}"
             REPO_NAME=anemoi-core
-            REPO_BRANCH=${{ github.head_ref || github.ref_name }}
             rm -rf "$WORKDIR"
             mkdir -p "$WORKDIR"
             cd "$WORKDIR"
-            git clone -b $REPO_BRANCH https://${{ secrets.GH_REPO_READ_TOKEN }}@github.com/ecmwf/${REPO_NAME}.git
+            # Public repo: no token. The exact commit CI checked out (on a PR its merge
+            # commit, so fork PRs work too); a full clone keeps the tags for the versions.
+            git clone https://github.com/ecmwf/${REPO_NAME}.git
+            git -C "$REPO_NAME" fetch origin ${{ github.sha }}
+            git -C "$REPO_NAME" checkout --detach FETCH_HEAD
             python3 -m venv venv
             source venv/bin/activate
             python3 -m pip install "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
@@ -165,7 +172,11 @@ jobs:
   cleanup-env:
     name: cleanup-env
     runs-on: hpc
-    container: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
+    container:
+      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
+      credentials:
+        username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
+        password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
     timeout-minutes: 30
     needs: [build-env, test_benchmark, test_training_cycle, test_accuracy]
     # Keep the env on failure so "Re-run failed jobs" (same run_id) can reuse it.
@@ -196,7 +207,11 @@ jobs:
   sweep-stale-envs:
     name: sweep-stale-envs
     runs-on: hpc
-    container: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
+    container:
+      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
+      credentials:
+        username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
+        password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
     timeout-minutes: 30
     if: github.event_name == 'schedule'
     steps:
