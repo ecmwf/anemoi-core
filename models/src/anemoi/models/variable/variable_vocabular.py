@@ -298,6 +298,7 @@ class VariableVocabulary:
             Semantic variable specification, or ``None`` when the variable cannot
             currently be represented by the physical metadata vocabulary.
         """
+
         variable_metadata = metadata[name]
         mars = variable_metadata.get(
             "mars",
@@ -352,7 +353,6 @@ class VariableVocabulary:
             temporal_window,
             temporal_operator,
         ) = VariableVocabulary.fetch_temporal_information(mars)
-
         return VariableSpecification(
             name=name,
             param=param,
@@ -394,7 +394,7 @@ class VariableVocabulary:
             Foundation variable vocabulary.
         """
         specifications: dict[str, VariableSpecification] = {}
-        for name in sorted(metadata):
+        for name in metadata:
             spec = cls.make_specification(
                 name=name,
                 metadata=metadata,
