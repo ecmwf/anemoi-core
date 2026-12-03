@@ -17,6 +17,7 @@ from torch.utils.checkpoint import checkpoint
 
 from anemoi.models.distributed.graph import gather_tensor
 from anemoi.training.diagnostics.callbacks.plot_adapter import EnsemblePlotAdapterWrapper
+from anemoi.training.tasks.base import INIT_TIME_KEY
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.step_output import TrainingStepOutput
 from anemoi.training.utils.enums import TensorDim
@@ -243,46 +244,114 @@ class EnsembleTraining(BaseTrainingModule):
         batch: dict[str, torch.Tensor],
         validation_mode: bool = False,
     ) -> TrainingStepOutput:
-        """Training / validation step."""
+        """Training / validation step.
+
+        The task's steps carry three flags (see ``BaseForecaster.steps``): ``grad`` runs the step
+        with gradients, ``loss`` computes the loss and metrics at the step, ``window_start``
+        detaches the input state. The loss is the mean over the loss steps. Without push-forward
+        every step has ``grad`` and ``loss``, which is the full-backprop rollout.
+
+        Push-forward windows are graph-disjoint. Each window but the last is backpropagated as
+        soon as its loss is known (``torch.autograd.grad``, so its graph is freed and DDP does not
+        sync), and its parameter gradient is added to a buffer G. The returned loss carries the
+        last window's graph plus a term with value 0 and gradient G, so Lightning's single
+        backward gives the gradient of the mean over all windows and DDP all-reduces once.
+        """
+        init_time = batch.pop(INIT_TIME_KEY, None)
+        mode = "validation" if validation_mode else "training"
         loss = torch.zeros(1, dtype=next(iter(batch.values())).dtype, device=self.device, requires_grad=False)
         metrics = {}
         y_preds = []
 
-        x = self.task.get_inputs(batch, data_indices=self.data_indices)
+        x = self.task.get_inputs(batch, data_indices=self.data_indices, mode=mode)
         x = self._expand_ens_dim(x)
 
-        task_steps = self.task.steps("training" if not validation_mode else "validation")
+        task_steps = self.task.steps(mode)
+        loss_steps = [i for i, step in enumerate(task_steps) if step.get("loss", True)]
+        per_window_backward = torch.is_grad_enabled() and any(step.get("window_start") for step in task_steps)
+        params = [p for p in self.parameters() if p.requires_grad] if per_window_backward else []
+        grad_buffer = None
+
         for i, task_step_kwargs in enumerate(task_steps):
-            y_pred = self(x, **task_step_kwargs)
+            task_step_kwargs = dict(task_step_kwargs)
+            grad = task_step_kwargs.pop("grad", True)
+            compute_loss = task_step_kwargs.pop("loss", True)
+            if task_step_kwargs.pop("window_start", False):
+                x = {dataset_name: x_ds.detach() for dataset_name, x_ds in x.items()}
 
-            y = self.task.get_targets(batch, **task_step_kwargs)
+            with torch.set_grad_enabled(grad and torch.is_grad_enabled()):
+                y_pred = self(x, **task_step_kwargs)
 
-            loss_next, metrics_next, y_preds_next = checkpoint(
-                self.compute_loss_metrics,
-                y_pred,
-                y,
-                **task_step_kwargs,
-                validation_mode=validation_mode,
-                pred_layout=IndexSpace.MODEL_OUTPUT,
-                target_layout=IndexSpace.DATA_FULL,
-                use_reentrant=False,
-            )
+                if compute_loss:
+                    y = self.task.get_targets(batch, mode=mode, **task_step_kwargs)
 
-            # Advance input state for each dataset if another step follows
-            if i < len(task_steps) - 1:
-                x = self.task.advance_input(
-                    x,
-                    y_pred,
-                    batch,
-                    **task_step_kwargs,
-                    data_indices=self.data_indices,
-                    output_mask=self.output_mask,
-                    grid_shard_slice=self.grid_shard_slice,
-                )
+                    loss_next, metrics_next, y_preds_next = checkpoint(
+                        self.compute_loss_metrics,
+                        y_pred,
+                        y,
+                        **task_step_kwargs,
+                        validation_mode=validation_mode,
+                        pred_layout=IndexSpace.MODEL_OUTPUT,
+                        target_layout=IndexSpace.DATA_FULL,
+                        use_reentrant=False,
+                    )
+
+                # Advance input state for each dataset if another step follows
+                if i < len(task_steps) - 1:
+                    x = self.task.advance_input(
+                        x,
+                        y_pred,
+                        batch,
+                        **task_step_kwargs,
+                        data_indices=self.data_indices,
+                        output_mask=self.output_mask,
+                        grid_shard_slice=self.grid_shard_slice,
+                        mode=mode,
+                        init_time=init_time,
+                    )
+
+            if not compute_loss:
+                continue
+
+            if per_window_backward and i != loss_steps[-1]:
+                grad_buffer = self._accumulate_window_gradient(loss_next / len(loss_steps), params, grad_buffer)
+                loss_next = loss_next.detach()
+
+            if validation_mode and len(loss_steps) < len(task_steps):
+                # Sparse validation leads: keep the loss of every lead, not only the last one.
+                lead = task_step_kwargs["rollout_step"] + 1
+                metrics_next.update({f"{k}/{lead}": v for k, v in metrics_next.items() if k.endswith("_loss")})
 
             loss = loss + loss_next
             metrics.update(metrics_next)
             y_preds.append(y_preds_next)
 
-        loss *= 1.0 / len(task_steps)
+        loss *= 1.0 / len(loss_steps)
+        if grad_buffer is not None:
+            loss = loss + self._gradient_surrogate(params, grad_buffer)
         return TrainingStepOutput(loss=loss, metrics=metrics, predictions=y_preds)
+
+    @staticmethod
+    def _accumulate_window_gradient(
+        window_loss: torch.Tensor,
+        params: list[torch.nn.Parameter],
+        grad_buffer: list[torch.Tensor] | None,
+    ) -> list[torch.Tensor]:
+        """Add the parameter gradient of ``window_loss`` to ``grad_buffer`` and free the window's graph.
+
+        ``torch.autograd.grad`` does not run the parameters' gradient accumulators, so the DDP
+        reducer hooks do not fire and ``p.grad`` is untouched.
+        """
+        grads = torch.autograd.grad(window_loss, params, allow_unused=True)
+        if grad_buffer is None:
+            grad_buffer = [torch.zeros_like(p, dtype=torch.float32) for p in params]
+        for buffer, g in zip(grad_buffer, grads):
+            if g is not None:
+                buffer.add_(g)
+        return grad_buffer
+
+    @staticmethod
+    def _gradient_surrogate(params: list[torch.nn.Parameter], grad_buffer: list[torch.Tensor]) -> torch.Tensor:
+        """Return a term with value 0 and gradient ``grad_buffer`` with respect to ``params``."""
+        surrogate = sum((p * g).sum() for p, g in zip(params, grad_buffer))
+        return surrogate - surrogate.detach()

@@ -19,6 +19,11 @@ from anemoi.training.utils.time_indices import normalize_time_indices
 
 LOGGER = logging.getLogger(__name__)
 
+#: Batch key of the initial (anchor) date of each sample, as int64 seconds since 1970-01-01 UTC.
+#: Only present when the task asks for it (``needs_init_time``); the training module removes it
+#: from the batch before the per-dataset loops.
+INIT_TIME_KEY = "_init_time"
+
 
 class BaseTask(ABC):
     """Base class for all tasks.
@@ -97,23 +102,29 @@ class BaseTask(ABC):
         """
         return self._offsets
 
+    @property
+    def needs_init_time(self) -> bool:
+        """Whether batches must carry the initial date of each sample (``INIT_TIME_KEY``)."""
+        return False
+
     def _offsets_to_batch_indices(self, offsets: list[datetime.timedelta], **kwargs) -> list[int]:
         """Map a list of offsets to their positions in ``self._offsets``."""
         full = self.get_offsets(**kwargs)
         return [full.index(o) for o in offsets]
 
-    def get_batch_input_indices(self, **kwargs) -> list[int]:
-        """Positions of the input offsets within the full batch ``_offsets``."""
-        return self._offsets_to_batch_indices(self.get_input_offsets(**kwargs))
+    def get_batch_input_indices(self, mode: str | None = None, **kwargs) -> list[int]:
+        """Positions of the input offsets within the batch loaded for ``mode``."""
+        return self._offsets_to_batch_indices(self.get_input_offsets(**kwargs), mode=mode)
 
-    def get_batch_output_indices(self, **kwargs) -> list[int]:
-        """Positions of the output offsets within the full batch ``_offsets``.
+    def get_batch_output_indices(self, mode: str | None = None, **kwargs) -> list[int]:
+        """Positions of the output offsets within the batch loaded for ``mode``.
 
         Parameters are forwarded to ``get_output_offset`` so that
         subclasses can parametrise the output selection (e.g. per
-        rollout step).
+        rollout step). ``mode`` selects the offsets the dataloader read
+        (``get_offsets(mode=mode)``); ``None`` means the longest dense window.
         """
-        return self._offsets_to_batch_indices(self.get_output_offsets(**kwargs))
+        return self._offsets_to_batch_indices(self.get_output_offsets(**kwargs), mode=mode)
 
     def _assert_time_indices_in_batch(
         self,
@@ -140,6 +151,7 @@ class BaseTask(ABC):
         self,
         batch: dict[str, torch.Tensor],
         data_indices: dict[str, IndexCollection],
+        mode: str | None = None,
         **_kwargs,
     ) -> dict[str, torch.Tensor]:
         """Extract model inputs from a batch.
@@ -150,6 +162,8 @@ class BaseTask(ABC):
             Full batch keyed by dataset name.
         data_indices : dict[str, IndexCollection]
             Data indices per dataset.
+        mode : str | None
+            Mode the batch was loaded for ("training", "validation"), see ``get_offsets``.
 
         Returns
         -------
@@ -157,7 +171,7 @@ class BaseTask(ABC):
             Input tensors per dataset with shape
             ``(bs, num_inputs, grid, nvar)``.
         """
-        time_indices = self.get_batch_input_indices()
+        time_indices = self.get_batch_input_indices(mode=mode)
         time_indices = normalize_time_indices(time_indices)
 
         x = {}
@@ -176,7 +190,7 @@ class BaseTask(ABC):
             Full batch keyed by dataset name.
         **kwargs
             Forwarded to ``get_batch_output_indices`` (e.g.
-            ``rollout_step``).
+            ``rollout_step`` and ``mode``).
 
         Returns
         -------

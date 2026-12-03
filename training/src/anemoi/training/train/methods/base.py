@@ -44,6 +44,7 @@ from anemoi.training.losses.scalers.base_scaler import BaseScaler
 from anemoi.training.losses.scalers.base_scaler import BaseUpdatingScaler
 from anemoi.training.losses.utils import check_loss_tree_variable_units
 from anemoi.training.losses.utils import print_variable_scaling
+from anemoi.training.tasks.base import INIT_TIME_KEY
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.masks import build_output_masks
 from anemoi.training.utils.variables_metadata import ExtractVariableGroupAndLevel
@@ -891,6 +892,9 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             Batch after transfer
         """
         assert isinstance(batch, dict), "batch must be a dict keyed by dataset name"
+        # The initial dates are not a dataset: keep them out of sharding and normalisation.
+        init_time = batch.pop(INIT_TIME_KEY, None)
+
         # Gathering/sharding of batch
         batch = self._setup_batch_sharding(batch)
 
@@ -900,6 +904,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         # Prepare scalers, e.g. init delayed scalers and update scalers
         self._prepare_loss_scalers()
 
+        if init_time is not None:
+            batch[INIT_TIME_KEY] = init_time
         return batch
 
     def _setup_batch_sharding(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:

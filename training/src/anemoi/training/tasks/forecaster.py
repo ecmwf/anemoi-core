@@ -10,12 +10,19 @@
 import datetime
 import logging
 from collections.abc import Callable
+from collections.abc import Iterable
 
 import torch
 
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.diagnostics.callbacks.plot_adapter import ForecasterPlotAdapter
 from anemoi.training.tasks.base import BaseTask
+from anemoi.training.tasks.computed_forcings import COMPUTED_FORCINGS
+from anemoi.training.tasks.computed_forcings import COMPUTED_FORCING_TOLERANCE
+from anemoi.training.tasks.computed_forcings import LATLON_FORCINGS
+from anemoi.training.tasks.computed_forcings import compute_forcing
+from anemoi.training.tasks.computed_forcings import init_time_to_datetime
+from anemoi.training.utils.masks import NoOutputMask
 from anemoi.utils.dates import frequency_to_string
 from anemoi.utils.dates import frequency_to_timedelta
 
@@ -61,6 +68,41 @@ class RolloutConfig:
         self._last_increased_epoch = state["last_increased_epoch"]
 
 
+class PushForwardConfig:
+    """Push-forward training: gradients only inside windows of ``backprop_depth`` rollout steps.
+
+    The input state of each window is detached, the steps outside the windows run without
+    gradients, and the loss sits on the last step of each window only.
+    """
+
+    WINDOW_PLACEMENTS = ("last", "first_last", "all")
+
+    def __init__(self, backprop_depth: int, windows: str = "last") -> None:
+        if backprop_depth < 1:
+            msg = f"push_forward.backprop_depth must be >= 1, got {backprop_depth}."
+            raise ValueError(msg)
+        if windows not in self.WINDOW_PLACEMENTS:
+            msg = f"push_forward.windows must be one of {self.WINDOW_PLACEMENTS}, got {windows!r}."
+            raise ValueError(msg)
+        self.backprop_depth = backprop_depth
+        self.windows = windows
+
+    def window_ranges(self, n_steps: int) -> list[tuple[int, int]]:
+        """Return the windows as ``[start, stop)`` ranges of 0-based rollout steps."""
+        k = self.backprop_depth
+        if n_steps % k != 0:
+            msg = f"The rollout length {n_steps} is not a multiple of push_forward.backprop_depth {k}."
+            raise ValueError(msg)
+        if self.windows == "last":
+            return [(n_steps - k, n_steps)]
+        if self.windows == "first_last":
+            if n_steps < 2 * k:
+                msg = f"push_forward.windows=first_last needs a rollout of at least {2 * k} steps, got {n_steps}."
+                raise ValueError(msg)
+            return [(0, k), (n_steps - k, n_steps)]
+        return [(start, start + k) for start in range(0, n_steps, k)]
+
+
 class BaseForecaster(BaseTask):
     """Abstract forecasting task implementation.
 
@@ -78,6 +120,8 @@ class BaseForecaster(BaseTask):
         rollout_shift: datetime.timedelta,
         rollout: dict | None = None,
         validation_rollout: int | None = None,
+        push_forward: dict | None = None,
+        validation_leads: list[int] | None = None,
         **kwargs,
     ) -> None:
 
@@ -95,12 +139,54 @@ class BaseForecaster(BaseTask):
         self.validation_rollout = validation_rollout
         self._plot_adapter = ForecasterPlotAdapter(self)
 
-    def steps(self, mode: str = "training") -> tuple[dict[str, int], ...]:
-        """Return the current steps configuration based on the rollout step."""
-        max_rollout = self.rollout.step
+        # push_forward: null or backprop_depth: null keeps full backprop with the loss on every step.
+        push_forward = dict(push_forward or {})
+        self.push_forward = (
+            PushForwardConfig(**push_forward) if push_forward.get("backprop_depth") is not None else None
+        )
+        self.validation_leads = None
+        if validation_leads is not None:
+            if validation_rollout is None or not all(1 <= t <= validation_rollout for t in validation_leads):
+                msg = f"validation_leads {validation_leads} must lie in 1..validation_rollout ({validation_rollout})."
+                raise ValueError(msg)
+            self.validation_leads = sorted(set(validation_leads))
+
+    def _schedule(self, mode: str | None) -> tuple[int, set[int], set[int], set[int]]:
+        """Return the rollout length and the 0-based steps with gradients, with a loss and that start a window."""
+        n_steps = self.rollout.step
         if mode == "validation" and self.validation_rollout is not None:
-            max_rollout = self.validation_rollout
-        return tuple({"rollout_step": i} for i in range(max_rollout))
+            n_steps = self.validation_rollout
+        every_step = set(range(n_steps))
+
+        if mode == "training" and self.push_forward is not None:
+            windows = self.push_forward.window_ranges(n_steps)
+            grad_steps = {i for start, stop in windows for i in range(start, stop)}
+            return n_steps, grad_steps, {stop - 1 for _, stop in windows}, {start for start, _ in windows}
+        if mode == "validation" and self.validation_leads is not None:
+            # validation_step runs under no_grad, so the grad flag has no effect there.
+            return n_steps, every_step, {lead - 1 for lead in self.validation_leads}, set()
+        return n_steps, every_step, every_step, set()
+
+    def steps(self, mode: str = "training") -> tuple[dict, ...]:
+        """Return the rollout steps of ``mode`` with their push-forward flags.
+
+        ``grad``: run the step with gradients. ``loss``: compute the loss (and the metrics)
+        at this step. ``window_start``: detach the input state before this step. Without
+        ``push_forward`` and ``validation_leads`` every step has ``grad`` and ``loss``; the
+        steps then carry no flags (absent flags mean ``grad`` and ``loss``), as before push-forward.
+        """
+        n_steps, grad_steps, loss_steps, window_starts = self._schedule(mode)
+        if len(grad_steps) == len(loss_steps) == n_steps and not window_starts:
+            return tuple({"rollout_step": i} for i in range(n_steps))
+        return tuple(
+            {"rollout_step": i, "grad": i in grad_steps, "loss": i in loss_steps, "window_start": i in window_starts}
+            for i in range(n_steps)
+        )
+
+    @property
+    def needs_init_time(self) -> bool:
+        """Sparse batches need the initial date to compute the date-dependent forcings."""
+        return self.push_forward is not None or self.validation_leads is not None
 
     def get_metric_name(self, rollout_step: int = 0, **_kwargs) -> str:
         """Get the metric name for the current step."""
@@ -108,18 +194,29 @@ class BaseForecaster(BaseTask):
 
     def _compute_rollout_offsets(self, rollout_step: int) -> list[datetime.timedelta]:
         """Compute the full list of offsets needed for the current rollout configuration."""
+        return self._compute_step_offsets(range(rollout_step))
+
+    def _compute_step_offsets(self, steps: Iterable[int]) -> list[datetime.timedelta]:
+        """Offsets of the inputs and of the outputs of the given rollout steps."""
         all_offsets = set(self._input_offsets)
-        for step in range(rollout_step):
+        for step in steps:
             shift = self._rollout_shift * step
             for o in self._output_offsets:
                 all_offsets.add(o + shift)
         return sorted(all_offsets)
 
     def get_offsets(self, mode: str | None = None) -> list[datetime.timedelta]:
-        if mode == "training":
-            rollout_step = self.rollout.step
-        elif mode == "validation":
-            rollout_step = self.rollout.step if self.validation_rollout is None else self.validation_rollout
+        """Offsets the dataloader reads for ``mode``.
+
+        Training and validation read only the inputs and the outputs of the loss steps
+        (sparse loading). ``mode=None`` gives the dense offsets of the longest rollout,
+        used for the metadata.
+        """
+        if mode in ("training", "validation"):
+            n_steps, _, loss_steps, _ = self._schedule(mode)
+            if len(loss_steps) < n_steps:
+                return self._compute_step_offsets(sorted(loss_steps))
+            rollout_step = n_steps
         else:
             LOGGER.debug(
                 "Unknown mode '%s' for %s.get_offsets(); using offsets for the longest configured rollout.",
@@ -149,6 +246,8 @@ class BaseForecaster(BaseTask):
         data_indices: IndexCollection | None = None,
         output_mask: object | None = None,
         grid_shard_slice: slice | None = None,
+        mode: str | None = None,
+        init_time: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Advance a single dataset's input state for the next rollout step.
 
@@ -166,8 +265,14 @@ class BaseForecaster(BaseTask):
         data_indices: dict[str, IndexCollection] | None = None,
         output_mask: dict[str, object] | None = None,
         grid_shard_slice: dict[str, slice | None] | None = None,
+        mode: str | None = None,
+        init_time: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Advance the input state for the next rollout step."""
+        """Advance the input state for the next rollout step.
+
+        ``mode`` is the mode the batch was loaded for. ``init_time`` (``INIT_TIME_KEY``, one value
+        per sample) is needed when the outputs of this step were not loaded (sparse batch).
+        """
         for dataset_name in x:
             x[dataset_name] = self._advance_dataset_input(
                 x[dataset_name],
@@ -177,6 +282,8 @@ class BaseForecaster(BaseTask):
                 data_indices=data_indices[dataset_name],
                 output_mask=None if output_mask is None else output_mask[dataset_name],
                 grid_shard_slice=None if grid_shard_slice is None else grid_shard_slice[dataset_name],
+                mode=mode,
+                init_time=init_time,
             )
         return x
 
@@ -274,17 +381,39 @@ class Forecaster(BaseForecaster):
         data_indices: IndexCollection | None = None,
         output_mask: object | None = None,
         grid_shard_slice: slice | None = None,
+        mode: str | None = None,
+        init_time: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Advance a single dataset's input state for the next rollout step.
 
         Supports model outputs shaped like ``(B, T, E, G, V)``.
+
+        If the outputs of this step were not loaded (sparse batch, see ``get_offsets``), the
+        forcings in ``COMPUTED_FORCINGS`` are computed for the valid date from ``init_time``,
+        and all other forcings keep the values ``x.roll`` carries into the new slot, which
+        assumes they are constant in time. The output mask must then be ``NoOutputMask``,
+        because ``rollout_boundary`` would need the true state.
         """
         keep_steps = min(self.num_input_steps, self.num_output_steps)
+        output_offsets = self.get_output_offsets(rollout_step=rollout_step)
+        loaded_offsets = set(self.get_offsets(mode=mode))
+        step_was_loaded = all(o in loaded_offsets for o in output_offsets)
+
+        if not step_was_loaded and not isinstance(output_mask, NoOutputMask):
+            msg = (
+                f"Rollout step {rollout_step} was not loaded (sparse batch), but the output mask "
+                f"{type(output_mask).__name__} needs the true state for rollout_boundary."
+            )
+            raise NotImplementedError(msg)
+        if rollout_step == 0 and init_time is not None and y_pred is not None:
+            # x[:, -1] is the loaded input at offset 0: computed forcings must reproduce it.
+            self._check_computed_forcings(x[:, -1], init_time, data_indices)
 
         x = x.roll(-keep_steps, dims=1)
 
         # Compute batch indices for the output offsets of this rollout step
-        output_batch_indices = self.get_batch_output_indices(rollout_step=rollout_step)
+        if step_was_loaded:
+            output_batch_indices = self.get_batch_output_indices(rollout_step=rollout_step, mode=mode)
 
         for i in range(keep_steps):
             if y_pred is None:
@@ -297,6 +426,10 @@ class Forecaster(BaseForecaster):
                 ...,
                 data_indices.model.output.prognostic,
             ]
+
+            if not step_was_loaded:
+                self._set_computed_forcings(x, -(i + 1), output_offsets[-(i + 1)], init_time, data_indices)
+                continue
 
             batch_time_index = output_batch_indices[-(i + 1)]
             true_state = batch[:, batch_time_index]
@@ -319,6 +452,72 @@ class Forecaster(BaseForecaster):
                 data_indices.data.input.forcing,
             ]
         return x
+
+    @staticmethod
+    def _computed_forcing_values(
+        x_slot: torch.Tensor,
+        init_time: torch.Tensor,
+        offset: datetime.timedelta,
+        data_indices: IndexCollection,
+    ) -> dict[int, torch.Tensor]:
+        """Computed forcings at ``init_time + offset``, keyed by model input index, shaped like ``x_slot[..., 0]``.
+
+        ``x_slot`` is one time slot of the input state, ``(B, E, G, V)``; its lat/lon forcings give the grid.
+        """
+        name_to_index = data_indices.model.input.name_to_index
+        names = [name for name in COMPUTED_FORCINGS if name in data_indices.forcing]
+        if not names:
+            return {}
+        missing = [name for name in LATLON_FORCINGS if name not in name_to_index]
+        if missing:
+            msg = f"Computing the forcings {names} needs the input forcings {missing}."
+            raise ValueError(msg)
+        if init_time is None:
+            msg = "Computing forcings for an unloaded rollout step needs the batch's initial date (INIT_TIME_KEY)."
+            raise ValueError(msg)
+
+        values = {}
+        for name in names:
+            per_sample = []
+            for b in range(x_slot.shape[0]):
+                date = init_time_to_datetime(init_time[b]) + offset
+                latlon = {ll: x_slot[b, ..., name_to_index[ll]] for ll in LATLON_FORCINGS}
+                per_sample.append(compute_forcing(name, date, latlon))
+            values[name_to_index[name]] = torch.stack(per_sample)
+        return values
+
+    def _set_computed_forcings(
+        self,
+        x: torch.Tensor,
+        slot: int,
+        offset: datetime.timedelta,
+        init_time: torch.Tensor,
+        data_indices: IndexCollection,
+    ) -> None:
+        """Write the computed forcings valid at ``init_time + offset`` into time slot ``slot`` of ``x``."""
+        for index, value in self._computed_forcing_values(x[:, slot], init_time, offset, data_indices).items():
+            x[:, slot, ..., index] = value
+
+    def _check_computed_forcings(
+        self,
+        x_slot: torch.Tensor,
+        init_time: torch.Tensor,
+        data_indices: IndexCollection,
+    ) -> None:
+        """Raise if the computed forcings at the initial date differ from the loaded input (offset 0).
+
+        Catches a wrong date, grid or normalisation of the computed forcings on every sample.
+        """
+        values = self._computed_forcing_values(x_slot, init_time, datetime.timedelta(0), data_indices)
+        for index, value in values.items():
+            error = (value - x_slot[..., index]).abs().max().item()
+            if error > COMPUTED_FORCING_TOLERANCE:
+                name = data_indices.model.input.full_index_to_name[index]
+                msg = (
+                    f"Computed forcing '{name}' differs from the loaded value at the initial date by {error:.3g} "
+                    f"(tolerance {COMPUTED_FORCING_TOLERANCE})."
+                )
+                raise ValueError(msg)
 
 
 class OffsetForecaster(BaseForecaster):
@@ -355,6 +554,10 @@ class OffsetForecaster(BaseForecaster):
             validation_rollout=validation_rollout,
             **kwargs,
         )
+
+        if self.needs_init_time:
+            msg = "push_forward and validation_leads are implemented for the Forecaster task only."
+            raise NotImplementedError(msg)
 
         self._advance_map = self._compute_advance_map()
 
@@ -393,6 +596,8 @@ class OffsetForecaster(BaseForecaster):
         data_indices: IndexCollection | None = None,
         output_mask: object | None = None,
         grid_shard_slice: slice | None = None,
+        mode: str | None = None,
+        init_time: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Advance a single dataset's input state for the next rollout step.
 

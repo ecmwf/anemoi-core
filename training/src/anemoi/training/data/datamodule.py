@@ -139,6 +139,7 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
             label=label,
             epoch=self.epoch,
             rollout=len(tuple(self.task.steps(label))),
+            return_init_time=self.task.needs_init_time,
         )
 
     def set_epoch(self, epoch: int) -> None:

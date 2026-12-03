@@ -71,7 +71,7 @@ def _normalize_reader_config(dataset_config: dict | DictConfig) -> dict:
         msg = "Missing required 'dataset_config' in dataset reader configuration."
         raise ValueError(msg)
 
-    allowed_keys = {"start", "end", "trajectory"}
+    allowed_keys = {"start", "end", "trajectory", "sampling"}
     unknown_keys = set(normalized) - allowed_keys
     if unknown_keys:
         unknown = ", ".join(sorted(unknown_keys))
@@ -454,11 +454,15 @@ def create_dataset(dataset_config: dict, **_kwargs) -> BaseAnemoiReader:
     """Factory function to create a data reader based on the dataset configuration."""
     dataset_config = _normalize_reader_config(dataset_config)
     trajectory_config = _as_dict(dataset_config.pop("trajectory", None))
+    native_sampling = _as_dict(dataset_config.pop("sampling", None))
 
     if trajectory_config is not None:
+        if native_sampling is not None:
+            msg = "Set the sampling of a trajectory dataset under 'trajectory.sampling', not 'sampling'."
+            raise ValueError(msg)
         sampling = trajectory_config.get("sampling") if isinstance(trajectory_config, dict) else None
         LOGGER.info("Creating TrajectoryDataset...")
         return TrajectoryDataset(**dataset_config, sampling=_as_dict(sampling))
 
     LOGGER.info("Creating NativeGridDataset...")
-    return NativeGridDataset(**dataset_config)
+    return NativeGridDataset(**dataset_config, sampling=native_sampling)

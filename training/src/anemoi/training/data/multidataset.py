@@ -27,6 +27,7 @@ from anemoi.training.data.data_reader import BaseAnemoiReader
 from anemoi.training.data.usable_indices import compute_valid_anchors
 from anemoi.training.utils.seeding import SeedContext
 from anemoi.training.utils.seeding import derive_seed
+from anemoi.training.tasks.base import INIT_TIME_KEY
 from anemoi.training.utils.seeding import get_base_seed
 from anemoi.training.utils.time_indices import TimeIndices
 from anemoi.training.utils.time_indices import normalize_time_indices
@@ -46,6 +47,7 @@ class MultiDataset(IterableDataset):
         label: str = "multi",
         epoch: int = 0,
         rollout: int = 1,
+        return_init_time: bool = False,
     ) -> None:
         """Initialize multi-dataset with synchronized data readers.
 
@@ -64,6 +66,9 @@ class MultiDataset(IterableDataset):
             Epoch used for deterministic epoch-dependent shuffling, by default 0
         rollout : int, optional
             Rollout length represented by the loaded relative date indices, by default 1
+        return_init_time : bool, optional
+            Add the initial date of each sample under ``INIT_TIME_KEY`` (int64 seconds since
+            1970-01-01 UTC), by default False. Needed for forcings computed at unloaded steps.
         """
         self.data_readers = data_readers
         self.label = label
@@ -71,6 +76,7 @@ class MultiDataset(IterableDataset):
         self.dataset_names = list(data_readers.keys())
         self.epoch = epoch
         self.rollout = rollout
+        self.return_init_time = return_init_time
 
         # Guard against mixing single-sequence (NativeGridDataset, global time axis)
         # with multi-sequence (TrajectoryDataset, init x step axes).  The anchor
@@ -365,6 +371,15 @@ class MultiDataset(IterableDataset):
             else:
                 grid_indices = slice(None)
             x[name] = dataset.get_sample(sequence, time_steps, grid_indices)
+
+        if self.return_init_time:
+            # All readers share the anchor; position is the index of offset 0, the initial date.
+            reader = next(iter(self.data_readers.values()))
+            if reader.num_sequences != 1:
+                msg = "return_init_time is implemented for single-sequence (analysis) datasets only."
+                raise NotImplementedError(msg)
+            init_seconds = reader.dates[position].astype("datetime64[s]").astype(np.int64)
+            x[INIT_TIME_KEY] = torch.tensor(int(init_seconds), dtype=torch.int64)
 
         return x
 

@@ -29,6 +29,15 @@ class RolloutSchema(BaseModel):
     "Maximum number of rollouts."
 
 
+class PushForwardSchema(BaseModel):
+    """Push-forward training: gradients only inside windows of ``backprop_depth`` rollout steps."""
+
+    backprop_depth: PositiveInt | None = Field(default=None, example=4)
+    "Window length k. The rollout length must be a multiple of it. None: full backprop, loss on every step."
+    windows: Literal["last", "first_last", "all"] = Field(default="last")
+    "Window placement: the last k steps, the first and the last k steps, or all windows tiling the rollout."
+
+
 class ForecasterSchema(BaseModel):
     """Configuration for multistep forecasting tasks."""
 
@@ -44,6 +53,10 @@ class ForecasterSchema(BaseModel):
     "Rollout configuration for autoregressive training."
     validation_rollout: NonNegativeInt | None = Field(default=None, example=[None, 6, 12])
     "Number of rollouts to use for validation. If unset, validation uses the training rollout."
+    push_forward: PushForwardSchema | None = Field(default=None)
+    "Push-forward training. The loss sits on the last step of each window, and only those steps are loaded."
+    validation_leads: list[PositiveInt] | None = Field(default=None, example=[4, 8, 12, 28, 56, 84, 112])
+    "Leads (1-based rollout steps) with validation loss and metrics. Only those steps are loaded. None: every step."
 
 
 class OffsetForecasterSchema(BaseModel):

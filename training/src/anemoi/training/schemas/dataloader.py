@@ -81,6 +81,13 @@ class DatasetConfigSchema(PydanticBaseModel):
     # supported by open_dataset and be moved to anemoi-datasets.
 
 
+class TrajectorySamplingSchema(PydanticBaseModel):
+    """Trajectory anchor sampling configuration."""
+
+    stride: int | None = Field(default=None)
+    "Stride between anchor positions. None = window size (non-overlapping); 1 = every position."
+
+
 class NativeDatasetSchema(BaseModel):
     """Dataset configuration schema."""
 
@@ -90,13 +97,8 @@ class NativeDatasetSchema(BaseModel):
     "Starting datetime for sample of the dataset."
     end: str | int | None = Field(default=None)
     "Ending datetime [inclusive] for sample of the dataset."
-
-
-class TrajectorySamplingSchema(PydanticBaseModel):
-    """Trajectory anchor sampling configuration."""
-
-    stride: int | None = Field(default=None)
-    "Stride between anchor positions. None = window size (non-overlapping); 1 = every position."
+    sampling: TrajectorySamplingSchema | None = Field(default=None)
+    "Anchor sampling, e.g. {stride: 42} for every 42nd initial date. None: every date."
 
 
 class TrajectorySchema(PydanticBaseModel):
