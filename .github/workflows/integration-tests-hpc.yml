@@ -64,7 +64,7 @@ jobs:
     needs: validate-inputs
     runs-on: hpc
     container:
-      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
+      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner-legacy:latest
       credentials:
         username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
         password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
@@ -72,6 +72,8 @@ jobs:
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
+          # The legacy image's build-package-hpc; job containers set HOME=/github/home.
+          path: /opt/build-package-hpc
           template: |
             env | grep SLURM # helps with debugging
             set -eux
@@ -173,7 +175,7 @@ jobs:
     name: cleanup-env
     runs-on: hpc
     container:
-      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
+      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner-legacy:latest
       credentials:
         username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
         password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
@@ -191,6 +193,8 @@ jobs:
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
+          # The legacy image's build-package-hpc; job containers set HOME=/github/home.
+          path: /opt/build-package-hpc
           template: |
             env | grep SLURM
             set -eux
@@ -208,7 +212,7 @@ jobs:
     name: sweep-stale-envs
     runs-on: hpc
     container:
-      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner:latest
+      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner-legacy:latest
       credentials:
         username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
         password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
@@ -217,6 +221,8 @@ jobs:
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
+          # The legacy image's build-package-hpc; job containers set HOME=/github/home.
+          path: /opt/build-package-hpc
           template: |
             set -eux
             mkdir -p "$PERM/TESTING/integration-venvs"
@@ -227,22 +233,3 @@ jobs:
             #SBATCH --qos=nf
             #SBATCH --mem=8G
           troika_user: ${{ secrets.HPC_CI_INTEGRATION_USER }}
-
-  notify-team:
-    needs: [build-env, test_benchmark, test_training_cycle, test_accuracy]
-    if: failure() && github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Add failure comment
-        uses: peter-evans/create-or-update-comment@v3
-        with:
-          issue-number: 294
-          body: |
-            ## Nightly Job Failed
-
-            **Repository:** ${{ github.repository }}
-            **Workflow:** ${{ github.workflow }}
-            **Run URL:** [View logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
-            **Time:** ${{ github.event.schedule }}
-
-            cc: @ecmwf/anemoisecurity
