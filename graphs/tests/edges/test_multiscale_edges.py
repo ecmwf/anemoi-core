@@ -123,7 +123,7 @@ class TestMultiScaleEdgesTransform:
         for ordering in ("latlon", "diamonds"):
             graph = HeteroData()
             TriNodes(2, "nodes", ordering=ordering).update_graph(graph)
-            graph = MultiScaleEdges("nodes", "nodes", 1, None).update_graph(graph)
+            MultiScaleEdges("nodes", "nodes", 1, None).update_graph(graph)
             coords = graph["nodes"].x
             edge_index = graph[("nodes", "to", "nodes")].edge_index
             pairs.append({(tuple(coords[a].tolist()), tuple(coords[b].tolist())) for a, b in edge_index.T.tolist()})
