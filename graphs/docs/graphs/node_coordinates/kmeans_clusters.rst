@@ -20,7 +20,7 @@ centroids, so a larger ratio gives a coarser mesh.
      data:  # name of the reference nodes
        node_builder:
          _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
-         dataset: /path/to/ocean-dataset.zarr
+         dataset: /path/to/my-dataset.zarr
        attributes:
          sea_mask:
            _target_: anemoi.graphs.nodes.attributes.NonmissingAnemoiDatasetVariable
