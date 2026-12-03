@@ -8,12 +8,15 @@
 # nor does it submit to any jurisdiction.
 
 
+import math
+
 import pytest
 import torch
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.edges.attributes import AttributeFromSourceNode
 from anemoi.graphs.edges.attributes import AttributeFromTargetNode
+from anemoi.graphs.edges.attributes import Azimuth
 from anemoi.graphs.edges.attributes import DirectionalHarmonics
 from anemoi.graphs.edges.attributes import EdgeDirection
 from anemoi.graphs.edges.attributes import EdgeDirectionLocal
@@ -27,7 +30,7 @@ TEST_EDGES = ("test_nodes", "to", "test_nodes")
 @pytest.mark.parametrize("edge_attr_cls", [EdgeDirection, EdgeDirectionLocal])
 @pytest.mark.parametrize("norm", ["l1", "l2", "unit-max", "unit-std", "unit-range"])
 def test_directional_features(edge_attr_cls, graph_nodes_and_edges, norm):
-    """Test EdgeDirection compute method."""
+    """Both direction attributes build on a graph with each norm."""
     edge_attr_builder = edge_attr_cls(norm=norm)
     edge_index = graph_nodes_and_edges[TEST_EDGES].edge_index
     source_nodes = graph_nodes_and_edges[TEST_EDGES[0]]
@@ -39,20 +42,100 @@ def test_directional_features(edge_attr_cls, graph_nodes_and_edges, norm):
 @pytest.mark.parametrize("lat", [-80.0, -30.0, 0.0, 45.0, 85.0])
 @pytest.mark.parametrize("lon", [-180.0, -90.0, 0.0, 30.0, 135.0])
 def test_local_edge_direction_is_east_and_north_at_the_target(lat, lon):
-    """A source a small step away along a bearing gives (sin, cos) of that bearing, at any position."""
+    """A source reached along a bearing gives (sin, cos) of that bearing, at any position."""
     bearings = torch.deg2rad(torch.arange(0.0, 360.0, 30.0, dtype=torch.float64))
-    step = 1e-5
+    angle = torch.tensor(1e-3, dtype=torch.float64)  # about 6 km on the Earth
     target = torch.deg2rad(torch.tensor([[lat, lon]], dtype=torch.float64)).repeat(len(bearings), 1)
-    offset = torch.stack(
-        [step * torch.cos(bearings), step * torch.sin(bearings) / torch.cos(target[:, 0])],
-        dim=1,
+    # The point at that angle along a great circle leaving the target on the given bearing.
+    lat_t, lon_t = target[:, 0], target[:, 1]
+    lat_s = torch.asin(torch.sin(lat_t) * torch.cos(angle) + torch.cos(lat_t) * torch.sin(angle) * torch.cos(bearings))
+    lon_s = lon_t + torch.atan2(
+        torch.sin(bearings) * torch.sin(angle) * torch.cos(lat_t),
+        torch.cos(angle) - torch.sin(lat_t) * torch.sin(lat_s),
     )
-    source = target + offset
+    source = torch.stack([lat_s, lon_s], dim=1)
 
     edge_dirs = EdgeDirectionLocal()._compute_edge_attribute(x_i=target, x_j=source)
 
     expected = torch.stack([torch.sin(bearings), torch.cos(bearings)], dim=1)
-    torch.testing.assert_close(edge_dirs, expected, atol=1e-4, rtol=0)
+    torch.testing.assert_close(edge_dirs, expected, atol=1e-9, rtol=0)
+
+
+def test_local_edge_direction_through_the_graph():
+    """Built on a graph, each edge points from its target node towards its source node."""
+    graph = HeteroData()
+    # Sources one degree east, north, west and south of a target at (0, 0), and one on the target.
+    graph["src"].x = torch.deg2rad(torch.tensor([[0.0, 1.0], [1.0, 0.0], [0.0, -1.0], [-1.0, 0.0], [0.0, 0.0]]))
+    graph["dst"].x = torch.deg2rad(torch.tensor([[0.0, 0.0]]))
+    edge_index = torch.tensor([[0, 1, 2, 3, 4], [0, 0, 0, 0, 0]])
+
+    builder = EdgeDirectionLocal()
+    edge_dirs = builder(x=(graph["src"], graph["dst"]), edge_index=edge_index)
+
+    expected = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [0.0, 0.0]])
+    assert edge_dirs.shape[1] == builder.ndim
+    torch.testing.assert_close(edge_dirs, expected, atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("target", "source"),
+    [
+        ((10.0, 20.0), (10.0, 20.0)),
+        ((10.0, 0.0), (10.0, 360.0)),
+        ((10.0, 180.0), (10.0, -180.0)),
+        ((90.0, 0.0), (90.0, 90.0)),
+        ((-90.0, 0.0), (-90.0, -135.0)),
+        ((30.0, 0.0), (-30.0, 180.0)),
+    ],
+)
+def test_local_edge_direction_is_zero_without_a_bearing(target, source):
+    """Nodes at one place, however its longitude is written, or on opposite sides of the Earth give zero."""
+    x_i = torch.deg2rad(torch.tensor([target]))
+    x_j = torch.deg2rad(torch.tensor([source]))
+
+    edge_dirs = EdgeDirectionLocal()._compute_edge_attribute(x_i=x_i, x_j=x_j)
+
+    torch.testing.assert_close(edge_dirs, torch.zeros(1, 2), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(("distance_m", "expected_length"), [(100.0, 1.0), (30.0, 0.0)])
+def test_local_edge_direction_limit_for_close_nodes(distance_m, expected_length):
+    """In float32, nodes 100 m apart keep their bearing and nodes 30 m apart give zero."""
+    angle = distance_m / 6_371_000.0
+    target = torch.deg2rad(torch.tensor([[45.0, 30.0], [45.0, 30.0]]))
+    # One source due north, one due east.
+    source = target + torch.tensor([[angle, 0.0], [0.0, angle / math.cos(math.radians(45.0))]])
+
+    edge_dirs = EdgeDirectionLocal()._compute_edge_attribute(x_i=target, x_j=source)
+
+    expected = expected_length * torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+    torch.testing.assert_close(edge_dirs, expected, atol=1e-3, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("target_lon", "source_lon"),
+    [(359.9, 0.1), (179.9, -179.9), (-0.1, 360.1)],
+)
+def test_local_edge_direction_across_the_longitude_seam(target_lon, source_lon):
+    """An edge crossing 0 or 180 degrees gets the same vector as the same edge written without the jump."""
+    target = torch.deg2rad(torch.tensor([[20.0, target_lon], [20.0, -0.1]], dtype=torch.float64))
+    source = torch.deg2rad(torch.tensor([[20.0, source_lon], [20.0, 0.1]], dtype=torch.float64))
+
+    edge_dirs = EdgeDirectionLocal()._compute_edge_attribute(x_i=target, x_j=source)
+
+    torch.testing.assert_close(edge_dirs[0], edge_dirs[1], atol=1e-9, rtol=0)
+
+
+def test_azimuth_is_the_compass_bearing():
+    """Azimuth is the bearing clockwise from north, from the target node towards the source node."""
+    target = torch.zeros(4, 2, dtype=torch.float64)
+    # Sources due north, east, south and west of (0, 0).
+    source = torch.deg2rad(torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]], dtype=torch.float64))
+
+    azimuth = Azimuth()._compute_edge_attribute(x_i=target, x_j=source)
+
+    expected = torch.tensor([0.0, math.pi / 2, math.pi, -math.pi / 2], dtype=torch.float64)
+    torch.testing.assert_close(azimuth, expected, atol=1e-12, rtol=0)
 
 
 @pytest.mark.parametrize("edge_attr_cls", [EdgeLength, GaussianDistanceWeights])

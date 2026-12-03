@@ -65,7 +65,10 @@ target node's own east and north. These are the axes of the wind
 components, and an edge with the same compass bearing gets the same
 vector at every longitude. `EdgeDirection` measures the direction
 against axes fixed at the North Pole instead, so its vector for the same
-bearing turns with the target node's longitude.
+bearing turns with the target node's longitude. An edge whose nodes are
+closer than about 64 m, or that close to opposite sides of the Earth,
+gets the zero vector, because its bearing cannot be resolved. The vector
+has length 1 before any ``norm`` is applied.
 
 .. code:: yaml
 

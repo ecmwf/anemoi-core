@@ -154,16 +154,17 @@ class BaseEdgeAttributeBuilder(MessagePassing, NormaliserMixin, ABC):
 def bearing_components(
     x_i: torch.Tensor, x_j: torch.Tensor, idx_lat: int = 0, idx_lon: int = 1
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """North and east parts of the bearing from each x_i towards its x_j, at x_i.
+    """East and north parts of the bearing from each x_i towards its x_j, at x_i.
 
-    Positions are latitude and longitude in radians. Both parts are scaled by the same positive
-    number, so atan2(east, north) is the compass bearing, clockwise from north.
+    Positions are latitude and longitude in radians. Both parts are scaled by the same non-negative
+    number, sin(angle between the two points), so atan2(east, north) is the compass bearing,
+    clockwise from north.
     """
     lat_i, lat_j = x_i[:, idx_lat], x_j[:, idx_lat]
     dlon = x_j[:, idx_lon] - x_i[:, idx_lon]
     north = torch.cos(lat_i) * torch.sin(lat_j) - torch.sin(lat_i) * torch.cos(lat_j) * torch.cos(dlon)
     east = torch.sin(dlon) * torch.cos(lat_j)
-    return north, east
+    return east, north
 
 
 class BasePositionalBuilder(BaseEdgeAttributeBuilder, ABC):
@@ -219,9 +220,21 @@ class EdgeDirectionLocal(BasePositionalBuilder):
     The direction points from the target node towards the source node and has length 1. It is
     measured against the target node's own east and north, the axes in which wind components are
     given, so it is the same for an edge of the same bearing at any longitude.
+
+    An edge whose nodes are closer than about 64 m, or that close to opposite sides of the Earth, gets
+    the zero vector, because its bearing cannot be resolved. This also covers one place written with
+    two longitudes, such as 0 and 2 pi, or a pole with any longitude.
+
+    A target node exactly on a pole takes its east and north from its stored longitude, the same
+    convention the wind components at that node follow.
     """
 
     name: str = "edge_direction_local"
+
+    # The east and north parts before scaling have length sin(angle between the nodes). This limit
+    # is about 64 m on the Earth: well above the float32 rounding of coordinates in radians (a few
+    # metres) and below the spacing of the grids in use.
+    _min_length: float = 1e-5
 
     @property
     def ndim(self) -> int:
@@ -233,8 +246,10 @@ class EdgeDirectionLocal(BasePositionalBuilder):
         return 2
 
     def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
-        north, east = bearing_components(x_i, x_j, self._idx_lat, self._idx_lon)
-        length = torch.clamp(torch.sqrt(east**2 + north**2), min=1e-12)
+        east, north = bearing_components(x_i, x_j, self._idx_lat, self._idx_lon)
+        length = torch.sqrt(east**2 + north**2)
+        # Dividing by infinity turns the edges without a bearing into zero vectors.
+        length = torch.where(length > self._min_length, length, torch.inf)
         return torch.stack([east / length, north / length], dim=1)
 
 
@@ -318,7 +333,7 @@ class Azimuth(BasePositionalBuilder):
     name: str = "azimuth"
 
     def _compute_edge_attribute(self, x_i: torch.Tensor, x_j: torch.Tensor) -> torch.Tensor:
-        north, east = bearing_components(x_i, x_j, self._idx_lat, self._idx_lon)
+        east, north = bearing_components(x_i, x_j, self._idx_lat, self._idx_lon)
         return torch.atan2(east, north)
 
 
