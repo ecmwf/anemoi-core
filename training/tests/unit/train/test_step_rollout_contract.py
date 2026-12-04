@@ -208,3 +208,19 @@ def test_loss_keys_are_absent_outside_validation(monkeypatch: pytest.MonkeyPatch
     y_pred, y = _dummy_pair()
     _, metrics, _ = module.compute_loss_metrics(y_pred, y, validation_mode=False, rollout_step=1)
     assert metrics == {}
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_loss_gradient_checkpointing_flag_reaches_the_loss_call(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    """``training.loss_gradient_checkpointing`` decides whether each step's loss is checkpointed."""
+    seen: list[bool] = []
+
+    def recording_maybe_checkpoint(func: Any, flag: bool, *args, **kwargs) -> Any:
+        seen.append(flag)
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr("anemoi.training.train.methods.single.maybe_checkpoint", recording_maybe_checkpoint)
+    module = make_module(num_steps=2)
+    module.loss_gradient_checkpointing = enabled
+    module._step(make_batch(), validation_mode=False)
+    assert seen == [enabled, enabled]

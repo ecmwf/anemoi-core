@@ -9,16 +9,21 @@
 
 from typing import Any
 from typing import Literal
+from typing import Optional
 from typing import Union
 
+from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import NonNegativeFloat
 from pydantic import NonNegativeInt
 from pydantic import model_validator
 
 from .common_components import GNNModelComponent
+from .common_components import NeighbourhoodSchema
 from .common_components import PointWiseMapperComponent
+from .common_components import RotaryEmbeddingsSchema
 from .common_components import TransformerModelComponent
+from .common_components import check_neighbourhood_attention
 
 
 class GNNEncoderSchema(GNNModelComponent):
@@ -66,6 +71,8 @@ class GraphTransformerEncoderSchema(TransformerModelComponent):
 
 
 class TransformerEncoderSchema(TransformerModelComponent):
+    model_config = ConfigDict(extra="forbid")
+
     target_: Literal["anemoi.models.layers.mapper.TransformerForwardMapper"] = Field(..., alias="_target_")
     "Transformer Encoder object from anemoi.models.layers.mapper."
     num_channels: NonNegativeInt = Field(example=512)
@@ -74,12 +81,18 @@ class TransformerEncoderSchema(TransformerModelComponent):
     "Attention window size along the longitude axis. Default to 512."
     dropout_p: NonNegativeFloat = Field(example=0.0)
     "Dropout probability used for multi-head self attention, default 0.0"
+    qk_norm: bool = Field(default=False)
+    "Normalize the query and key vectors. Default to False."
     attention_implementation: str = Field(example="scaled_dot_product_attention")
     "Attention implementation to use. Default to 'scaled_dot_product_attention'."
-    softcap: NonNegativeFloat = Field(example=0.0)
-    "Softcap value for attention. Default to 0.0."
-    use_alibi_slopes: bool = Field(example=False)
-    "Use alibi slopes for attention implementation. Default to False."
+    neighbourhood: Optional[NeighbourhoodSchema] = Field(default=None)
+    "Grid and neighbourhood size for attention_implementation 'neighbourhood'. Default to None."
+    rotary_embeddings: Optional[RotaryEmbeddingsSchema] = Field(default=None)
+    "Rotary position embeddings from the positions of the nodes on the sphere; off when None. Default to None."
+
+    @model_validator(mode="after")
+    def check_neighbourhood(self) -> Any:
+        return check_neighbourhood_attention(self)
 
 
 class PointWiseForwardMapperSchema(PointWiseMapperComponent):

@@ -13,8 +13,8 @@ import logging
 from typing import TYPE_CHECKING
 
 import torch
-from torch.utils.checkpoint import checkpoint
 
+from anemoi.models.layers.utils import maybe_checkpoint
 from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
 from anemoi.models.transport.objectives import EDMDiffusionModelObjective
 from anemoi.models.transport.objectives import FlowMatchingModelObjective
@@ -552,8 +552,9 @@ class TransportTraining(BaseTrainingModule):
             metric_prediction = self.prediction_mode.reconstruct_prediction(endpoint_prediction, prepared_target)
             metric_target = self.prediction_mode.prepare_metric_target(prepared_target)
 
-        loss, metrics, y_pred = checkpoint(
+        loss, metrics, y_pred = maybe_checkpoint(
             self.compute_loss_metrics,
+            self.loss_gradient_checkpointing,
             loss_prediction,
             prepared_objective.loss_target,
             metric_prediction=metric_prediction,
@@ -562,7 +563,6 @@ class TransportTraining(BaseTrainingModule):
             validation_mode=validation_mode,
             pred_layout=prepared_objective.pred_layout,
             target_layout=prepared_objective.loss_target_layout,
-            use_reentrant=False,
         )
 
         return TrainingStepOutput(loss=loss, metrics=metrics, predictions=[y_pred], plot_kwargs=plot_kwargs)
