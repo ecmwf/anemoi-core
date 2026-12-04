@@ -1353,8 +1353,9 @@ individual loss config.
 There is also generic functions that are useful for losses in
 ``anemoi/training/losses/utils.py``.
 
-``LossScaler`` (in ``anemoi/training/losses/scaler_tensor.py``) rescales
-the loss gradients using the formula in
+``LossGradientScaler`` (in
+``anemoi/training/losses/gradient_scaling.py``) rescales the loss
+gradients using the formula in
 https://arxiv.org/pdf/2306.06079.pdf, section 4.3.2. It is the identity
 in the forward pass. In the backward pass it takes, for every (batch,
 time) row, the L2 norm of the gradient of each output variable over the

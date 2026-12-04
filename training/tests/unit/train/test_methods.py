@@ -42,7 +42,7 @@ from anemoi.models.transport import EdmSettings
 from anemoi.models.transport.objectives import EDMDiffusionModelObjective
 from anemoi.models.transport.objectives import FlowMatchingModelObjective
 from anemoi.training.losses import CombinedLoss
-from anemoi.training.losses import LossScaler
+from anemoi.training.losses import LossGradientScaler
 from anemoi.training.losses import MAELoss
 from anemoi.training.losses import MSELoss
 from anemoi.training.losses import RMSELoss
@@ -244,6 +244,7 @@ def _wire_training_module(
     obj.n_step_output = dict.fromkeys(data_indices, n_step_output)
     obj.grid_dim = -2
     obj.model_comm_group = None
+    obj.loss_gradient_scaler = None
     obj.model_comm_group_size = 1
     obj.grid_shard_sizes = {"data": None}
     obj.grid_shard_slice = {"data": None}
@@ -573,6 +574,7 @@ def test_base_compute_loss_forwards_standard_loss_kwargs() -> None:
     shard_sizes = [1, 1]
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -609,6 +611,7 @@ def test_base_compute_loss_forwards_sharding_metadata_when_requested() -> None:
     shard_sizes = [1, 1]
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -653,6 +656,7 @@ def test_base_compute_loss_passes_none_shard_sizes_when_gathered() -> None:
     shard_sizes = [1, 1]
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -713,7 +717,7 @@ def _variable_norms(grad: torch.Tensor) -> torch.Tensor:
 def test_base_compute_loss_applies_loss_gradient_scaler(enabled: bool) -> None:
     """With the scaler enabled, every output variable reaches the model with the same gradient norm."""
     weights = torch.rand(2, 1, 1, 6, 3) * torch.tensor([1.0, 100.0, 0.01])
-    module = _scaling_module(LossScaler() if enabled else None)
+    module = _scaling_module(LossGradientScaler() if enabled else None)
     module.loss = {"data": WeightedSumLoss(weights)}
 
     x = torch.zeros(2, 1, 1, 6, 3, requires_grad=True)
@@ -803,6 +807,7 @@ def test_base_compute_loss_forwards_shard_layout_to_combined_multiscale_loss(
     combined_loss = CombinedLoss(multiscale_loss)
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": combined_loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -856,6 +861,7 @@ def test_edm_transport_compute_loss_forwards_standard_loss_kwargs() -> None:
     weights = {"data": torch.tensor([0.25])}
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -895,6 +901,7 @@ def test_edm_transport_compute_loss_forwards_sharding_metadata_when_requested() 
     weights = {"data": torch.tensor([0.25])}
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2

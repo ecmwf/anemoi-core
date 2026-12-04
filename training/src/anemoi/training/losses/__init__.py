@@ -11,6 +11,7 @@ from .aggregate import TimeAggregateLossWrapper
 from .bce import BinaryCrossEntropyLoss
 from .combined import CombinedLoss
 from .energy_score import EnergyScoreLoss
+from .gradient_scaling import LossGradientScaler
 from .graph_edge_crps import GraphEdgeCRPSLoss
 from .graph_edge_energy_score import GraphEdgeEnergyScoreLoss
 from .graph_energy_score import GraphEnergyScoreLoss
@@ -23,7 +24,6 @@ from .mae import MAELoss
 from .mse import MSELoss
 from .multiscale import MultiscaleLossWrapper
 from .rmse import RMSELoss
-from .scaler_tensor import LossScaler
 from .spectral import FourierCorrelationLoss
 from .spectral import LogFFT2Distance
 from .spectral import LogSpectralDistance
@@ -46,7 +46,7 @@ __all__ = [
     "LogCoshLoss",
     "LogFFT2Distance",
     "LogSpectralDistance",
-    "LossScaler",
+    "LossGradientScaler",
     "LossVariableMapper",
     "MAELoss",
     "MSELoss",

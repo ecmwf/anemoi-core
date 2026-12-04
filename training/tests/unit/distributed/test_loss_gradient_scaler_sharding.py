@@ -20,7 +20,7 @@ import torch.multiprocessing as mp
 from anemoi.models.data import GriddedSource
 from anemoi.models.data import TabularSource
 from anemoi.models.data import TensorLayout
-from anemoi.training.losses import LossScaler
+from anemoi.training.losses import LossGradientScaler
 
 GRIDDED_SHAPE = (2, 2, 3, 13, 4)  # (batch, time, ensemble, grid, variable); 13 points split unevenly
 TABULAR_SIZES = (2, 7, 11)  # the first sample has fewer points than some world sizes have ranks
@@ -43,7 +43,7 @@ def _gridded_grad(upstream: torch.Tensor, group: dist.ProcessGroup | None) -> to
         coordinates=torch.zeros(x.shape[GRIDDED_LAYOUT.grid], 2),
         layout=GRIDDED_LAYOUT,
     )
-    (LossScaler()(source, group=group).values * upstream).sum().backward()
+    (LossGradientScaler()(source, group=group).values * upstream).sum().backward()
     return x.grad
 
 
@@ -58,7 +58,7 @@ def _tabular_grads(upstreams: list[torch.Tensor], group: dist.ProcessGroup | Non
         timedeltas=[torch.zeros(u.shape[0]) for u in upstreams],
         boundaries=[(slice(0, u.shape[0]),) for u in upstreams],
     )
-    out = LossScaler()(source, group=group)
+    out = LossGradientScaler()(source, group=group)
     sum((v * u).sum() for v, u in zip(out.values, upstreams, strict=True)).backward()
     return [x.grad for x in xs]
 

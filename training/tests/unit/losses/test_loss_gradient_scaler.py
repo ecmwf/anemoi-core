@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Tests for the loss-gradient rescaling of arXiv:2306.06079, section 4.3.2 (`LossScaler`)."""
+"""Tests for the loss-gradient rescaling of arXiv:2306.06079, section 4.3.2 (`LossGradientScaler`)."""
 
 from types import SimpleNamespace
 
@@ -18,9 +18,9 @@ from omegaconf import OmegaConf
 from anemoi.models.data import GriddedSource
 from anemoi.models.data import TabularSource
 from anemoi.models.data import TensorLayout
-from anemoi.training.losses import LossScaler
-from anemoi.training.losses import scaler_tensor
-from anemoi.training.losses.scaler_tensor import LossScaleFunction
+from anemoi.training.losses import LossGradientScaler
+from anemoi.training.losses import gradient_scaling
+from anemoi.training.losses.gradient_scaling import LossGradientScaleFunction
 
 SHAPE = (2, 3, 2, 7, 4)  # gridded: (batch, time, ensemble, grid, variable)
 GRIDDED_LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
@@ -74,12 +74,12 @@ def _harmonic_mean(norms: torch.Tensor) -> torch.Tensor:
 
 def _scaled_grad(
     upstream: torch.Tensor,
-    scaler: LossScaler | None = None,
+    scaler: LossGradientScaler | None = None,
     layout: TensorLayout = GRIDDED_LAYOUT,
     **kwargs,
 ) -> torch.Tensor:
     """Gradient that reaches a gridded prediction when the loss is ``sum(upstream * scaler(x))``."""
-    scaler = scaler or LossScaler(**kwargs)
+    scaler = scaler or LossGradientScaler(**kwargs)
     x = torch.zeros_like(upstream, requires_grad=True)
     (scaler(_gridded(x, layout)).values * upstream).sum().backward()
     return x.grad
@@ -88,7 +88,7 @@ def _scaled_grad(
 def _scaled_tabular_grads(upstreams: list[torch.Tensor], layout: TensorLayout, **kwargs) -> list[torch.Tensor]:
     """Gradients that reach each sample of a tabular prediction when the loss is ``sum_i sum(upstream_i * x_i)``."""
     xs = [torch.zeros_like(u, requires_grad=True) for u in upstreams]
-    out = LossScaler(**kwargs)(_tabular(xs, layout))
+    out = LossGradientScaler(**kwargs)(_tabular(xs, layout))
     sum((v * u).sum() for v, u in zip(out.values, upstreams, strict=True)).backward()
     return [x.grad for x in xs]
 
@@ -99,7 +99,7 @@ def _scaled_tabular_grads(upstreams: list[torch.Tensor], layout: TensorLayout, *
 def test_forward_is_identity() -> None:
     x = torch.randn(SHAPE, requires_grad=True)
     source = _gridded(x)
-    out = LossScaler()(source)
+    out = LossGradientScaler()(source)
 
     assert isinstance(out, GriddedSource)
     assert torch.equal(out.values, x)
@@ -205,7 +205,7 @@ def test_rows_are_rescaled_independently() -> None:
 def test_low_precision_gradient_keeps_dtype() -> None:
     upstream = _upstream().to(torch.bfloat16)
     x = torch.zeros(SHAPE, dtype=torch.bfloat16, requires_grad=True)
-    (LossScaler()(_gridded(x)).values * upstream).sum().backward()
+    (LossGradientScaler()(_gridded(x)).values * upstream).sum().backward()
 
     assert x.grad.dtype == torch.bfloat16
     reference = _scaled_grad(upstream.to(torch.float32))
@@ -216,7 +216,7 @@ def test_scaled_output_composes_with_further_ops() -> None:
     """The view returned by the forward pass carries the rescaling through later ops (e.g. dtype casts)."""
     upstream = _upstream().float()
     x = torch.zeros(SHAPE, requires_grad=True)
-    (LossScaler()(_gridded(x)).values.double() * upstream.double()).sum().backward()
+    (LossGradientScaler()(_gridded(x)).values.double() * upstream.double()).sum().backward()
     torch.testing.assert_close(x.grad, _scaled_grad(upstream))
 
 
@@ -256,7 +256,7 @@ def test_tabular_source_keeps_its_structure(layout: TensorLayout) -> None:
     xs = [torch.zeros_like(u, requires_grad=True) for u in _tabular_upstreams(layout)]
     source = _tabular(xs, layout)
 
-    out = LossScaler()(source)
+    out = LossGradientScaler()(source)
 
     assert isinstance(out, TabularSource)
     assert out.layout == source.layout
@@ -316,7 +316,7 @@ def test_tabular_source_with_unused_sample() -> None:
     upstream = _upstream(0, (6, 3))
     xs = [torch.zeros(6, 3, dtype=torch.float64, requires_grad=True) for _ in range(2)]
 
-    out = LossScaler()(_tabular(xs, layout))
+    out = LossGradientScaler()(_tabular(xs, layout))
     (out.values[0] * upstream).sum().backward()
 
     assert torch.equal(xs[1].grad, torch.zeros_like(xs[1]))
@@ -331,7 +331,7 @@ def _forbid_all_reduce(monkeypatch: pytest.MonkeyPatch) -> None:
         msg = "all_reduce must not be called"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(scaler_tensor.dist, "all_reduce", fail)
+    monkeypatch.setattr(gradient_scaling.dist, "all_reduce", fail)
 
 
 def test_no_group_does_not_communicate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -341,10 +341,10 @@ def test_no_group_does_not_communicate(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_single_rank_group_does_not_communicate(monkeypatch: pytest.MonkeyPatch) -> None:
     _forbid_all_reduce(monkeypatch)
-    monkeypatch.setattr(scaler_tensor.dist, "get_world_size", lambda **_: 1)
+    monkeypatch.setattr(gradient_scaling.dist, "get_world_size", lambda **_: 1)
 
     x = torch.zeros(SHAPE, dtype=torch.float64, requires_grad=True)
-    (LossScaler()(_gridded(x), group=object()).values * _upstream()).sum().backward()
+    (LossGradientScaler()(_gridded(x), group=object()).values * _upstream()).sum().backward()
 
 
 def test_tabular_samples_share_one_all_reduce(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -355,8 +355,8 @@ def test_tabular_samples_share_one_all_reduce(monkeypatch: pytest.MonkeyPatch) -
         calls.append((tensor.shape, group))
         tensor.mul_(2.0)  # what a sum over two ranks holding the same data would give
 
-    monkeypatch.setattr(scaler_tensor.dist, "get_world_size", lambda **_: 2)
-    monkeypatch.setattr(scaler_tensor.dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(gradient_scaling.dist, "get_world_size", lambda **_: 2)
+    monkeypatch.setattr(gradient_scaling.dist, "all_reduce", all_reduce)
 
     layout = TABULAR_LAYOUTS[0]
     upstreams = _tabular_upstreams(layout, sizes=(3, 4, 5))
@@ -364,7 +364,7 @@ def test_tabular_samples_share_one_all_reduce(monkeypatch: pytest.MonkeyPatch) -
 
     def grads(group: object) -> list[torch.Tensor]:
         xs = [torch.zeros_like(u, requires_grad=True) for u in upstreams]
-        out = LossScaler()(_tabular(xs, layout), group=group)
+        out = LossGradientScaler()(_tabular(xs, layout), group=group)
         sum((v * u).sum() for v, u in zip(out.values, upstreams, strict=True)).backward()
         return [x.grad for x in xs]
 
@@ -392,32 +392,32 @@ def test_tabular_samples_share_one_all_reduce(monkeypatch: pytest.MonkeyPatch) -
     ],
 )
 def test_from_config(config: object, expected: tuple[float, float | None] | None) -> None:
-    scaler = LossScaler.from_config(config)
+    scaler = LossGradientScaler.from_config(config)
     if expected is None:
         assert scaler is None
     else:
-        assert isinstance(scaler, LossScaler)
+        assert isinstance(scaler, LossGradientScaler)
         assert (scaler.power, scaler.max_gain) == expected
 
 
 def test_scaler_is_stateless() -> None:
-    scaler = LossScaler(power=0.5, max_gain=4.0)
+    scaler = LossGradientScaler(power=0.5, max_gain=4.0)
     assert scaler.state_dict() == {}
     assert list(scaler.parameters()) == []
-    assert repr(scaler) == "LossScaler(power=0.5, max_gain=4.0)"
+    assert repr(scaler) == "LossGradientScaler(power=0.5, max_gain=4.0)"
 
 
 @pytest.mark.parametrize(("kwargs", "match"), [({"power": -1.0}, "power"), ({"max_gain": 0.5}, "max_gain")])
 def test_invalid_options_raise(kwargs: dict, match: str) -> None:
     with pytest.raises(ValueError, match=match):
-        LossScaler(**kwargs)
+        LossGradientScaler(**kwargs)
 
 
 def test_function_rejects_reducing_the_variable_dimension() -> None:
     with pytest.raises(ValueError, match="variable dimension"):
-        LossScaleFunction.apply((1,), 1, 1.0, None, None, torch.zeros(2, 3, requires_grad=True))
+        LossGradientScaleFunction.apply((1,), 1, 1.0, None, None, torch.zeros(2, 3, requires_grad=True))
 
 
 def test_function_rejects_mismatched_segments() -> None:
     with pytest.raises(ValueError, match="equal rank and variable width"):
-        LossScaleFunction.apply((0,), 1, 1.0, None, None, torch.zeros(2, 3), torch.zeros(2, 4))
+        LossGradientScaleFunction.apply((0,), 1, 1.0, None, None, torch.zeros(2, 3), torch.zeros(2, 4))
