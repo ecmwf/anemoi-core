@@ -263,6 +263,7 @@ class ImplementedLossesUsingBaseLossSchema(StrEnum):
     logcosh = "anemoi.training.losses.LogCoshLoss"
     huber = "anemoi.training.losses.HuberLoss"
     bce = "anemoi.training.losses.BinaryCrossEntropyLoss"
+    cross_entropy = "anemoi.training.losses.CrossEntropyLoss"
     fcl = "anemoi.training.losses.FourierCorrelationLoss"
     lsd = "anemoi.training.losses.LogSpectralDistance"
     logfft2d = "anemoi.training.losses.LogFFT2Distance"

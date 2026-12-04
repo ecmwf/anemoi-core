@@ -32,6 +32,8 @@ The following loss functions are available by default:
 -  ``LogCoshLoss``: log-cosh loss.
 -  ``BinaryCrossEntropyLoss``: binary cross-entropy with an optional focal
    term, for predicted probabilities (see below).
+-  ``CrossEntropyLoss``: cross-entropy for a categorical variable, see
+   :ref:`categorical-loss-functions`.
 -  ``CombinedLoss``: Combined component weighted loss.
 
 ``MSELoss``, ``MAELoss``, ``HuberLoss`` and ``LogCoshLoss`` also apply
@@ -206,6 +208,117 @@ deterministic:
 The ensemble examples below use the standard global ensemble scaler set. Adapt
 the list when the selected training scaler configuration defines different
 scalers.
+
+.. _categorical-loss-functions:
+
+****************************
+ Categorical Loss Functions
+****************************
+
+``CrossEntropyLoss`` is a cross-entropy loss for a categorical
+variable, such as precipitation type. The categorical variable is stored
+in the dataset as one variable per class, and the loss sees exactly these
+class variables:
+
+-  the predictions are class probabilities, one per class (and per member,
+   for an ensemble), from a ``SoftmaxBounding`` on the class variables
+   (see below);
+-  the targets are a one-hot or soft (fractional) class distribution, so
+   the class variables must not be normalised;
+-  the class order is the order of the class variables in the dataset.
+
+Select the class variables with ``predicted_variables``, normally as one
+child of a ``CombinedLoss`` next to the loss for the other variables, as in
+the example at the end of this section.
+
+The model itself turns its outputs for the class variables into
+probabilities with a ``SoftmaxBounding`` in the model config, so a trained
+model outputs probabilities at inference too. The bounding lists the
+classes of one categorical variable; a model with several categorical
+variables needs one bounding for each:
+
+.. code:: yaml
+
+   model:
+     bounding:
+       datasets:
+         your_dataset_name:
+           # precipitation type
+           - _target_: anemoi.models.layers.bounding.SoftmaxBounding
+             variables: [ptype_rain, ptype_snow, ptype_sleet]
+           # a second categorical variable gets its own bounding
+           - _target_: anemoi.models.layers.bounding.SoftmaxBounding
+             variables: [flash_count_0, flash_count_1_10, flash_count_gt10]
+
+On its first call, the loss checks that the predictions are non-negative
+and sum to one over the classes, and raises an error otherwise, for example
+when the bounding is missing. As in ``BinaryCrossEntropyLoss``, the
+probabilities are clamped to at least ``eps`` (default ``1e-6``) inside the
+logarithm, with a straight-through gradient.
+
+For a single 0/1 field whose prediction is already a probability, for
+example from a sigmoid bounding, see ``BinaryCrossEntropyLoss`` above.
+
+For a single prediction the loss is the usual cross-entropy,
+``-sum_c q(c) log p(c)``, where ``q`` is the target distribution and ``p``
+the predicted probabilities. For an ensemble of M members, each member is scored on its
+own and the losses are averaged: ``-(1/M) sum_m sum_c q(c) log p_m(c)``.
+Every member is then trained to predict calibrated class probabilities, and
+the forecast probability is the mean of the members' probabilities, over any
+number of members (for example two members in training and 50 at
+inference).
+
+With ``ignore_nans: true`` a grid point where any class of the target, or of
+the prediction (of any member), is NaN does not contribute to the loss.
+
+The loss returns one term ``-q(c) log p(c)`` per class, so scalers on the
+variable dimension and the usual reduction apply. With the default
+``squash_mode="avg"`` the class terms are averaged, so the reported loss is
+the cross-entropy divided by the number of classes ``C``.
+
+Optional per-class weights are set with a variable scaler such as
+``general_variable``. For a one-hot target this multiplies the cross-entropy
+at each grid point by the weight of the observed class. Classes with larger
+weights then get higher probabilities than their observed frequency, so the
+probabilities are no longer calibrated. The weights are set per class
+variable in the scaler config, and the loss must list the scaler:
+
+.. code:: yaml
+
+   scalers:
+     datasets:
+       your_dataset_name:
+         general_variable:
+           _target_: anemoi.training.losses.scalers.GeneralVariableLossScaler
+           weights:
+             default: 1
+             ptype_rain: 0.4
+             ptype_snow: 0.8
+             ptype_sleet: 2.0
+
+   training_loss:
+     datasets:
+       your_dataset_name:
+         _target_: anemoi.training.losses.CrossEntropyLoss
+         predicted_variables: [ptype_rain, ptype_snow, ptype_sleet]
+         scalers: [general_variable, node_weights]
+
+The example below trains the continuous variables with CRPS and the
+precipitation type classes with the cross-entropy:
+
+.. code:: yaml
+
+   training_loss:
+     datasets:
+       your_dataset_name:
+         _target_: anemoi.training.losses.combined.CombinedLoss
+         scalers: [node_weights, time_steps]
+         loss_weights: [1.0, 1.0]
+         losses:
+           - _target_: anemoi.training.losses.CRPS
+             predicted_variables: [2t, msl, 10u, 10v]
+           - _target_: anemoi.training.losses.CrossEntropyLoss
+             predicted_variables: [ptype_rain, ptype_snow, ptype_sleet]
 
 ************************
  Combined Loss Functions

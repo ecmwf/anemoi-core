@@ -410,6 +410,11 @@ The available bounding layers, all defined in
    them to the open interval (``min_val``, ``max_val``), which defaults
    to (0, 1). Useful for probabilities, for example when training with a
    binary cross-entropy loss.
+-  ``SoftmaxBounding``: apply a softmax over the listed variables, the
+   classes of one categorical variable (for example ``ptype_rain``,
+   ``ptype_snow`` and ``ptype_sleet`` for precipitation type), so that
+   they are positive and sum to one, for example when training with
+   ``CrossEntropyLoss``. Each categorical variable needs its own entry.
 -  ``HardtanhBounding`` and ``LeakyHardtanhBounding``: clamp the listed
    variables between ``min_val`` and ``max_val``.
 -  ``FractionBounding`` and ``LeakyFractionBounding``: bound the listed
