@@ -160,6 +160,17 @@ class AnemoiCheckpoint(ModelCheckpoint):
             check_classes(model)
 
     def _save_checkpoint(self, trainer: pl.Trainer, lightning_checkpoint_filepath: str) -> None:
+        """Save the inference checkpoint, then the Lightning checkpoint, each with its metadata.
+
+        Parameters
+        ----------
+        trainer : pl.Trainer
+            The trainer whose model is saved. Only global rank zero writes the
+            inference checkpoint and the metadata.
+        lightning_checkpoint_filepath : str
+            Path of the Lightning checkpoint; the inference checkpoint path is
+            derived from it.
+        """
         if trainer.is_global_zero:
             model = self._torch_drop_down(trainer)
 
@@ -176,6 +187,12 @@ class AnemoiCheckpoint(ModelCheckpoint):
                 "global_step": trainer.global_step,
                 "elapsed_time": time.time() - self.start,
             }
+
+            # The training checkpoint's adapter record is written by the training module's
+            # on_save_checkpoint; the inference copy below needs it to say "merged".
+            from anemoi.training.checkpoint.modifiers.peft import adapter_record
+
+            peft_record = adapter_record(trainer.lightning_module)
 
             Path(lightning_checkpoint_filepath).parent.mkdir(parents=True, exist_ok=True)
 
@@ -199,7 +216,14 @@ class AnemoiCheckpoint(ModelCheckpoint):
 
             inference_checkpoint_filepath = self._get_inference_checkpoint_filepath(lightning_checkpoint_filepath)
 
-            torch.save(model, inference_checkpoint_filepath)
+            inference_model = model
+            if peft_record is not None:
+                # Inference checkpoints carry merged weights, so loading them needs no peft.
+                from anemoi.training.checkpoint.modifiers.peft import merged_copy_on_cpu
+
+                inference_model = merged_copy_on_cpu(model)
+                metadata["peft"] = {**peft_record, "merged": True}
+            torch.save(inference_model, inference_checkpoint_filepath)
 
             save_metadata(inference_checkpoint_filepath, metadata, supporting_arrays=supporting_arrays)
 
