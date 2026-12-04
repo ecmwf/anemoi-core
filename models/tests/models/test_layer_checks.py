@@ -69,9 +69,6 @@ def _transformer_mapper(target: str) -> dict:
         "dropout_p": 0.0,
         "attention_implementation": "scaled_dot_product_attention",
         "qk_norm": False,
-        "softcap": 0.0,
-        "use_alibi_slopes": False,
-        "use_rotary_embeddings": False,
         "cpu_offload": False,
         "gradient_checkpointing": False,
         "layer_kernels": {
