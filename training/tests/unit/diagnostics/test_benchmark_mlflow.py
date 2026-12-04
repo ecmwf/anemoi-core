@@ -10,6 +10,7 @@
 """Unit tests for the MLflow reference lookup of the performance benchmarks."""
 
 import operator
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -19,12 +20,17 @@ from anemoi.training.diagnostics.benchmark_server import MLFLOW_BENCHMARK_METRIC
 from anemoi.training.diagnostics.benchmark_server import MLFLOW_COMMIT_TAG
 from anemoi.training.diagnostics.benchmark_server import MLFLOW_REFERENCE_TAG
 from anemoi.training.diagnostics.benchmark_server import MLFLOW_TEST_CASE_TAG
+from anemoi.training.diagnostics.benchmark_server import REFERENCE_ENV_VAR
 from anemoi.training.diagnostics.benchmark_server import BenchmarkValue
+from anemoi.training.diagnostics.benchmark_server import _can_update_references
+from anemoi.training.diagnostics.benchmark_server import _is_commit_in_project
 from anemoi.training.diagnostics.benchmark_server import _reference_values_from_run
 from anemoi.training.diagnostics.benchmark_server import compare_benchmark_values
 from anemoi.training.diagnostics.benchmark_server import find_mlflow_reference_run
 from anemoi.training.diagnostics.benchmark_server import log_benchmark_results_to_mlflow
 from anemoi.training.diagnostics.benchmark_server import track_accuracy_final_loss
+
+TODAY = date(2026, 12, 4)
 
 
 def _run(run_id: str, commit: str, start_time: int, metrics: dict | None = None) -> SimpleNamespace:
@@ -87,8 +93,8 @@ def test_find_reference_without_shared_commit_raises(monkeypatch: pytest.MonkeyP
 def test_log_and_read_back_reference_values(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(benchmark_server, "_current_branch", lambda: "main")
     local = [
-        BenchmarkValue("avThroughputIterPerS", 2.0, "iter/s", "2026-12-04", "abc", op=operator.ge, tolerance=10),
-        BenchmarkValue("peakMemoryMB", 1000.0, "MB", "2026-12-04", "abc", tolerance=1),
+        BenchmarkValue("avThroughputIterPerS", 2.0, "iter/s", TODAY, "abc", op=operator.ge, tolerance=10),
+        BenchmarkValue("peakMemoryMB", 1000.0, "MB", TODAY, "abc", tolerance=1),
     ]
     client = FakeClient()
 
@@ -128,8 +134,8 @@ def test_compare_benchmark_values(
     tolerance: int,
     passed: bool,
 ) -> None:
-    local_value = BenchmarkValue("x", local, "u", "d", "c", op=op, tolerance=tolerance)
-    reference_value = BenchmarkValue("x", reference, "u", "d", "c")
+    local_value = BenchmarkValue("x", local, "u", TODAY, "c", op=op, tolerance=tolerance)
+    reference_value = BenchmarkValue("x", reference, "u", TODAY, "c")
     assert compare_benchmark_values(local_value, reference_value) is passed
 
 
@@ -145,3 +151,37 @@ def test_track_accuracy_final_loss_logs_to_run(monkeypatch: pytest.MonkeyPatch) 
     assert client.tags[("run", MLFLOW_TEST_CASE_TAG)] == "global"
     # The accuracy run is never a reference for the performance benchmarks.
     assert ("run", MLFLOW_REFERENCE_TAG) not in client.tags
+
+
+@pytest.mark.parametrize(
+    ("env_value", "branch", "expected"),
+    [
+        ("1", "main", True),
+        (None, "main", False),  # local run on a branch with the name main
+        ("0", "main", False),
+        ("1", "my-branch", False),
+    ],
+)
+def test_can_update_references(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+    branch: str,
+    expected: bool,
+) -> None:
+    if env_value is None:
+        monkeypatch.delenv(REFERENCE_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(REFERENCE_ENV_VAR, env_value)
+    monkeypatch.setattr(benchmark_server, "_current_branch", lambda: branch)
+    assert _can_update_references() is expected
+
+
+@pytest.mark.parametrize("commit", ["", "abc", "--output=/tmp/x", "HEAD", "A" * 40, "0" * 39, "0" * 41])
+def test_is_commit_in_project_rejects_invalid_commits(commit: str) -> None:
+    # The commit tags come from the MLflow server. Only full commit hashes go to git.
+    assert _is_commit_in_project(commit) is False
+
+
+def test_is_commit_in_project_accepts_head() -> None:
+    head = benchmark_server.get_git_revision_hash()
+    assert _is_commit_in_project(head) is True

@@ -388,7 +388,7 @@ summary is the final epoch-averaged training loss, with the metric name
 ``anemoi.benchmark.test_case``, the same as the performance benchmarks. To
 see the final loss of main over time, filter the runs in MLflow with
 ``tags.`anemoi.git.branch` = 'main'``. The helper is
-``track_accuracy_final_loss`` (from ``track_accuracy_result``) in
+``track_accuracy_final_loss`` in
 ``src/anemoi/training/diagnostics/benchmark_server.py``.
 
 Additional accuracy test cases (for example a limited-area variant) must use

@@ -110,7 +110,9 @@ jobs:
     uses: ./.github/workflows/run-integration-test-hpc.yml
     with:
       # faulthandler_timeout: see test_training_cycle; kept just under the 1 h SLURM limit.
-      pytest_cmd: srun python -m pytest -o tmp_path_retention_policy=all -o faulthandler_timeout=3000 -v training/tests/integration/benchmark/ --slow --multigpu --mlflow --mlflow-server=$MLFLOW_TEST_URL
+      # ANEMOI_BENCHMARK_REFERENCE=1 only on main: only then do passed runs become reference runs,
+      # and only then are old MLflow runs pruned (see benchmark_server.py).
+      pytest_cmd: ANEMOI_BENCHMARK_REFERENCE=${{ github.ref_name == 'main' && '1' || '0' }} srun python -m pytest -o tmp_path_retention_policy=all -o faulthandler_timeout=3000 -v training/tests/integration/benchmark/ --slow --multigpu --mlflow --mlflow-server=$MLFLOW_TEST_URL
       timeout_minutes: 360
       sbatch_options: |
         #SBATCH --job-name=anemoi_core_benchmark_pytest
@@ -150,7 +152,8 @@ jobs:
     with:
       # -n 0: one GPU, see test_training_cycle.
       # faulthandler_timeout: see test_training_cycle; kept just under the 30 min SLURM limit.
-      pytest_cmd: python3 -m pytest -n 0 -v -o faulthandler_timeout=1500 training/tests/integration/accuracy/ --slow --mlflow --mlflow-server=$MLFLOW_TEST_URL --accuracy-reference-id=${{ github.event.inputs.accuracy_reference_id }}
+      # ANEMOI_BENCHMARK_REFERENCE: see test_benchmark.
+      pytest_cmd: ANEMOI_BENCHMARK_REFERENCE=${{ github.ref_name == 'main' && '1' || '0' }} python3 -m pytest -n 0 -v -o faulthandler_timeout=1500 training/tests/integration/accuracy/ --slow --mlflow --mlflow-server=$MLFLOW_TEST_URL --accuracy-reference-id=${{ github.event.inputs.accuracy_reference_id }}
       timeout_minutes: 120
       sbatch_options: |
         #SBATCH --job-name=anemoi_core_pytest_accuracy
