@@ -21,7 +21,10 @@ from rich.tree import Tree
 from anemoi.datasets import open_dataset
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sample import BaseSample
+from anemoi.training.data.readers.utils import _merge_tendency_statistics
 from anemoi.training.data.readers.utils import _normalize_dataset_config
+from anemoi.training.data.readers.utils import _tendency_statistics
+from anemoi.training.data.readers.utils import _tendency_statistics_by_variable
 from anemoi.training.data.usable_indices import ReaderAnchors
 from anemoi.training.data.usable_indices import get_usable_indices
 from anemoi.training.utils.time_indices import TimeIndices
@@ -156,10 +159,18 @@ class BaseAnemoiReader(ABC):
         timestep: int | str | datetime.timedelta,
     ) -> dict | None:
         """Return dataset tendency statistics at ``timestep``, or ``None`` if the dataset has none."""
-        try:
-            return self.data.statistics_tendencies(timestep)
-        except (KeyError, AttributeError, TypeError):
-            return None
+        statistics = _tendency_statistics(self.data, timestep)
+        if statistics is not None:
+            return statistics
+
+        # Fall back to the sources that do have tendency statistics, so that a
+        # joined auxiliary dataset without them does not silently disable the
+        # tendency scalers for every variable.
+        return _merge_tendency_statistics(
+            list(self.data.variables),
+            self.statistics,
+            _tendency_statistics_by_variable(self.data, timestep),
+        )
 
     @property
     @abstractmethod
