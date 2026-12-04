@@ -11,12 +11,8 @@ import csv
 import json
 import logging
 import operator
-import os
-import os.path
-import re
 import shutil
 import tarfile
-from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
@@ -24,8 +20,6 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import quote
 
-import pandas as pd
-import yaml
 from git import GitCommandError, InvalidGitRepositoryError, Repo
 from omegaconf import DictConfig
 from pytorch_lightning.utilities.rank_zero import rank_zero_only
@@ -33,7 +27,6 @@ from torch.cuda import memory_stats
 
 LOGGER = logging.getLogger(__name__)
 
-BENCHMARK_SERVER_ARTIFACT_LIMIT: Final = 10
 MLFLOW_LOG_RETENTION_LIMIT: Final = 60
 # Run tag holding the last time (ms since epoch) a run was read as a comparison reference.
 MLFLOW_LAST_USED_TAG: Final = "anemoi.last_used_as_reference"
@@ -49,42 +42,6 @@ MLFLOW_TEST_CASE_TAG: Final = "anemoi.benchmark.test_case"
 MLFLOW_PASSED_TAG: Final = "anemoi.benchmark.passed"
 # Run tag set to "true" on runs that later runs can compare against: runs from main that passed.
 MLFLOW_REFERENCE_TAG: Final = "anemoi.benchmark.reference"
-
-
-def parse_benchmark_config(path: Path) -> tuple[str, str, str]:
-    with path.open("r") as f:
-        benchmark_config = yaml.safe_load(f)
-    user = benchmark_config["user"]
-    hostname = benchmark_config["hostname"]
-    path = benchmark_config["path"]
-    return user, hostname, path
-
-
-DEFAULT_BENCHMARK_CONFIG_PATH: Final[Path] = Path("~/.config/anemoi/anemoi-benchmark.yaml").expanduser()
-
-
-def get_benchmark_store(kind: str, config_path: Path = DEFAULT_BENCHMARK_CONFIG_PATH) -> str:
-    """Build an ssh:// store URL for a given kind of integration test.
-
-    Reads user/hostname from the anemoi-benchmark yaml and resolves the remote
-    directory for ``kind`` (e.g. ``"benchmarks"``, ``"accuracy"``) as follows:
-
-    - If the yaml has a ``paths`` mapping and ``paths[kind]`` is set, use it
-      verbatim.
-    - Otherwise treat the yaml's ``path`` entry as a base directory and append
-      ``kind`` as a subdirectory (so benchmarks and accuracy results live in
-      sibling directories on the remote host).
-    """
-    with config_path.open("r") as f:
-        cfg = yaml.safe_load(f)
-    user = cfg["user"]
-    hostname = cfg["hostname"]
-    paths = cfg.get("paths") or {}
-    base_path = str(cfg["path"]).rstrip("/")
-    remote_path = (
-        paths[kind] if kind in paths else (base_path if base_path.endswith(f"/{kind}") else f"{base_path}/{kind}")
-    )
-    return f"ssh://{user}@{hostname}:{remote_path}"
 
 
 class BenchmarkValue:
@@ -110,14 +67,6 @@ class BenchmarkValue:
 
     def __str__(self):
         return f"{self.name}: {self.value:.2f}{self.unit} (date: {self.date}, commit: {self.commit})"
-
-    def to_csv(self, include_header: bool = False) -> str:
-        header = "testName,unit,date,commit,value"
-
-        result = f"{self.name},{self.unit},{self.date},{self.commit},{self.value}"
-        if include_header:
-            result = header + "\n" + result
-        return result
 
 
 def compare_benchmark_values(local_value: BenchmarkValue, reference_value: BenchmarkValue) -> bool:
@@ -245,258 +194,6 @@ def _is_commit_in_project(commit: str) -> bool:
         return True
 
 
-def _find_latest_shared_commit(df: pd.DataFrame) -> str | None:
-    """Finds the last shared commit betwen a csv and your current github repo.
-
-    This function goes through the csv of past benchmark results and finds
-    the latest commit which is present in both the csv and the project
-    It must be called from inside a git repo
-    """
-    if "commit" not in df.columns:
-        msg = "CSV must contain a 'commit' column"
-        raise ValueError(msg)
-
-    # Iterate from bottom to top
-    for i in reversed(df.index):
-        commit = str(df.at[i, "commit"]).strip()
-        if _is_commit_in_project(commit):
-            LOGGER.debug("commit '%s' is present in both server and project. returning row %s.", commit, i)
-            return df.loc[i]
-        LOGGER.debug("commit '%s' is not found in project history.", commit)
-
-    LOGGER.debug("No matching commits found between server and project")
-    return None
-
-
-class BenchmarkServer(ABC):
-    """Stores information from past benchmarks.
-
-    includes methods to retrieve benchmark data and compare against new benchmark data.
-    """
-
-    def __init__(self, store: Path, test_case: str = ""):
-        self.benchmark_values = {}
-
-        # TestCase creates an optional subdir under BenchmarkServer to store the results
-        # If testcase is "" then no subdirs are created
-        self.test_case = test_case
-        if self.test_case:
-            self.store = Path(f"{store}/{self.test_case}")
-        else:
-            self.store = Path(f"{store}")
-
-        self.artifactLimit = BENCHMARK_SERVER_ARTIFACT_LIMIT  # How many commits artifacts will be saved at once.
-        # currently the trace file and memory snapshot are saved
-        # When the artifactLimit is hit, the oldest commits artifacts are deleted
-        # Artifacts can be reproduced by reverting to a given commit and running the pytests locally
-
-    def __str__(self):
-        string = ""
-        string += "-" * 20 + "\n"
-        # benchmark values is a dict of "benchmark_name: BenchmarkValue"
-        for benchmark in self.benchmark_values.values():
-            string += str(benchmark) + "\n"
-        string += "-" * 20 + "\n"
-        string += f"(Server location: '{self.store}')\n"
-        return string
-
-    def get_value(self, benchmark_name: str) -> None:
-        """Retrieves a given benchmark from the store and stores it under self.benchmark_values[benchmark_name].
-
-        If a benchmark value has already been loaded, return it.
-        If the benchmark store is remote, the CSV is downloaded.
-        Then the CSV is opend and the value retrieved.
-        If the name cant be found in the benchmark store, the function returns
-        trys to read a row from a csv and create a benchmark value from that
-        If a benchmark value is found, update list of benchmark values.
-        """
-        if benchmark_name in self.benchmark_values:
-            LOGGER.debug("entry for %s found locally, not retrieving from server", benchmark_name)
-            return self.benchmark_values[benchmark_name]
-
-        bench_file = Path(f"{self.store}/{benchmark_name}")
-        local_file = Path(f"./{benchmark_name}")
-
-        if self._exists(bench_file):
-            self._get(bench_file, local_file)
-            df = pd.read_csv(local_file)
-            local_file.unlink()  # clean up local file
-        else:
-            LOGGER.info("Could not find file at %s.", bench_file)
-            return None
-
-        # find last element with a commit present in this branch
-        # If no such can be found, error and recomend merging main to get a new enough commit
-        maybe_row = _find_latest_shared_commit(df)
-        if maybe_row is None:
-            msg = "Error. Couldn't find an entry in the server sharing a commit with your branch.\n"
-            msg += "Please consider merging 'main' to enable performance benchmarks"
-            raise RuntimeError(msg)
-        row = maybe_row
-
-        assert row["testName"] == benchmark_name  # sanity check, should always pass
-        benchmark_value = BenchmarkValue(
-            name=benchmark_name,
-            value=row["value"],
-            unit=row["unit"],
-            date=row["date"],
-            commit=row["commit"],
-        )
-        LOGGER.debug(benchmark_value)
-        # update dict of results
-        self.benchmark_values[benchmark_value.name] = benchmark_value
-
-        return None
-
-    def get_values(self, names: list[str]) -> None:
-        """Retrieves a list of benchmarks from the server."""
-        for name in names:
-            self.get_value(name)
-
-    def compare(self, local_value: BenchmarkValue, fail_on_miss: bool = False) -> bool:
-        """Tests a given benchmark result against what is found on the server.
-
-        Takes a given benchmark value, and checks the server if there is a matching benchmark value.
-        returns true if the given value is 'better' then the value on the benchmark
-
-        """
-        # check if the server has a reference value
-        reference_value = self.get_value(local_value.name)
-        if reference_value is None:
-            if fail_on_miss:
-                LOGGER.info("Benchmark server does not contain a measurement for %s", local_value.name)
-                return False
-            LOGGER.info("%s not found on server. Passing anyway because 'fail_on_miss=False'", local_value.name)
-            return True
-
-        return compare_benchmark_values(local_value, reference_value)
-
-    def set_value(self, value: BenchmarkValue, overwrite: bool = False) -> None:
-        """Trys to update a metric on a remote server, with a given benchmark_value.
-
-        if overwrite is true, set_value wont try append. it will be like the exisitng file doesnt exist
-        """
-        # Check do we have an existing value
-        output = Path(f"{self.store}/{value.name}")
-        exists = True
-        if overwrite:
-            exists = False
-        exists = self._exists(output)
-
-        # If we have an existing copy, get it into local_file
-        local_file = Path(f"./{value.name}")
-        if exists:
-            self._get(output, local_file)
-
-        # If the file exists just write value
-        if exists:
-            with local_file.open("a") as f:
-                f.write(value.to_csv() + "\n")
-        else:
-            # if file doesnt exist, write header
-            with local_file.open("w") as f:
-                f.write(value.to_csv(include_header=True) + "\n")
-
-        # Copy  local_file back to server and delete it
-        self._put(local_file, output)
-        local_file.unlink()  # delete local file
-
-        # update dict of results
-        self.benchmark_values[value.name] = value
-
-        return
-
-    def store_artifacts(self, artifacts: list[Path], commit: str) -> None:
-        """Takes a list of files and stores them on the server, under a commit folder.
-
-        if the files exist already, by default nothing will be stored
-        tar-ing reduced the size of an artifact dir from 450MB (420MB was the trace) to 22MB
-        """
-        artifact_dir = Path(f"{self.store}/artifacts")
-        commit_tar = Path(f"./{commit}.tar.gz")  # store commits locally before copuing them to the server
-
-        LOGGER.debug("Saving artifacts for commit %s under %s", commit, commit_tar)
-        if commit_tar.exists():
-            LOGGER.info("Artifacts have already been saved for commit %s under %s. Not saving...", commit, commit_tar)
-            return
-
-        _tar_files(artifacts, commit_tar)
-
-        # Move tar to server and delete local copy
-        self._mkdir(artifact_dir)
-        self._put(commit_tar, artifact_dir)
-        commit_tar.unlink()  # delete local commit tar
-
-        # cleanup oldest artifact if we are over artifact limit
-        commits = self._sort_files_by_age(artifact_dir)
-
-        if len(commits) > self.artifactLimit:
-            LOGGER.info(
-                "%s commits stored under %s, greater then server limit of %s",
-                len(commits),
-                artifact_dir,
-                self.artifactLimit,
-            )
-
-            commits_to_delete = commits[: len(commits) - self.artifactLimit]
-            LOGGER.info("Deleting %s...", commits_to_delete)
-            for commit in commits_to_delete:
-                self._rm(commit)
-
-    @abstractmethod
-    def _exists(self, path: Path) -> bool:
-        """Check if a path exists on a server."""
-        ...
-
-    @abstractmethod
-    def _mkdir(self, path: Path) -> None:
-        """Creates a directory on the server."""
-        ...
-
-    @abstractmethod
-    def _get(self, src: Path, dest: Path) -> None:
-        """Retrieves a file from the server."""
-        ...
-
-    @abstractmethod
-    def _put(self, src: Path, dest: Path) -> None:
-        """Puts a file into the server."""
-        ...
-
-    @abstractmethod
-    def _rm(self, path: Path) -> None:
-        """Deletes a file from a server."""
-        ...
-
-    @abstractmethod
-    def _sort_files_by_age(self, path: Path) -> list[str]:
-        """Sorts files under path, oldest first."""
-        ...
-
-
-def parse_benchmark_location(store: str, test_case: str = "") -> BenchmarkServer:
-    """Parses an input string to determine where to store the benchmark servers files.
-
-    store: str -> either a local path or a remote path. Remote paths should be in the form
-                "ssh://<user>@<dest>:<remote_path>"
-
-    retuns: A local or remote benchmark server based on the store location.
-    """
-    # a string which starts with ".ssh" and has a "@" and ":" in the middle
-    remote_pattern = r"^ssh://.*@.*:.*$"
-    if re.match(remote_pattern, store):
-        # looks like a remote string
-        parts = store.removeprefix("ssh://").split(":")
-        remote = parts[0].split("@")
-        remote_user = str(remote[0])
-        remote_host = str(remote[1])
-        store_path = Path(parts[1])
-        LOGGER.debug("'%s' looks like a remote store pointing to %s on %s", store, store_path, remote)
-        return RemoteBenchmarkServer(store_path, remote_user, remote_host, test_case=test_case)
-    store = Path(store)
-    return LocalBenchmarkServer(store, test_case=test_case)
-
-
 def get_git_revision_hash() -> str:
     """Gets the commit of a given git repo."""
     try:
@@ -506,120 +203,6 @@ def get_git_revision_hash() -> str:
         raise RuntimeError(msg) from e
     else:
         return repo.head.commit.hexsha
-
-
-class LocalBenchmarkServer(BenchmarkServer):
-    def __init__(self, store: Path, test_case: str = ""):
-        super().__init__(store, test_case=test_case)
-
-        # create store locally
-        self.store.mkdir(parents=True, exist_ok=True)
-
-    def _exists(self, path: Path) -> bool:
-        """Check if a path exists on a local server."""
-        return path.exists()
-
-    def _mkdir(self, path: Path) -> None:
-        """Creates a directory on the local server."""
-        path.mkdir(parents=True)
-
-    def _get(self, src: Path, dest: Path) -> None:
-        """Retrieves a file from the server."""
-        shutil.copy(src, dest)
-
-    def _put(self, src: Path, dest: Path) -> None:
-        """Puts a file into the server."""
-        shutil.copy(src, dest)
-
-    def _rm(self, path: Path) -> None:
-        """Deletes a file from local server."""
-        path.unlink()
-
-    def _sort_files_by_age(self, path: Path) -> list[str]:
-        """Sorts files under path, oldest first."""
-        # listdir gets file name name, and the list compression makes it a complete path
-        files = [str(p) for p in path.iterdir()]
-        files.sort(key=os.path.getmtime)  # sorts the list, oldest first
-        return files
-
-
-class RemoteBenchmarkServer(BenchmarkServer):
-    def __init__(
-        self,
-        store: str,
-        remote_user: str,
-        remote_host: str,
-        test_case: str = "",
-    ):
-        super().__init__(store, test_case=test_case)
-
-        self.remote_user = remote_user
-        self.remote_host = remote_host
-
-        # mount the remote server
-        self._mount_remote()
-
-        # create store remotely
-        self._mkdir(self.store)
-
-    def _mkdir(self, path: Path) -> None:
-        """Creates a directory on the remote server."""
-        if self.fs is None:
-            msg = f"Error. Tried to make a directory at {path} on an unmounted remote server"
-            raise ValueError(msg)
-        self.fs.mkdir(str(path), create_parents=True)
-
-    def _get(self, src: Path, dest: Path) -> None:
-        """Retrieves a file from the server.
-
-        src: path to file on the remote server
-        dest: path to file locally
-        """
-        if self.fs is None:
-            msg = f"Error. Tried to retrieve {src} from an unmounted remote server"
-            raise ValueError(msg)
-        self.fs.get(str(src), str(dest))
-
-    def _put(self, src: Path, dest: Path) -> None:
-        """Puts a file into the server.
-
-        src: path to file on local server
-        dest: path to file on remote server
-        """
-        if self.fs is None:
-            msg = f"Error. Tried to put a file to {dest} on an unmounted remote server"
-            raise ValueError(msg)
-        self.fs.put_file(str(src), str(dest))
-
-    def _exists(self, path: Path) -> bool:
-        """Checks if a path exists on a remote server."""
-        if self.fs is None:
-            msg = f"Error. Tried to check the existance of {path} on an unmounted remote server"
-            raise ValueError(msg)
-        return self.fs.exists(str(path))
-
-    def _rm(self, path: Path) -> None:
-        """Deletes a file from a remote server."""
-        if self.fs is None:
-            msg = f"Error. Tried to delete a file at {path} on an unmounted remote server"
-            raise ValueError(msg)
-        self.fs.rm_file(path)
-
-    def _sort_files_by_age(self, path: Path) -> list[str]:
-        """Sorts files under path, oldest first."""
-        if self.fs is None:
-            msg = f"Error. Tried to sort files under {path} on an unmounted remote server"
-            raise ValueError(msg)
-        files = self.fs.listdir(str(path))  # returns a list of info dicts
-        files = sorted(files, key=lambda d: d["mtime"])
-        return [f["name"] for f in files]  # f is a dict of info, f["name"] is just the path
-
-    def _mount_remote(self) -> None:
-        """Mounts the remote server over sftp using self.remote_host and self.remote_user."""
-        from sshfs import SSHFileSystem
-
-        self.fs = SSHFileSystem(self.remote_host, username=self.remote_user)
-        return
 
 
 # this functon will find and open the profiler logs from the most recent benchmarking training run
@@ -774,37 +357,28 @@ def track_dataloader_benchmark_results(
 
 @rank_zero_only
 def track_accuracy_result(
+    client: Any,
+    run_id: str,
     test_case: str,
     value: float,
     *,
     name: str,
 ) -> None:
-    """Track a single accuracy metric by updating the remote benchmark server on main."""
-    if not _is_repo_on_branch("main"):
-        LOGGER.info("Skipping accuracy benchmark tracking: not on main branch")
-        return
+    """Log an accuracy result to the MLflow run of the accuracy test.
 
-    # Accuracy and performance benchmarks live under sibling directories on
-    # the remote host (see get_benchmark_store): the yaml's 'path' entry is
-    # treated as a base and the kind ('benchmarks' / 'accuracy') is appended,
-    # unless overridden via a 'paths' mapping in the yaml.
-    store = get_benchmark_store("accuracy")
-    benchmark_server = parse_benchmark_location(store, test_case=test_case)
-
-    commit = get_git_revision_hash()
-    today = datetime.now(tz=UTC).date()
+    The value is logged as the metric ``benchmark/<name>``. The run is tagged with its git
+    commit, branch and test case, the same as the performance benchmarks, so that the results
+    of main are easy to find and plot over time.
+    """
     benchmark_value = BenchmarkValue(
         name=name,
         value=value,
         unit="",
-        date=today,
-        commit=commit,
-        op=operator.le,
-        tolerance=0,
+        date=datetime.now(tz=UTC).date(),
+        commit=get_git_revision_hash(),
     )
-
-    LOGGER.info("Updating accuracy benchmark metrics on server")
-    benchmark_server.set_value(benchmark_value)
+    LOGGER.info("Logging %s to MLflow run %s", benchmark_value, run_id)
+    log_benchmark_results_to_mlflow(client, run_id, test_case, [benchmark_value])
 
 
 track_accuracy_final_loss = partial(track_accuracy_result, name="accuracyFinalLoss")
