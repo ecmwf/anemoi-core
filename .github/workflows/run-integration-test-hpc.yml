@@ -19,10 +19,17 @@ on:
 jobs:
   run:
     runs-on: hpc
+    container:
+      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner-legacy:latest
+      credentials:
+        username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
+        password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
+          # The legacy image's build-package-hpc; job containers set HOME=/github/home.
+          path: /opt/build-package-hpc
           template: |
             env | grep SLURM # helps with debugging
             set -eux
@@ -44,4 +51,4 @@ jobs:
             ${{ inputs.pytest_cmd }}
             deactivate
           sbatch_options: ${{ inputs.sbatch_options }}
-          troika_user: ${{ secrets.HPC_CI_INTEGRATION_USER }}
+          troika_user: citester
