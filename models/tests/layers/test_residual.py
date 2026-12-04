@@ -14,6 +14,7 @@ import pytest
 import torch
 from torch_geometric.data import HeteroData
 
+from anemoi.models.layers.residual import NoSkipConnection
 from anemoi.models.layers.residual import ScalarOrnsteinConnection
 from anemoi.models.layers.residual import SkipConnection
 from anemoi.models.layers.residual import SpectralOrnsteinConnection
@@ -183,6 +184,11 @@ def test_skipconnection(flat_data):
     expected_out = flat_data[:, -1, ...]
 
     assert torch.allclose(out, expected_out), "SkipConnection did not return the expected output."
+
+
+@pytest.mark.parametrize("n_step_output", [None, 3])
+def test_noskipconnection_returns_none(flat_data, n_step_output):
+    assert NoSkipConnection().forward(flat_data, n_step_output=n_step_output) is None
 
 
 # ── ScalarOrnsteinConnection tests ───────────────────────────────────────

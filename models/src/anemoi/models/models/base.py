@@ -31,6 +31,7 @@ from anemoi.models.layers.bounding import build_boundings
 from anemoi.models.layers.graph import NodeTrainableParameters
 from anemoi.models.layers.graph import StaticGraphGeometry
 from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
+from anemoi.models.layers.residual import NoSkipConnection
 from anemoi.models.models.target_features import DecodingTargetFeature
 from anemoi.models.models.target_features import create_decoding_target_features
 from anemoi.models.models.target_features import time_steps_per_node
@@ -534,9 +535,16 @@ class BaseGraphModel(nn.Module):
         static_graph: HeteroData,
         sparse_projector_config: DotDict,
     ) -> None:
-        """Instantiate the per-dataset residual connection modules."""
+        """Instantiate the per-dataset residual connection modules.
+
+        Input-only datasets (encoded but not decoded) never add their residual to an
+        output, so they default to ``NoSkipConnection`` when no residual is configured.
+        """
         self.residual = torch.nn.ModuleDict()
         sparse_projector_num_chunks = sparse_projector_config.get("num_chunks", 1)
+        for dataset_name in self.input_datasets:
+            if dataset_name not in self.target_datasets and dataset_name not in residual_configs:
+                self.residual[dataset_name] = NoSkipConnection()
         for dataset_name, residual_config in residual_configs.items():
             assert residual_config is not None, f"Residual config for dataset '{dataset_name}' is None."
             # Only gridded datasets have a static grid, so a dynamic one is tabular.

@@ -86,6 +86,27 @@ class SkipConnection(BaseResidualConnection):
         return self._expand_time(x_skip, n_step_output)
 
 
+class NoSkipConnection(BaseResidualConnection):
+    """Dead-end residual connection that returns ``None``.
+
+    The model treats a ``None`` residual like a missing one, so nothing is added
+    to the output and no input is processed.
+
+    This is the default for input-only datasets (datasets without a decoder),
+    whose residual is never added to an output.
+    """
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        grid_shard_sizes=None,
+        model_comm_group=None,
+        n_step_output: int | None = None,
+    ) -> None:
+        """Return ``None``: there is no residual to add."""
+        return None
+
+
 class TruncatedConnection(BaseResidualConnection):
     """Truncated skip connection.
 
