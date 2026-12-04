@@ -47,6 +47,14 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 
+def _uses_node_positions(component_config: DotDict) -> bool:
+    """Whether a processor or mapper config asks for layers built on node positions."""
+    return (
+        component_config.get("attention_implementation") == "neighbourhood"
+        or component_config.get("rotary_embeddings") is not None
+    )
+
+
 def latlons_to_sincos(latlon: torch.Tensor) -> torch.Tensor:
     return torch.cat([torch.sin(latlon), torch.cos(latlon)], dim=-1)
 
@@ -290,6 +298,12 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 in_channels_src=in_channels_src,
                 in_channels_dst=self.input_dim_latent,
                 edge_dim=next(iter(edge_dims.values())),
+                **self._mapper_node_coords(
+                    f"encoder '{encoder_name}'",
+                    encoder_config.mapper,
+                    src_nodes=self.encoder2datasets[encoder_name],
+                    dst_nodes=[self.dataset2hidden[d] for d in self.encoder2datasets[encoder_name]],
+                ),
             )
 
     def _build_encoding_graphproviders(
@@ -345,6 +359,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             processor_config,
             _recursive_=False,  # Avoids instantiation of layer_kernels here
             edge_dim=processor_edge_dim,
+            **self._processor_node_coords("processor", processor_config, nodes=self.hidden_names),
         )
 
         assert (
@@ -405,6 +420,12 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 in_channels_dst=decoder_in_channels_dst[0],
                 out_channels_dst=decoder_output_channels_dst[0],
                 edge_dim=decoder_edge_dims[0],
+                **self._mapper_node_coords(
+                    f"decoder '{decoder_name}'",
+                    decoder_config.mapper,
+                    src_nodes=[self.dataset2hidden[d] for d in decoder_config.target_datasets],
+                    dst_nodes=decoder_config.target_datasets,
+                ),
             )
 
     def _build_networks(self, model_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict) -> None:
@@ -418,6 +439,35 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         self._build_decoding_graphproviders(model_config.decoders, static_graph, dynamic_graph_config)
         self._build_decoding_networks(model_config.decoders)
+
+    def _mapper_node_coords(
+        self, component: str, mapper_config: DotDict, src_nodes: list[str], dst_nodes: list[str]
+    ) -> dict[str, Tensor]:
+        """Source and destination node coordinates for a mapper that uses node positions, else nothing."""
+        if not _uses_node_positions(mapper_config):
+            return {}
+        return {
+            "src_node_coords": self._shared_coordinates(component, src_nodes),
+            "dst_node_coords": self._shared_coordinates(component, dst_nodes),
+        }
+
+    def _processor_node_coords(self, component: str, processor_config: DotDict, nodes: list[str]) -> dict[str, Tensor]:
+        """Node coordinates for a processor that uses node positions, else nothing."""
+        if not _uses_node_positions(processor_config):
+            return {}
+        return {"node_coords": self._shared_coordinates(component, nodes)}
+
+    def _shared_coordinates(self, component: str, nodes: list[str]) -> Tensor:
+        """Coordinates of the node sets one component runs on, which must all be the same nodes."""
+        try:
+            return self.graph_geometry.shared_coordinates(nodes)
+        except KeyError as err:
+            raise ValueError(
+                f"The {component} uses node positions (neighbourhood attention or rotary embeddings), which only "
+                f"gridded datasets and hidden meshes have. {err.args[0]}"
+            ) from err
+        except ValueError as err:
+            raise ValueError(f"The {component} uses node positions, so it needs one set of nodes. {err}") from err
 
     def _assemble_input(
         self,
