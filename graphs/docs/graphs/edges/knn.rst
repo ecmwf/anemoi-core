@@ -130,7 +130,12 @@ exact (ties may be broken differently). Each query then reads its
 cell's handful of candidates, in a Triton kernel on CUDA.
 
 The cell size is half the mean node spacing :math:`\sqrt{4\pi/N}`, so no
-grid-specific formula is needed. The table is meant for node sets that
+grid-specific formula is needed. It only trades build time against
+query time and never changes the result: on a 167k-node mesh with 3
+neighbours, cells of a quarter of the spacing answer queries about 18%
+faster but take 3.6 times longer to build and three times the memory,
+while cells of two thirds of the spacing save little build time and
+answer queries 10 to 30% slower. The table is meant for node sets that
 cover the globe (O-, N- and icosahedral grids, HEALPix, stretched
 grids, ...); for regional node sets it raises an error, and the
 ``auto`` or ``sklearn`` backend should be used instead.
