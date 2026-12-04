@@ -256,8 +256,8 @@ class BaseModelSchema(PydanticBaseModel):
     "Model encoders schemas."
     decoders: dict[str, DecodersSchema]
     "Model decoders schemas."
-    residual: DatasetDict[ResidualConnectionSchema]
-    "Residual connection schema."
+    residual: dict[Literal["datasets"], dict[str, Optional[ResidualConnectionSchema]]] | ResidualConnectionSchema
+    "Residual connection schema. A dataset set to null under ``datasets`` has no residual connection."
     compile: Optional[list[dict[str, Any]]] = Field(None)
     "Modules to be compiled"
     recompile_limit: PositiveInt = 8

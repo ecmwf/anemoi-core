@@ -132,6 +132,30 @@ def test_base_graph_model_builds_with_omegaconf_config() -> None:
     assert model.target_dim["data"] == 4
 
 
+def _residual_model(target_datasets: list[str]) -> DummyGraphModel:
+    model = DummyGraphModel.__new__(DummyGraphModel)
+    nn.Module.__init__(model)
+    model.target_datasets = target_datasets
+    model.is_dataset_static = {}
+    model.statistics = {"era5": None, "cerra": None, "forcing": None}
+    model.data_indices = {"era5": None, "cerra": None, "forcing": None}
+    return model
+
+
+def test_residual_is_built_only_for_configured_decoded_datasets(caplog: pytest.LogCaptureFixture) -> None:
+    skip = {"_target_": "anemoi.models.layers.residual.SkipConnection"}
+    model = _residual_model(target_datasets=["era5", "cerra"])
+
+    model._build_residual(
+        OmegaConf.create({"era5": skip, "cerra": None, "forcing": skip}),
+        HeteroData(),
+        sparse_projector_config={},
+    )
+
+    assert set(model.residual) == {"era5"}
+    assert "dataset 'forcing', which has no decoder" in caplog.text
+
+
 def test_base_graph_model_accepts_omegaconf_hidden_node_lists() -> None:
     model_config = OmegaConf.create(
         {

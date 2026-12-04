@@ -23,6 +23,7 @@ def _ens_model(prognostic_indices: list[int], num_variables: int, input_steps: i
     model = AnemoiEnsModelEncProcDec.__new__(AnemoiEnsModelEncProcDec)
     nn.Module.__init__(model)
     model.condition_on_residual = True
+    model.dataset2decoder = {"data": 0}
     model.n_step_input = {"data": input_steps}
     model.num_input_channels = {"data": num_variables}
     model.num_input_channels_prognostic = {"data": len(prognostic_indices)}
@@ -76,3 +77,15 @@ def test_condition_source_rejects_residual_on_other_nodes() -> None:
     x_skip = torch.zeros(1, 1, 2, 5, 4)  # 10 rows, latent has 7
     with pytest.raises(AssertionError, match="not on the same nodes"):
         model._condition_source(_source(torch.zeros(7, 3), x_skip), fcstep=0)
+
+
+def test_condition_source_skips_residual_of_input_only_dataset() -> None:
+    model = _ens_model([0, 2], num_variables=4, input_steps=1)
+    model.dataset2decoder = {}
+    base_dim = super(AnemoiEnsModelEncProcDec, model)._calculate_input_dim("data")
+    assert model._calculate_input_dim("data") == base_dim + 1
+
+    x_data_latent = torch.randn(10, base_dim)
+    conditioned = model._condition_source(_source(x_data_latent, None), fcstep=1)
+
+    assert conditioned.x_data_latent.shape == (10, base_dim + 1)
