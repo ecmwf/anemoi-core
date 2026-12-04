@@ -77,7 +77,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
     def _calculate_input_dim(self, dataset_name: str) -> int:
         base_input_dim = super()._calculate_input_dim(dataset_name)
         base_input_dim += 1  # for forecast step (fcstep)
-        if self.condition_on_residual:
+        if self.condition_on_residual and dataset_name in self.dataset2decoder:
             base_input_dim += self.num_input_channels_prognostic[dataset_name]
         return base_input_dim
 
@@ -85,7 +85,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         """Append the ensemble conditioning channels to an assembled encoder source.
 
         We concat first the forecast step, then the residual's prognostic channels if
-        `condition_on_residual` is set.
+        `condition_on_residual` is set and the dataset is decoded.
         """
         x_data_latent = source.x_data_latent
 
@@ -98,7 +98,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             )
         ]
 
-        if self.condition_on_residual:
+        if self.condition_on_residual and source.dataset_name in self.dataset2decoder:
             extra.append(self._residual_conditioning(source.x_skip, source.dataset_name, x_data_latent))
 
         return replace(source, x_data_latent=torch.cat([x_data_latent, *extra], dim=-1))

@@ -320,6 +320,15 @@ def test_reference_state_is_latest_prognostic_input_with_its_statistics() -> Non
     assert all(np.array_equal(reference.statistics[key], STATE_STATISTICS[key][:2]) for key in STATE_STATISTICS)
 
 
+def test_tendency_model_requires_a_residual_for_every_predicted_dataset() -> None:
+    model = _tendency_model()
+    model.target_datasets = ["data", "other"]
+    model.residual = torch.nn.ModuleDict({"data": DummyResidual()})
+
+    with pytest.raises(ValueError, match=r"needs a residual connection for datasets \['other'\]"):
+        model._check_tendency_references()
+
+
 def test_apply_reference_state_truncation_without_shards() -> None:
     model = _make_model()
     torch.nn.Module.__init__(model)

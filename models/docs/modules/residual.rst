@@ -76,6 +76,32 @@ model config. ``TruncatedConnection`` accepts sibling-class kwargs such
 as ``step`` transparently, so switching between connection types requires
 only changing ``_target_``.
 
+With several datasets, each one gets its own entry under
+``residual.datasets``. A dataset set to ``null``, or left out, has no
+residual connection, so the model output is used as it is.
+
+.. code:: yaml
+
+   model:
+     residual:
+       datasets:
+         era5:
+           _target_: anemoi.models.layers.residual.SkipConnection
+           step: -1
+         cerra: null
+
+Only datasets that have a decoder get a residual connection. An entry
+for a dataset that is only encoded is not built, and a warning is
+logged. With ``condition_on_residual``, the ensemble model needs a
+residual connection for every dataset it decodes.
+
+The tendency model does not add the residual connection to its output.
+It predicts the change from a reference state, and the residual
+connection gives that state: ``SkipConnection`` the latest input state,
+``TruncatedConnection`` a smoothed one. So the tendency model needs a
+residual connection for every dataset it predicts, and it raises an
+error when one is missing.
+
 ``TruncatedConnection`` supports two modes, both via the
 ``truncation_config`` key:
 

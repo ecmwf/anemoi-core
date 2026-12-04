@@ -874,6 +874,22 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             n_step_input=n_step_input,
             n_step_output=n_step_output,
         )
+        self._check_tendency_references()
+
+    def _check_tendency_references(self) -> None:
+        """Check that every predicted dataset has a residual connection.
+
+        The residual connection gives the reference state the tendency is measured from (see
+        :meth:`reference_state`), so a predicted dataset without one has no tendency.
+        """
+        missing = [name for name in self.target_datasets if name not in self.residual]
+        if missing:
+            msg = (
+                f"The tendency model needs a residual connection for datasets {missing}: it gives the reference "
+                "state the tendency is measured from. Configure one under model.residual.datasets, e.g. "
+                "anemoi.models.layers.residual.SkipConnection to measure from the latest input state."
+            )
+            raise ValueError(msg)
 
     def _calculate_input_dim(self, dataset_name: str) -> int:
         input_dim = super()._calculate_input_dim(dataset_name)
@@ -913,9 +929,6 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
 
         x_skip = None
         if self.condition_on_residual:
-            if residual is None:
-                msg = f"condition_on_residual needs a residual connection for dataset '{dataset_name}'."
-                raise ValueError(msg)
             x_skip = residual[..., self._internal_input_idx[dataset_name]]
             assert x_skip.ndim == 5, "Residual must be (batch, time, ensemble, grid, vars)."
             x_skip = einops.rearrange(x_skip, "batch time ensemble grid vars -> (batch ensemble) grid (time vars)")

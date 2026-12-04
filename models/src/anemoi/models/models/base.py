@@ -534,11 +534,24 @@ class BaseGraphModel(nn.Module):
         static_graph: HeteroData,
         sparse_projector_config: DotDict,
     ) -> None:
-        """Instantiate the per-dataset residual connection modules."""
+        """Instantiate the per-dataset residual connection modules.
+
+        Only datasets the model decodes get a residual connection, because only they have an output to
+        add it to. A dataset set to ``null`` in ``model.residual.datasets``, or left out of it, has none.
+        """
         self.residual = torch.nn.ModuleDict()
         sparse_projector_num_chunks = sparse_projector_config.get("num_chunks", 1)
         for dataset_name, residual_config in residual_configs.items():
-            assert residual_config is not None, f"Residual config for dataset '{dataset_name}' is None."
+            if residual_config is None:
+                continue
+            if dataset_name not in self.target_datasets:
+                LOGGER.warning(
+                    "model.residual configures a residual connection for dataset '%s', which has no decoder. "
+                    "It is not built; remove model.residual.datasets.%s.",
+                    dataset_name,
+                    dataset_name,
+                )
+                continue
             # Only gridded datasets have a static grid, so a dynamic one is tabular.
             if not self.is_dataset_static.get(dataset_name, True):
                 msg = (
