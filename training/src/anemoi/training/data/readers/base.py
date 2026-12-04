@@ -57,9 +57,9 @@ class BaseAnemoiReader(ABC):
 
     Subclasses define :attr:`data_type`, :attr:`grid_size`, :attr:`layout`,
     :attr:`supporting_arrays` and :meth:`get_sample`, which builds its sample through
-    :func:`~anemoi.models.data.sample.create_batched_struct`. A reader whose points carry
-    their own times also overrides :meth:`measure_from_reference`. Dataset properties
-    (dates, variables, statistics, frequency, ...) are read from the opened store.
+    :func:`~anemoi.models.data.sample.create_batched_struct`. A reader with several
+    sequences also overrides :meth:`step_dates`. Dataset properties (dates, variables,
+    statistics, frequency, ...) are read from the opened store.
 
     With a reader group of more than one rank, each rank keeps only its own part of
     each sample: its share of the grid, or of each time window's observations. The DDP
@@ -238,14 +238,35 @@ class BaseAnemoiReader(ABC):
         in **radians**.
         """
 
-    def measure_from_reference(self, sample: BaseSample, reference: int, positions: TimeIndices) -> BaseSample:
-        """Return ``sample`` with its point times measured from the sample's reference time.
+    def step_dates(self, sequence: int, positions: TimeIndices) -> np.ndarray:
+        """Return the ``datetime64[s]`` date of each of ``positions`` in ``sequence``.
 
-        ``reference`` is the position of the reference time (relative offset 0) and ``positions``
-        are the positions the sample was read from. Gridded samples carry no point times.
+        Single-sequence readers take them from their own :attr:`dates`; readers with several
+        sequences override this.
         """
-        del reference, positions
-        return sample
+        del sequence
+        # Index before converting, so only the requested dates are copied.
+        return np.atleast_1d(np.asarray(self.dates)[positions]).astype("datetime64[s]")
+
+    def measure_from_reference(
+        self,
+        sample: BaseSample,
+        sequence: int,
+        reference_date: np.datetime64,
+        positions: TimeIndices,
+    ) -> BaseSample:
+        """Return ``sample`` with its time steps measured from ``reference_date``.
+
+        ``reference_date`` is the anchor time of the sample (relative offset 0), shared by every
+        dataset, and ``positions`` are the positions of ``sequence`` the sample was read from.
+        The sample gets a time axis with that reference date and one offset per step, from the
+        dates the steps were read at (see
+        :meth:`~anemoi.models.data.sample.BaseSample.with_time_reference`); a tabular sample also
+        moves its point timedeltas onto the reference time.
+        """
+        reference_date = np.datetime64(reference_date, "s")
+        offsets = self.step_dates(sequence, positions) - reference_date
+        return sample.with_time_reference(reference_date, offsets)
 
     def __repr__(self) -> str:
         console = Console(record=True, width=120)

@@ -72,6 +72,41 @@ sampler that the datamodule builds, not by the dataset.
    should sub-class ``MultiDataset`` and override the ``get_sample``
    method.
 
+Time information
+----------------
+
+Every sample, source and template carries a time axis
+(:class:`anemoi.models.data.time.TimeAxis`): one time offset per
+gridded step or tabular window, measured from the sample's reference
+time, and the absolute date of that reference, one per sample. The
+offsets are shared by every sample of a batch; the reference dates are
+not. So the valid time of step ``t`` of sample ``b`` is
+``source.time.reference[b] + source.time.offsets[t]``
+(``source.time.valid_times()``).
+
+The readers set it: the reference date is the anchor time of the sample,
+which is the same for every dataset, and the offsets come from the dates
+each step was read at. Selecting and joining time steps keep it in step,
+and the task checks it against its own offsets when it takes the inputs
+and the targets, so a dataloader window that does not match the task
+fails at the first batch rather than silently.
+
+A rollout moves the forecast time on by one rollout shift at each step.
+The targets of a step are *rebased* (``rebase_time``: same absolute
+times, measured from the later reference), while the advanced inputs are
+*translated* (``translate_time``: same offsets, the data now holds the
+later times). The forecaster checks that the windows it reuses or takes
+from the outputs are one shift apart. Predictions are built from the
+targets' template, so they carry the targets' times, and the loss rejects
+a prediction and a target at different times.
+
+At inference, :meth:`AnemoiModelInterface.predict_step` fills in the
+model's input offsets for payloads that do not give ``time_offsets``,
+rejects payloads that give other ones, and places the outputs at the
+model's output offsets from the input's ``reference_date``, so the
+returned payloads carry ``time_offsets`` and, when the input is dated,
+``reference_date``.
+
 Data Loading Policy
 --------------------
 

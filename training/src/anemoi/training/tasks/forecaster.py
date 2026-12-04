@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from anemoi.models.data.time import format_offsets
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.diagnostics.callbacks.plot_adapter import ForecasterPlotAdapter
 from anemoi.training.tasks.base import BaseTask
@@ -145,11 +146,12 @@ class BaseForecaster(BaseTask):
         return sorted(o + shift for o in self._output_offsets)
 
     def measure_targets_from_step(self, targets: "Batch", rollout_step: int = 0, **_kwargs) -> "Batch":
-        """Measure the targets' point times from the forecast time of ``rollout_step``.
+        """Measure the targets' times from the forecast time of ``rollout_step``.
 
-        Each rollout step moves the forecast time on by one rollout shift.
+        Each rollout step moves the forecast time on by one rollout shift, so the targets' time
+        offsets and point timedeltas drop by it and their reference dates advance by it.
         """
-        return _shift_point_times(targets, -self._rollout_shift * rollout_step)
+        return targets.rebase_time(self._rollout_shift * rollout_step)
 
     def _advance_gridded_input(
         self,
@@ -298,6 +300,7 @@ class BaseForecaster(BaseTask):
         Source
             The input for the next rollout step.
         """
+        self._check_advance_times(x, truth)
         if x.is_tabular:
             return self._advance_tabular_input(x, prediction, truth, data_indices)
 
@@ -309,7 +312,39 @@ class BaseForecaster(BaseTask):
             output_mask=output_mask,
             grid_shard_slice=grid_shard_slice,
         )
-        return x.clone(values=new_data)
+        # The windows now hold the next step's times: same offsets from a reference one shift later.
+        return x.clone(values=new_data).translate_time(self._rollout_shift)
+
+    def _check_advance_times(self, x: "Source", truth: "Source") -> None:
+        """Raise unless the advance map moves windows between the times ``x`` and ``truth`` carry.
+
+        The map is built from the task's offsets; the sources carry the offsets their windows
+        were read at. Each window of the next input, at ``x.offsets[new]`` from a reference one
+        shift later, must come from a current window at that same absolute time.
+        """
+        if x.time is None or truth.time is None:
+            return
+        if x.time.reference != truth.time.reference:
+            msg = (
+                f"Dataset {x.name!r}: the input is measured from {x.time.reference} but its true "
+                f"output from {truth.time.reference}; both must share the forecast reference time."
+            )
+            raise ValueError(msg)
+        moved = {
+            "input": ((x.time.offsets[old], x.time.offsets[new]) for old, new in self._advance_map["inin"]),
+            "output": ((truth.time.offsets[out], x.time.offsets[new]) for out, new in self._advance_map["outin"]),
+        }
+        for role, pairs in moved.items():
+            for from_offset, to_offset in pairs:
+                if from_offset != to_offset + self._rollout_shift:
+                    msg = (
+                        f"Dataset {x.name!r}: the next input window at {format_offsets([to_offset])} would take "
+                        f"the {role} window at {format_offsets([from_offset])}, which is not one rollout shift "
+                        f"({format_offsets([self._rollout_shift])}) later. The times the windows were read at "
+                        f"(input {format_offsets(x.time.offsets)}, output {format_offsets(truth.time.offsets)}) "
+                        "do not match the task's offsets."
+                    )
+                    raise ValueError(msg)
 
     def _advance_tabular_input(
         self,
@@ -323,8 +358,9 @@ class BaseForecaster(BaseTask):
         Input windows that remain inputs move to their new position. Each new input window is
         the output window at the same time: a dataset the model decodes takes its predicted
         values there for its prognostic variables, with the observed forcings; a dataset it does
-        not decode takes the observations. Timedeltas are measured from the current forecast
-        time, which moves on by one rollout shift, so every window's timedeltas drop by that shift.
+        not decode takes the observations. Times are measured from the current forecast time,
+        which moves on by one rollout shift, so every window's time offset and point timedeltas
+        drop by that shift and the reference dates advance by it.
 
         Parameters
         ----------
@@ -362,8 +398,7 @@ class BaseForecaster(BaseTask):
             raise ValueError(msg)
         ordered = [windows[i] for i in range(x.time_size)]
         advanced = ordered[0].concat_time(*ordered[1:])
-        shift = self._rollout_shift.total_seconds()
-        return advanced.clone(timedeltas=[timedeltas - shift for timedeltas in advanced.timedeltas])
+        return advanced.rebase_time(self._rollout_shift)
 
     def log_extra(self, logger: Callable, logger_enabled: bool, batch_size: int | None = None) -> None:
         """Log any task-specific information."""
@@ -569,23 +604,6 @@ class OffsetForecaster(BaseForecaster):
                 )
                 raise ValueError(msg)
         return input_offsets, output_offsets, rollout_shift
-
-
-def _shift_point_times(batch: "Batch", shift: datetime.timedelta) -> "Batch":
-    """Return ``batch`` with the timedeltas of its tabular sources moved by ``shift``."""
-    if not shift:
-        return batch
-    seconds = shift.total_seconds()
-    return batch.with_sources(
-        {
-            name: (
-                source.clone(timedeltas=[timedeltas + seconds for timedeltas in source.timedeltas])
-                if source.is_tabular
-                else source
-            )
-            for name, source in batch.items()
-        },
-    )
 
 
 def _match_ensemble_size(source: "TabularSource", ensemble_size: int) -> "TabularSource":
