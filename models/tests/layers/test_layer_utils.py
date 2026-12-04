@@ -7,6 +7,8 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import copy
+
 import pytest
 import torch
 import torch.nn as nn
@@ -18,6 +20,7 @@ from omegaconf import OmegaConf
 from anemoi.models.layers.utils import CheckpointWrapper
 from anemoi.models.layers.utils import compute_mlp_hidden_dim
 from anemoi.models.layers.utils import load_layer_kernels
+from anemoi.models.layers.utils import run_in_precision
 
 
 class TestLayerUtils:
@@ -170,3 +173,44 @@ class TestCheckpointWrapper:
 
         # Gradients should be identical
         assert torch.allclose(regular_grad, checkpoint_grad)
+
+
+class TestRunInPrecision:
+    """Test running a module in a chosen precision inside an autocast region."""
+
+    @pytest.fixture
+    def extractor(self, device):
+        torch.manual_seed(0)
+        return nn.Sequential(nn.LayerNorm(16), nn.Linear(16, 5)).to(device)
+
+    @pytest.fixture
+    def x(self, device):
+        return torch.randn(7, 16, device=device)
+
+    def test_autocast_follows_surrounding_autocast(self, extractor, x):
+        with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16):
+            out = run_in_precision(extractor, x, "autocast")
+        assert out.dtype == torch.bfloat16
+
+    @pytest.mark.parametrize("precision", ["float64", "float32", "bfloat16", "float16"])
+    def test_runs_in_chosen_dtype_inside_autocast(self, extractor, x, precision):
+        dtype = getattr(torch, precision)
+        reference = copy.deepcopy(extractor).to(dtype)(x.to(dtype))
+
+        with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16):
+            out = run_in_precision(extractor, x, precision)
+
+        assert out.dtype == dtype
+        assert torch.equal(out, reference)
+        assert all(p.dtype == torch.float32 for p in extractor.parameters())
+
+    def test_float64_gradients_reach_float32_weights(self, extractor, x):
+        reference = copy.deepcopy(extractor).double()
+        reference(x.double()).square().sum().backward()
+
+        with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16):
+            run_in_precision(extractor, x, "float64").square().sum().backward()
+
+        for param, ref_param in zip(extractor.parameters(), reference.parameters()):
+            assert param.grad.dtype == torch.float32
+            assert torch.equal(param.grad, ref_param.grad.float())
