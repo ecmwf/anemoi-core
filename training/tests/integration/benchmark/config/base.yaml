@@ -60,9 +60,12 @@ diagnostics:
     system:
       enabled: false #some error about metric key in extract_gpu_metrics being invalid
   log:
+    # The run is logged to the MLflow server given with --mlflow-server (set in conftest.py).
+    # The benchmark results are compared with a reference run in the same experiment.
     mlflow:
       _target_: anemoi.training.diagnostics.mlflow.logger.AnemoiMLflowLogger
       enabled: true
-      offline: True
-      tracking_uri: ""
+      offline: False
+      authentication: True
+      experiment_name: 'anemoi-benchmarks'
     interval: 1

@@ -110,7 +110,7 @@ jobs:
     uses: ./.github/workflows/run-integration-test-hpc.yml
     with:
       # faulthandler_timeout: see test_training_cycle; kept just under the 1 h SLURM limit.
-      pytest_cmd: srun python -m pytest -o tmp_path_retention_policy=all -o faulthandler_timeout=3000 -v training/tests/integration/benchmark/ --slow --multigpu
+      pytest_cmd: srun python -m pytest -o tmp_path_retention_policy=all -o faulthandler_timeout=3000 -v training/tests/integration/benchmark/ --slow --multigpu --mlflow --mlflow-server=$MLFLOW_TEST_URL
       timeout_minutes: 360
       sbatch_options: |
         #SBATCH --job-name=anemoi_core_benchmark_pytest

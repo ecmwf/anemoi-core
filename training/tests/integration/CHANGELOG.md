@@ -54,6 +54,15 @@ with `accuracy_reference_id` set to its run ID, before committing it.
 
 Changes to the benchmark tests (`test_benchmark.py`) and their configurations (`benchmark/`). Also documents performance changes from underlying model optimisations.
 
+### 2026-12-04 — reference results from MLflow
+
+- Benchmark changed: Yes
+- Performance change: No
+- Reason: The benchmarks log their results to the MLflow experiment `anemoi-benchmarks` and compare
+  with a reference run there, in place of the CSV files on the data server. A run becomes a reference
+  run when it passes on main. The reference for a test is the newest reference run whose commit is in
+  the history of the branch. The experiment starts empty, thus the tests pass until the first run on main.
+
 ### 2026-10-26 - richer batch ([#1435](https://github.com/ecmwf/anemoi-core/pull/1435))
 
 - Commit: 985d7c8d1e0a1ba3238f267dd567cfd6af269d5e

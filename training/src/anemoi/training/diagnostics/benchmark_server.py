@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 import csv
+import json
 import logging
 import operator
 import os
@@ -24,6 +25,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 from typing import Final
+from urllib.parse import quote
 
 import pandas as pd
 import yaml
@@ -40,6 +42,18 @@ BENCHMARK_SERVER_ARTIFACT_LIMIT: Final = 10
 MLFLOW_LOG_RETENTION_LIMIT: Final = 60
 # Run tag holding the last time (ms since epoch) a run was read as a comparison reference.
 MLFLOW_LAST_USED_TAG: Final = "anemoi.last_used_as_reference"
+
+# MLflow experiment which holds the runs of the performance benchmarks.
+MLFLOW_BENCHMARK_EXPERIMENT: Final = "anemoi-benchmarks"
+# Prefix of the metrics which hold the benchmark results of a run (e.g. "benchmark/peakMemoryMB").
+MLFLOW_BENCHMARK_METRIC_PREFIX: Final = "benchmark/"
+# Run tags which identify a benchmark run.
+MLFLOW_COMMIT_TAG: Final = "anemoi.git.commit"
+MLFLOW_BRANCH_TAG: Final = "anemoi.git.branch"
+MLFLOW_TEST_CASE_TAG: Final = "anemoi.benchmark.test_case"
+MLFLOW_PASSED_TAG: Final = "anemoi.benchmark.passed"
+# Run tag set to "true" on runs that later runs can compare against: runs from main that passed.
+MLFLOW_REFERENCE_TAG: Final = "anemoi.benchmark.reference"
 
 
 def parse_benchmark_config(path: Path) -> tuple[str, str, str]:
@@ -109,6 +123,49 @@ class BenchmarkValue:
         if include_header:
             result = header + "\n" + result
         return result
+
+
+def compare_benchmark_values(local_value: BenchmarkValue, reference_value: BenchmarkValue) -> bool:
+    """Compare a local benchmark value with a reference value.
+
+    Return True if the local value is better than the reference value, or if
+    the difference is in the tolerance of the local value.
+    """
+    comp = local_value.op
+    ref_val = reference_value.value
+    local_val = local_value.value
+    tolerance = local_value.tolerance
+
+    # Sanity checking that benchmark metadata matches
+    assert local_value.unit == reference_value.unit
+
+    # Check if tests pass outright
+    percent_diff = 1 - (ref_val / local_val)
+    passed_within_tolerance = False
+    if comp(percent_diff, 0):
+        passed = True
+    # didnt pass straight away, try pass within tolerance
+    elif tolerance != 0 and tolerance / 100 >= abs(percent_diff):
+        passed = True
+        passed_within_tolerance = True
+    else:
+        passed = False
+
+    result_str = ""
+    if passed:
+        if passed_within_tolerance:
+            result_str += (
+                f"PASS. Local value for {local_value.name} is within {tolerance}% tolerance of the reference value "
+            )
+        else:
+            result_str += f"PASS. Local value for {local_value.name} has improved compared to the reference value "
+
+    else:
+        result_str += f"FAIL. Local value for {local_value.name} has degraded compared to the reference value "
+    result_str += f"({local_val:.2f}{local_value.unit} local vs {ref_val:.2f}{reference_value.unit} reference)"
+    LOGGER.info(result_str)
+
+    return passed
 
 
 def _make_tarfile(output_filename: str, source_dir: str) -> None:
@@ -317,43 +374,7 @@ class BenchmarkServer(ABC):
             LOGGER.info("%s not found on server. Passing anyway because 'fail_on_miss=False'", local_value.name)
             return True
 
-        passed = False
-
-        comp = local_value.op
-        ref_val = reference_value.value
-        local_val = local_value.value
-        tolerance = local_value.tolerance
-
-        # Sanity checking that benchmark metadata matches
-        assert local_value.unit == reference_value.unit
-
-        # Check if tests pass outright
-        percent_diff = 1 - (ref_val / local_val)
-        passed_within_tolerance = False
-        if comp(percent_diff, 0):
-            passed = True
-        # didnt pass straight away, try pass within tolerance
-        elif tolerance != 0 and tolerance / 100 >= abs(percent_diff):
-            passed = True
-            passed_within_tolerance = True
-        else:
-            passed = False
-
-        result_str = ""
-        if passed:
-            if passed_within_tolerance:
-                result_str += (
-                    f"PASS. Local value for {local_value.name} is within {tolerance}% tolerance of the reference value "
-                )
-            else:
-                result_str += f"PASS. Local value for {local_value.name} has improved compared to the reference value "
-
-        else:
-            result_str += f"FAIL. Local value for {local_value.name} has degraded compared to the reference value "
-        result_str += f"({local_val:.2f}{local_value.unit} local vs {ref_val:.2f}{reference_value.unit} reference)"
-        LOGGER.info(result_str)
-
-        return passed
+        return compare_benchmark_values(local_value, reference_value)
 
     def set_value(self, value: BenchmarkValue, overwrite: bool = False) -> None:
         """Trys to update a metric on a remote server, with a given benchmark_value.
@@ -717,32 +738,43 @@ def get_local_benchmark_artifacts(profiler_path: str) -> list[Path]:
 def track_dataloader_benchmark_results(
     test_case: str,
     batches_per_second: float,
+    tracking_uri: str,
+    authentication: bool = True,
+    experiment_name: str = MLFLOW_BENCHMARK_EXPERIMENT,
 ) -> None:
-    """Track dataloader metrics by updating the remote benchmark server on main."""
+    """Log the dataloader throughput to a new MLflow run on main.
+
+    The dataloader benchmark does not train, thus no MLflow run exists yet. This function
+    creates a run, logs the throughput to it and tags it with the git commit.
+    """
     if not _is_repo_on_branch("main"):
         LOGGER.info("Skipping dataloader benchmark tracking: not on main branch")
         return
 
-    store = get_benchmark_store("benchmarks")
-    benchmark_server = parse_benchmark_location(store, test_case=test_case)
+    from anemoi.utils.mlflow.client import AnemoiMlflowClient
 
-    commit = get_git_revision_hash()
-    today = datetime.now(tz=UTC).date()
-    dataloader_benchmark_results = [
-        BenchmarkValue(
-            name="dataloaderThroughputIterPerS",
-            value=batches_per_second,
-            unit="iter/s",
-            date=today,
-            commit=commit,
-            op=operator.ge,
-            tolerance=10,
-        ),
-    ]
+    client = AnemoiMlflowClient(tracking_uri, authentication=authentication)
+    experiment = client.get_experiment_by_name(experiment_name)
+    experiment_id = experiment.experiment_id if experiment is not None else client.create_experiment(experiment_name)
 
-    LOGGER.info("Updating dataloader benchmark metrics on server")
-    for dataloader_benchmark_value in dataloader_benchmark_results:
-        benchmark_server.set_value(dataloader_benchmark_value)
+    run_name = f"dataloader-{test_case}"
+    run = client.create_run(experiment_id, run_name=run_name)
+    value = BenchmarkValue(
+        name="dataloaderThroughputIterPerS",
+        value=batches_per_second,
+        unit="iter/s",
+        date=datetime.now(tz=UTC).date(),
+        commit=get_git_revision_hash(),
+        op=operator.ge,
+        tolerance=10,
+    )
+    # No reference tag: no test compares with the dataloader runs, and the tag would let
+    # find_mlflow_reference_run select this run as the reference of a training benchmark.
+    log_benchmark_results_to_mlflow(client, run.info.run_id, test_case, [value])
+    client.set_terminated(run.info.run_id)
+    LOGGER.info("Logged dataloader benchmark results to MLflow run %s", run.info.run_id)
+
+    prune_mlflow_runs(client=client, experiment_name=experiment_name, run_name=run_name)
 
 
 @rank_zero_only
@@ -847,34 +879,153 @@ def _print_local_benchmark_results(local_benchmark_results: list[BenchmarkValue]
     return local_results_str
 
 
+def _current_branch() -> str:
+    """Return the name of the active git branch, or an empty string for a detached HEAD."""
+    try:
+        return Repo(".", search_parent_directories=True).active_branch.name
+    except (InvalidGitRepositoryError, TypeError):
+        return ""
+
+
+def log_benchmark_results_to_mlflow(
+    client: Any,
+    run_id: str,
+    test_case: str,
+    benchmark_values: list[BenchmarkValue],
+) -> None:
+    """Log benchmark values as metrics of an MLflow run, and tag the run with its git commit.
+
+    The tags let a later run find this run as a reference (see ``find_mlflow_reference_run``).
+    """
+    commit = benchmark_values[0].commit
+    client.set_tag(run_id, MLFLOW_COMMIT_TAG, commit)
+    client.set_tag(run_id, MLFLOW_BRANCH_TAG, _current_branch())
+    client.set_tag(run_id, MLFLOW_TEST_CASE_TAG, test_case)
+    for benchmark_value in benchmark_values:
+        client.log_metric(run_id, MLFLOW_BENCHMARK_METRIC_PREFIX + benchmark_value.name, float(benchmark_value.value))
+
+
+def find_mlflow_reference_run(client: Any, experiment_name: str, test_case: str) -> Any | None:
+    """Find the reference run to compare a benchmark of ``test_case`` against.
+
+    The reference is the most recent run which has the reference tag and whose commit is in
+    the history of the current branch. Thus, a branch is not compared against improvements
+    from main that it does not contain yet.
+
+    Return None if the experiment has no reference runs for ``test_case``.
+    Raise RuntimeError if reference runs exist, but none of their commits are in the history
+    of the current branch.
+    """
+    experiment = client.get_experiment_by_name(experiment_name)
+    if experiment is None:
+        return None
+
+    runs = client.search_runs(
+        experiment_ids=[experiment.experiment_id],
+        filter_string=(f"tags.`{MLFLOW_TEST_CASE_TAG}` = '{test_case}' and tags.`{MLFLOW_REFERENCE_TAG}` = 'true'"),
+        order_by=["attributes.start_time DESC"],
+    )
+    if not runs:
+        return None
+
+    for run in runs:
+        commit = run.data.tags.get(MLFLOW_COMMIT_TAG, "")
+        if commit and _is_commit_in_project(commit):
+            LOGGER.debug("Reference run %s has commit %s, which is in the project history", run.info.run_id, commit)
+            return run
+        LOGGER.debug("Commit '%s' of run %s is not in the project history", commit, run.info.run_id)
+
+    msg = "Error. Couldn't find a reference run in MLflow sharing a commit with your branch.\n"
+    msg += "Please consider merging 'main' to enable performance benchmarks"
+    raise RuntimeError(msg)
+
+
+def _reference_values_from_run(run: Any, local_values: list[BenchmarkValue]) -> dict[str, BenchmarkValue]:
+    """Make reference BenchmarkValues from the metrics of an MLflow run."""
+    commit = run.data.tags.get(MLFLOW_COMMIT_TAG, "")
+    date = datetime.fromtimestamp(run.info.start_time / 1000, tz=UTC).date()
+    reference_values = {}
+    for local_value in local_values:
+        metric = MLFLOW_BENCHMARK_METRIC_PREFIX + local_value.name
+        if metric not in run.data.metrics:
+            LOGGER.info("Reference run %s has no metric '%s'", run.info.run_id, metric)
+            continue
+        reference_values[local_value.name] = BenchmarkValue(
+            name=local_value.name,
+            value=run.data.metrics[metric],
+            unit=local_value.unit,
+            date=date,
+            commit=commit,
+        )
+    return reference_values
+
+
+def _mlflow_compare_url(tracking_uri: str, experiment_id: str, *run_ids: str) -> str:
+    """Return the URL of the MLflow UI page which compares the given runs."""
+    runs = quote(json.dumps(list(run_ids)))
+    experiments = quote(json.dumps([experiment_id]))
+    return f"{tracking_uri.rstrip('/')}/#/compare-runs?runs={runs}&experiments={experiments}"
+
+
 @rank_zero_only
 def benchmark(
     cfg: DictConfig,
     test_case: str,
-    store: str,
-    update_data: bool = False,  # when this is true, data is always updated
+    run_id: str,
+    update_data: bool = False,  # when this is true, the run is always made a reference
 ) -> None:
+    """Compare the benchmark results of a run with a reference run in MLflow.
+
+    The local results are logged to the MLflow run ``run_id``. The reference run is the most
+    recent reference run for ``test_case`` with a commit in the history of the current branch.
+    If all results pass and the branch is main (or ``update_data`` is True), the run becomes
+    a reference for later runs, and old runs are pruned.
+    """
+    from anemoi.utils.mlflow.client import AnemoiMlflowClient
+
+    mlflow_cfg = cfg.diagnostics.log.mlflow
+    tracking_uri = mlflow_cfg.tracking_uri
+    experiment_name = mlflow_cfg.experiment_name
+    client = AnemoiMlflowClient(tracking_uri, authentication=mlflow_cfg.authentication)
+
     profiler_path = cfg.system.output.profiler
     local_benchmark_results = get_local_benchmark_results(profiler_path)
+    log_benchmark_results_to_mlflow(client, run_id, test_case, local_benchmark_results)
 
     # Get reference benchmark results
-    benchmark_server = parse_benchmark_location(store, test_case=test_case)
+    reference_run = find_mlflow_reference_run(client, experiment_name, test_case)
+    if reference_run is None:
+        LOGGER.info("No reference run for '%s' in MLflow experiment '%s'", test_case, experiment_name)
+        reference_values = {}
+    else:
+        # Mark the reference as read, so pruning keeps it while it is still compared against.
+        mark_mlflow_run_used(client, reference_run.info.run_id)
+        reference_values = _reference_values_from_run(reference_run, local_benchmark_results)
+        LOGGER.info(
+            "Reference benchmark results (MLflow run %s):\n%s",
+            reference_run.info.run_id,
+            _print_local_benchmark_results(list(reference_values.values())),
+        )
+        LOGGER.info(
+            "Compare the runs at: %s",
+            _mlflow_compare_url(tracking_uri, reference_run.info.experiment_id, run_id, reference_run.info.run_id),
+        )
 
-    benchmarks = [benchmark_value.name for benchmark_value in local_benchmark_results]
-    benchmark_server.get_values(benchmarks)
-
-    # print local and reference results
-    LOGGER.info("Reference benchmark results:\n%s", benchmark_server)
     LOGGER.info(_print_local_benchmark_results(local_benchmark_results))
 
     # compare reference results against local results
-    LOGGER.info("Comparing local benchmark results against reference values from the server")
+    LOGGER.info("Comparing local benchmark results against reference values from MLflow")
 
     failed_tests = []
     for local_benchmark_value in local_benchmark_results:
-        passed = benchmark_server.compare(local_benchmark_value)
-        if not passed:
+        reference_value = reference_values.get(local_benchmark_value.name)
+        if reference_value is None:
+            LOGGER.info("%s has no reference value. Passing anyway", local_benchmark_value.name)
+            continue
+        if not compare_benchmark_values(local_benchmark_value, reference_value):
             failed_tests.append(local_benchmark_value.name)
+
+    client.set_tag(run_id, MLFLOW_PASSED_TAG, str(not failed_tests).lower())
 
     if len(failed_tests) > 0:
         msg = f"The following tests failed: {failed_tests}"
@@ -883,11 +1034,10 @@ def benchmark(
         _tar_files(artifacts, artifacts_tar)
         LOGGER.info("Profiling artifacts from failed run stored under: %s", artifacts_tar)
         raise ValueError(msg)
-    # the tests have passed, possibly update the data on the server
+
+    # the tests have passed, possibly make this run a reference for later runs
     update_data = update_data or _is_repo_on_branch("main")  # update if our branch is main
     if update_data:
-        LOGGER.info("Updating metrics on server")
-        for local_benchmark_value in local_benchmark_results:
-            benchmark_server.set_value(local_benchmark_value)
-            artifacts = get_local_benchmark_artifacts(profiler_path)
-            benchmark_server.store_artifacts(artifacts, local_benchmark_results[0].commit)
+        LOGGER.info("Marking MLflow run %s as a reference for '%s'", run_id, test_case)
+        client.set_tag(run_id, MLFLOW_REFERENCE_TAG, "true")
+        prune_mlflow_runs(client=client, experiment_name=experiment_name, run_name=mlflow_cfg.run_name)
