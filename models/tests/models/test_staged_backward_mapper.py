@@ -451,9 +451,6 @@ def test_gnn_mapper_and_transformer_processor_stages() -> None:
         "dropout_p": 0.0,
         "attention_implementation": "scaled_dot_product_attention",
         "qk_norm": False,
-        "softcap": 0.0,
-        "use_alibi_slopes": False,
-        "use_rotary_embeddings": False,
         "cpu_offload": False,
         "gradient_checkpointing": False,
         "layer_kernels": {
@@ -528,9 +525,6 @@ def _transformer_mapper(channels: int) -> dict:
         "dropout_p": 0.0,
         "attention_implementation": "scaled_dot_product_attention",
         "qk_norm": False,
-        "softcap": 0.0,
-        "use_alibi_slopes": False,
-        "use_rotary_embeddings": False,
         "cpu_offload": False,
         "gradient_checkpointing": False,
         "layer_kernels": {
@@ -628,9 +622,6 @@ def _transformer_processor(channels: int) -> dict:
         "dropout_p": 0.0,
         "attention_implementation": "scaled_dot_product_attention",
         "qk_norm": False,
-        "softcap": 0.0,
-        "use_alibi_slopes": False,
-        "use_rotary_embeddings": False,
         "cpu_offload": False,
         "gradient_checkpointing": False,
         "layer_kernels": {
@@ -639,6 +630,14 @@ def _transformer_processor(channels: int) -> dict:
             "Activation": {"_target_": "torch.nn.GELU"},
         },
     }
+
+
+@pytest.mark.parametrize("position_setting", [{"attention_implementation": "neighbourhood"}, {"rotary_embeddings": {}}])
+def test_stage_using_node_positions_is_refused(position_setting: dict) -> None:
+    config = _config("processors")
+    _stages(config, "obs")[1].processor = {**_transformer_processor(NARROW_CHANNELS), **position_setting}
+    with pytest.raises(ValueError, match="Stage 1 of the decoder 'obs' uses node positions"):
+        _build(config, "processors")
 
 
 def test_transformer_processor_on_observations_is_refused() -> None:

@@ -52,6 +52,14 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 
+def _uses_node_positions(component_config: DotDict) -> bool:
+    """Whether a processor or mapper config asks for layers built on node positions."""
+    return (
+        component_config.get("attention_implementation") == "neighbourhood"
+        or component_config.get("rotary_embeddings") is not None
+    )
+
+
 def latlons_to_sincos(latlon: torch.Tensor) -> torch.Tensor:
     return torch.cat([torch.sin(latlon), torch.cos(latlon)], dim=-1)
 
@@ -306,6 +314,12 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 in_channels_src=in_channels_src,
                 in_channels_dst=self.input_dim_latent,
                 edge_dim=next(iter(edge_dims.values())),
+                **self._mapper_node_coords(
+                    f"encoder '{encoder_name}'",
+                    encoder_config.mapper,
+                    src_nodes=self.encoder2datasets[encoder_name],
+                    dst_nodes=[self.dataset2hidden[d] for d in self.encoder2datasets[encoder_name]],
+                ),
             )
             for dataset_name in self.encoder2datasets[encoder_name]:
                 label = f"The encoder '{encoder_name}'"
@@ -362,6 +376,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             processor_config,
             _recursive_=False,  # Avoids instantiation of layer_kernels here
             edge_dim=processor_edge_dim,
+            **self._processor_node_coords("processor", processor_config, nodes=self.hidden_names),
         )
         for hidden_name, provider in self.processor_graph_provider.items():
             check_layer_edges(self.processor, provider, "The processor", hidden_name, hidden_name)
@@ -461,6 +476,15 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 self.decoder_stage_graph_provider[decoder_name] if decoder_name in self.decoder_node_sets else None
             )
             if stage_edges is not None:
+                # The stages get no node coordinates, so none of them may build its attention from node positions.
+                for index, stage in enumerate(decoder_config.mapper.stages):
+                    layer_config = stage.get("processor") or stage.get("mapper")
+                    if _uses_node_positions(layer_config):
+                        raise ValueError(
+                            f"Stage {index} of the decoder '{decoder_name}' uses node positions (neighbourhood "
+                            "attention or rotary embeddings), which the stages of a StagedBackwardMapper do not "
+                            "support yet."
+                        )
                 stage_kwargs = {
                     "stage_edge_dims": stage_edges.edge_dims(),
                     "node_channels": {
@@ -476,6 +500,12 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 out_channels_dst=decoder_output_channels_dst[0],
                 edge_dim=decoder_edge_dims[0],
                 **stage_kwargs,
+                **self._mapper_node_coords(
+                    f"decoder '{decoder_name}'",
+                    decoder_config.mapper,
+                    src_nodes=[self.dataset2hidden[d] for d in decoder_config.target_datasets],
+                    dst_nodes=decoder_config.target_datasets,
+                ),
             )
             # A staged decoder checks each of its stages; a plain decoder is one mapper from the hidden mesh.
             if stage_edges is not None:
@@ -510,6 +540,35 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         self._build_decoding_graphproviders(model_config.decoders, static_graph, dynamic_graph_config)
         self._build_decoding_networks(model_config.decoders)
+
+    def _mapper_node_coords(
+        self, component: str, mapper_config: DotDict, src_nodes: list[str], dst_nodes: list[str]
+    ) -> dict[str, Tensor]:
+        """Source and destination node coordinates for a mapper that uses node positions, else nothing."""
+        if not _uses_node_positions(mapper_config):
+            return {}
+        return {
+            "src_node_coords": self._shared_coordinates(component, src_nodes),
+            "dst_node_coords": self._shared_coordinates(component, dst_nodes),
+        }
+
+    def _processor_node_coords(self, component: str, processor_config: DotDict, nodes: list[str]) -> dict[str, Tensor]:
+        """Node coordinates for a processor that uses node positions, else nothing."""
+        if not _uses_node_positions(processor_config):
+            return {}
+        return {"node_coords": self._shared_coordinates(component, nodes)}
+
+    def _shared_coordinates(self, component: str, nodes: list[str]) -> Tensor:
+        """Coordinates of the node sets one component runs on, which must all be the same nodes."""
+        try:
+            return self.graph_geometry.shared_coordinates(nodes)
+        except KeyError as err:
+            raise ValueError(
+                f"The {component} uses node positions (neighbourhood attention or rotary embeddings), which only "
+                f"gridded datasets and hidden meshes have. {err.args[0]}"
+            ) from err
+        except ValueError as err:
+            raise ValueError(f"The {component} uses node positions, so it needs one set of nodes. {err}") from err
 
     def _assemble_input(
         self,
