@@ -31,6 +31,7 @@ from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.distributed.utils import model_is_distributed
+from anemoi.models.layers.graph_provider import BaseGraphProvider
 from anemoi.models.layers.graph_provider import NoOpGraphProvider
 from anemoi.models.layers.graph_provider import build_graph_provider
 from anemoi.models.layers.graph_provider import check_layer_edges
@@ -977,6 +978,106 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         shard_sizes = get_shard_sizes(features, 0, model_comm_group)
         return shard_tensor(features, 0, shard_sizes, model_comm_group), shard_sizes
 
+    def _initial_hidden_latent(
+        self,
+        hidden_name: str,
+        *,
+        batch_size: int,
+        device: torch.device,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> tuple[Tensor, Tensor, ShardSizes]:
+        """The starting latent of a hidden mesh: its coordinates and trainable parameters, one copy per sample.
+
+        Returns the mesh coordinates, the latent (sharded across the model group) and its shard sizes.
+        """
+        hidden_coordinates = self._hidden_coordinates(hidden_name).to(device)
+        x_hidden_latent, shard_sizes_hidden = self._static_node_features(
+            hidden_name, batch_size, device, model_comm_group
+        )
+        return hidden_coordinates, x_hidden_latent, shard_sizes_hidden
+
+    @staticmethod
+    def _hidden_edges(
+        graph_provider: BaseGraphProvider,
+        src_coordinates: Tensor,
+        dst_coordinates: Tensor,
+        x_latent: Tensor,
+        *,
+        batch_size: int,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> tuple[Tensor, Tensor, ShardSizes]:
+        """Edges between two hidden meshes (or within one), on the device and in the dtype of ``x_latent``."""
+        edge_attr, edge_index, edge_shard_sizes = graph_provider.get_edges(
+            src_coords=src_coordinates,
+            dst_coords=dst_coordinates,
+            batch_size=batch_size,
+            model_comm_group=model_comm_group,
+        )
+        return (
+            edge_attr.to(device=x_latent.device, dtype=x_latent.dtype),
+            edge_index.to(x_latent.device),
+            edge_shard_sizes,
+        )
+
+    def _run_processor(
+        self,
+        processor: torch.nn.Module,
+        graph_provider: BaseGraphProvider,
+        x_latent: Tensor,
+        *,
+        hidden_coordinates: Tensor,
+        shard_sizes_hidden: ShardSizes,
+        batch_size: int,
+        model_comm_group: ProcessGroup | None = None,
+        **processor_kwargs,
+    ) -> Tensor:
+        """Run ``processor`` on the latent of one hidden mesh, over the edges of ``graph_provider``."""
+        edge_attr, edge_index, edge_shard_sizes = self._hidden_edges(
+            graph_provider,
+            hidden_coordinates,
+            hidden_coordinates,
+            x_latent,
+            batch_size=batch_size,
+            model_comm_group=model_comm_group,
+        )
+        return processor(
+            x=x_latent,
+            batch_size=batch_size,
+            shard_info=GraphShardInfo(nodes=shard_sizes_hidden, edges=edge_shard_sizes),
+            edge_attr=edge_attr,
+            edge_index=edge_index,
+            model_comm_group=model_comm_group,
+            **processor_kwargs,
+        )
+
+    def _process(
+        self,
+        x_latent: Tensor,
+        *,
+        hidden_name: str,
+        hidden_coordinates: Tensor,
+        shard_sizes_hidden: ShardSizes,
+        batch_size: int,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> Tensor:
+        """Turn the aggregated latent on ``hidden_name`` into the latent the decoders read.
+
+        Runs the processor on that mesh, with the latent skip connection when it is enabled.
+        """
+        x_latent_proc = self._run_processor(
+            self.processor,
+            self.processor_graph_provider[hidden_name],
+            x_latent,
+            hidden_coordinates=hidden_coordinates,
+            shard_sizes_hidden=shard_sizes_hidden,
+            batch_size=batch_size,
+            model_comm_group=model_comm_group,
+        )
+
+        if self.latent_skip:
+            x_latent_proc = x_latent_proc + x_latent
+        return x_latent_proc
+
     def _encode_sources(
         self,
         encoder_name: str,
@@ -1084,12 +1185,11 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         x_data_latent_dict = {}
 
         # Prepare hidden latent
-        hidden_coordinates = self._hidden_coordinates(hidden_name).to(batch.device)
+        hidden_coordinates, x_hidden_latent, shard_sizes_hidden = self._initial_hidden_latent(
+            hidden_name, batch_size=batch_size, device=batch.device, model_comm_group=model_comm_group
+        )
         hidden_coordinates_batched = einops.repeat(hidden_coordinates, "n f -> (repeat n) f", repeat=batch_size)
         hidden_batch_sizes = (hidden_coordinates.shape[0],) * batch_size
-        x_hidden_latent, shard_sizes_hidden = self._static_node_features(
-            hidden_name, batch_size, batch.device, model_comm_group
-        )
 
         # Encoders are iterated in config order, and their source datasets in the order listed
         # under `source_datasets`, so the fusing order is the one the user wrote down.
@@ -1130,29 +1230,14 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents)
 
         # Processor
-        processor_edge_attr, processor_edge_index, proc_edge_shard_sizes = self.processor_graph_provider[
-            hidden_name
-        ].get_edges(
-            src_coords=hidden_coordinates,
-            dst_coords=hidden_coordinates,
+        x_latent_proc = self._process(
+            x_latent,
+            hidden_name=hidden_name,
+            hidden_coordinates=hidden_coordinates,
+            shard_sizes_hidden=shard_sizes_hidden,
             batch_size=batch_size,
             model_comm_group=model_comm_group,
         )
-        processor_edge_attr = processor_edge_attr.to(device=x_latent.device, dtype=x_latent.dtype)
-        processor_edge_index = processor_edge_index.to(x_latent.device)
-
-        x_latent_proc = self.processor(
-            x=x_latent,
-            batch_size=batch_size,
-            shard_info=GraphShardInfo(nodes=shard_sizes_hidden, edges=proc_edge_shard_sizes),
-            edge_attr=processor_edge_attr,
-            edge_index=processor_edge_index,
-            model_comm_group=model_comm_group,
-        )
-
-        # Latent skip connection
-        if self.latent_skip:
-            x_latent_proc = x_latent_proc + x_latent
 
         # Decoder
         x_out_dict = {}

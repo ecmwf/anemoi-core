@@ -198,13 +198,11 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         x_skip_dict = {}
         x_data_latent_dict = {}
 
-        # TODO: revisit this (should not need an explicit move to device here)
-        hidden_coordinates = self._hidden_coordinates(hidden_name).to(batch.device)
+        hidden_coordinates, x_hidden_latent, shard_sizes_hidden = self._initial_hidden_latent(
+            hidden_name, batch_size=batch_ens_size, device=batch.device, model_comm_group=model_comm_group
+        )
         hidden_coordinates_batched = einops.repeat(hidden_coordinates, "n f -> (repeat n) f", repeat=batch_ens_size)
         hidden_batch_sizes = (hidden_coordinates.shape[0],) * batch_ens_size
-        x_hidden_latent, shard_sizes_hidden = self._static_node_features(
-            hidden_name, batch_ens_size, batch.device, model_comm_group
-        )
 
         # Encoders, in config order, over their source datasets in listed order
         for encoder_name, source_datasets in self.encoder2datasets.items():

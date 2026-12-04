@@ -490,12 +490,11 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         x_skip_dict: dict[str, torch.Tensor | None] = {}
         x_data_latent_dict = {}
 
-        hidden_coordinates = self._hidden_coordinates(hidden_name).to(batch.device)
+        hidden_coordinates, x_hidden_latent, shard_sizes_hidden = self._initial_hidden_latent(
+            hidden_name, batch_size=bse, device=batch.device, model_comm_group=model_comm_group
+        )
         hidden_coordinates_batched = einops.repeat(hidden_coordinates, "n f -> (repeat n) f", repeat=bse)
         hidden_batch_sizes = (hidden_coordinates.shape[0],) * bse
-        x_hidden_latent, shard_sizes_hidden = self._static_node_features(
-            hidden_name, bse, batch.device, model_comm_group
-        )
 
         # Encoders run as in the deterministic model: in config order, each over its source
         # datasets, with the noisy target as part of the rows of each predicted dataset.
