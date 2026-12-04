@@ -749,154 +749,137 @@ Improvements​​
  Benchmarking pytest
 *********************
 
-Anemoi training now supports automatic and reproducible benchmarking as
-an integration test. Currently the following components are benchmarked:
-* throughput * time per batch * total memory 'throughput, time per batch
-and total memory usage'. The benchmark tests are run once a day on the
-main branch. The results are then logged, alongside the date and the
-commit, to a server. In this way we can track the performance of anemoi
-over time and ensure that no pull requests unintentionally reduce
-performance. The benchmarking CI tests can also be run on a PR. The
-modified code will run the benchmarks and its score will be compared
-against the most recent shared commit in the servers database. To run
-the benchmarking tests on a PR, you can navigate to this page_, select
-your branch and run. If the performance degrades beyond an acceptable
-percentage, the tests will fail. Benchmarking tests failing does not
-necessarily mean your PR will be rejected. At this point, the PR authour
-and reviewers should investigate the performance more closely.
+Anemoi training has automatic and reproducible benchmarks as integration
+tests. The benchmarks measure the average training throughput (iterations
+per second) and the peak GPU memory. The benchmark tests run once a day on
+the main branch. Each run is logged to MLflow, together with its git commit.
+Thus, you can see the performance of anemoi over time, and make sure that
+pull requests do not decrease the performance by accident.
+
+You can also run the benchmark CI tests on a PR. The tests compare the
+results of the PR with the results of a reference run in MLflow. To run the
+benchmark tests on a PR, go to this page_, select your branch and start the
+workflow. If the performance decreases by more than the tolerance, the tests
+fail. A failed benchmark test does not always mean that your PR is rejected.
+In that case, the PR author and the reviewers must examine the performance
+more closely.
 
 .. _page: https://github.com/ecmwf/anemoi-core/actions/workflows/integration-tests-hpc.yml/
 
-A suite of different anemoi configurations are tested. The current list
-of configurations is * Global GraphTransformer model * LAM model *
-Stretched grid model * Ensemble model The exact configuration for each
-benchmark can be found under
-``anemoi-core/training/tests/integration/benchmark/config``. Each
-benchmark is run over two GPUs to ensure the model sharding performance
-is captured in the automatic benchmarks. The tests take approximately 40
-minutes. A successful test looks like
+The tests use a set of different anemoi configurations. The current list of
+configurations is:
+
+-  Global GraphTransformer model
+-  LAM model
+-  Stretched grid model
+-  Ensemble model
+-  Diffusion model
+-  Temporal downscaler model
+
+The configuration of each benchmark is in
+``anemoi-core/training/tests/integration/benchmark/config``. Each benchmark
+runs on two GPUs, so that the benchmarks include the performance of model
+sharding. The tests take approximately 40 minutes.
+
+MLflow runs and reference runs
+==============================
+
+All benchmark runs go to the MLflow experiment ``anemoi-benchmarks``. The
+name of each run is ``benchmark-<test_case>``, for example
+``benchmark-lam``. After the training, the test adds these items to the
+run:
+
+-  The metrics ``benchmark/avThroughputIterPerS`` and
+   ``benchmark/peakMemoryMB``.
+-  The tags ``anemoi.git.commit``, ``anemoi.git.branch`` and
+   ``anemoi.benchmark.test_case``.
+-  The tag ``anemoi.benchmark.passed``, which is ``true`` or ``false``.
+
+The profiler also logs its reports and the memory snapshot to the run as
+artifacts. Use these artifacts to find why the performance of a run
+decreased.
+
+A run becomes a reference run only if the test passes in the nightly CI
+workflow on the main branch. The test then sets the tag
+``anemoi.benchmark.reference`` to ``true``. For this, the workflow sets the
+environment variable ``ANEMOI_BENCHMARK_REFERENCE`` to ``1``, and the git
+branch must be main. Runs from other branches, and local runs, do not become
+reference runs.
+
+To find the reference run, the test examines the reference runs of the same
+test case, from the newest to the oldest. It uses the first run whose commit
+is in the history of your branch. Thus, your branch is not compared with
+improvements on main that your branch does not contain. The commit tag
+must be a full git commit hash (40 hexadecimal characters). The test ignores
+a reference run with a different commit tag. If no reference run
+has a commit in the history of your branch, the test fails. Merge main into
+your branch to correct this. If the experiment has no reference runs for a
+test case, the test passes.
+
+In the nightly CI workflow on main, the test deletes old runs. It keeps the 60 most recently
+used runs of each test case. A run is used when it is written, or when a
+test compares with it.
+
+A successful test looks like this:
 
 .. code::
 
-    11:54:52 INFO Reference benchmark results:
+   11:54:52 INFO Reference benchmark results (MLflow run 3f2a...):
    --------------------
-   avThroughputIterPerS: 0.41iter/s (commit: 1d58f, date: 2025-08-25)
-   peakMemoryMB: 21541.33MB (commit: 1d58f, date: 2025-08-25)
+   avThroughputIterPerS: 0.41iter/s (date: 2025-08-25, commit: 1d58f...)
+   peakMemoryMB: 21541.33MB (date: 2025-08-25, commit: 1d58f...)
    --------------------
-   (Server location: '/home/data/public/anemoi-integration-tests/training/benchmarks/graphtransformer')
+   11:54:52 INFO Compare the runs at: https://<mlflow-server>/#/compare-runs?runs=...
 
    11:54:52 INFO Local benchmark results:
    --------------------
-   avThroughputIterPerS: 0.41iter/s (commit: 1d58f, date: 2025-08-25)
-   peakMemoryMB: 21541.33MB (commit: 1d58f, date: 2025-08-25)
+   avThroughputIterPerS: 0.41iter/s (date: 2025-08-26, commit: 7c0e2...)
+   peakMemoryMB: 21541.33MB (date: 2025-08-26, commit: 7c0e2...)
    --------------------
 
-   11:54:52 INFO Comparing local benchmark results against reference values from the server
+   11:54:52 INFO Comparing local benchmark results against reference values from MLflow
    11:54:52 INFO PASS. Local value for avThroughputIterPerS has improved compared to the reference value (0.41iter/s local vs 0.41iter/s reference)
    11:54:52 INFO PASS. Local value for peakMemoryMB has improved compared to the reference value (21541.33MB local vs 21541.33MB reference)
-   11:54:52 INFO Updating metrics on server
+   11:54:52 INFO Marking MLflow run 9b1d... as a reference for 'graphtransformer'
 
-A failed test looks like
+A failed test looks like this:
 
 .. code::
 
-   11:26:24 INFO Reference benchmark results:
-   --------------------
-   avThroughputIterPerS: 0.56iter/s (commit: 3641c, date: 2025-08-22)
-   peakMemoryMB: 26890.89MB (commit: 3641c, date: 2025-08-22)
-   --------------------
-   (Server location: '/home/data/public/anemoi-integration-tests/training/benchmarks/lam')
-
-   11:26:24 INFO Local benchmark results:
-   --------------------
-   avThroughputIterPerS: 0.51iter/s (commit: 1d58f, date: 2025-08-25)
-   peakMemoryMB: 26890.89MB (commit: 1d58f, date: 2025-08-25)
-   --------------------
-
-   11:26:24 INFO Comparing local benchmark results against reference values from the server
+   11:26:24 INFO Comparing local benchmark results against reference values from MLflow
    11:26:24 INFO FAIL. Local value for avThroughputIterPerS has degraded compared to the reference value (0.51iter/s local vs 0.56iter/s reference)
    11:26:24 INFO PASS. Local value for peakMemoryMB is within 1% tolerance of the reference value (26890.89MB local vs 26890.89MB reference)
-   11:26:24 INFO Profiling artifacts from failed run are stored under: lam_artifacts.tar.gz
+   ValueError: The following tests failed: ['avThroughputIterPerS']. The profiler artifacts are in MLflow run 9b1d... and under <profiler-dir>
 
-When a run fails, the artifacts will be stored locally for you to
-examine.
+When a test fails, examine the profiler artifacts in the MLflow run. The
+PyTorch trace files are too large for MLflow. They stay in the profiler
+directory on disk. The link in the log opens the MLflow page which compares
+your run with the reference run.
 
-Artifacts produced by the benchmarking CI test are stored on the server.
-These can be used to understand why a runs performance has degraded. The
-runtime trace file produced by the PyTorch profiler and the memory
-snapshot produced by 'torch.cuda.memory._record_memory_history()' is
-saved. The 10 most recent commits have their artifacts stored. To
-retrieve these, navigate to the artifacts directory under the test you
-are interested in. The server location, and commit compared against can
-be found in the pytest log.
+The dataloader benchmark (``test_benchmark_training_dataloader``) does not
+compare with a reference. In the nightly CI workflow on main, it logs the dataloader throughput to a
+run with the name ``dataloader-<test_case>`` in the same experiment.
 
-.. code::
-
-   cd lam/
-   ls artifacts/
-           1d58f3e70d74c6496afd023d8bcb3cf9d37c431b.tar.gz  cf54618d146d41ab0a90d813e90abb9f5cefbb12.tar.gz
-           3641c550afe69d7919f00b1a19445c69cb374f65.tar.gz  d89390ae6a34738d3f441e7c65bd4f0c33b13dcd.tar.gz
-
-The code implementing these tests can be found in
-``tests/integration/benchmark/test_benchmark.py`` and
-``src/anemoi/training/diagnostics/benchmark_server.py``.
+The code for these tests is in
+``src/anemoi/training/diagnostics/benchmark_server.py`` and
+``tests/integration/benchmark/``.
 
 Local Benchmarking
 ==================
 
-The benchmarking tests can also be run locally.
+You can also run the benchmark tests locally. You must have access to an
+MLflow server:
 
 .. code:: bash
 
    cd anemoi-core
    pip install -e training[tests]
-   pytest -o tmp_path_retention_policy=all -s -vvv -v training/tests/integration/benchmark/ --slow --multigpu -k "test_benchmark_training_cycle"
+   pytest -o tmp_path_retention_policy=all -s -vvv -v training/tests/integration/benchmark/ --slow --multigpu --mlflow --mlflow-server=<url> -k "test_benchmark_training_cycle"
 
-The server location is read from a file
-"~/.config/anemoi/anemoi-benchmark.yaml". The expected format is
+A local run does not become a reference run, also on a branch with the
+name main. Thus, a local run does not change the reference for other users.
+Do not set ``ANEMOI_BENCHMARK_REFERENCE`` for a local run.
 
-.. code:: yaml
-
-   user: ...
-   hostname: ...
-   path: ...   # base directory on the remote host
-
-The base ``path`` is used as the parent directory for the different
-kinds of integration tests: results land under ``<path>/<kind>``, where
-``kind`` is chosen by each test (currently ``benchmarks`` for the
-performance benchmarks in ``benchmark/test_benchmark.py`` and ``accuracy`` for the
-loss-curve regression check in ``accuracy/test_accuracy.py``). For example, with
-
-.. code:: yaml
-
-   user: myuser
-   hostname: myhost.example.com
-   path: /path/to/benchmark/results
-
-results will be written to
-``/path/to/benchmark/results/benchmarks/<test_case>/``
-and
-``/path/to/benchmark/results/accuracy/<test_case>/``
-respectively.
-
-If you need to override the location for a specific kind (for example to
-point one of them at a different tree), add a ``paths`` mapping which
-takes precedence over ``<path>/<kind>``:
-
-.. code:: yaml
-
-   user: myuser
-   hostname: myhost.example.com
-   path: /path/to/benchmark/results
-   paths:
-     benchmarks: /path/to/benchmark/results/benchmarks
-     accuracy:   /path/to/benchmark/results/accuracy
-
-The resolution is performed by ``get_benchmark_store(kind)`` in
-``src/anemoi/training/diagnostics/benchmark_server.py``.
-
-Alternatively you can edit the code in
-``tests/integration/benchmark/test_benchmark.py`` to pass a local folder. The
-benchmark datasets are read from a path defined at
-``tests/integration/benchmark/config/base.yaml``. This path should be
-updated if running locally.
+The benchmark datasets are read from paths which are set in
+``tests/integration/benchmark/config/``. Change these paths if you run the
+tests on a different system.
