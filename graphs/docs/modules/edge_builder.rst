@@ -46,3 +46,8 @@ Edge connection builders only compute the connections (the
    :exclude-members: BaseICONEdgeBuilder
    :no-undoc-members:
    :show-inheritance:
+
+.. automodule:: anemoi.graphs.edges.builders.delaunay
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
