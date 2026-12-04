@@ -107,16 +107,21 @@ class BasePlotAdapter(ABC):
         return batch
 
     @abstractmethod
-    def plot_steps(self) -> list[PlotStep]:
+    def plot_steps(self, dataset_name: str | None = None) -> list[PlotStep]:
         """Return the times shown in each sample figure, one entry per figure.
 
         Gridded and tabular (observation) plots both follow this list, so a task
-        shows the same input and target times for every dataset.
+        uses the dataset's input and target times.
         """
         ...
 
     @abstractmethod
-    def iter_plot_samples(self, data: Any, output_tensor: Any) -> Iterator[tuple[Any, Any, Any, str]]:
+    def iter_plot_samples(
+        self,
+        data: Any,
+        output_tensor: Any,
+        dataset_name: str | None = None,
+    ) -> Iterator[tuple[Any, Any, Any, str]]:
         """Yield (x, y_true, y_pred, tag_suffix) or (sample, recon, tag) per plot sample."""
         ...
 
@@ -130,13 +135,28 @@ class ForecasterPlotAdapter(BasePlotAdapter):
     def get_loss_plot_batch_start(self, rollout_step: int) -> int:
         return self._task.num_input_timesteps + rollout_step * self._task.num_output_timesteps
 
-    def plot_steps(self) -> list[PlotStep]:
+    def plot_steps(self, dataset_name: str | None = None) -> list[PlotStep]:
         """Show the latest input next to every output of every validation rollout step."""
-        input_index = self._task.get_batch_input_indices()[-1]
+        if dataset_name in self._task.dataset_time_maps:
+            input_indices = [
+                self._task._sample_batch_position(dataset_name, value)
+                for value in self._task._requested_input_relative_times(dataset_name)
+            ]
+        else:
+            input_indices = self._task.get_batch_input_indices()
+        if not input_indices:
+            return []
+        input_index = input_indices[-1]
         steps = []
         for validation_step_kwargs in self._task.steps("validation"):
             rollout_step = validation_step_kwargs["rollout_step"]
-            output_indices = self._task.get_batch_output_indices(rollout_step=rollout_step)
+            if dataset_name in self._task.dataset_time_maps:
+                output_indices = [
+                    self._task._sample_batch_position(dataset_name, value)
+                    for value in self._task._requested_output_relative_times(dataset_name, rollout_step=rollout_step)
+                ]
+            else:
+                output_indices = self._task.get_batch_output_indices(rollout_step=rollout_step)
             steps.extend(
                 PlotStep(
                     input_index=input_index,
@@ -145,12 +165,19 @@ class ForecasterPlotAdapter(BasePlotAdapter):
                     output_step=out_step,
                     tag=f"rstep{rollout_step:02d}_out{out_step:02d}",
                 )
-                for out_step in range(self._task.num_output_timesteps)
+                for out_step in range(len(output_indices))
             )
         return steps
 
-    def iter_plot_samples(self, data: Any, output_tensor: Any) -> Iterator[tuple[Any, Any, Any, str]]:
-        steps = self.plot_steps()
+    def iter_plot_samples(
+        self,
+        data: Any,
+        output_tensor: Any,
+        dataset_name: str | None = None,
+    ) -> Iterator[tuple[Any, Any, Any, str]]:
+        steps = self.plot_steps(dataset_name=dataset_name)
+        if not steps:
+            return
         x = self.select_time(data, [steps[0].input_index])[0].squeeze()
         for step in steps:
             y_true = self.select_time(data, [step.target_index])[0].squeeze()
@@ -165,8 +192,9 @@ class TemporalDownscalerPlotAdapter(BasePlotAdapter):
     Handles squeezing (1, n_step_output, ...) -> (n_step_output, ...).
     """
 
-    def plot_steps(self) -> list[PlotStep]:
+    def plot_steps(self, dataset_name: str | None = None) -> list[PlotStep]:
         """Show the first input next to each output time between the inputs."""
+        del dataset_name
         input_index = self._task.get_batch_input_indices()[0]
         output_indices = self._task.get_batch_output_indices()
         return [
@@ -180,8 +208,13 @@ class TemporalDownscalerPlotAdapter(BasePlotAdapter):
             for output_step in range(self._task.num_output_timesteps)
         ]
 
-    def iter_plot_samples(self, data: Any, output_tensor: Any) -> Iterator[tuple[Any, Any, Any, str]]:
-        steps = self.plot_steps()
+    def iter_plot_samples(
+        self,
+        data: Any,
+        output_tensor: Any,
+        dataset_name: str | None = None,
+    ) -> Iterator[tuple[Any, Any, Any, str]]:
+        steps = self.plot_steps(dataset_name=dataset_name)
         x = data[steps[0].input_index, ...].squeeze()
         for step in steps:
             y_true = data[step.target_index, ...].squeeze()
@@ -202,12 +235,18 @@ class TemporalDownscalerPlotAdapter(BasePlotAdapter):
 class AutoencoderPlotAdapter(BasePlotAdapter):
     """Plot Adapter for Autoencoder Task: single (sample, recon, tag) yield."""
 
-    def plot_steps(self) -> list[PlotStep]:
+    def plot_steps(self, dataset_name: str | None = None) -> list[PlotStep]:
         """Show the one sample next to its reconstruction."""
+        del dataset_name
         return [PlotStep(input_index=0, target_index=0, prediction_step=0, output_step=0, tag="recon")]
 
-    def iter_plot_samples(self, data: Any, output_tensor: Any) -> Iterator[tuple[Any, Any, Any, str]]:
-        (step,) = self.plot_steps()
+    def iter_plot_samples(
+        self,
+        data: Any,
+        output_tensor: Any,
+        dataset_name: str | None = None,
+    ) -> Iterator[tuple[Any, Any, Any, str]]:
+        (step,) = self.plot_steps(dataset_name=dataset_name)
         sample = data[step.input_index, ...].squeeze()
         recon = output_tensor[step.output_step, ...].squeeze()
         yield sample, sample, recon, step.tag
@@ -276,8 +315,13 @@ class EnsemblePlotAdapterWrapper(BasePlotAdapter):
         """Return the batch for loss plotting."""
         return batch
 
-    def plot_steps(self) -> list[PlotStep]:
-        return self._inner.plot_steps()
+    def plot_steps(self, dataset_name: str | None = None) -> list[PlotStep]:
+        return self._inner.plot_steps(dataset_name=dataset_name)
 
-    def iter_plot_samples(self, data: Any, output_tensor: Any) -> Iterator[tuple[Any, Any, Any, str]]:
-        yield from self._inner.iter_plot_samples(data, output_tensor)
+    def iter_plot_samples(
+        self,
+        data: Any,
+        output_tensor: Any,
+        dataset_name: str | None = None,
+    ) -> Iterator[tuple[Any, Any, Any, str]]:
+        yield from self._inner.iter_plot_samples(data, output_tensor, dataset_name=dataset_name)

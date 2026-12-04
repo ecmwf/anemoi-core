@@ -1079,7 +1079,7 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
 
             if _is_sparse_dataset(batch, dataset_name):
                 # One figure per input/target pair the task plots, tagged like the gridded figures.
-                for plot_step in pl_module.plot_adapter.plot_steps():
+                for plot_step in pl_module.plot_adapter.plot_steps(dataset_name=dataset_name):
                     input_latlons, output_latlons, x, y_true, y_pred, auxiliary = self._sparse_sample(
                         pl_module,
                         dataset_name,
@@ -1153,10 +1153,15 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
                     for _, _, auxiliary, auxiliary_suffix in pl_module.plot_adapter.iter_plot_samples(
                         data,
                         auxiliary_tensor,
+                        dataset_name=dataset_name,
                     )
                 }
 
-            for x, y_true, y_pred, tag_suffix in pl_module.plot_adapter.iter_plot_samples(data, output_tensor):
+            for x, y_true, y_pred, tag_suffix in pl_module.plot_adapter.iter_plot_samples(
+                data,
+                output_tensor,
+                dataset_name=dataset_name,
+            ):
                 fig = self.plot_fn(
                     **spatial_inputs,
                     x=x,
