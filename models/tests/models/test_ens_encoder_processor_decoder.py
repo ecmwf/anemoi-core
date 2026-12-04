@@ -7,10 +7,13 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
 
+from anemoi.models.layers.input_transform import FlattenInputTransform
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
 from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
 
@@ -23,6 +26,14 @@ def _ens_model(prognostic_indices: list[int], num_variables: int, input_steps: i
     model = AnemoiEnsModelEncProcDec.__new__(AnemoiEnsModelEncProcDec)
     nn.Module.__init__(model)
     model.condition_on_residual = True
+    model.input_transform = FlattenInputTransform()
+    model.data_indices = {
+        "data": SimpleNamespace(
+            model=SimpleNamespace(input=SimpleNamespace(name_to_index={str(i): i for i in range(num_variables)}))
+        )
+    }
+    model.n_step_input = input_steps
+    model.n_step_output = 2
     model.n_step_input = {"data": input_steps}
     model.num_input_channels = {"data": num_variables}
     model.num_input_channels_prognostic = {"data": len(prognostic_indices)}

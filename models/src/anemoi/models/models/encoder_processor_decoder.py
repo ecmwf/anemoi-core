@@ -428,6 +428,8 @@ class AnemoiModelEncProcDec(BaseGraphModel):
     ) -> tuple[torch.Tensor, torch.Tensor, "Source", ShardSizes, tuple[int, ...] | None, torch.Tensor | None]:
         assert dataset_name is not None, "dataset_name must be provided when using multiple datasets."
 
+        Turns the raw input and the per-node attributes into encoder features with the input
+        transform, and computes the residual skip tensor.
         x_flat: "FlatSource" = x.flatten()  # flatten data to (nodes, features)
         grid_shard_sizes = x_flat.shard_sizes
         batch_sizes = gathered_batch_sizes(x_flat.batch_sizes, grid_shard_sizes)
@@ -454,6 +456,8 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
             inputs.append(trainable_parameters)
 
+        variables = list(self.data_indices[dataset_name].model.input.name_to_index)
+        x_data_latent = self.input_transform(x, node_attributes_data, variables=variables)
         x_data_latent = torch.cat(inputs, dim=-1)
 
         # gather full coordinates for correct graph building in the encoder

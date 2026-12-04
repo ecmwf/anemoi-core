@@ -39,6 +39,13 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
     def __init__(
         self,
         *,
+        model_config: DictConfig,
+        data_indices: dict,
+        statistics: dict,
+        graph_data: HeteroData,
+        n_step_input: int,
+        n_step_output: int,
+        variable_metadata: Optional[dict] = None,
         model_config: DotDict,
         static_graph_data: HeteroData,
         dynamic_graph_config: DotDict,
@@ -57,6 +64,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             statistics=statistics,
             n_step_input=n_step_input,
             n_step_output=n_step_output,
+            variable_metadata=variable_metadata,
         )
 
     def _build_networks(
@@ -84,6 +92,17 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
     def _condition_source(self, source: EncoderSource, fcstep: int) -> EncoderSource:
         """Append the ensemble conditioning channels to an assembled encoder source.
 
+        if grid_shard_sizes is not None:
+            node_attributes_data = shard_tensor(node_attributes_data, 0, grid_shard_sizes, model_comm_group)
+
+        variables = list(self.data_indices[dataset_name].model.input.name_to_index)
+        x_data_latent = torch.cat(
+            (
+                self.input_transform(x, node_attributes_data, variables=variables),
+                torch.ones(batch_ens_size * x.shape[3], device=x.device).unsqueeze(-1) * fcstep,
+            ),
+            dim=-1,  # feature dimension
+        )
         We concat first the forecast step, then the residual's prognostic channels if
         `condition_on_residual` is set.
         """
