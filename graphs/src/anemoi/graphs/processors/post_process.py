@@ -15,12 +15,15 @@ from typing import Any
 from typing import Iterable
 from typing import Union
 
+import numpy as np
 import torch
 from hydra.utils import instantiate
+from scipy.spatial import cKDTree
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs import EARTH_RADIUS
 from anemoi.graphs.edges.attributes import EdgeLength
+from anemoi.graphs.generate.transforms import latlon_rad_to_cartesian_np
 from anemoi.graphs.utils import NodesAxis
 from anemoi.graphs.utils import get_edge_attributes
 
@@ -284,19 +287,45 @@ class BaseEdgeMaskingProcessor(PostProcessor, ABC):
         Name of the source nodes of edges to remove.
     target_name: str
         Name of the target nodes of edges to remove.
+    source_mask_attr_name: str, optional
+        Boolean node attribute on the source nodes. The post-processing is
+        restricted to the edges leaving a True source node. By default, all
+        edges are post-processed.
+    target_mask_attr_name: str, optional
+        Boolean node attribute on the target nodes. The post-processing is
+        restricted to the edges arriving at a True target node. By default, all
+        edges are post-processed.
     """
 
     def __init__(
         self,
         source_name: str,
         target_name: str,
+        source_mask_attr_name: str | None = None,
+        target_mask_attr_name: str | None = None,
         edge_attributes: dict | None = None,
     ) -> None:
         self.source_name = source_name
         self.target_name = target_name
+        self.source_mask_attr_name = source_mask_attr_name
+        self.target_mask_attr_name = target_mask_attr_name
         self.edges_name = (self.source_name, "to", self.target_name)
         self.edge_attributes = edge_attributes or {}
         super().__init__()
+
+    def get_edges_to_process(self, graph: HeteroData) -> torch.Tensor:
+        """Boolean mask over the edges selected by the source/target node masks."""
+        edge_index = graph[self.edges_name].edge_index.cpu()
+        selection = torch.ones(edge_index.shape[1], dtype=torch.bool)
+        cases = [
+            (self.source_mask_attr_name, self.source_name, 0),
+            (self.target_mask_attr_name, self.target_name, 1),
+        ]
+        for mask_attr_name, nodes_name, i in cases:
+            if mask_attr_name is not None:
+                attr_mask = graph[nodes_name][mask_attr_name].detach().cpu().to(torch.bool).reshape(-1)
+                selection &= attr_mask[edge_index[i]]
+        return selection
 
     def remove_edges(self, graph: HeteroData, mask: torch.Tensor) -> None:
         """Remove edges from a graph (in-place) based on the mask passed."""
@@ -368,10 +397,10 @@ class RestrictEdgeLength(BaseEdgeMaskingProcessor):
         target_mask_attr_name: str | None = None,
         edge_attributes: dict | None = None,
     ) -> None:
-        super().__init__(source_name, target_name, edge_attributes=edge_attributes)
+        super().__init__(
+            source_name, target_name, source_mask_attr_name, target_mask_attr_name, edge_attributes=edge_attributes
+        )
         self.threshold = max_length_km
-        self.source_mask_attr_name = source_mask_attr_name
-        self.target_mask_attr_name = target_mask_attr_name
 
     def compute_mask(self, graph: HeteroData) -> torch.Tensor:
         source_nodes = graph[self.source_name]
@@ -379,16 +408,7 @@ class RestrictEdgeLength(BaseEdgeMaskingProcessor):
         edge_index = graph[self.edges_name].edge_index
         lengths = EARTH_RADIUS * EdgeLength()(x=(source_nodes, target_nodes), edge_index=edge_index)
         mask = torch.where(lengths > self.threshold, False, True).squeeze().cpu()
-        cases = [
-            (self.source_mask_attr_name, source_nodes, 0),
-            (self.target_mask_attr_name, target_nodes, 1),
-        ]
-        for mask_attr_name, nodes, i in cases:
-            if mask_attr_name:
-                attr_mask = nodes[mask_attr_name].squeeze()
-                edge_mask = attr_mask[edge_index[i]].cpu()
-                mask = torch.logical_or(mask, ~edge_mask)
-        return mask
+        return torch.logical_or(mask, ~self.get_edges_to_process(graph))
 
 
 class RemoveSelfEdges(BaseEdgeMaskingProcessor):
@@ -398,3 +418,125 @@ class RemoveSelfEdges(BaseEdgeMaskingProcessor):
         assert self.source_name == self.target_name, "Self-edge removal requires source and target node sets to match."
         edge_index = graph[self.edges_name].edge_index
         return edge_index[0] != edge_index[1]
+
+
+class RemoveEdgesCrossingArea(BaseEdgeMaskingProcessor):
+    """Remove crossing edges from an edge store.
+
+    For each edge, we will take a given number of middle points (if 1 only the midpoint)
+    to check if the edge crosses any area. The check is done based on whether the closest
+    point to any of the middle points is in the restricted area. The middle points are taken
+    along the great circle between the edge's nodes. Edges between (nearly) antipodal nodes
+    have no unique great circle, so they are always removed, with a warning.
+
+    Parameters
+    ----------
+    source_name : str
+        The name of the source nodes.
+    target_name : str
+        The name of the target nodes.
+    reference_nodes_name : str
+        The name of the node set defining the restricted area.
+    reference_attribute_name : str
+        Boolean node attribute on the reference nodes. True marks the points
+        inside the restricted area, e.g. land points.
+    num_middle_points : int, optional
+        Number of points sampled along each edge. Defaults to 1, the midpoint
+        test.
+    source_mask_attr_name : str, optional
+        Boolean node attribute on the source nodes. Only the edges leaving a
+        True source node are checked. By default, all edges are checked.
+    target_mask_attr_name : str, optional
+        Boolean node attribute on the target nodes. Only the edges arriving at a
+        True target node are checked. By default, all edges are checked.
+    """
+
+    def __init__(
+        self,
+        source_name: str,
+        target_name: str,
+        reference_nodes_name: str,
+        reference_attribute_name: str,
+        num_middle_points: int = 1,
+        source_mask_attr_name: str | None = None,
+        target_mask_attr_name: str | None = None,
+    ) -> None:
+        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name)
+        if num_middle_points < 1:
+            raise ValueError(f"num_middle_points must be >= 1, got {num_middle_points}.")
+        self.num_middle_points = num_middle_points
+        self.reference_nodes_name = reference_nodes_name
+        self.reference_attribute_name = reference_attribute_name
+
+    ANTIPODAL_TOL = 1e-6
+
+    @staticmethod
+    def _points_along_great_circle(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
+        """Points at fraction ``t`` along the great circle from ``a`` to ``b`` (unit vectors).
+
+        Coincident and antipodal endpoints fall back to the normalised chord point. For
+        antipodal endpoints that point is not meaningful, and the caller handles them.
+        """
+        cos_theta = np.clip(np.einsum("ij,ij->i", a, b), -1.0, 1.0)
+        theta = np.arccos(cos_theta)[:, None]
+        sin_theta = np.sin(theta)
+        valid = sin_theta > 1e-9
+        safe_sin = np.where(valid, sin_theta, 1.0)
+        great_circle = (np.sin((1.0 - t) * theta) * a + np.sin(t * theta) * b) / safe_sin
+        chord = (1.0 - t) * a + t * b
+        chord /= np.maximum(np.linalg.norm(chord, axis=1, keepdims=True), 1e-12)
+        return np.where(valid, great_circle, chord)
+
+    @staticmethod
+    def _get_xyz_coordinates(graph: HeteroData, nodes_name: str) -> np.ndarray:
+        return latlon_rad_to_cartesian_np(graph[nodes_name].x.detach().cpu().numpy().astype(np.float64))
+
+    def get_area_mask(self, graph: HeteroData) -> torch.Tensor:
+        mask = graph[self.reference_nodes_name][self.reference_attribute_name]
+        mask = mask.detach().cpu().to(torch.bool).reshape(-1)
+        return mask
+
+    def compute_mask(self, graph: HeteroData) -> torch.Tensor:
+        src, dst = graph[self.edges_name].edge_index.detach().cpu()
+        keep = torch.ones(src.shape[0], dtype=torch.bool)
+
+        # 1. Reference grid: KD-tree over ALL its points; the attribute says which are restricted.
+        area_mask = self.get_area_mask(graph)
+        if not area_mask.any():
+            return keep
+        tree = cKDTree(self._get_xyz_coordinates(graph, self.reference_nodes_name))
+
+        # 2. Which edges to check (all by default).
+        idx = np.flatnonzero(self.get_edges_to_process(graph).numpy())
+        if idx.size == 0:
+            return keep
+
+        # 3. Sample points along each checked edge and look up their nearest reference point.
+        a = self._get_xyz_coordinates(graph, self.source_name)[src[idx]]
+        b = self._get_xyz_coordinates(graph, self.target_name)[dst[idx]]
+        crosses = torch.zeros(idx.size, dtype=torch.bool)
+        for t in np.arange(1, self.num_middle_points + 1) / (self.num_middle_points + 1):
+            _, nearest = tree.query(self._points_along_great_circle(a, b, t), workers=-1)
+            crosses |= area_mask[nearest]
+
+        # Antipodal endpoints have no unique great circle between them, so the points along
+        # the edge are undefined. Such an edge spans half the globe: treat it as crossing.
+        antipodal = torch.from_numpy(np.einsum("ij,ij->i", a, b) < -1.0 + self.ANTIPODAL_TOL)
+        if antipodal.any():
+            LOGGER.warning(
+                "%s: %d edges of %s join (nearly) antipodal nodes and are removed.",
+                self.__class__.__name__,
+                int(antipodal.sum()),
+                self.edges_name,
+            )
+            crosses |= antipodal
+
+        keep[idx[crosses]] = False
+        return keep
+
+
+class RemoveEdgesOutsideArea(RemoveEdgesCrossingArea):
+    """Remove the edges outside a mask."""
+
+    def get_area_mask(self, graph: HeteroData) -> torch.Tensor:
+        return ~super().get_area_mask(graph)
