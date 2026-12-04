@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Please add your functional changes to the appropriate section in the PR.
 Keep it human-readable, your future self will thank you!
 
+## [0.10.0](https://github.com/ecmwf/anemoi-core/compare/graphs-0.9.10...graphs-0.10.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **models:** neighbourhood attention kernels for octahedral, HEALPix and icosahedral grids ([#1569](https://github.com/ecmwf/anemoi-core/issues/1569))
+
+### Features
+
+* **graphs:** Add legacy switch for edge direction frame ([#1645](https://github.com/ecmwf/anemoi-core/issues/1645)) ([413e0d0](https://github.com/ecmwf/anemoi-core/commit/413e0d01812468737c32a376a2720a6c76aeddb4))
+* **graphs:** New node & edge builders for Kmeans clusters and post-processors ([#1470](https://github.com/ecmwf/anemoi-core/issues/1470)) ([bb1c89f](https://github.com/ecmwf/anemoi-core/commit/bb1c89fbd014e480811651c534cd98d40faeb577))
+* **models:** Neighbourhood attention kernels for octahedral, HEALPix and icosahedral grids ([#1569](https://github.com/ecmwf/anemoi-core/issues/1569)) ([6357246](https://github.com/ecmwf/anemoi-core/commit/63572464b9c94feac21b3a33a004f0dfa5df8755))
+
 ## [0.9.10](https://github.com/ecmwf/anemoi-core/compare/graphs-0.9.9...graphs-0.9.10) (2026-11-27)
 
 
