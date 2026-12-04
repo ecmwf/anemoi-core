@@ -27,7 +27,6 @@ from omegaconf import OmegaConf
 from torch.testing import assert_close
 
 from anemoi.training.diagnostics.benchmark_server import (
-    _is_repo_on_branch,
     mark_mlflow_run_used,
     prune_mlflow_runs,
     track_accuracy_final_loss,
@@ -149,10 +148,10 @@ def test_accuracy(tmp_path: Path, mlflow_server: str, pytestconfig: pytest.Confi
 
     # Runs are pruned by last use; compare_id was tagged as used above, so a candidate
     # reference that is being compared against survives other branches' runs.
-    if _is_repo_on_branch("main"):
-        prune_mlflow_runs(
-            client=client,
-            experiment_name=config.diagnostics.log.mlflow.experiment_name,
-            run_name=config.diagnostics.log.mlflow.run_name,
-            protected_run_ids=[reference_id],
-        )
+    # Pruning occurs only in the nightly CI workflow on main (see prune_mlflow_runs).
+    prune_mlflow_runs(
+        client=client,
+        experiment_name=config.diagnostics.log.mlflow.experiment_name,
+        run_name=config.diagnostics.log.mlflow.run_name,
+        protected_run_ids=[reference_id],
+    )

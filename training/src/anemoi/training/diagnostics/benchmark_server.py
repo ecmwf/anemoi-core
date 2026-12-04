@@ -11,11 +11,11 @@ import csv
 import json
 import logging
 import operator
-import shutil
-import tarfile
+import os
+import re
 from collections.abc import Callable
-from datetime import UTC, datetime
-from functools import partial
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import quote
@@ -43,27 +43,27 @@ MLFLOW_PASSED_TAG: Final = "anemoi.benchmark.passed"
 # Run tag set to "true" on runs that later runs can compare against: runs from main that passed.
 MLFLOW_REFERENCE_TAG: Final = "anemoi.benchmark.reference"
 
+# Environment variable which the nightly CI workflow sets to "1" on main. Only then can a run
+# become a reference run, and only then are old runs pruned. Thus, local runs on a branch with
+# the name "main" (other hardware, stale or changed code) do not change the references.
+REFERENCE_ENV_VAR: Final = "ANEMOI_BENCHMARK_REFERENCE"
 
+# A full git commit hash. The commit tags come from the MLflow server, which other users can
+# write to. Thus, they are checked before they go to git.
+_COMMIT_PATTERN: Final = re.compile(r"[0-9a-f]{40}")
+
+
+@dataclass
 class BenchmarkValue:
-    """A class which stores information about a benchmark, and functions to output them."""
+    """A benchmark result, with the date and the git commit of the run."""
 
-    def __init__(
-        self,
-        name: str,
-        value: float,
-        unit: str,
-        date: str,
-        commit: str,
-        op: Callable[[Any, Any], bool] = operator.le,
-        tolerance: int = 0,  # percentage
-    ):
-        self.name = name
-        self.value = value
-        self.unit = unit
-        self.date = date
-        self.commit = commit
-        self.op = op
-        self.tolerance = tolerance
+    name: str
+    value: float
+    unit: str
+    date: date
+    commit: str
+    op: Callable[[Any, Any], bool] = operator.le
+    tolerance: int = 0  # percentage
 
     def __str__(self):
         return f"{self.name}: {self.value:.2f}{self.unit} (date: {self.date}, commit: {self.commit})"
@@ -112,86 +112,44 @@ def compare_benchmark_values(local_value: BenchmarkValue, reference_value: Bench
     return passed
 
 
-def _make_tarfile(output_filename: str, source_dir: str) -> None:
-    """Tars 'source_dir' to 'output_filename'."""
-    with tarfile.open(output_filename, "w:gz") as tar:
-        tar.add(source_dir, arcname=Path(source_dir).name)
-
-
-def _tar_files(files: list[Path], tar_file: Path) -> None:
-    """Takes a list of files and tars them, returns a path to the tar file."""
-    tmp_dir = Path("./.tmp-tar-dir")
-    tmp_dir.mkdir()
-    for f in files:
-        LOGGER.debug("Copying %s to %s...", f, tmp_dir)
-        shutil.copy(f, tmp_dir)
-
-    LOGGER.debug("Tar-ing files %s to %s", tmp_dir, tar_file)
-    _make_tarfile(tar_file, tmp_dir)
-
-    # clean up tmp_dir
-    LOGGER.debug("Deleting %s", tmp_dir)
-    shutil.rmtree(tmp_dir)
-
-
-def _is_repo_on_branch(branch: str) -> bool:
-    """Checks if a repo is on a given branch."""
-    # find repo
+def _current_branch() -> str:
+    """Return the name of the active git branch, or an empty string for a detached HEAD."""
     try:
-        repo = Repo(".", search_parent_directories=True)
-    except InvalidGitRepositoryError:
-        LOGGER.debug("Not a git repository.")
-        return False
-
-    # find branch
-    try:
-        current_branch = repo.active_branch.name
-    except TypeError:
-        # Detached HEAD state, no active branch
-        return False
-
-    return branch == current_branch
+        return Repo(".", search_parent_directories=True).active_branch.name
+    except (InvalidGitRepositoryError, TypeError):
+        return ""
 
 
-# example output
-#   isCommitInProject("34d9c6f4a3c7563d7a4a646e9d69544912932a13")=False
-#   isCommitInProject("34d9c6f4a3c7563d7a4a646e9d69544912932a18")=True
-#   cd .. # Not a git repository.
-#   isCommitInProject("34d9c6f4a3c7563d7a4a646e9d69544912932a18")=False
-def _is_commit_in_project(commit: str) -> bool:
-    """Checks if a given commit is in the history of the repo this function was called inside.
+def _can_update_references() -> bool:
+    """Return True if this run can become a reference run, and can prune old runs.
 
-    This function should be called from inside a git repo.
-    It takes a given commit str and returns true if it is somewhere in the branches history
-    This function is used when selecting which result to benchmark against,
-    we will take the latest commit which is present in the branch
-    This prevents tests failing because someone pushed a performance improvement and a developer hasnt merged
+    This is True only in the nightly CI workflow on main: the environment variable
+    ``REFERENCE_ENV_VAR`` must be "1" and the active git branch must be main.
     """
-    # find repo
+    return os.environ.get(REFERENCE_ENV_VAR) == "1" and _current_branch() == "main"
+
+
+def _is_commit_in_project(commit: str) -> bool:
+    """Return True if ``commit`` is in the history of HEAD of the git repository.
+
+    The reference run is the newest run whose commit is in the history of the branch. Thus, a
+    branch is not compared with improvements on main that the branch does not contain yet.
+    Return False if ``commit`` is not a full commit hash, or if there is no git repository.
+    """
+    if not _COMMIT_PATTERN.fullmatch(commit):
+        LOGGER.warning("'%s' is not a full git commit hash", commit)
+        return False
     try:
         repo = Repo(".", search_parent_directories=True)
     except InvalidGitRepositoryError:
         LOGGER.debug("Not a git repository.")
         return False
 
-    # find branch
     try:
-        current_branch = repo.active_branch.name
-    except TypeError:
-        # Detached HEAD state, no active branch
-        current_branch = None
-
-    try:
-        # Check if the commit is an ancestor of the current branch
-        # if None -> In detached HEAD state, compare with HEAD
-        branch_commit = repo.commit(current_branch) if current_branch is not None else repo.head.commit
-
-        # Check if the given commit is reachable from the branch
-        repo.git.merge_base("--is-ancestor", commit, branch_commit.hexsha)
+        repo.git.merge_base("--is-ancestor", commit, repo.head.commit.hexsha)
     except GitCommandError:
         return False  # commit is not an ancestor or doesn't exist
-    else:
-        return True
+    return True
 
 
 def get_git_revision_hash() -> str:
@@ -280,38 +238,6 @@ def get_local_benchmark_results(profiler_path: str) -> list[BenchmarkValue]:
     return local_benchmark_results
 
 
-def get_local_benchmark_artifacts(profiler_path: str) -> list[Path]:
-    """Runs after a benchmark and returns a list of paths to artifacts produced by the profiler.
-
-    Currently it captures the pytorch trace file and the memory snapshot
-    """
-    profiler_path = Path(profiler_path)
-    profiler_dir = next(iter(profiler_path.glob("[a-z0-9]*/")))
-
-    # get memory snapshot
-    memory_snapshot = Path(f"{profiler_dir}/memory_snapshot.pickle")
-    if not memory_snapshot.exists():
-        msg = f"Memory snapshot not found at: {memory_snapshot}"
-        raise RuntimeError(msg)
-
-    artifacts = [memory_snapshot]
-
-    # get trace file
-    # there can be multiple ${hostname}_${pid}\.None\.[0-9]+\.pt\.trace\.json files. 1 training + 1 valdation per device
-    # but luckily if we take the first one thats always training on rank 0.
-    trace_files = list(profiler_dir.glob("*.pt.trace.json"))
-    if len(trace_files) == 0:
-        LOGGER.info("Can't find a trace file under %s", profiler_dir)
-    else:
-        trace_file = Path(trace_files[0])
-        if not trace_file.exists():
-            msg = f"trace file not found at: {trace_file}"
-            raise RuntimeError(msg)
-        artifacts.append(trace_file)
-
-    return artifacts
-
-
 @rank_zero_only
 def track_dataloader_benchmark_results(
     test_case: str,
@@ -320,13 +246,13 @@ def track_dataloader_benchmark_results(
     authentication: bool = True,
     experiment_name: str = MLFLOW_BENCHMARK_EXPERIMENT,
 ) -> None:
-    """Log the dataloader throughput to a new MLflow run on main.
+    """Log the dataloader throughput to a new MLflow run, in the nightly CI workflow on main.
 
     The dataloader benchmark does not train, thus no MLflow run exists yet. This function
     creates a run, logs the throughput to it and tags it with the git commit.
     """
-    if not _is_repo_on_branch("main"):
-        LOGGER.info("Skipping dataloader benchmark tracking: not on main branch")
+    if not _can_update_references():
+        LOGGER.info("Skipping dataloader benchmark tracking: not the nightly CI run on main")
         return
 
     from anemoi.utils.mlflow.client import AnemoiMlflowClient
@@ -356,22 +282,15 @@ def track_dataloader_benchmark_results(
 
 
 @rank_zero_only
-def track_accuracy_result(
-    client: Any,
-    run_id: str,
-    test_case: str,
-    value: float,
-    *,
-    name: str,
-) -> None:
-    """Log an accuracy result to the MLflow run of the accuracy test.
+def track_accuracy_final_loss(client: Any, run_id: str, test_case: str, value: float) -> None:
+    """Log the final loss of the accuracy test to its MLflow run.
 
-    The value is logged as the metric ``benchmark/<name>``. The run is tagged with its git
-    commit, branch and test case, the same as the performance benchmarks, so that the results
+    The value is logged as the metric ``benchmark/accuracyFinalLoss``. The run is tagged with its
+    git commit, branch and test case, the same as the performance benchmarks, so that the results
     of main are easy to find and plot over time.
     """
     benchmark_value = BenchmarkValue(
-        name=name,
+        name="accuracyFinalLoss",
         value=value,
         unit="",
         date=datetime.now(tz=UTC).date(),
@@ -379,9 +298,6 @@ def track_accuracy_result(
     )
     LOGGER.info("Logging %s to MLflow run %s", benchmark_value, run_id)
     log_benchmark_results_to_mlflow(client, run_id, test_case, [benchmark_value])
-
-
-track_accuracy_final_loss = partial(track_accuracy_result, name="accuracyFinalLoss")
 
 
 def mark_mlflow_run_used(client: Any, run_id: str) -> None:
@@ -415,8 +331,8 @@ def prune_mlflow_runs(
     client: an mlflow tracking client (e.g. AnemoiMlflowClient) exposing the standard
             MlflowClient interface (get_experiment_by_name, search_runs, delete_run).
     """
-    if not _is_repo_on_branch("main"):
-        LOGGER.info("Skipping mlflow run pruning: not on main branch")
+    if not _can_update_references():
+        LOGGER.info("Skipping mlflow run pruning: not the nightly CI run on main")
         return
 
     protected_run_ids = set(protected_run_ids or [])
@@ -446,14 +362,6 @@ def _print_local_benchmark_results(local_benchmark_results: list[BenchmarkValue]
         local_results_str += str(benchmark_value) + "\n"
     local_results_str += "-" * 20 + "\n"
     return local_results_str
-
-
-def _current_branch() -> str:
-    """Return the name of the active git branch, or an empty string for a detached HEAD."""
-    try:
-        return Repo(".", search_parent_directories=True).active_branch.name
-    except (InvalidGitRepositoryError, TypeError):
-        return ""
 
 
 def log_benchmark_results_to_mlflow(
@@ -541,14 +449,13 @@ def benchmark(
     cfg: DictConfig,
     test_case: str,
     run_id: str,
-    update_data: bool = False,  # when this is true, the run is always made a reference
 ) -> None:
     """Compare the benchmark results of a run with a reference run in MLflow.
 
     The local results are logged to the MLflow run ``run_id``. The reference run is the most
     recent reference run for ``test_case`` with a commit in the history of the current branch.
-    If all results pass and the branch is main (or ``update_data`` is True), the run becomes
-    a reference for later runs, and old runs are pruned.
+    If all results pass in the nightly CI workflow on main, the run becomes a reference for
+    later runs, and old runs are pruned.
     """
     from anemoi.utils.mlflow.client import AnemoiMlflowClient
 
@@ -596,17 +503,15 @@ def benchmark(
 
     client.set_tag(run_id, MLFLOW_PASSED_TAG, str(not failed_tests).lower())
 
-    if len(failed_tests) > 0:
-        msg = f"The following tests failed: {failed_tests}"
-        artifacts = get_local_benchmark_artifacts(profiler_path)
-        artifacts_tar = Path(f"./{test_case}_artifacts.tar.gz")
-        _tar_files(artifacts, artifacts_tar)
-        LOGGER.info("Profiling artifacts from failed run stored under: %s", artifacts_tar)
+    if failed_tests:
+        msg = (
+            f"The following tests failed: {failed_tests}. "
+            f"The profiler artifacts are in MLflow run {run_id} and under {profiler_path}"
+        )
         raise ValueError(msg)
 
-    # the tests have passed, possibly make this run a reference for later runs
-    update_data = update_data or _is_repo_on_branch("main")  # update if our branch is main
-    if update_data:
+    # The tests passed. In the nightly CI workflow on main, make this run a reference for later runs.
+    if _can_update_references():
         LOGGER.info("Marking MLflow run %s as a reference for '%s'", run_id, test_case)
         client.set_tag(run_id, MLFLOW_REFERENCE_TAG, "true")
         prune_mlflow_runs(client=client, experiment_name=experiment_name, run_name=mlflow_cfg.run_name)

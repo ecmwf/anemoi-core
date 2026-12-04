@@ -799,19 +799,24 @@ The profiler also logs its reports and the memory snapshot to the run as
 artifacts. Use these artifacts to find why the performance of a run
 decreased.
 
-A run becomes a reference run only if the test passes on the main branch.
-The test then sets the tag ``anemoi.benchmark.reference`` to ``true``. Runs
-from other branches do not become reference runs.
+A run becomes a reference run only if the test passes in the nightly CI
+workflow on the main branch. The test then sets the tag
+``anemoi.benchmark.reference`` to ``true``. For this, the workflow sets the
+environment variable ``ANEMOI_BENCHMARK_REFERENCE`` to ``1``, and the git
+branch must be main. Runs from other branches, and local runs, do not become
+reference runs.
 
 To find the reference run, the test examines the reference runs of the same
 test case, from the newest to the oldest. It uses the first run whose commit
 is in the history of your branch. Thus, your branch is not compared with
-improvements on main that your branch does not contain. If no reference run
+improvements on main that your branch does not contain. The commit tag
+must be a full git commit hash (40 hexadecimal characters). The test ignores
+a reference run with a different commit tag. If no reference run
 has a commit in the history of your branch, the test fails. Merge main into
 your branch to correct this. If the experiment has no reference runs for a
 test case, the test passes.
 
-On the main branch, the test deletes old runs. It keeps the 60 most recently
+In the nightly CI workflow on main, the test deletes old runs. It keeps the 60 most recently
 used runs of each test case. A run is used when it is written, or when a
 test compares with it.
 
@@ -844,14 +849,15 @@ A failed test looks like this:
    11:26:24 INFO Comparing local benchmark results against reference values from MLflow
    11:26:24 INFO FAIL. Local value for avThroughputIterPerS has degraded compared to the reference value (0.51iter/s local vs 0.56iter/s reference)
    11:26:24 INFO PASS. Local value for peakMemoryMB is within 1% tolerance of the reference value (26890.89MB local vs 26890.89MB reference)
-   11:26:24 INFO Profiling artifacts from failed run stored under: lam_artifacts.tar.gz
+   ValueError: The following tests failed: ['avThroughputIterPerS']. The profiler artifacts are in MLflow run 9b1d... and under <profiler-dir>
 
-When a test fails, the test also keeps the artifacts in a local tar file
-for you to examine. The link in the log opens the MLflow page which compares
+When a test fails, examine the profiler artifacts in the MLflow run. The
+PyTorch trace files are too large for MLflow. They stay in the profiler
+directory on disk. The link in the log opens the MLflow page which compares
 your run with the reference run.
 
 The dataloader benchmark (``test_benchmark_training_dataloader``) does not
-compare with a reference. On main, it logs the dataloader throughput to a
+compare with a reference. In the nightly CI workflow on main, it logs the dataloader throughput to a
 run with the name ``dataloader-<test_case>`` in the same experiment.
 
 The code for these tests is in
@@ -870,8 +876,9 @@ MLflow server:
    pip install -e training[tests]
    pytest -o tmp_path_retention_policy=all -s -vvv -v training/tests/integration/benchmark/ --slow --multigpu --mlflow --mlflow-server=<url> -k "test_benchmark_training_cycle"
 
-Runs from a branch other than main do not become reference runs. Thus, a
-local run does not change the reference for other users.
+A local run does not become a reference run, also on a branch with the
+name main. Thus, a local run does not change the reference for other users.
+Do not set ``ANEMOI_BENCHMARK_REFERENCE`` for a local run.
 
 The benchmark datasets are read from paths which are set in
 ``tests/integration/benchmark/config/``. Change these paths if you run the
