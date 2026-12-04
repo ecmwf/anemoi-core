@@ -190,6 +190,7 @@ def test_edm_loss_passes_sparse_weights_and_preserves_gradients() -> None:
     module = SimpleNamespace(
         loss={"obs": MSELoss()},
         model_comm_group=None,
+        loss_gradient_scaler=None,
         _evaluate_loss=BaseTrainingModule._evaluate_loss,
         _check_nan_targets=lambda *_args: None,
     )
