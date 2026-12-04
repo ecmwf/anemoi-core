@@ -187,6 +187,51 @@ typically have the highest peak memory usage:
    lead to pronounced speedups in training. This is recommended when you
    have sufficient GPU memory and want to maximize training throughput.
 
+Loss checkpointing
+------------------
+
+The loss can be recomputed in the backward pass as well. Two settings
+control this:
+
+-  ``training.loss_gradient_checkpointing`` (default ``True``)
+   recomputes the whole loss computation of each rollout step.
+
+-  ``gradient_checkpointing: True`` in a single loss config recomputes
+   that loss on its own. It works on any loss, including the sub-losses
+   of a ``CombinedLoss`` and the ``per_scale_loss`` of a
+   ``MultiscaleLossWrapper``.
+
+.. code:: yaml
+
+   training:
+     loss_gradient_checkpointing: True
+     training_loss:
+       datasets:
+         data:
+           _target_: anemoi.training.losses.CombinedLoss
+           losses:
+             - _target_: anemoi.training.losses.MultiscaleLossWrapper
+               # ... scales and weights
+               per_scale_loss:
+                 _target_: anemoi.training.losses.CRPS
+                 gradient_checkpointing: True
+             - _target_: anemoi.training.losses.EnergyScoreLoss
+               gradient_checkpointing: True
+
+Which combination keeps the least in memory depends on the losses, their
+sizes and the rollout, and is hard to predict. Try a few combinations
+and measure the peak memory, for example with the `memory profiler`_.
+Good starting points:
+
+-  The top-level setting alone does not lower the peak of a single
+   step. It helps with rollout, where it stops the intermediate results
+   of every step's loss from piling up.
+
+-  For a multiscale loss, set it on ``per_scale_loss``.
+
+-  With the top-level setting on, recompute either every sub-loss or
+   none.
+
 Shard model over more GPUs
 ==========================
 
