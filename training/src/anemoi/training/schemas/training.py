@@ -290,6 +290,8 @@ class CheckVariablesCompatibilitySchema(BaseModel):
     ignore_type_of_level: bool | list[str] = False
     """Ignore mismatches in pressure level status.  ``True`` skips all type-of-level checks;
     a list of variable names skips only those variables."""
+    allow_heterogeneous_variables: bool = False
+    """Allow multi-domain datasets to expose different variable sets."""
 
 
 class BaseLossSchema(BaseModel):

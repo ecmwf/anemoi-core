@@ -388,10 +388,11 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 f"but got {decoder_in_channels_dst}."
             )
             decoder_output_channels_dst = [self.output_dim[d] for d in self.decoder2datasets[decoder_name]]
-            assert all(ch == decoder_output_channels_dst[0] for ch in decoder_output_channels_dst), (
-                f"All datasets for decoder {decoder_name} must have the same output dimension, "
-                f"but got {decoder_output_channels_dst}."
-            )
+            if self.decoder_fusing_strategy[decoder_name] == "not_supported":
+                assert all(ch == decoder_output_channels_dst[0] for ch in decoder_output_channels_dst), (
+                    f"All datasets for decoder {decoder_name} must have the same output dimension, "
+                    f"but got {decoder_output_channels_dst}."
+                )
             decoder_edge_dims = [self.decoder_graph_provider[d].edge_dim for d in decoder_config.target_datasets]
             assert all(dim == decoder_edge_dims[0] for dim in decoder_edge_dims), (
                 f"All datasets for decoder {decoder_name} must have the same edge dimension, "
@@ -403,7 +404,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 _recursive_=False,  # Avoids instantiation of layer_kernels here
                 in_channels_src=self.latent_aggregator.hidden_dim,
                 in_channels_dst=decoder_in_channels_dst[0],
-                out_channels_dst=decoder_output_channels_dst[0],
+                out_channels_dst=self.decoder_output_steps[decoder_name] * len(self.decoder_output_names[decoder_name]),
                 edge_dim=decoder_edge_dims[0],
             )
 
@@ -418,6 +419,18 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         self._build_decoding_graphproviders(model_config.decoders, static_graph, dynamic_graph_config)
         self._build_decoding_networks(model_config.decoders)
+
+    def _select_decoder_output(self, x_out: Tensor, dataset_name: str) -> Tensor:
+        """Project a shared union decoder output to one dataset's native variables."""
+        decoder_name = self.dataset2decoder[dataset_name]
+        output_names = self.decoder_output_names[decoder_name]
+        output_indices = self.decoder_output_indices[dataset_name]
+        if output_indices == list(range(len(output_names))):
+            return x_out
+
+        x_out = x_out.reshape(*x_out.shape[:-1], self.decoder_output_steps[decoder_name], len(output_names))
+        x_out = x_out[..., output_indices]
+        return x_out.flatten(start_dim=-2)
 
     def _assemble_input(
         self,
@@ -517,6 +530,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         assert dataset_name is not None, "dataset_name must be provided when using multiple datasets."
 
         flat_target_spec: "FlatSource" = target_spec.flatten()
+        grid_shard_sizes = flat_target_spec.shard_sizes
 
         target_features = self.decoders_target_input[self.dataset2decoder[dataset_name]]
         x_target_node_features = target_features.tensor(
@@ -532,7 +546,6 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         target_coords = flat_target_spec.coordinates
         target_timedeltas = flat_target_spec.timedeltas
-        grid_shard_sizes = flat_target_spec.shard_sizes
         target_batch_sizes = gathered_batch_sizes(flat_target_spec.batch_sizes, grid_shard_sizes)
         if grid_shard_sizes is not None:
             target_coords = gather_tensor(target_coords, dim=0, sizes=grid_shard_sizes, mgroup=model_comm_group)
@@ -951,6 +964,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             edge_attr=processor_edge_attr,
             edge_index=processor_edge_index,
             model_comm_group=model_comm_group,
+            graph_cache_key=hidden_name,
         )
 
         # Latent skip connection
@@ -988,6 +1002,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 keep_x_dst_sharded=in_out_sharded[dataset_name],  # keep x_out sharded iff in_out_sharded
                 model_comm_group=model_comm_group,
             )
+            x_out = self._select_decoder_output(x_out, dataset_name)
 
             x_out_dict[dataset_name] = self._assemble_output(
                 x_out,

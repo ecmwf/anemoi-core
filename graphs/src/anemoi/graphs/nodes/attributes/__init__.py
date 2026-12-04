@@ -22,6 +22,7 @@ from .masks import GridsMask
 from .masks import LimitedAreaMask
 from .masks import NonmissingAnemoiDatasetVariable
 from .masks import NonzeroAnemoiDatasetVariable
+from .numpy import CutOutNumpyAttribute
 from .timedeltas import Timedeltas
 
 __all__ = [
@@ -40,5 +41,6 @@ __all__ = [
     "CosineLatWeightedAttribute",
     "IsolatitudeAreaWeights",
     "AnemoiDatasetVariableWeights",
+    "CutOutNumpyAttribute",
     "Timedeltas",
 ]

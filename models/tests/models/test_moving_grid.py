@@ -90,6 +90,9 @@ def _model(model_type):
     model.noise_injector = lambda x, **kwargs: (x, None)
     model.input_datasets = model.target_datasets = ["grid"]
     model.dataset2encoder = model.dataset2decoder = {"grid": "0"}
+    model.decoder_output_names = {"0": ["a"]}
+    model.decoder_output_indices = {"grid": [0]}
+    model.decoder_output_steps = {"0": 1}
     model.encoder2datasets = {"0": ["grid"]}
     model.encoder_fusing_strategy = {"0": "none"}
     model.encoder_src_projection = nn.ModuleDict()

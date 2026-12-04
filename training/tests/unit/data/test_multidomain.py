@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-import datetime
+import datetime as dt
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -146,6 +146,26 @@ class TestMultiDomain:
         with pytest.raises(ValueError, match="same variables in the same order"):
             policy.check_dataset_compatibility(dataset)
 
+    def test_check_datasets_variables_order_allows_heterogeneous_variables(self, data_readers: dict) -> None:
+        data_readers["dataset_a"].name_to_index = {"10u": 0, "2t": 1}
+        data_readers["dataset_b"].name_to_index = {"2t": 0, "tp": 1, "10u": 2}
+        policy = MultiDomainLoadingPolicy()
+        dataset = policy.build_dataset(data_readers, {"dataset_a": [0, 2, 6], "dataset_b": [0, 2, 6]})
+
+        policy.check_dataset_compatibility(dataset, allow_heterogeneous_variables=True)
+
+    def test_heterogeneous_variables_still_checks_shared_units(self, data_readers: dict) -> None:
+        data_readers["dataset_a"].name_to_index = {"10u": 0, "2t": 1}
+        data_readers["dataset_b"].name_to_index = {"2t": 0, "tp": 1, "10u": 2}
+        data_readers["dataset_b"].data.typed_variables = {
+            "10u": Variable.from_dict("10u", {"units": "K"}),
+        }
+        policy = MultiDomainLoadingPolicy()
+        dataset = policy.build_dataset(data_readers, {"dataset_a": [0, 2, 6], "dataset_b": [0, 2, 6]})
+
+        with pytest.raises(ValueError, match="Variable compatibility check failed"):
+            policy.check_dataset_compatibility(dataset, allow_heterogeneous_variables=True)
+
     def test_check_datasets_units(self, data_readers: dict) -> None:
         data_readers["dataset_b"].data.typed_variables = {
             "10u": Variable.from_dict("10u", {"units": "K"}),
@@ -169,7 +189,7 @@ class TestMultiDomain:
 def test_temporal_downscaler_offsets_are_loaded_from_one_domain(mocker: MockFixture) -> None:
     task = TemporalDownscaler(input_timestep="6h", output_timestep="2h")
     readers = {}
-    for name, frequency in (("data", datetime.timedelta(hours=1)), ("data_2", datetime.timedelta(hours=2))):
+    for name, frequency in (("data", dt.timedelta(hours=1)), ("data_2", dt.timedelta(hours=2))):
         reader = _mock_reader(mocker, [[0, 0]])
         reader.frequency = frequency
         reader.num_sequences = 1
