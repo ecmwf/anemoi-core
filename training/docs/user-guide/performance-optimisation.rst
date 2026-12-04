@@ -375,6 +375,19 @@ of versions 4, 3 and 2 is used. We don’t support dropout:
 
    model.processor.attention_implementation: 'flash_attention'
 
+Neighbourhood attention uses dedicated Triton kernels on octahedral,
+HEALPix and icosahedral grids. Each query attends only to the points
+around it. On O96 and one A100, forward and backward together ran about
+2.4 times faster than flash-attn and 5 times faster than the Triton
+backend, both with a sliding window that covers the same area.
+
+Select the implementation in the processor configuration and add
+the ``neighbourhood`` section described in :ref:`neighbourhood-attention`.
+
+.. code::
+
+   model.processor.attention_implementation: 'neighbourhood'
+
 
 For the GraphTransformer processor, the 'triton' backend is the fastest.
 To use the 'triton' backend set the following config option:
@@ -407,6 +420,9 @@ supported on CPUs.
    are the same as the corresponding config options (e.g.
    ``triton_attention``, ``flash_attention``, ``scaled_dot_product_attention`` for the
    Transformer; ``triton``, ``pyg`` for the GraphTransformer).
+
+   Only the model configuration can select neighbourhood attention,
+   because it requires a ``neighbourhood`` section.
 
 Compiling
 =========
