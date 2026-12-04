@@ -161,8 +161,10 @@ This processor uses a 7 by 13 neighbourhood on an octahedral grid.
 
 ``backend: triton`` runs the attention kernels on GPUs. The number of
 channels per head must be a power of two and at least 16.
-``backend: sdpa`` uses PyTorch attention with a dense mask and suits CPUs
-and small grids.
+``backend: sdpa`` uses PyTorch attention with a mask and is only suitable
+for small grids, for example tests on CPUs. Without a neighbourhood,
+``attention_implementation: scaled_dot_product_attention`` with
+``window_size: null`` attends to the whole grid.
 
 On large ``octahedral`` and ``healpix`` grids, use ``num_bands`` to split
 the query rows into bands. Processing one band at a time saves memory
