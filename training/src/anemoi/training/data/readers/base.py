@@ -98,7 +98,7 @@ class BaseAnemoiReader(ABC):
         end : datetime.datetime or int, optional
             Last date to read, or a year. ``None`` keeps the dataset's last date.
         tendency_statistics_file : str, optional
-            ``.npz`` file of tendency statistics (``data.datasets.<name>.tendency_statistics_file``) that
+            ``.npz`` file of tendency statistics (``tendency_statistics_file`` of the dataloader entry) that
             replaces the dataset's own, the same for every lead time. ``None`` keeps the dataset's own.
 
         Raises

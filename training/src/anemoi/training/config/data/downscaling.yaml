@@ -35,9 +35,6 @@ datasets:
     - "sin_local_time"
     - "lsm"
     diagnostic: [2t, 10u, 10v, tp]
-    # Normalisation statistics of the tendencies hres - lres, one .npz file with mean, minimum,
-    # maximum and stdev entries, each a {variable: value} mapping.
-    tendency_statistics_file: ${system.input.tendency_statistics_file}
     processors:
       normalizer:
         _target_: anemoi.models.preprocessing.normalizer.InputNormalizer

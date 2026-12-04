@@ -23,7 +23,8 @@ system:
     dataset_lres: ???
     # Sparse projection matrix (.npz) from the lres grid onto the hres grid, used by lres's spatial processor.
     truncation: ???
-    # Normalisation statistics of the tendencies hres - lres (.npz), see data.datasets.hres.tendency_statistics_file.
+    # Normalisation statistics of the tendencies hres - lres (.npz), see
+    # dataloader.training.datasets.hres.tendency_statistics_file.
     tendency_statistics_file: ???
 
 diagnostics:

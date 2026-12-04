@@ -375,7 +375,7 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
 
     @model_validator(mode="after")
     def check_tendency_reference(self) -> Self:
-        """Check model.tendency_reference against data.datasets."""
+        """Check model.tendency_reference against the training datasets of the dataloader."""
         tendency_reference = getattr(self.model, "tendency_reference", None)
         if not tendency_reference:
             return self
@@ -383,10 +383,12 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
         from anemoi.training.utils.inference_support import check_inference_support
 
         datasets = self.data.datasets or {}
+        training = self.dataloader.training
+        readers = training["datasets"] if isinstance(training, dict) else {DEFAULT_DATASET_NAME: training}
         try:
             check_tendency_reference(
                 tendency_reference,
-                {name: dataset.tendency_statistics_file for name, dataset in datasets.items()},
+                {name: reader.tendency_statistics_file for name, reader in readers.items()},
             )
             # Such a dataset has no prognostics (the model rejects them), so its forcings are its only inputs.
             check_inference_support(tendency_reference, {name: dataset.forcing for name, dataset in datasets.items()})

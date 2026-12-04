@@ -476,7 +476,7 @@ def test_reader_serves_the_tendency_statistics_file_for_every_lead_time(
     path = tmp_path / "tendency_statistics.npz"
     np.savez(path, **{key: np.array({"a": 1.0, "b": 2.0}, dtype=object) for key in TENDENCY_STATISTICS_KEYS})
 
-    reader = create_reader({"dataset_config": "hres.zarr"}, tendency_statistics_file=str(path))
+    reader = create_reader({"dataset_config": "hres.zarr", "tendency_statistics_file": str(path)})
 
     assert reader.tendency_statistics_file == str(path)
     assert reader.statistics_tendencies("6h") is reader.statistics_tendencies("12h")

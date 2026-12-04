@@ -404,10 +404,11 @@ dataset projected onto the high-resolution grid by its
            _target_: anemoi.models.layers.residual.SkipConnection
            step: matching
 
-   data:
-     datasets:
-       hres:
-         tendency_statistics_file: /path/to/tendency_statistics.npz
+   dataloader:
+     training:
+       datasets:
+         hres:
+           tendency_statistics_file: /path/to/tendency_statistics.npz
 
 -  The outputs of ``hres`` that ``lres`` has as inputs under the same name
    are learned as tendencies: the ``hres`` value minus the ``lres`` input.
@@ -435,7 +436,9 @@ dataset projected onto the high-resolution grid by its
    ``maximum`` and ``stdev`` entries, each a ``{variable: value}`` mapping.
    They are used for every output step. A dataset with a reference from
    another dataset needs this file. Only the variables learned as
-   tendencies need entries.
+   tendencies need entries. The file is an option of the training reader
+   of the dataset, since only the training readers' tendency statistics
+   are used.
 -  Remappings such as ``sqrt`` and output constraints act on states only,
    so they do not act on tendencies, and a tendency is not kept positive.
    To bound a field such as precipitation at 0, learn it as a state and

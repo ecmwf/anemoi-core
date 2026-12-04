@@ -141,22 +141,6 @@ def test_temporal_downscaler_uses_cumulative_tendency_statistics_per_lead_time(m
     assert [call.args[0] for call in reader.statistics_tendencies.call_args_list] == ["2h", "4h"]
 
 
-def test_readers_get_the_tendency_statistics_file_of_their_dataset(mocker: MockFixture) -> None:
-    """The file is a dataset option (``data.datasets``), handed to the readers of every split."""
-    datamodule = _make_datamodule(Forecaster(multistep_input=1, multistep_output=1, timestep="6h"))
-    datamodule.config.data.datasets.data.tendency_statistics_file = "hres_minus_lres.npz"
-    datamodule.__dict__["loading_policy"] = mocker.MagicMock()
-    mocker.patch("anemoi.training.data.datamodule.compute_relative_date_indices")
-    create_reader = mocker.patch("anemoi.training.data.datamodule.create_reader")
-
-    datamodule._get_dataset({"data": {"dataset_config": "hres.zarr"}})
-
-    create_reader.assert_called_once_with(
-        {"dataset_config": "hres.zarr"},
-        tendency_statistics_file="hres_minus_lres.npz",
-    )
-
-
 def test_tendency_statistics_record_their_file(mocker: MockFixture) -> None:
     """The training module checks the file from here, not from the config."""
     datamodule = _make_datamodule(Forecaster(multistep_input=1, multistep_output=2, timestep="6h"))

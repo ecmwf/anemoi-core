@@ -44,6 +44,10 @@ training:
           cos_local_time, sin_julian_day, sin_local_time, lsm]
       start: null
       end: 2020
+      # Normalisation statistics of the tendencies hres - lres, one .npz file with mean, minimum,
+      # maximum and stdev entries, each a {variable: value} mapping. Only the training readers'
+      # tendency statistics are used.
+      tendency_statistics_file: ${system.input.tendency_statistics_file}
 
 validation:
   datasets:

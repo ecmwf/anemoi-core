@@ -148,14 +148,7 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
         config: dict[str, dict],
         label: str = "generic",
     ) -> MultiDataset:
-        data_config = get_multiple_datasets_config(self.config.data)
-        data_readers = {
-            name: create_reader(
-                data_reader,
-                tendency_statistics_file=data_config[name].get("tendency_statistics_file"),
-            )
-            for name, data_reader in config.items()
-        }
+        data_readers = {name: create_reader(data_reader) for name, data_reader in config.items()}
         relative_date_indices = compute_relative_date_indices(self.task, data_readers, mode=label)
         dataset_options = {}
         dataloader_config = getattr(getattr(self, "config", None), "dataloader", {})

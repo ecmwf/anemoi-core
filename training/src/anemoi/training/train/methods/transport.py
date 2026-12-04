@@ -150,8 +150,8 @@ class TendencyPredictionMode(PredictionMode):
                 if path is None:
                     raise
                 msg = (
-                    f"{error} They come from data.datasets.{dataset_name}.tendency_statistics_file ({path}): add "
-                    "the variables learned as tendencies to it."
+                    f"{error} They come from dataloader.training.datasets.{dataset_name}.tendency_statistics_file "
+                    f"({path}): add the variables learned as tendencies to it."
                 )
                 raise ValueError(msg) from error
         return resolved
@@ -159,7 +159,7 @@ class TendencyPredictionMode(PredictionMode):
     def _check_tendency_references(self) -> None:
         """Check that a dataset with a tendency reference from another dataset has a statistics file.
 
-        Such a dataset needs ``data.datasets.<name>.tendency_statistics_file``: its reader's tendency
+        Such a dataset needs ``dataloader.training.datasets.<name>.tendency_statistics_file``: its reader's tendency
         statistics describe changes over time, not differences to the other dataset.
         """
         check_tendency_reference(

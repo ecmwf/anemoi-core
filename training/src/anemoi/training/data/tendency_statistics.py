@@ -66,13 +66,13 @@ def check_tendency_reference(
     datasets = list(tendency_statistics_files)
     unknown = sorted({*tendency_reference, *tendency_reference.values()} - set(datasets))
     if unknown:
-        msg = f"model.tendency_reference names {unknown}, which are not datasets of data.datasets ({datasets})."
+        msg = f"model.tendency_reference names {unknown}, which are not datasets of the dataloader ({datasets})."
         raise ValueError(msg)
     other_references = {target: reference for target, reference in tendency_reference.items() if reference != target}
     without_file = sorted(target for target in other_references if tendency_statistics_files[target] is None)
     if without_file:
         msg = (
             f"Datasets {without_file} take their tendency reference from another dataset "
-            "(model.tendency_reference) and need data.datasets.<name>.tendency_statistics_file."
+            "(model.tendency_reference) and need dataloader.training.datasets.<name>.tendency_statistics_file."
         )
         raise ValueError(msg)
