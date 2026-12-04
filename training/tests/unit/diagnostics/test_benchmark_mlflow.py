@@ -24,6 +24,7 @@ from anemoi.training.diagnostics.benchmark_server import _reference_values_from_
 from anemoi.training.diagnostics.benchmark_server import compare_benchmark_values
 from anemoi.training.diagnostics.benchmark_server import find_mlflow_reference_run
 from anemoi.training.diagnostics.benchmark_server import log_benchmark_results_to_mlflow
+from anemoi.training.diagnostics.benchmark_server import track_accuracy_final_loss
 
 
 def _run(run_id: str, commit: str, start_time: int, metrics: dict | None = None) -> SimpleNamespace:
@@ -130,3 +131,17 @@ def test_compare_benchmark_values(
     local_value = BenchmarkValue("x", local, "u", "d", "c", op=op, tolerance=tolerance)
     reference_value = BenchmarkValue("x", reference, "u", "d", "c")
     assert compare_benchmark_values(local_value, reference_value) is passed
+
+
+def test_track_accuracy_final_loss_logs_to_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(benchmark_server, "_current_branch", lambda: "my-branch")
+    monkeypatch.setattr(benchmark_server, "get_git_revision_hash", lambda: "abc")
+    client = FakeClient()
+
+    track_accuracy_final_loss(client, "run", test_case="global", value=0.5)
+
+    assert client.metrics == {("run", MLFLOW_BENCHMARK_METRIC_PREFIX + "accuracyFinalLoss"): 0.5}
+    assert client.tags[("run", MLFLOW_COMMIT_TAG)] == "abc"
+    assert client.tags[("run", MLFLOW_TEST_CASE_TAG)] == "global"
+    # The accuracy run is never a reference for the performance benchmarks.
+    assert ("run", MLFLOW_REFERENCE_TAG) not in client.tags

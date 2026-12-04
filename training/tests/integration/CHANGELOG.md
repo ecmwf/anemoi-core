@@ -10,6 +10,13 @@ or to the accuracy test configuration (`accuracy/config/`).
 A candidate reference can be checked first by dispatching the HPC integration workflow
 with `accuracy_reference_id` set to its run ID, before committing it.
 
+### 2026-12-04 — final loss logged to MLflow
+
+- Reference run: `92c0ba2d85114d00bff1dd0f7d37bb11` (no change)
+- Reason: The final loss (`accuracyFinalLoss`) is logged to the MLflow run of the test as the metric
+  `benchmark/accuracyFinalLoss`, in place of the CSV file on the data server. The run is tagged with
+  its git commit, branch and test case. The test now does this on all branches, not only on main.
+
 ### 2026-10-26 - richer batch ([#1435](https://github.com/ecmwf/anemoi-core/pull/1435))
 
 - Reference run: `92c0ba2d85114d00bff1dd0f7d37bb11`
