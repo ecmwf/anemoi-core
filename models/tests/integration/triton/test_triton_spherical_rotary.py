@@ -12,6 +12,8 @@
 import pytest
 import torch
 
+pytest.importorskip("triton")
+
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.layers.attention import MultiHeadCrossAttention
 from anemoi.models.layers.reduced_grid import ReducedGrid

@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 import torch
 
+pytest.importorskip("triton")
+
 from anemoi.models.layers.icosahedral_grid import IcosahedralNeighbourhood
 from anemoi.models.triton.icosahedral_attention import icosahedral_attention
 
