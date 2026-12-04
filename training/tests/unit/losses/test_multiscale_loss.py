@@ -170,10 +170,11 @@ def test_multi_scale(
         edges_name=("src", "to", "dst"),
         edge_weight_attribute="edge_weight",
         row_normalize=False,
+        backend="torch",
     )
 
     mocker.patch(
-        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._load_smoothing_matrices",
+        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._build_smoothers",
         return_value=[None, smoothing_provider],
     )
 
@@ -412,6 +413,7 @@ def _ring_smoother() -> ProjectionGraphProvider:
         edges_name=("src", "to", "dst"),
         edge_weight_attribute="edge_weight",
         row_normalize=False,
+        backend="torch",
     )
 
 
@@ -429,7 +431,7 @@ def test_multiscale_masks_only_original_nan_targets(mocker: MockerFixture) -> No
     """NaN targets and the matching predictions are filled before smoothing and masked per scale, without a halo."""
     provider = _ring_smoother()
     mocker.patch(
-        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._load_smoothing_matrices",
+        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._build_smoothers",
         return_value=[provider, None],
     )
     weights = [1.0, 2.0]
@@ -458,7 +460,7 @@ def test_multiscale_masks_only_original_nan_targets(mocker: MockerFixture) -> No
 def test_multiscale_prediction_at_nan_target_does_not_affect_loss(mocker: MockerFixture) -> None:
     """The prediction where the target is missing reaches neither the loss nor its neighbours."""
     mocker.patch(
-        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._load_smoothing_matrices",
+        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._build_smoothers",
         return_value=[_ring_smoother(), None],
     )
     multiscale_loss = MultiscaleLossWrapper(per_scale_loss=CRPS(ignore_nans=True), weights=[1.0, 2.0])
@@ -479,7 +481,7 @@ def test_multiscale_smooths_in_input_dtype(mocker: MockerFixture) -> None:
     """A float32 smoothing matrix is applied to float64 inputs in float64."""
     provider = _ring_smoother()
     mocker.patch(
-        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._load_smoothing_matrices",
+        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._build_smoothers",
         return_value=[provider, None],
     )
     multiscale_loss = MultiscaleLossWrapper(per_scale_loss=CRPS(), weights=[1.0, 2.0])
@@ -495,7 +497,7 @@ def test_multiscale_smooths_in_input_dtype(mocker: MockerFixture) -> None:
 
 def test_multiscale_nan_fill_leaves_finite_targets_unchanged(mocker: MockerFixture) -> None:
     mocker.patch(
-        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._load_smoothing_matrices",
+        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._build_smoothers",
         return_value=[_ring_smoother(), None],
     )
     pred, target, nan_mask = _nan_target_inputs()
@@ -512,7 +514,7 @@ def test_multiscale_nan_fill_leaves_finite_targets_unchanged(mocker: MockerFixtu
 
 def test_multiscale_nan_target_without_ignore_nans_gives_nan(mocker: MockerFixture) -> None:
     mocker.patch(
-        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._load_smoothing_matrices",
+        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._build_smoothers",
         return_value=[_ring_smoother(), None],
     )
     multiscale_loss = MultiscaleLossWrapper(per_scale_loss=CRPS(), weights=[1.0, 2.0])
@@ -525,7 +527,7 @@ def test_multiscale_sharded_smooths_filled_target_and_restores_nans(mocker: Mock
     """With sharding, the filled prediction and target are smoothed and NaNs are restored in the grid-sharded layout."""
     per_scale_loss = RecordingNaNLoss()
     mocker.patch(
-        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._load_smoothing_matrices",
+        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._build_smoothers",
         return_value=[None, None],
     )
     multiscale_loss = MultiscaleLossWrapper(per_scale_loss=per_scale_loss, weights=[1.0, 1.0])
@@ -565,9 +567,10 @@ def test_deepcopy_multiscale_loss_does_not_raise(mocker: MockerFixture) -> None:
         edges_name=("src", "to", "dst"),
         edge_weight_attribute="edge_weight",
         row_normalize=False,
+        backend="torch",
     )
     mocker.patch(
-        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._load_smoothing_matrices",
+        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._build_smoothers",
         return_value=[provider],
     )
     loss = MultiscaleLossWrapper(per_scale_loss=MSELoss(), weights=[1.0])
@@ -583,7 +586,7 @@ def test_multiscale_masks_predictions_through_the_variable_mapping(mocker: Mocke
     position. A NaN in a target variable that is not compared (the forcing) must not mask any prediction.
     """
     mocker.patch(
-        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._load_smoothing_matrices",
+        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._build_smoothers",
         return_value=[_ring_smoother(), None],
     )
     # data layout: [f, a, b] with forcing "f"; model output layout: [a, b]
@@ -645,7 +648,7 @@ def test_loss_wrappers_sit_inside_one_variable_mapper(mocker: MockerFixture, nes
     and lines them up first, so the wrappers only work on the variables that enter the loss.
     """
     mocker.patch(
-        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._load_smoothing_matrices",
+        "anemoi.training.losses.multiscale.MultiscaleLossWrapper._build_smoothers",
         return_value=[_ring_smoother(), None],
     )
     data_indices = IndexCollection(

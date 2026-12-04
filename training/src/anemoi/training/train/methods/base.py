@@ -284,8 +284,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         scalers_configs = get_multiple_datasets_config(config.training.scalers)
         val_metrics_configs = get_multiple_datasets_config(config.training.validation_metrics)
         metrics_to_log = get_multiple_datasets_config(config.training.metrics)
-        # Losses that declare needs_graph_data (spectral projections, on-the-fly multiscale
-        # smoothers, graph scores) read the model graph.
+        # Losses that declare needs_graph_data (spectral projections, neighbour-list multiscale
+        # smoothing, graph scores) read the model graph.
         graph_data = self.model.graph_data
         for dataset_name in self.dataset_names:
             if dataset_name not in loss_configs or loss_configs[dataset_name] is None:
