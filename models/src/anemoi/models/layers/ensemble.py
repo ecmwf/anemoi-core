@@ -21,9 +21,11 @@ from torch.utils.checkpoint import checkpoint
 from torch_geometric.data import HeteroData
 
 from anemoi.models.distributed.graph import all_to_all_transpose
+from anemoi.models.distributed.graph import gather_tensor
 from anemoi.models.distributed.noise import draw_noise
 from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import balanced_shard_sizes
+from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
 from anemoi.models.layers.mlp import MLP
 from anemoi.models.layers.sparse_projector import SparseProjector
@@ -172,6 +174,65 @@ class NoiseConditioning(BaseNoiseInjector):
             LOGGER.info("Noise projector matrix shape = %s", self.noise_graph_provider.projection_matrix.shape)
 
         LOGGER.info("processor noise channels = %d", self.noise_channels)
+
+    def noise_for_rows(
+        self,
+        num_rows: int,
+        shard_sizes: ShardSizes,
+        *,
+        device: torch.device,
+        noise_dtype: torch.dtype = torch.float32,
+        model_comm_group: Optional[ProcessGroup] = None,
+    ) -> Tensor:
+        """Draw a conditioning vector for each row of a decoder's target dataset or of a node set it maps onto.
+
+        Each row represents one grid point, observation or mesh node for one sample and ensemble member. Rows follow
+        batch order. Within each sample, the points appear in order for each ensemble member in turn. Each row gets
+        an independent Gaussian draw. The model's GPUs use the same random seed and draw noise for all rows, so each
+        row gets the same values however the rows are split. The noise MLP transforms each scaled draw into a
+        conditioning vector.
+
+        Each GPU runs the noise MLP on its own share of the rows only, so its gradient covers only those rows, as
+        the strategy's gradient scaling expects. When every GPU holds all rows (``shard_sizes`` is ``None`` in a
+        split model), the rows are split as evenly as possible for the MLP and the result is gathered.
+
+        Parameters
+        ----------
+        num_rows : int
+            Number of rows across the whole group.
+        shard_sizes : list of int, tuple of int, or None
+            When the rows are split, these counts give the number of consecutive rows held by each GPU in group
+            order. With ``None``, every GPU holds all rows.
+        device : torch.device
+            Device on which to draw the noise.
+        noise_dtype : torch.dtype, optional
+            Data type for the Gaussian draws. Defaults to ``torch.float32``.
+        model_comm_group : ProcessGroup or None, optional
+            Group of GPUs running this model together. Use ``None`` when running on a single device.
+
+        Returns
+        -------
+        torch.Tensor
+            Conditioning vectors of shape ``(rows, self.noise_channels)`` for the rows this GPU holds, in their
+            order: its own rows when ``shard_sizes`` is given, otherwise all ``num_rows``.
+        """
+        held_whole = shard_sizes is None and model_is_distributed(model_comm_group)
+        sizes = balanced_shard_sizes(num_rows, model_comm_group) if held_whole else shard_sizes
+        rank = model_comm_group.rank() if model_comm_group is not None else 0
+        local_rows = sizes[rank] if sizes is not None else num_rows
+        noise = draw_noise(
+            (local_rows, self.noise_channels),
+            device=device,
+            dtype=noise_dtype,
+            model_comm_group=model_comm_group,
+            shard_sizes=sizes,
+            shard_dim=0,
+        )
+        noise = noise * self.noise_std
+        conditioning = checkpoint(self.noise_mlp, noise, use_reentrant=False)
+        if held_whole:
+            conditioning = gather_tensor(conditioning, 0, sizes, model_comm_group)
+        return conditioning
 
     def forward(
         self,

@@ -230,7 +230,7 @@ def test_transport_conditioning_embedding_uses_compact_condition_width() -> None
     )
     condition = {"data": torch.zeros(2, 1, 3, 1, 1)}
 
-    fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs = model._build_conditioning_kwargs(x, x, condition)
+    fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs, _ = model._build_conditioning_kwargs(x, x, condition)
 
     data_cond, hidden_cond = fwd_mapper_kwargs["data"]["cond"]
     hidden_back_cond, data_back_cond = bwd_mapper_kwargs["data"]["cond"]
@@ -280,7 +280,7 @@ def test_transport_conditioning_is_split_like_the_nodes_it_conditions(
     )
     condition = {"data": torch.zeros(1, 1, 1, 1, 1)}
 
-    fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs = model._build_conditioning_kwargs(
+    fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs, _ = model._build_conditioning_kwargs(
         x,
         x,
         condition,
@@ -324,7 +324,7 @@ def test_transport_conditioning_covers_history_and_target_nodes_of_sparse_data()
     target = Batch({"obs": _obs_source([2, 4], n_variables=1, value=0.0, coordinate_offset=1.0)})
     condition = {"obs": torch.zeros(2, 1, 1, 1, 1)}
 
-    fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs = model._build_conditioning_kwargs(x, target, condition)
+    fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs, _ = model._build_conditioning_kwargs(x, target, condition)
 
     encoder_cond, hidden_cond = fwd_mapper_kwargs["obs"]["cond"]
     hidden_back_cond, decoder_cond = bwd_mapper_kwargs["obs"]["cond"]
@@ -556,6 +556,7 @@ def test_tendency_transport_forward_network_uses_dense_source_view_override() ->
         {"data": {"cond": encoder_cond}},
         {"cond": processor_cond},
         {"data": {"cond": decoder_cond}},
+        None,
     )
     model._assemble_target = lambda _input, encoded, target, _target_template, **_kwargs: (
         target.flatten().coordinates,
@@ -606,6 +607,8 @@ def test_tendency_transport_forward_network_uses_dense_source_view_override() ->
     model.processor = _Processor()
     model.latent_aggregator = SumAggregator(input_channels=4, source_channels={"data": 4})
     model.decoder = {"data": _Decoder()}
+    model.decoder_stage_graph_provider = {}
+    model.decoder_node_sets = {}
     model.encoder_graph_provider = {"data": _GraphProvider()}
     model.processor_graph_provider = {"hidden": _GraphProvider()}
     model.decoder_graph_provider = {"data": _GraphProvider()}
@@ -686,7 +689,7 @@ def test_transport_decoder_combines_corrupted_target_with_explicit_target_featur
     model._get_consistent_dim = lambda _batch, dim: 1
     model._resolve_in_out_sharded = lambda batch: {dataset_name: False for dataset_name in batch.keys()}
     model._assert_valid_sharding = lambda *_args, **_kwargs: None
-    model._build_conditioning_kwargs = lambda *_args, **_kwargs: ({"obs": {}}, {}, {"obs": {}})
+    model._build_conditioning_kwargs = lambda *_args, **_kwargs: ({"obs": {}}, {}, {"obs": {}}, None)
     model._hidden_coordinates = lambda hidden_name=None: torch.zeros(5, 2)
     # The encoder rows are the 3 history nodes followed by the 3 noisy-target nodes.
     model._assemble_transport_input = lambda *_args, **_kwargs: (
@@ -742,6 +745,8 @@ def test_transport_decoder_combines_corrupted_target_with_explicit_target_featur
     model.processor = _Processor()
     model.latent_aggregator = SumAggregator(input_channels=4, source_channels={"obs": 4})
     model.decoder = {"obs": decoder}
+    model.decoder_stage_graph_provider = {}
+    model.decoder_node_sets = {}
     model.encoder_graph_provider = {"obs": _GraphProvider()}
     model.processor_graph_provider = {"hidden": _GraphProvider()}
     model.decoder_graph_provider = {"obs": _GraphProvider()}
@@ -1131,7 +1136,7 @@ def test_tendency_sparse_sampling_rejects_sparse_obs(monkeypatch: pytest.MonkeyP
     model._get_consistent_dim = lambda _batch, dim: 2 if dim == 0 else 1
     model._resolve_in_out_sharded = lambda batch: {dataset_name: False for dataset_name in batch.keys()}
     model._assert_valid_sharding = lambda *_args, **_kwargs: None
-    model._build_conditioning_kwargs = lambda *_args, **_kwargs: ({"obs": {}}, {}, {"obs": {}})
+    model._build_conditioning_kwargs = lambda *_args, **_kwargs: ({"obs": {}}, {}, {"obs": {}}, None)
     model.input_datasets = ["obs"]
     model.encoder2datasets = {"obs": ["obs"]}
     model.encoder_fusing_strategy = {"obs": "none"}
@@ -1640,7 +1645,7 @@ def test_transport_conditioning_of_an_input_only_dataset() -> None:
     target = _gridded_batch("data", 2, 1, 4)
     condition = {"data": torch.zeros(2, 1, 1, 1, 1)}
 
-    fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs = model._build_conditioning_kwargs(x, target, condition)
+    fwd_mapper_kwargs, processor_kwargs, bwd_mapper_kwargs, _ = model._build_conditioning_kwargs(x, target, condition)
 
     extra_cond, extra_hidden_cond = fwd_mapper_kwargs["extra"]["cond"]
     torch.testing.assert_close(extra_cond[:, 0], torch.tensor([0.0] * 3 + [1.0] * 3))

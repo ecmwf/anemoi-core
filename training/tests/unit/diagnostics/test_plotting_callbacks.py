@@ -152,6 +152,7 @@ def test_graph_trainable_features_plot_handles_noop_processor_graph_provider():
     model = DummyModel()
     model._graph_name_data = "data"
     model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = None
     model.decoder_graph_provider = None
     model.processor_graph_provider = NoOpGraphProvider()
@@ -171,6 +172,7 @@ def test_graph_trainable_features_plot_handles_noop_mapper_graph_providers():
     model = DummyModel()
     model._graph_name_data = "data"
     model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = NoOpGraphProvider()
     model.decoder_graph_provider = NoOpGraphProvider()
     model.processor_graph_provider = NoOpGraphProvider()
@@ -193,6 +195,7 @@ def test_graph_trainable_features_plot_handles_missing_dataset_key_in_provider_m
     model = DummyModel()
     model._graph_name_data = "data"
     model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = {"other": TrainableProvider()}
     model.decoder_graph_provider = {"other": TrainableProvider()}
     model.processor_graph_provider = None
@@ -200,6 +203,32 @@ def test_graph_trainable_features_plot_handles_missing_dataset_key_in_provider_m
     edge_modules = get_edge_trainable_modules(model, dataset_name="data")
 
     assert edge_modules == {}
+
+
+def test_graph_trainable_features_plot_handles_a_dataset_without_decoder():
+    class TrainableTensor:
+        trainable = object()
+
+    class TrainableProvider:
+        trainable = TrainableTensor()
+
+    class DummyModel:
+        pass
+
+    def no_decoder(dataset_name: str) -> str:
+        raise KeyError(dataset_name)
+
+    encoder_provider = TrainableProvider()
+    model = DummyModel()
+    model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = no_decoder
+    model.encoder_graph_provider = {"data": encoder_provider}
+    model.decoder_graph_provider = {"other": TrainableProvider()}
+    model.processor_graph_provider = None
+
+    edge_modules = get_edge_trainable_modules(model, dataset_name="data")
+
+    assert edge_modules == {("data", "hidden"): encoder_provider}
 
 
 def test_graph_trainable_features_plot_finds_processor_provider_by_hidden_mesh():
@@ -217,6 +246,7 @@ def test_graph_trainable_features_plot_finds_processor_provider_by_hidden_mesh()
 
     model = DummyModel()
     model.dataset2hidden = {"data": "hidden_a", "other": "hidden_b"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = None
     model.decoder_graph_provider = None
     model.processor_graph_provider = {"hidden_a": data_provider, "hidden_b": other_provider}

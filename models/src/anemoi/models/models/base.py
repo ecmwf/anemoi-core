@@ -30,6 +30,7 @@ from anemoi.models.layers.bounding import build_boundings
 from anemoi.models.layers.graph import NodeTrainableParameters
 from anemoi.models.layers.graph import StaticGraphGeometry
 from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
+from anemoi.models.models.staged_decoder import staged_decoder_node_sets
 from anemoi.models.models.target_features import DecodingTargetFeature
 from anemoi.models.models.target_features import create_decoding_target_features
 from anemoi.models.models.target_features import time_steps_per_node
@@ -104,6 +105,8 @@ class BaseGraphModel(nn.Module):
         # Gridded datasets live in the static graph; tabular ones are built per batch.
         self.is_dataset_static = {name: name in static_graph_data.node_types for name in self.dataset_names}
         self._build_hidden_node_routing()
+        # Named node sets each staged decoder maps onto (see ``StagedBackwardMapper``), by decoder name.
+        self.decoder_node_sets = staged_decoder_node_sets(model_config.decoders, static_graph_data.node_types)
         # The model does not keep the static graph: it builds its layers from it below, and keeps only
         # what the forward pass reads from it (node coordinates and counts).
         self.static_graph_geometry = StaticGraphGeometry(static_graph_data, self._static_coordinate_node_names())
@@ -157,6 +160,7 @@ class BaseGraphModel(nn.Module):
           static graph as ``_graph_data``. The geometry is built from it, and the graph is
           dropped. If the checkpoint was saved without the graph (``_graph_data`` is
           ``None``), the geometry has to be restored with :meth:`restore_graph_geometry`.
+        - To ensure compatibility, we set ``decoder_node_sets`` to ``{}`` when missing.
 
         Parameters
         ----------
@@ -170,6 +174,8 @@ class BaseGraphModel(nn.Module):
             if isinstance(self._graph_name_hidden, str) and isinstance(provider, nn.Module):
                 if not isinstance(provider, nn.ModuleDict):
                     self._modules["processor_graph_provider"] = nn.ModuleDict({self._graph_name_hidden: provider})
+        if "decoder_node_sets" not in self.__dict__:
+            self.decoder_node_sets = {}
 
         graph = self.__dict__.pop("_graph_data", None)
         if "static_graph_geometry" not in self.__dict__ and graph is not None:
@@ -199,14 +205,17 @@ class BaseGraphModel(nn.Module):
         return list(self.hidden_names)
 
     def _static_coordinate_node_names(self) -> list[str]:
-        """Node sets whose coordinates the model keeps: the hidden meshes, and the gridded datasets' grids.
+        """Node sets whose coordinates the model keeps.
 
-        The forward pass starts the hidden latents from the hidden coordinates. A gridded
-        dataset's grid is where a spatial pre-processor projects its source onto.
+        These are the hidden meshes, the gridded datasets' grids and the node sets the staged decoders map
+        onto. The forward pass starts the hidden latents from the hidden coordinates, and a staged decoder
+        builds the features of the node sets it maps onto from their coordinates. A gridded dataset's grid is
+        where a spatial pre-processor projects its source onto.
         """
         is_static = getattr(self, "is_dataset_static", {})
         gridded = [name for name in self.dataset_names if is_static.get(name, True)]
-        return [*self._hidden_node_sets(), *gridded]
+        staged = [name for names in self.decoder_node_sets.values() for name in names]
+        return list(dict.fromkeys([*self._hidden_node_sets(), *gridded, *staged]))
 
     @property
     def graph_geometry(self) -> StaticGraphGeometry:
@@ -225,7 +234,12 @@ class BaseGraphModel(nn.Module):
             raise RuntimeError(msg)
         return geometry
 
+    def decoder_source_nodes(self, dataset_name: str) -> str:
+        """The node set the decoder of ``dataset_name`` maps onto its nodes from: here its hidden mesh."""
+        return self.dataset2hidden[dataset_name]
+
     def _hidden_coordinates(self, hidden_name: str | None = None) -> torch.Tensor:
+        """Coordinates of a static node set the model keeps, by default the first hidden mesh."""
         hidden_name = self.hidden_names[0] if hidden_name is None else hidden_name
         return self.graph_geometry.coordinates(hidden_name)
 

@@ -9,6 +9,7 @@
 
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from typing import Optional
@@ -31,6 +32,7 @@ from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.graph_provider import BaseGraphProvider
+from anemoi.models.layers.graph_provider import NoOpGraphProvider
 from anemoi.models.layers.graph_provider import build_graph_provider
 from anemoi.models.layers.graph_provider import check_layer_edges
 from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET
@@ -38,6 +40,9 @@ from anemoi.models.layers.node_embedder import NoOpNodeEmbedder
 from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
 from anemoi.models.layers.processor import NoOpProcessor
 from anemoi.models.models import BaseGraphModel
+from anemoi.models.models.staged_decoder import StagedDecoderEdges
+from anemoi.models.models.staged_decoder import staged_decoder_layouts
+from anemoi.models.utils.config import COORDS_DIM
 from anemoi.utils.config import DotDict
 
 if TYPE_CHECKING:
@@ -178,6 +183,12 @@ def _check_layer_rows(layer: torch.nn.Module, label: str, dataset_name: str, is_
 
 class AnemoiModelEncProcDec(BaseGraphModel):
     """Message passing graph neural network."""
+
+    def __setstate__(self, state: dict) -> None:
+        """To ensure compatibility with older checkpoints, we set an empty ``decoder_stage_graph_provider``."""
+        super().__setstate__(state)
+        if "decoder_stage_graph_provider" not in self._modules:
+            self.decoder_stage_graph_provider = torch.nn.ModuleDict()
 
     def _configure_dynamic_node_attributes(self, dynamic_node_config: DotDict) -> None:
         """Instantiate runtime timedelta encoders for dynamic dataset nodes."""
@@ -382,7 +393,23 @@ class AnemoiModelEncProcDec(BaseGraphModel):
     def _build_decoding_graphproviders(
         self, decoders_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict
     ) -> None:
-        """Builds the graph providers for the decoding network."""
+        """Builds the graph providers for the decoding network.
+
+        ``decoder_graph_provider`` holds, for each target dataset, the edges of the mapper onto its
+        nodes, from the node set given by ``decoder_source_nodes``. The other stages of a staged decoder get their
+        edges from its ``StagedDecoderEdges`` in ``decoder_stage_graph_provider``.
+        """
+        layouts = staged_decoder_layouts(decoders_config)
+        self.decoder_stage_graph_provider = torch.nn.ModuleDict()
+        for decoder_name, layout in layouts.items():
+            routes = {
+                dataset_name: layout.route(self.dataset2hidden[dataset_name], dataset_name)
+                for dataset_name in self.decoder2datasets[decoder_name]
+            }
+            self.decoder_stage_graph_provider[decoder_name] = StagedDecoderEdges(
+                layout, routes, static_graph, dynamic_graph_config
+            )
+
         self.decoder_graph_provider = torch.nn.ModuleDict()
         for dataset_name in self.dataset_names:
             if dataset_name not in self.target_datasets:
@@ -391,14 +418,42 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 )
                 continue
 
-            decoder_config = decoders_config[self.dataset2decoder[dataset_name]]
-            hidden_name = self.dataset2hidden[dataset_name]
-            self.decoder_graph_provider[dataset_name] = build_graph_provider(
-                hidden_name, dataset_name, decoder_config.mapper, static_graph, dynamic_graph_config
-            )
+            decoder_name = self.dataset2decoder[dataset_name]
+            layout = layouts.get(decoder_name)
+            if layout is not None and not layout.target_mapper_reads_edges:
+                # As for the other stages of a staged decoder, a mapper that reads no edges gets none.
+                provider = NoOpGraphProvider()
+            else:
+                # The provider reads which edge attributes to use and how many values to learn per edge from the
+                # settings of the mapper onto the target nodes.
+                mapper_config = (
+                    layout.target_mapper_config if layout is not None else decoders_config[decoder_name].mapper
+                )
+                provider = build_graph_provider(
+                    self.decoder_source_nodes(dataset_name),
+                    dataset_name,
+                    mapper_config,
+                    static_graph,
+                    dynamic_graph_config,
+                )
+            self.decoder_graph_provider[dataset_name] = provider
+
+    def decoder_source_nodes(self, dataset_name: str) -> str:
+        """The node set the decoder of ``dataset_name`` maps onto its nodes from.
+
+        This is the hidden mesh, or for a staged decoder the node set before its mapper onto the target nodes.
+        """
+        decoder_name = self.dataset2decoder[dataset_name]
+        if decoder_name in self.decoder_stage_graph_provider:
+            return self.decoder_stage_graph_provider[decoder_name].target_source(dataset_name)
+        return super().decoder_source_nodes(dataset_name)
 
     def _build_decoding_networks(self, decoders_config: DotDict) -> None:
-        """Builds the decoding networks."""
+        """Builds the decoding networks.
+
+        Each stage of a staged decoder gets the number of features per edge from its graph providers and the
+        width of the node features of each named node set it maps onto.
+        """
         self.decoder = torch.nn.ModuleDict()
         for decoder_name, decoder_config in decoders_config.items():
             decoder_in_channels_dst = [self.target_dim[d] for d in self.decoder2datasets[decoder_name]]
@@ -417,6 +472,27 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 f"but got {decoder_edge_dims}."
             )
 
+            stage_kwargs = {}
+            stage_edges = (
+                self.decoder_stage_graph_provider[decoder_name] if decoder_name in self.decoder_node_sets else None
+            )
+            if stage_edges is not None:
+                # The stages get no node coordinates, so none of them may build its attention from node positions.
+                for index, stage in enumerate(decoder_config.mapper.stages):
+                    layer_config = stage.get("processor") or stage.get("mapper")
+                    if _uses_node_positions(layer_config):
+                        raise ValueError(
+                            f"Stage {index} of the decoder '{decoder_name}' uses node positions (neighbourhood "
+                            "attention or rotary embeddings), which the stages of a StagedBackwardMapper do not "
+                            "support yet."
+                        )
+                stage_kwargs = {
+                    "stage_edge_dims": stage_edges.edge_dims(),
+                    "node_channels": {
+                        name: COORDS_DIM + self.node_attributes.num_trainable_parameters.get(name, 0)
+                        for name in self.decoder_node_sets[decoder_name]
+                    },
+                }
             self.decoder[decoder_name] = instantiate(
                 decoder_config.mapper,
                 _recursive_=False,  # Avoids instantiation of layer_kernels here
@@ -424,6 +500,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 in_channels_dst=decoder_in_channels_dst[0],
                 out_channels_dst=decoder_output_channels_dst[0],
                 edge_dim=decoder_edge_dims[0],
+                **stage_kwargs,
                 **self._mapper_node_coords(
                     f"decoder '{decoder_name}'",
                     decoder_config.mapper,
@@ -431,18 +508,27 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                     dst_nodes=decoder_config.target_datasets,
                 ),
             )
-            for dataset_name in self.decoder2datasets[decoder_name]:
-                label = f"The decoder '{decoder_name}'"
-                check_layer_edges(
+            # A staged decoder checks each of its stages; a plain decoder is one mapper from the hidden mesh.
+            if stage_edges is not None:
+                stage_edges.check_stage_layers(
+                    decoder_name,
                     self.decoder[decoder_name],
-                    self.decoder_graph_provider[dataset_name],
-                    label,
-                    self.dataset2hidden[dataset_name],
-                    dataset_name,
+                    target_providers=self.decoder_graph_provider,
+                    tabular_datasets=[name for name, is_static in self.is_dataset_static.items() if not is_static],
                 )
-                _check_layer_rows(
-                    self.decoder[decoder_name], label, dataset_name, not self.is_dataset_static[dataset_name]
-                )
+            else:
+                for dataset_name in self.decoder2datasets[decoder_name]:
+                    label = f"The decoder '{decoder_name}'"
+                    check_layer_edges(
+                        self.decoder[decoder_name],
+                        self.decoder_graph_provider[dataset_name],
+                        label,
+                        self.dataset2hidden[dataset_name],
+                        dataset_name,
+                    )
+                    _check_layer_rows(
+                        self.decoder[decoder_name], label, dataset_name, not self.is_dataset_static[dataset_name]
+                    )
 
     def _build_networks(self, model_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict) -> None:
         """Builds the model components."""
@@ -781,19 +867,19 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         assembled_target: tuple[Tensor, Tensor, ShardSizes, tuple[int, ...] | None, Tensor | None],
         *,
         batch_size: int,
-        hidden_coordinates: Tensor,
-        hidden_coordinates_batched: Tensor,
-        hidden_batch_sizes: tuple[int, ...],
         shard_sizes_hidden: ShardSizes,
         edge_dtype: torch.dtype,
         keep_x_dst_sharded: bool,
         model_comm_group: ProcessGroup | None = None,
         mapper_kwargs: dict | None = None,
+        node_cond: Callable[[str], Tensor] | None = None,
     ) -> Tensor:
         """Decode the processed latent onto a dataset's target rows and return the decoder output.
 
         ``assembled_target`` is what ``_assemble_target`` returns (or rows built like it).
         ``mapper_kwargs`` are extra decoder arguments (e.g. the noise conditioning of a transport model).
+        A staged decoder also gets the edges of its other stages and the node features of the node sets it maps
+        onto; with ``node_cond``, which gives the conditioning on a named node set, also that conditioning.
         """
         target_coords, target_data_latent, shard_sizes_data, data_batch_sizes, data_timedeltas = assembled_target
         if target_coords.numel() == 0:
@@ -803,18 +889,27 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 dataset_name,
                 list(target_coords.shape),
             )
+        device = x_latent_proc.device
+        decoder_name = self.dataset2decoder[dataset_name]
 
-        graph_batch_kwargs = (
-            {"src_batch_sizes": hidden_batch_sizes, "dst_batch_sizes": data_batch_sizes}
-            if data_batch_sizes is not None
-            else {}
-        )
-        # Compute decoder edges using updated latent representation
+        def coordinates(node_name: str) -> Tensor:
+            return self._hidden_coordinates(node_name).to(device)
+
+        # Edges onto the target nodes, from the hidden mesh or the node set a staged decoder moves from. Tabular
+        # targets build them per batch, from one copy of the source nodes per sample and member.
+        source_coordinates = coordinates(self.decoder_source_nodes(dataset_name))
+        graph_batch_kwargs = {}
+        if data_batch_sizes is not None:
+            graph_batch_kwargs = {
+                "src_batch_sizes": (source_coordinates.shape[0],) * batch_size,
+                "dst_batch_sizes": data_batch_sizes,
+            }
+            source_coordinates = einops.repeat(source_coordinates, "n f -> (repeat n) f", repeat=batch_size)
         decoder_edge_attr, decoder_edge_index, dec_edge_shard_sizes = self.decoder_graph_provider[
             dataset_name
         ].get_edges(
             batch_size=batch_size,
-            src_coords=hidden_coordinates_batched if data_batch_sizes is not None else hidden_coordinates,
+            src_coords=source_coordinates,
             dst_coords=target_coords,
             dst_timedeltas=data_timedeltas,
             model_comm_group=model_comm_group,
@@ -828,7 +923,27 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             edges=dec_edge_shard_sizes,
         )
 
-        decoder_name = self.dataset2decoder[dataset_name]
+        mapper_kwargs = dict(mapper_kwargs or {})
+        if decoder_name in self.decoder_node_sets:
+            node_sets = self.decoder_node_sets[decoder_name]
+            mapper_kwargs["stage_edges"] = self.decoder_stage_graph_provider[decoder_name].stage_edges(
+                dataset_name,
+                coordinates=coordinates,
+                target_coords=target_coords,
+                data_timedeltas=data_timedeltas,
+                data_batch_sizes=data_batch_sizes,
+                batch_size=batch_size,
+                device=device,
+                dtype=edge_dtype,
+                model_comm_group=model_comm_group,
+            )
+            mapper_kwargs["node_inputs"] = {
+                name: self._static_node_features(name, batch_size, device, model_comm_group, dtype=edge_dtype)
+                for name in node_sets
+            }
+            if node_cond is not None:
+                mapper_kwargs["node_cond"] = {name: node_cond(name) for name in node_sets}
+
         return self.decoder[decoder_name](
             (x_latent_proc, target_data_latent),
             batch_size=batch_size,
@@ -837,8 +952,31 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             edge_index=decoder_edge_index,
             model_comm_group=model_comm_group,
             keep_x_dst_sharded=keep_x_dst_sharded,
-            **(mapper_kwargs or {}),
+            **mapper_kwargs,
         )
+
+    def _static_node_features(
+        self,
+        node_name: str,
+        batch_size: int,
+        device: torch.device,
+        model_comm_group: ProcessGroup | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> tuple[Tensor, ShardSizes]:
+        """Features of the nodes of a static node set, one copy per sample and member, split across the group.
+
+        Each node gets the sine and cosine of its coordinates and its learned node parameters, if any. With
+        ``dtype`` the features are cast to it.
+        """
+        coordinates = self._hidden_coordinates(node_name).to(device)
+        features = einops.repeat(latlons_to_sincos(coordinates), "n f -> (repeat n) f", repeat=batch_size)
+        trainable_parameters = self.node_attributes(node_name, batch_size=batch_size)
+        if trainable_parameters is not None:
+            features = torch.cat([features, trainable_parameters], dim=-1)
+        if dtype is not None:
+            features = features.to(dtype)
+        shard_sizes = get_shard_sizes(features, 0, model_comm_group)
+        return shard_tensor(features, 0, shard_sizes, model_comm_group), shard_sizes
 
     def _initial_hidden_latent(
         self,
@@ -853,15 +991,9 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         Returns the mesh coordinates, the latent (sharded across the model group) and its shard sizes.
         """
         hidden_coordinates = self._hidden_coordinates(hidden_name).to(device)
-        x_hidden_latent = latlons_to_sincos(hidden_coordinates)
-        x_hidden_latent = einops.repeat(x_hidden_latent, "n f -> (repeat n) f", repeat=batch_size)
-
-        hidden_trainable_parameters = self.node_attributes(hidden_name, batch_size=batch_size)
-        if hidden_trainable_parameters is not None:
-            x_hidden_latent = torch.cat([x_hidden_latent, hidden_trainable_parameters], dim=-1)
-
-        shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group)
-        x_hidden_latent = shard_tensor(x_hidden_latent, 0, shard_sizes_hidden, model_comm_group)
+        x_hidden_latent, shard_sizes_hidden = self._static_node_features(
+            hidden_name, batch_size, device, model_comm_group
+        )
         return hidden_coordinates, x_hidden_latent, shard_sizes_hidden
 
     @staticmethod
@@ -1130,9 +1262,6 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 x_latent_proc,
                 (target_coords, target_data_latent, shard_sizes_data, data_batch_sizes, data_timedeltas),
                 batch_size=batch_size,
-                hidden_coordinates=hidden_coordinates,
-                hidden_coordinates_batched=hidden_coordinates_batched,
-                hidden_batch_sizes=hidden_batch_sizes,
                 shard_sizes_hidden=shard_sizes_hidden,
                 edge_dtype=x_latent.dtype,
                 keep_x_dst_sharded=in_out_sharded[dataset_name],  # keep x_out sharded iff in_out_sharded
