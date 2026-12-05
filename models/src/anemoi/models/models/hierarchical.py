@@ -20,6 +20,7 @@ from anemoi.graphs.create import HeteroData
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.layers.graph_provider import BaseGraphProvider
+from anemoi.models.layers.graph_provider import build_graph_provider
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.models.utils.config import COORDS_DIM
 from anemoi.utils.config import DotDict
@@ -60,7 +61,7 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
             self.up_level_processor = nn.ModuleDict()
             self.up_level_processor_graph_providers = nn.ModuleDict()
             for nodes_name in hidden_names[:-1]:
-                self.down_level_processor_graph_providers[nodes_name] = self._create_graph_provider(
+                self.down_level_processor_graph_providers[nodes_name] = build_graph_provider(
                     nodes_name, nodes_name, model_config.processor, static_graph, dynamic_graph_config
                 )
                 self.down_level_processor[nodes_name] = instantiate(
@@ -74,7 +75,7 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
                     ),
                 )
 
-                self.up_level_processor_graph_providers[nodes_name] = self._create_graph_provider(
+                self.up_level_processor_graph_providers[nodes_name] = build_graph_provider(
                     nodes_name, nodes_name, model_config.processor, static_graph, dynamic_graph_config
                 )
                 self.up_level_processor[nodes_name] = instantiate(
@@ -92,7 +93,7 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
         last_level = hidden_names[-1]
         self.processor_graph_provider = nn.ModuleDict(
             {
-                last_level: self._create_graph_provider(
+                last_level: build_graph_provider(
                     last_level, last_level, model_config.processor, static_graph, dynamic_graph_config
                 )
             }
@@ -109,7 +110,7 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
         self.upscale = nn.ModuleDict()
         self.upscale_graph_providers = nn.ModuleDict()
         for src_nodes_name, dst_nodes_name in zip(hidden_names[:-1], hidden_names[1:]):
-            self.upscale_graph_providers[src_nodes_name] = self._create_graph_provider(
+            self.upscale_graph_providers[src_nodes_name] = build_graph_provider(
                 src_nodes_name, dst_nodes_name, model_config.upscale_mapper, static_graph, dynamic_graph_config
             )
             self.upscale[src_nodes_name] = instantiate(
@@ -136,7 +137,7 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
         self.downscale = nn.ModuleDict()
         self.downscale_graph_providers = nn.ModuleDict()
         for dst_nodes_name, src_nodes_name in zip(hidden_names[:-1], hidden_names[1:]):
-            self.downscale_graph_providers[dst_nodes_name] = self._create_graph_provider(
+            self.downscale_graph_providers[dst_nodes_name] = build_graph_provider(
                 src_nodes_name, dst_nodes_name, model_config.downscale_mapper, static_graph, dynamic_graph_config
             )
             self.downscale[dst_nodes_name] = instantiate(

@@ -1448,3 +1448,48 @@ def test_sample_plot_fn_global_non_equirectangular_projection_does_not_crash(pro
     assert fig is not None
     fig.clear()
     plt.close(fig)
+
+
+def test_graph_feature_plots_handle_different_feature_counts():
+    # Node and edge sets can carry different numbers of learned features, e.g. two meshes with different
+    # trainable sizes.
+    import matplotlib as mpl
+
+    mpl.use("Agg")
+    from types import SimpleNamespace
+
+    import torch
+
+    from anemoi.training.diagnostics.evaluation.plotting.graph import plot_graph_edge_features
+    from anemoi.training.diagnostics.evaluation.plotting.graph import plot_graph_node_features
+
+    generator = torch.Generator().manual_seed(0)
+    coordinates = {
+        "hidden": torch.rand(6, 2, generator=generator),
+        "mesh": torch.rand(4, 2, generator=generator),
+    }
+    node_figure = plot_graph_node_features(
+        None,
+        {"hidden": torch.rand(6, 3, generator=generator), "mesh": torch.rand(4, 1, generator=generator)},
+        node_coordinates=coordinates,
+    )
+    titles = [ax.get_title() for ax in node_figure.axes if ax.get_title()]
+    assert titles == [f"hidden trainable feature #{i}" for i in (1, 2, 3)] + ["mesh trainable feature #1"]
+
+    def edges(num_features: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            edge_index_base=torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]]),
+            trainable=SimpleNamespace(trainable=torch.rand(4, num_features, generator=generator)),
+        )
+
+    edge_figure = plot_graph_edge_features(
+        None,
+        {("hidden", "mesh"): edges(2), ("mesh", "mesh"): edges(1)},
+        node_coordinates=coordinates,
+    )
+    titles = [ax.get_title() for ax in edge_figure.axes if ax.get_title()]
+    assert titles == [
+        "hidden -> mesh trainable feature #1",
+        "hidden -> mesh trainable feature #2",
+        "mesh -> mesh trainable feature #1",
+    ]

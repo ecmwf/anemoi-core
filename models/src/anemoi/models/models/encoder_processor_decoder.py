@@ -18,7 +18,6 @@ import torch
 from hydra.utils import instantiate
 from torch import Tensor
 from torch.distributed.distributed_c10d import ProcessGroup
-from torch_geometric.data.storage import EdgeStorage
 
 from anemoi.graphs.create import HeteroData
 from anemoi.models.data.batch import Batch
@@ -32,7 +31,8 @@ from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.graph_provider import BaseGraphProvider
-from anemoi.models.layers.graph_provider import create_graph_provider
+from anemoi.models.layers.graph_provider import build_graph_provider
+from anemoi.models.layers.graph_provider import check_layer_edges
 from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET
 from anemoi.models.layers.node_embedder import NoOpNodeEmbedder
 from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
@@ -161,14 +161,19 @@ class EncoderSource:
     shard_info: BipartiteGraphShardInfo
 
 
-def _edges_or_none(graph: HeteroData, edge_type: tuple[str, str, str]) -> EdgeStorage | None:
-    """Return the edges of ``edge_type``, or ``None`` if the graph has none.
+def _check_layer_rows(layer: torch.nn.Module, label: str, dataset_name: str, is_tabular: bool) -> None:
+    """Refuse a layer that needs the same number of rows in every sample on a tabular dataset.
 
-    A missing edge set means an edge-less layer (``create_graph_provider`` then returns a
-    ``NoOpGraphProvider``). Indexing a ``HeteroData`` with a missing edge type would add an
-    empty one to the graph, so the type is checked first.
+    Such a layer (its class sets ``needs_equal_rows_per_sample``) splits the rows into equal blocks, one per
+    sample. The number of observations of a tabular dataset varies between samples, so one sample would see the
+    rows of another, or the rows would not split evenly.
     """
-    return graph[edge_type] if edge_type in graph.edge_types else None
+    if is_tabular and getattr(layer, "needs_equal_rows_per_sample", False):
+        raise ValueError(
+            f"{label} is a {type(layer).__name__}, whose attention needs the same number of rows in every sample, "
+            f"but runs on {dataset_name!r}, a tabular dataset whose number of observations varies between "
+            "samples; use a graph or point-wise mapper there."
+        )
 
 
 class AnemoiModelEncProcDec(BaseGraphModel):
@@ -306,25 +311,18 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                     dst_nodes=[self.dataset2hidden[d] for d in self.encoder2datasets[encoder_name]],
                 ),
             )
-
-    @staticmethod
-    def _create_graph_provider(
-        src_name: str,
-        dst_name: str,
-        layer_config: DotDict,
-        static_graph: HeteroData,
-        dynamic_graph_config: DotDict,
-    ) -> BaseGraphProvider:
-        """Build the graph provider for the edges from ``src_name`` to ``dst_name`` of the layer ``layer_config``."""
-        edge_type = (src_name, "to", dst_name)
-        return create_graph_provider(
-            graph=_edges_or_none(static_graph, edge_type),
-            edge_attribute_names=layer_config.get("sub_graph_edge_attributes"),
-            **dynamic_graph_config.get(edge_type, {}),
-            src_size=static_graph[src_name].num_nodes,
-            dst_size=static_graph[dst_name].num_nodes,
-            trainable_size=layer_config.get("trainable_size", 0),
-        )
+            for dataset_name in self.encoder2datasets[encoder_name]:
+                label = f"The encoder '{encoder_name}'"
+                check_layer_edges(
+                    self.encoder[encoder_name],
+                    self.encoder_graph_provider[dataset_name],
+                    label,
+                    dataset_name,
+                    self.dataset2hidden[dataset_name],
+                )
+                _check_layer_rows(
+                    self.encoder[encoder_name], label, dataset_name, not self.is_dataset_static[dataset_name]
+                )
 
     def _build_encoding_graphproviders(
         self, encoders_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict
@@ -340,12 +338,10 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 continue
 
             encoder_config = encoders_config[self.dataset2encoder[dataset_name]]
-            self.encoder_graph_provider[dataset_name] = self._create_graph_provider(
-                dataset_name,
-                self.dataset2hidden[dataset_name],
-                encoder_config.mapper,
-                static_graph,
-                dynamic_graph_config,
+            hidden_name = self.dataset2hidden[dataset_name]
+
+            self.encoder_graph_provider[dataset_name] = build_graph_provider(
+                dataset_name, hidden_name, encoder_config.mapper, static_graph, dynamic_graph_config
             )
 
     def _build_processing_graphproviders(
@@ -355,7 +351,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         self.processor_graph_provider = torch.nn.ModuleDict()
         for hidden_name in self.hidden_names:
-            self.processor_graph_provider[hidden_name] = self._create_graph_provider(
+            self.processor_graph_provider[hidden_name] = build_graph_provider(
                 hidden_name, hidden_name, processor_config, static_graph, dynamic_graph_config
             )
 
@@ -372,6 +368,8 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             edge_dim=processor_edge_dim,
             **self._processor_node_coords("processor", processor_config, nodes=self.hidden_names),
         )
+        for hidden_name, provider in self.processor_graph_provider.items():
+            check_layer_edges(self.processor, provider, "The processor", hidden_name, hidden_name)
 
         assert (
             isinstance(self.processor, NoOpProcessor)
@@ -394,12 +392,9 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 continue
 
             decoder_config = decoders_config[self.dataset2decoder[dataset_name]]
-            self.decoder_graph_provider[dataset_name] = self._create_graph_provider(
-                self.dataset2hidden[dataset_name],
-                dataset_name,
-                decoder_config.mapper,
-                static_graph,
-                dynamic_graph_config,
+            hidden_name = self.dataset2hidden[dataset_name]
+            self.decoder_graph_provider[dataset_name] = build_graph_provider(
+                hidden_name, dataset_name, decoder_config.mapper, static_graph, dynamic_graph_config
             )
 
     def _build_decoding_networks(self, decoders_config: DotDict) -> None:
@@ -436,6 +431,18 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                     dst_nodes=decoder_config.target_datasets,
                 ),
             )
+            for dataset_name in self.decoder2datasets[decoder_name]:
+                label = f"The decoder '{decoder_name}'"
+                check_layer_edges(
+                    self.decoder[decoder_name],
+                    self.decoder_graph_provider[dataset_name],
+                    label,
+                    self.dataset2hidden[dataset_name],
+                    dataset_name,
+                )
+                _check_layer_rows(
+                    self.decoder[decoder_name], label, dataset_name, not self.is_dataset_static[dataset_name]
+                )
 
     def _build_networks(self, model_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict) -> None:
         """Builds the model components."""
