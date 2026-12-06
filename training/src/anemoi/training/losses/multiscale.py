@@ -28,8 +28,16 @@ from anemoi.models.layers.graph_provider import ProjectionGraphProvider
 from anemoi.models.layers.sparse_projector import SparseProjector
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.base import BaseLossWrapper
+from anemoi.training.losses.variable_mapper import LossVariableMapper
+from anemoi.training.utils.enums import TensorDim
 
 LOGGER = logging.getLogger(__name__)
+
+# One scale of the multiscale loss: no smoothing (None), one smoothing matrix,
+# or a chain of matrices applied in order (e.g. fine grid -> coarse grid -> fine grid).
+SmoothingOperator = ProjectionGraphProvider | list[ProjectionGraphProvider] | None
+
+_MASK_SCALER_DIMS = (TensorDim.BATCH_SIZE, TensorDim.GRID, TensorDim.VARIABLE)
 
 
 class MultiscaleLossWrapper(BaseLossWrapper):
@@ -48,6 +56,9 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         autocast: bool = False,
         sparse_projector_num_chunks: int = 1,
         ignore_nans: bool = False,
+        masked_smoothing: bool = False,
+        mask_scaler_name: str = "nan_mask_weights",
+        mask_min_weight: float = 1.0e-6,
         # Deprecated: pass loss_matrices_path / loss_matrices inside multiscale_config instead.
         loss_matrices_path: Path | str | None = None,
         loss_matrices: list[Path | str] | None = None,
@@ -73,6 +84,15 @@ class MultiscaleLossWrapper(BaseLossWrapper):
                     - filter_4x.npz
                     - null            # full resolution
 
+              An entry may also be a list of filenames. The matrices are then
+              applied in order, as a chain. This gives coarse scales cheaply,
+              for example by going to a coarse grid and back::
+
+                  loss_matrices:
+                    - [filter_n320_8x.npz, N320-O32.npz, filter_o32_2x.npz, O32-N320.npz]
+                    - filter_n320_8x.npz
+                    - null
+
             - **On-the-fly mode** provide a compact geometric-progression spec
               or an explicit ``smoothers`` mapping (passed to
               ``_expand_smoother_config``)::
@@ -94,6 +114,20 @@ class MultiscaleLossWrapper(BaseLossWrapper):
             ``1`` means processing all fields in one go.
         ignore_nans : bool
             Passed to :class:`BaseLoss`; ignored by the wrapper itself.
+        masked_smoothing : bool
+            If True, smooth with normalised convolution, ``m * S(m * x) / S(m)``,
+            where ``m`` is the mask scaler named by ``mask_scaler_name``. This
+            is applied identically to the prediction and the target. Masked
+            points (e.g. land, seafloor) then never enter the smoothed fields,
+            so no gradient reaches them, and kernels near the mask edge are
+            renormalised over unmasked neighbours. The mask scaler must be
+            listed in the ``scalers`` of ``per_scale_loss``. Default False.
+        mask_scaler_name : str
+            Name of the (BATCH, GRID, VARIABLE) scaler used as the mask ``m``.
+            Default ``nan_mask_weights``.
+        mask_min_weight : float
+            With masked smoothing, points where ``S(m)`` is at or below this
+            value have no unmasked neighbours and are set to zero.
         loss_matrices_path : Path | str | None
             Deprecated.  Pass inside *multiscale_config* instead.
         loss_matrices : list[Path | str] | None
@@ -128,6 +162,17 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         self.mloss = None
         self.projector = SparseProjector(autocast=autocast)
         self.sparse_projector_num_chunks = sparse_projector_num_chunks
+        self.masked_smoothing = masked_smoothing
+        self.mask_scaler_name = mask_scaler_name
+        self.mask_min_weight = mask_min_weight
+        # Unweighted loss of each scale (band) from the last forward call, detached.
+        # Read by the validation-metric code to log one value per band.
+        self.last_scale_losses: list[torch.Tensor] | None = None
+        if masked_smoothing:
+            LOGGER.info(
+                "Multiscale loss: masked (normalised-convolution) smoothing using scaler '%s'.",
+                mask_scaler_name,
+            )
 
     @property
     def needs_shard_layout_info(self) -> bool:
@@ -142,7 +187,7 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         multiscale_config: object | None,
         graph_data: HeteroData | None,
         data_node_name: str,
-    ) -> list[ProjectionGraphProvider | None]:
+    ) -> list[SmoothingOperator]:
         """Load smoothing matrices for multi-scale loss computation.
 
         Dispatches to file mode when *multiscale_config* contains a
@@ -218,30 +263,67 @@ class MultiscaleLossWrapper(BaseLossWrapper):
     def _load_file_smoothing_matrices(
         self,
         loss_matrices_path: Path | str | None,
-        loss_matrices: list[Path | str] | None,
-    ) -> list[ProjectionGraphProvider | None]:
-        """Create file-backed projection providers from serialized sparse matrices."""
+        loss_matrices: list[Path | str | list[Path | str] | None] | None,
+    ) -> list[SmoothingOperator]:
+        """Create file-backed projection providers from serialized sparse matrices.
+
+        Each entry is a filename, ``None`` (no smoothing), or a list of
+        filenames applied in order as a chain.
+        """
         if not loss_matrices:
             LOGGER.info("No smoothing files specified, using single scale without smoothing")
             return [None]
 
-        smoothing_matrices: list[ProjectionGraphProvider | None] = []
-        for filename in loss_matrices:
+        smoothing_matrices: list[SmoothingOperator] = []
+        for entry in loss_matrices:
             # Skip None, False, or the string "None"
-            if filename is None or filename is False or filename == "None":
+            if entry is None or entry is False or entry == "None":
                 smoothing_matrices.append(None)
                 LOGGER.info("Loss smoothing: %s", None)
                 continue
 
-            file_path = Path(filename) if loss_matrices_path is None else Path(loss_matrices_path, filename)
-            provider = ProjectionGraphProvider(
-                file_path=file_path,
-                row_normalize=False,
-            )
+            if isinstance(entry, list | tuple):
+                chain = [self._load_file_provider(loss_matrices_path, filename) for filename in entry]
+                self._check_chain(chain, entry)
+                smoothing_matrices.append(chain)
+                LOGGER.info(
+                    "Loss smoothing (chain of %d): %s",
+                    len(chain),
+                    " -> ".join(str(tuple(p.projection_matrix.shape)) for p in chain),
+                )
+                continue
+
+            provider = self._load_file_provider(loss_matrices_path, entry)
             smoothing_matrices.append(provider)
             LOGGER.info("Loss smoothing: %s", provider.get_edges().shape)
 
         return smoothing_matrices
+
+    @staticmethod
+    def _load_file_provider(loss_matrices_path: Path | str | None, filename: Path | str) -> ProjectionGraphProvider:
+        file_path = Path(filename) if loss_matrices_path is None else Path(loss_matrices_path, filename)
+        return ProjectionGraphProvider(file_path=file_path, row_normalize=False)
+
+    @staticmethod
+    def _check_chain(chain: list[ProjectionGraphProvider], filenames: list) -> None:
+        """A chain must map the grid back onto itself, with matching inner sizes."""
+        if not chain:
+            msg = "An empty list is not a valid loss_matrices entry; use null for no smoothing."
+            raise ValueError(msg)
+        shapes = [tuple(p.projection_matrix.shape) for p in chain]
+        for k in range(1, len(shapes)):
+            if shapes[k][1] != shapes[k - 1][0]:
+                msg = (
+                    f"Loss matrix chain {filenames}: matrix {k} has {shapes[k][1]} input nodes but "
+                    f"matrix {k - 1} outputs {shapes[k - 1][0]} nodes. Shapes (out, in): {shapes}."
+                )
+                raise ValueError(msg)
+        if shapes[-1][0] != shapes[0][1]:
+            msg = (
+                f"Loss matrix chain {filenames} must map the grid back onto itself, "
+                f"but goes from {shapes[0][1]} to {shapes[-1][0]} nodes. Shapes (out, in): {shapes}."
+            )
+            raise ValueError(msg)
 
     def _prepare_for_smoothing(
         self,
@@ -301,21 +383,127 @@ class MultiscaleLossWrapper(BaseLossWrapper):
             channel_shard_sizes_y,
         )
 
-    def _smooth_for_loss(self, x: torch.Tensor, y: torch.Tensor, i: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply smoothing matrix to predictions and targets for loss computation."""
-        if self.smoothing_matrices[i] is not None:
-            projection_matrix = self.smoothing_matrices[i].get_edges(device=x.device)
+    def _project(self, x: torch.Tensor, operator: SmoothingOperator) -> torch.Tensor:
+        """Apply one smoothing operator (None, a matrix, or a chain of matrices)."""
+        if operator is None:
+            return x
+        chain = operator if isinstance(operator, list) else [operator]
+        for provider in chain:
             x = self.projector(
                 x,
-                projection_matrix,
+                provider.get_edges(device=x.device),
                 num_chunks=self.sparse_projector_num_chunks,
             )
-            y = self.projector(
-                y,
-                projection_matrix,
-                num_chunks=self.sparse_projector_num_chunks,
+        return x
+
+    def _masked_project(self, x_masked: torch.Tensor, mask: torch.Tensor, operator: SmoothingOperator) -> torch.Tensor:
+        """Normalised convolution ``m * S(m * x) / S(m)``; ``x_masked`` is already ``m * x``."""
+        if operator is None:
+            return x_masked
+        numerator = self._project(x_masked, operator)
+        denominator = self._project(mask, operator)
+        valid = denominator > self.mask_min_weight
+        smoothed = numerator / denominator.clamp_min(self.mask_min_weight)
+        return torch.where(valid, smoothed, torch.zeros_like(smoothed)) * mask
+
+    def _smooth_for_loss(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        i: int,
+        x_mask: torch.Tensor | None = None,
+        y_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply smoothing matrix to predictions and targets for loss computation.
+
+        With masks given, ``x`` and ``y`` must already be multiplied by them,
+        and the normalised convolution is used.
+        """
+        operator = self.smoothing_matrices[i]
+        if x_mask is None:
+            return self._project(x, operator), self._project(y, operator)
+        return self._masked_project(x, x_mask, operator), self._masked_project(y, y_mask, operator)
+
+    def _align_mask_variables(
+        self,
+        mask: torch.Tensor,
+        n_vars: int,
+        layout: object | None,
+        role: str,
+    ) -> torch.Tensor:
+        """Return the mask with one column per variable of a tensor in the given layout.
+
+        The mask scaler stores one column per variable of the loss (after the
+        LossVariableMapper's selection). Predictions and targets carry other
+        layouts (e.g. MODEL_OUTPUT and DATA_FULL), so the columns are placed at
+        the matching positions. Variables outside the loss get a mask of 1;
+        the mapper drops them before the loss is computed.
+        """
+        n_mask = mask.shape[-1]
+        if n_mask == 1:
+            return mask.expand(*mask.shape[:-1], n_vars)
+
+        if isinstance(self.loss, LossVariableMapper) and layout is not None:
+            mapper = self.loss
+            layout = mapper._to_layout(layout, layout_name=f"{role}_layout")
+            lookup = mapper.predicted_indices_by_layout if role == "pred" else mapper.target_indices_by_layout
+            indices = lookup[layout]
+            if len(indices) == n_mask:
+                aligned = torch.ones(*mask.shape[:-1], n_vars, dtype=mask.dtype, device=mask.device)
+                aligned[..., torch.as_tensor(indices, device=mask.device, dtype=torch.long)] = mask
+                return aligned
+
+        if n_mask == n_vars:
+            return mask
+
+        msg = (
+            f"Cannot align mask scaler '{self.mask_scaler_name}' with {n_mask} variables to the {role} "
+            f"tensor with {n_vars} variables (layout {layout})."
+        )
+        raise ValueError(msg)
+
+    def _get_masks(
+        self,
+        y_pred_ens: torch.Tensor,
+        y: torch.Tensor,
+        grid_shard_slice: slice | None,
+        pred_layout: object | None,
+        target_layout: object | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build (batch, grid, variable) masks for the prediction and target, in their layouts.
+
+        The grid dimension matches the input tensors: the local shard if the
+        model is grid-sharded, otherwise the full grid.
+        """
+        if self.mask_scaler_name not in self.scaler:
+            msg = (
+                f"masked_smoothing is on, but the loss has no '{self.mask_scaler_name}' scaler. "
+                f"Add '{self.mask_scaler_name}' to the scalers of per_scale_loss."
             )
-        return x, y
+            raise ValueError(msg)
+        dims = tuple(int(d) for d in self.scaler.tensors[self.mask_scaler_name][0])
+        if dims != tuple(int(d) for d in _MASK_SCALER_DIMS):
+            msg = f"Mask scaler '{self.mask_scaler_name}' must act on (BATCH, GRID, VARIABLE), got dims {dims}."
+            raise ValueError(msg)
+
+        mask = self.scaler.get_scaler_tensor(self.mask_scaler_name).to(device=y.device)
+        n_grid = y.shape[-2]
+        if mask.shape[1] not in (1, n_grid):
+            if grid_shard_slice is not None and mask.shape[1] >= grid_shard_slice.stop:
+                mask = mask[:, grid_shard_slice]
+            else:
+                msg = (
+                    f"Mask scaler '{self.mask_scaler_name}' has {mask.shape[1]} grid points, "
+                    f"but the tensors have {n_grid}."
+                )
+                raise ValueError(msg)
+
+        batch_size = y.shape[0]
+        pred_mask = self._align_mask_variables(mask, y_pred_ens.shape[-1], pred_layout, "pred")
+        target_mask = self._align_mask_variables(mask, y.shape[-1], target_layout, "target")
+        pred_mask = pred_mask.expand(batch_size, n_grid, y_pred_ens.shape[-1]).to(y_pred_ens.dtype).contiguous()
+        target_mask = target_mask.expand(batch_size, n_grid, y.shape[-1]).to(y.dtype).contiguous()
+        return pred_mask, target_mask
 
     def forward(
         self,
@@ -334,6 +522,16 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         channel_shard_sizes_pred = None
         channel_shard_sizes_y = None
         is_model_sharded = grid_shard_sizes is not None
+
+        pred_mask = target_mask = None
+        if self.masked_smoothing:
+            pred_mask, target_mask = self._get_masks(
+                y_pred_ens,
+                y,
+                grid_shard_slice,
+                kwargs.get("pred_layout"),
+                kwargs.get("target_layout"),
+            )
         if is_model_sharded:
             # go to full sequence dimension for smoothing
             (
@@ -347,19 +545,35 @@ class MultiscaleLossWrapper(BaseLossWrapper):
                 group,
                 grid_shard_sizes,
             )
+            if self.masked_smoothing:
+                # Same grid-sharded -> channel-sharded transpose as the data. The masks
+                # have the same number of channels, so the channel split matches.
+                pred_mask = all_to_all_transpose(pred_mask, -1, channel_shard_sizes_pred, -2, grid_shard_sizes, group)
+                target_mask = all_to_all_transpose(target_mask, -1, channel_shard_sizes_y, -2, grid_shard_sizes, group)
         else:
             y_pred_ens_for_smooth = y_pred_ens
             y_for_smooth = y
 
+        if self.masked_smoothing:
+            # (b, g, v) -> (b, 1, 1, g, v) to broadcast over time and ensemble.
+            pred_mask = pred_mask[:, None, None]
+            target_mask = target_mask[:, None, None]
+            # m * x. Non-finite values (e.g. NaNs restored by post-processing in
+            # validation) are zeroed first, so they cannot spread through S.
+            y_pred_ens_for_smooth = torch.nan_to_num(y_pred_ens_for_smooth, nan=0.0, posinf=0.0, neginf=0.0) * pred_mask
+            y_for_smooth = torch.nan_to_num(y_for_smooth, nan=0.0, posinf=0.0, neginf=0.0) * target_mask
+
         weighted_losses = []
+        scale_losses = []
         prev_y_pred_ens = None
         prev_y = None
         for i, (weight, provider) in enumerate(zip(self.weights, self.smoothing_matrices, strict=True)):
             if LOGGER.isEnabledFor(logging.DEBUG):
+                chain = provider if isinstance(provider, list) else [provider]
                 LOGGER.debug(
                     "Loss: %s %s",
                     i,
-                    provider.projection_matrix.shape if provider is not None else None,
+                    [p.projection_matrix.shape if p is not None else None for p in chain],
                 )
 
             # smooth the predictions and the truth for loss computation
@@ -367,6 +581,8 @@ class MultiscaleLossWrapper(BaseLossWrapper):
                 y_pred_ens_for_smooth,
                 y_for_smooth,
                 i,
+                pred_mask,
+                target_mask,
             )
 
             if is_model_sharded:
@@ -405,20 +621,21 @@ class MultiscaleLossWrapper(BaseLossWrapper):
                 else {}
             )
             # compute the loss
-            weighted_losses.append(
-                weight
-                * self.loss(
-                    y_pred_ens_tmp,
-                    y_tmp,
-                    squash=squash,
-                    scaler_indices=scaler_indices,
-                    without_scalers=without_scalers,
-                    grid_shard_slice=grid_shard_slice,
-                    group=group,
-                    **sharding_kwargs,
-                    **kwargs,
-                ),
+            scale_loss = self.loss(
+                y_pred_ens_tmp,
+                y_tmp,
+                squash=squash,
+                scaler_indices=scaler_indices,
+                without_scalers=without_scalers,
+                grid_shard_slice=grid_shard_slice,
+                group=group,
+                **sharding_kwargs,
+                **kwargs,
             )
+            scale_losses.append(scale_loss.detach())
+            weighted_losses.append(weight * scale_loss)
+
+        self.last_scale_losses = scale_losses
 
         # The scale dimension is internal to this wrapper. Return the same
         # scalar or per-variable shape as the wrapped loss.

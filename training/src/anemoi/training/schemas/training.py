@@ -398,7 +398,8 @@ class MultiscaleConfigDiskSchema(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     loss_matrices_path: str | None = None
-    loss_matrices: list[str | None]
+    loss_matrices: list[str | list[str] | None]
+    "One entry per scale, coarsest first: a filename, null (no smoothing), or a list of filenames applied in order."
     scalers: list[str] | None = None
     "Scalers to apply to the wrapped loss (delegated to inner per_scale_loss)."
 
@@ -478,9 +479,15 @@ class MultiScaleLossSchema(BaseModel):
     weights: list[float]
     multiscale_config: MultiscaleConfigDiskSchema | MultiscaleConfigOnTheFlySchema | None = None
     sparse_projector_num_chunks: PositiveInt = 1
+    masked_smoothing: bool = False
+    "Smooth with normalised convolution m*S(m*x)/S(m), m being the mask scaler (e.g. land/seafloor mask)."
+    mask_scaler_name: str = "nan_mask_weights"
+    "Name of the (BATCH, GRID, VARIABLE) mask scaler used when masked_smoothing is True."
+    mask_min_weight: NonNegativeFloat = 1.0e-6
+    "With masked_smoothing, points where S(m) is at or below this value are set to zero."
     # Deprecated: pass inside multiscale_config instead.
     loss_matrices_path: str | None = None
-    loss_matrices: list[str | None] | None = None
+    loss_matrices: list[str | list[str] | None] | None = None
 
     @field_validator("per_scale_loss", mode="before")
     @classmethod

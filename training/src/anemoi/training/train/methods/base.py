@@ -67,6 +67,19 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+# Scalers over the VARIABLE dimension that are still valid on post-processed
+# validation fields. A 0/1 validity mask does not depend on normalisation, unlike
+# variable loss weights, so it may be used by validation metrics.
+VALIDATION_ALLOWED_VARIABLE_SCALERS = ("nan_mask_weights",)
+
+
+def _has_disallowed_variable_scaler(metric: BaseLoss) -> bool:
+    """Whether a validation metric scales the VARIABLE dimension with anything but a mask."""
+    scaler = getattr(metric, "scaler", None)
+    if scaler is None:
+        return metric.has_scaler_for_dim(TensorDim.VARIABLE)
+    return scaler.without_by_str(list(VALIDATION_ALLOWED_VARIABLE_SCALERS)).has_scaler_for_dim(TensorDim.VARIABLE)
+
 
 class BaseTrainingModule(pl.LightningModule, ABC):
     """Abstract base class for Anemoi GNN forecasters using PyTorch Lightning.
@@ -1075,14 +1088,16 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 BaseLoss,
             ), f"Validation metric {metric_name!r} must inherit BaseLoss, got {type(metric)}"
 
+            if _has_disallowed_variable_scaler(metric):
+                exception_msg = (
+                    "Validation metrics cannot be scaled over the variable dimension"
+                    " in the post processed space"
+                    f" (masks {VALIDATION_ALLOWED_VARIABLE_SCALERS} are allowed)."
+                )
+                raise ValueError(exception_msg)
+
             for mkey, indices in val_metric_ranges.items():
                 metric_step_name = f"{metric_name}_metric/{dataset_name}/{mkey}{suffix}"
-                if metric.has_scaler_for_dim(TensorDim.VARIABLE):
-                    exception_msg = (
-                        "Validation metrics cannot be scaled over the variable dimension"
-                        " in the post processed space."
-                    )
-                    raise ValueError(exception_msg)
 
                 scaler_index = torch.as_tensor(indices, device=y_pred_postprocessed.device, dtype=torch.long)
                 metric_kwargs = {
@@ -1112,6 +1127,15 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 # This was impacting cuda graphs
                 # TODO(cathal): double check now that everything compiles
                 metrics[metric_step_name] = metric_value.detach().clone()
+
+                # Multiscale metrics: also log the unweighted loss of each scale (band),
+                # coarsest first, e.g. multiscale_scale0_metric/data/temperature.
+                scale_losses = getattr(metric, "last_scale_losses", None)
+                if scale_losses is not None and len(scale_losses) > 1:
+                    for scale_idx, scale_loss in enumerate(scale_losses):
+                        metrics[f"{metric_name}_scale{scale_idx}_metric/{dataset_name}/{mkey}{suffix}"] = (
+                            scale_loss.clone()
+                        )
 
         return metrics
 
