@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 import pytorch_lightning as pl
+import torch
 from pytorch_lightning.callbacks import Callback
 
 
@@ -85,3 +86,14 @@ class StepTimingLogger(Callback):
         sys.stdout.flush()
         self._t_prev_end = t_end
         self._gc_ms = self._gc2_ms = 0.0
+
+    def on_train_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        del pl_module
+        # per-rank peak memory: the rank-0 memory summary alone is not representative of a model group
+        if torch.cuda.is_available():
+            sys.stdout.write(
+                f"[steptime] rank={trainer.global_rank} "
+                f"peak_alloc_mib={torch.cuda.max_memory_allocated() / 2**20:.0f} "
+                f"peak_reserved_mib={torch.cuda.max_memory_reserved() / 2**20:.0f}\n",
+            )
+            sys.stdout.flush()
