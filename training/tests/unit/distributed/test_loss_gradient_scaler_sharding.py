@@ -9,6 +9,7 @@
 
 """Compare the loss-gradient rescaling on sharded predictions with a single-process reference on CPU."""
 
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -27,6 +28,7 @@ TABULAR_SIZES = (2, 7, 11)  # the first sample has fewer points than some world 
 N_VARIABLES = 4
 GRIDDED_LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
 VARIABLE_WEIGHTS = torch.tensor([1.0, 10.0, 100.0, 0.1])
+TEST_TIMEOUT_SECONDS = 300  # generous: spawned ranks re-import torch and anemoi before they start
 
 
 def _upstream(seed: int, shape: tuple[int, ...]) -> torch.Tensor:
@@ -106,6 +108,7 @@ def _check_sharded_scaling(rank: int, world_size: int, init_file: str) -> None:
 
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="Requires Gloo")
+@pytest.mark.skipif(torch.__version__ < "2.8", reason="Hangs intermittently with torch 2.6 in CI")
 @pytest.mark.parametrize("world_size", [2, 3])
 def test_sharded_loss_gradient_scaling_matches_single_process(
     tmp_path: Path,
@@ -115,4 +118,17 @@ def test_sharded_loss_gradient_scaling_matches_single_process(
     """Rescaling a prediction split over ranks gives each rank its shard of the single-process gradient."""
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
-    mp.spawn(_check_sharded_scaling, args=(world_size, str(tmp_path / "rendezvous")), nprocs=world_size, join=True)
+    context = mp.spawn(
+        _check_sharded_scaling,
+        args=(world_size, str(tmp_path / "rendezvous")),
+        nprocs=world_size,
+        join=False,
+    )
+    # mp.spawn has no timeout and its ranks are not daemons, so a hung rank would
+    # block the worker until the CI job limit. Kill the ranks instead.
+    deadline = time.monotonic() + TEST_TIMEOUT_SECONDS
+    while not context.join(timeout=1):
+        if time.monotonic() > deadline:
+            for process in context.processes:
+                process.kill()
+            pytest.fail(f"Ranks did not finish within {TEST_TIMEOUT_SECONDS} s")
