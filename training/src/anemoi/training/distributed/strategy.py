@@ -160,11 +160,36 @@ class BaseDDPStrategy(DDPStrategy):
         bf16_grad_reduce = os.environ.get("ANEMOI_BF16_GRAD_REDUCE", "0") == "1"
         if bf16_grad_reduce:
             LOGGER.info("ANEMOI_BF16_GRAD_REDUCE=1: gradients are all-reduced in their parameter dtype")
-        if hasattr(self.precision_plugin, "get_ddp_communication_hook") and not bf16_grad_reduce:
+        # ANEMOI_DDP_COMM_HOOK=noop: timing reference without any gradient reduction
+        # ANEMOI_DDP_PROBE_DIR: record ready/done CUDA events of every bucket (diagnostics.callbacks.ddp_probe)
+        comm_hook = os.environ.get("ANEMOI_DDP_COMM_HOOK", "")
+        assert comm_hook in ("", "noop"), f"ANEMOI_DDP_COMM_HOOK must be unset or 'noop', got '{comm_hook}'"
+        probe = os.environ.get("ANEMOI_DDP_PROBE_DIR", "")
+        hook = None
+        if comm_hook == "noop":
+            LOGGER.warning("ANEMOI_DDP_COMM_HOOK=noop: gradients are NOT reduced (replicas and model shards diverge)")
+
+            def noop_hook(state: object, bucket: object) -> torch.futures.Future:
+                del state
+                fut = torch.futures.Future()
+                fut.set_result(bucket.buffer())
+                return fut
+
+            hook = noop_hook
+        elif hasattr(self.precision_plugin, "get_ddp_communication_hook") and not bf16_grad_reduce:
             hook = self.precision_plugin.get_ddp_communication_hook()
+        elif probe:
+            from torch.distributed.algorithms.ddp_comm_hooks.default_hooks import allreduce_hook
+
+            hook = allreduce_hook
+        if hook is not None:
+            if probe:
+                from anemoi.training.diagnostics.callbacks.ddp_probe import wrap
+
+                hook = wrap(hook)
             # self.model is the DDP-wrapped model after super().configure_ddp()
             self.model.register_comm_hook(state=self.model.process_group, hook=hook)
-            LOGGER.info("Registered fp32 gradient reduction hook for DDP")
+            LOGGER.info("Registered DDP comm hook %s", getattr(hook, "__name__", hook))
 
     def _setup_shard_sizes(self, trainer: pl.Trainer) -> dict:
         """Set up shard sizes for the dataloader.
