@@ -17,6 +17,7 @@ from omegaconf import DictConfig
 from anemoi.models.data import Batch
 from anemoi.models.data import TabularSource
 from anemoi.models.data import TensorLayout
+from anemoi.models.data.time import TimeAxis
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.tasks import Forecaster
 from anemoi.training.tasks import OffsetForecaster
@@ -896,3 +897,139 @@ def test_offset_convert_and_validate_returns_sorted_timedeltas(
     assert converted_inputs == expected_inputs
     assert converted_outputs == expected_outputs
     assert all(isinstance(offset, datetime.timedelta) for offset in converted_inputs + converted_outputs)
+
+
+# ── Forecaster: time offsets and reference dates through the rollout ─────────
+
+_HOUR = datetime.timedelta(hours=1)
+_REF = datetime.datetime.fromisoformat("2024-01-01T12:00")
+
+
+def _with_times(batch: Batch, offsets: tuple[datetime.timedelta, ...], reference: datetime.datetime = _REF) -> Batch:
+    """Return ``batch`` with every source's times set to ``reference + offsets``."""
+    return batch.with_sources(
+        {name: source.clone(time=TimeAxis(offsets, (reference,))) for name, source in batch.items()},
+    )
+
+
+def test_measure_targets_from_step_moves_the_reference_by_the_rollout() -> None:
+    """At rollout step k, target times are measured from the forecast time ``k`` shifts later."""
+    task = Forecaster(multistep_input=1, multistep_output=1, timestep="6h")
+    targets = _with_times(_obs_batch([(_obs_window(2, p=[0.0], f=0.0), 0.0)]), (12 * _HOUR,))
+
+    measured = task.measure_targets_from_step(targets, rollout_step=2)["obs"]
+
+    assert measured.time == TimeAxis((0 * _HOUR,), (_REF + 12 * _HOUR,))
+    torch.testing.assert_close(measured.timedeltas[0], torch.full((2,), -2 * SIX_HOURS))
+
+
+def test_advance_input_keeps_input_offsets_and_moves_obs_reference() -> None:
+    """After a step, the obs inputs sit at the input offsets from a reference one shift later."""
+    task = Forecaster(multistep_input=2, multistep_output=1, timestep="6h")
+    x = _with_times(
+        _obs_batch([(_obs_window(3, p=[-6.0], f=0.0), -6.0), (_obs_window(4, p=[0.0], f=0.0), 0.0)]),
+        (-6 * _HOUR, 0 * _HOUR),
+    )
+    truth = _with_times(_obs_batch([(_obs_window(5, p=[7.0], f=8.0), 6.0)]), (6 * _HOUR,))
+    y_pred = _with_times(_obs_batch([(_obs_window(5, p=[1.0]), 6.0)], variables=["p"]), (6 * _HOUR,))
+
+    advanced = task.advance_input(x, y_pred, truth, data_indices=_obs_data_indices())["obs"]
+
+    assert advanced.time == TimeAxis((-6 * _HOUR, 0 * _HOUR), (_REF + 6 * _HOUR,))
+
+
+def test_advance_input_keeps_input_offsets_and_moves_gridded_reference() -> None:
+    """After a step, the gridded inputs sit at the input offsets from a reference one shift later."""
+    task = Forecaster(multistep_input=2, multistep_output=1, timestep="6h")
+    layout = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
+    batch = build_batch(
+        values={"forecast": torch.arange(1.0, 3.0).reshape(1, 2, 1, 1, 1)},
+        coordinates={"forecast": torch.zeros(1, 2)},
+        layouts={"forecast": layout},
+        variables={"forecast": ["A"]},
+        statistics={"forecast": {}},
+    )
+    x = _with_times(batch, (-6 * _HOUR, 0 * _HOUR))
+    output = _with_times(batch.with_data({"forecast": torch.full((1, 1, 1, 1, 1), 3.0)}), (6 * _HOUR,))
+
+    advanced = task.advance_input(
+        x,
+        output,
+        output,
+        data_indices={"forecast": _make_minimal_index_collection({"A": 0})},
+        output_mask={"forecast": NoOutputMask()},
+    )["forecast"]
+
+    torch.testing.assert_close(advanced.values.flatten(), torch.tensor([2.0, 3.0]))
+    assert advanced.time == TimeAxis((-6 * _HOUR, 0 * _HOUR), (_REF + 6 * _HOUR,))
+
+
+def _gridded_batch(n_times: int, variables: list[str] | None = None) -> Batch:
+    """A one-sample, one-point 'forecast' batch whose value at step ``t`` is ``t``."""
+    variables = variables or ["A"]
+    layout = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
+    values = torch.arange(float(n_times)).view(1, n_times, 1, 1, 1).expand(1, n_times, 1, 1, len(variables))
+    return build_batch(
+        values={"forecast": values.clone()},
+        coordinates={"forecast": torch.zeros(1, 2)},
+        layouts={"forecast": layout},
+        variables={"forecast": variables},
+        statistics={"forecast": {}},
+    )
+
+
+def test_get_inputs_and_targets_reject_steps_read_at_other_offsets() -> None:
+    """The offsets a source was read at must be the task's; otherwise the dataloader window is wrong."""
+    task = Forecaster(multistep_input=2, multistep_output=1, timestep="6h")
+    data_indices = {"forecast": _make_minimal_index_collection({"A": 0})}
+    wrong = _with_times(_gridded_batch(3), (-12 * _HOUR, -6 * _HOUR, 0 * _HOUR))
+
+    with pytest.raises(ValueError, match="task takes its inputs at \\[-6h, 0h\\]"):
+        task.get_inputs(wrong, data_indices)
+    with pytest.raises(ValueError, match="task takes its targets at \\[6h\\]"):
+        task.get_targets(wrong, data_indices, rollout_step=0)
+
+    right = _with_times(_gridded_batch(3), (-6 * _HOUR, 0 * _HOUR, 6 * _HOUR))
+    assert task.get_inputs(right, data_indices)["forecast"].time == TimeAxis((-6 * _HOUR, 0 * _HOUR), (_REF,))
+    targets, template, _ = task.get_targets(right, data_indices, rollout_step=0)
+    assert targets["forecast"].time == template["forecast"].time == TimeAxis((6 * _HOUR,), (_REF,))
+
+
+def test_advance_input_rejects_windows_at_other_times() -> None:
+    """The advance map moves windows by one rollout shift; windows read at other times are refused."""
+    task = Forecaster(multistep_input=2, multistep_output=1, timestep="6h")
+    data_indices = {"forecast": _make_minimal_index_collection({"A": 0})}
+    x = _with_times(_gridded_batch(2), (-6 * _HOUR, 0 * _HOUR))
+    output = _gridded_batch(1)
+
+    no_prediction = Batch({})
+    with pytest.raises(ValueError, match="not one rollout shift"):
+        task.advance_input(x, no_prediction, _with_times(output, (12 * _HOUR,)), data_indices=data_indices)
+    with pytest.raises(ValueError, match="share the forecast reference time"):
+        task.advance_input(x, no_prediction, _with_times(output, (6 * _HOUR,), _REF + _HOUR), data_indices=data_indices)
+
+
+def test_rollout_keeps_inputs_predictions_and_targets_in_step() -> None:
+    """Over a rollout, the advanced inputs and the next targets are measured from one forecast time."""
+    task = Forecaster(multistep_input=2, multistep_output=1, timestep="6h", rollout={"start": 2, "maximum": 2})
+    data_indices = {"forecast": _make_minimal_index_collection({"A": 0})}
+    batch = _with_times(_gridded_batch(4), (-6 * _HOUR, 0 * _HOUR, 6 * _HOUR, 12 * _HOUR))
+
+    x = task.get_inputs(batch, data_indices)
+    for rollout_step in range(2):
+        targets, template, _ = task.get_targets(batch, data_indices, rollout_step=rollout_step)
+        reference = _REF + rollout_step * 6 * _HOUR
+        assert x.time_reference == targets.time_reference == (reference,)
+        assert x["forecast"].time == TimeAxis((-6 * _HOUR, 0 * _HOUR), (reference,))
+        assert targets["forecast"].time == TimeAxis((6 * _HOUR,), (reference,))
+        # The prediction is built from the template, so it is at the targets' times.
+        y_pred = Batch({"forecast": template["forecast"].randn(torch.float32)})
+        assert y_pred["forecast"].time == targets["forecast"].time
+        if rollout_step == 0:
+            x = task.advance_input(
+                x,
+                y_pred,
+                targets,
+                data_indices=data_indices,
+                output_mask={"forecast": NoOutputMask()},
+            )

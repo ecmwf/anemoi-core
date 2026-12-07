@@ -1005,9 +1005,10 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             grid_shard_sizes,
             model_comm_group,
         )
+        # The reference is the latest input step: selecting it keeps that step's time offset.
         return x.with_sources(
             {
-                name: source.clone(
+                name: source.select_time(slice(-1, None)).clone(
                     values=truncated[name][:, -1:],
                     **source._select_variable_metadata(self.data_indices[name].model.input.prognostic),
                 )

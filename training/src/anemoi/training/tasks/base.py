@@ -13,6 +13,7 @@ from abc import ABC
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
+from anemoi.models.data.time import format_offsets
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.utils.time_indices import normalize_time_indices
 
@@ -146,6 +147,7 @@ class BaseTask(ABC):
 
         var_indices = {dataset_name: data_indices[dataset_name].data.input.full for dataset_name in batch.dataset_names}
         new_batch = batch.select(time=time_indices, variables=var_indices)
+        check_time_offsets(new_batch, self.get_input_offsets(), "input")
         for dataset_name, selected_source in new_batch.items():
             LOGGER.debug("Selected inputs: x[%s] = %s", dataset_name, selected_source)
         return new_batch
@@ -189,7 +191,9 @@ class BaseTask(ABC):
 
         time_indices = normalize_time_indices(time_indices)
 
-        target_tensors = self.measure_targets_from_step(batch.select(time=time_indices), **kwargs)
+        targets = batch.select(time=time_indices)
+        check_time_offsets(targets, self.get_output_offsets(**kwargs), "target")
+        target_tensors = self.measure_targets_from_step(targets, **kwargs)
         for dataset_name, selected_source in target_tensors.items():
             LOGGER.debug("Selected targets: x[%s] = %s", dataset_name, selected_source)
 
@@ -201,10 +205,10 @@ class BaseTask(ABC):
         return target_tensors, self.get_target_template(target_tensors, data_indices), target_forcing
 
     def measure_targets_from_step(self, targets: "Batch", **_kwargs) -> "Batch":
-        """Return ``targets`` with their point times measured from the step's own reference time.
+        """Return ``targets`` with their times measured from the step's own reference time.
 
-        Batches measure point times from the sample's reference time. Tasks whose steps move
-        that reference (e.g. rollout) shift the targets' times here.
+        Batches measure their times from the sample's reference time. Tasks whose steps move
+        that reference (e.g. rollout) rebase the targets' times here.
         """
         return targets
 
@@ -265,6 +269,23 @@ class BaseTask(ABC):
         dataset_names = md_dict["metadata_inference"]["dataset_names"]
         for dataset_name in dataset_names:
             md_dict["metadata_inference"][dataset_name]["timesteps"] = timesteps
+
+
+def check_time_offsets(batch: "Batch", expected: Iterable[datetime.timedelta], role: str) -> None:
+    """Raise unless every dataset of ``batch`` that knows its times has them at the ``expected`` offsets.
+
+    The offsets a source carries come from the dates the reader loaded; the expected ones from
+    the task. A mismatch means the dataloader's time window does not match the task.
+    """
+    expected = tuple(expected)
+    for name, source in batch.items():
+        if source.time is not None and source.time.offsets != expected:
+            msg = (
+                f"Dataset {name!r}: the {role} steps were read at the time offsets "
+                f"{format_offsets(source.time.offsets)}, but the task takes its {role}s at "
+                f"{format_offsets(expected)}."
+            )
+            raise ValueError(msg)
 
 
 class BaseSingleStepTask(BaseTask):

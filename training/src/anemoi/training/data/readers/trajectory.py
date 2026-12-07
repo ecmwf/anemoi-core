@@ -100,6 +100,13 @@ class TrajectoryDataReader(GriddedDataReader):
             base_dates=base_dates,
         )
 
+    def step_dates(self, sequence: int, positions: TimeIndices) -> np.ndarray:
+        """Return the valid date ``base_date + step`` of each of steps ``positions`` of initialisation ``sequence``."""
+        # Index before converting, so only the requested dates and steps are copied.
+        base_date = np.asarray(self.data.base_dates)[sequence].astype("datetime64[s]")
+        steps = np.atleast_1d(np.asarray(self.data.steps)[positions]).astype("timedelta64[s]")
+        return base_date + steps
+
     @property
     def frequency(self) -> datetime.timedelta:
         """Return the step frequency (spacing between consecutive forecast steps)."""

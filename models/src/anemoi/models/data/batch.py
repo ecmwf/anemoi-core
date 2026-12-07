@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 from collections import defaultdict
 from collections.abc import Callable
@@ -70,6 +71,10 @@ class Batch:
     """
 
     sources: dict[str, Source]
+
+    def __post_init__(self) -> None:
+        """Reject datasets measured from different reference dates (see :attr:`time_reference`)."""
+        self.time_reference  # noqa: B018
 
     def template(self) -> dict[str, BaseTemplate]:
         """Return every source without its data, keyed by dataset name (see :meth:`Source.template`)."""
@@ -268,6 +273,39 @@ class Batch:
                 for name, source in self.sources.items()
             },
         )
+
+    @property
+    def time_reference(self) -> tuple[datetime.datetime, ...] | None:
+        """The reference dates (one per sample) every dataset's times are measured from, or ``None`` if unknown.
+
+        The datasets of a batch are read at one anchor time per sample, so they share their
+        reference dates; a batch whose datasets disagree is rejected when it is built.
+        """
+        references = {
+            name: source.time.reference
+            for name, source in self.sources.items()
+            if source.time is not None and source.time.reference is not None
+        }
+        distinct = set(references.values())
+        if len(distinct) > 1:
+            msg = f"The datasets of the batch are measured from different reference dates: {references}."
+            raise ValueError(msg)
+        return next(iter(distinct), None)
+
+    def rebase_time(self, delta: datetime.timedelta) -> "Batch":
+        """Return the batch with every dataset's times measured from a reference moved on by ``delta``.
+
+        See :meth:`Source.rebase_time`.
+        """
+        if not delta:
+            return self
+        return Batch(sources={name: source.rebase_time(delta) for name, source in self.sources.items()})
+
+    def translate_time(self, delta: datetime.timedelta) -> "Batch":
+        """Return the batch with every dataset moved on in time by ``delta``. See :meth:`Source.translate_time`."""
+        if not delta:
+            return self
+        return Batch(sources={name: source.translate_time(delta) for name, source in self.sources.items()})
 
     def select(self, **kwargs) -> "Batch":
         """Return a new :class:`Batch` with per-dataset selection applied.

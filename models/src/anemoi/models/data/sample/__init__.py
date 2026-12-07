@@ -29,6 +29,7 @@ import torch
 
 from anemoi.models.data.layout import TensorLayout
 from anemoi.models.data.sources import BaseTemplate
+from anemoi.models.data.time import TimeAxis
 from anemoi.utils.registry import Registry
 
 sample_registry = Registry(__name__)
@@ -67,6 +68,16 @@ def _layout_with_axes(
         )
         raise ValueError(msg)
     return layout if isinstance(layout, TensorLayout) else TensorLayout.from_tuple(*names)
+
+
+def _time_axis(time_offsets: Any, reference_date: Any) -> TimeAxis | None:
+    """Return the time axis a payload describes with ``time_offsets`` and ``reference_date``, or ``None``."""
+    if time_offsets is None:
+        if reference_date is not None:
+            msg = "A payload with a 'reference_date' also needs the 'time_offsets' measured from it."
+            raise ValueError(msg)
+        return None
+    return TimeAxis(time_offsets, None if reference_date is None else (reference_date,))
 
 
 def create_batched_struct(
@@ -115,7 +126,10 @@ def create_batched_struct(
     **kwargs
         Arguments specific to the kind: ``grid_size`` (samples only) and ``shard_sizes``
         for gridded data; ``timedeltas``, ``boundaries`` (slices or ``(start, stop)``
-        pairs) and ``shard_sizes`` for tabular data.
+        pairs) and ``shard_sizes`` for tabular data. Every kind also takes the optional
+        ``time_offsets`` (one ``datetime.timedelta`` or ``numpy.timedelta64`` per time step,
+        from the reference time) and, with them, ``reference_date`` (the absolute reference
+        time); together they make the sample's :class:`~anemoi.models.data.time.TimeAxis`.
         A template also needs the dataset ``name`` and the ``batch_size``,
         ``ensemble_size`` and ``time_size`` of the batch to decode. A tabular template
         repeats the geometry for each of the ``batch_size`` samples, and takes its time
@@ -130,6 +144,12 @@ def create_batched_struct(
     sample_cls = sample_registry.lookup(data_type)
 
     device = values.device if values is not None else device
+    time_offsets, reference_date = kwargs.pop("time_offsets", None), kwargs.pop("reference_date", None)
+    if time_offsets is not None or reference_date is not None:
+        if kwargs.get("time") is not None:
+            msg = "Give the times either as 'time' or as 'time_offsets' and 'reference_date', not both."
+            raise ValueError(msg)
+        kwargs["time"] = _time_axis(time_offsets, reference_date)
 
     # Degrees to radians in float64, rounded once to float32, as the graph builders do.
     latitudes = host_float32(latitudes, np.deg2rad)

@@ -23,6 +23,7 @@ import torch
 from omegaconf import OmegaConf
 
 from anemoi.models.data.sample import GriddedSample
+from anemoi.models.data.time import TimeAxis
 from anemoi.training.data.readers import GriddedDataReader
 from anemoi.training.data.readers import TrajectoryDataReader
 from anemoi.training.data.readers import create_reader
@@ -252,3 +253,19 @@ class TestCreateDatasetWithTrajectory:
             reader = create_reader(config)
 
         assert type(reader) is GriddedDataReader
+
+
+class TestTrajectoryDataReaderTimes:
+    def test_measure_from_reference_uses_base_date_plus_step(self) -> None:
+        """The reference date is the valid time ``base_date + step`` of the reference step."""
+        reader = _make_reader(num_base_dates=4, steps=6)
+        sample = reader.get_sample(2, [1, 2, 4])
+
+        reference_date = np.datetime64("2020-01-03T12:00:00", "s")
+        measured = reader.measure_from_reference(sample, sequence=2, reference_date=reference_date, positions=[1, 2, 4])
+
+        hour = datetime.timedelta(hours=1)
+        assert measured.time == TimeAxis(
+            (-6 * hour, 0 * hour, 12 * hour),
+            (datetime.datetime.fromisoformat("2020-01-03T12:00"),),
+        )

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 from abc import ABC
 from abc import abstractmethod
@@ -26,6 +27,7 @@ from rich.console import Console
 from rich.tree import Tree
 
 from anemoi.models.data.layout import TensorLayout
+from anemoi.models.data.time import TimeAxis
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -152,6 +154,11 @@ class Source(ABC):
         metadata). Not interpreted here, and kept unchanged by every transformation,
         including those that change the variables (:meth:`select_variables`,
         :meth:`select`): per-variable entries are the caller's to update.
+    time : TimeAxis, optional
+        When the time steps (gridded) or windows (tabular) are: one offset per step, shared by
+        every sample, and one reference date per sample, so ``time.reference[b] +
+        time.offsets[t]`` is the time of step ``t`` of sample ``b`` (see
+        :class:`~anemoi.models.data.time.TimeAxis`). ``None`` when unknown.
     """
 
     name: str
@@ -159,6 +166,7 @@ class Source(ABC):
     layout: TensorLayout
     statistics: Mapping[str, Any] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    time: TimeAxis | None = None
     _name_to_index: dict[str, int] = field(init=False, repr=False, compare=False)
 
     # Tensor fields, besides ``coordinates``, that :meth:`to` moves and :meth:`pin_memory` pins.
@@ -182,6 +190,17 @@ class Source(ABC):
             raise ValueError(msg)
 
         object.__setattr__(self, "_name_to_index", {name: idx for idx, name in enumerate(self.variables)})
+        self._validate_payload()
+        _check_time(self)
+
+    @abstractmethod
+    def _validate_payload(self) -> None:
+        """Raise unless the kind-specific payload (data, coordinates, ...) is consistent with the metadata.
+
+        Runs after the shared metadata checks and before the time information is checked, which
+        reads the time size from the payload.
+        """
+        ...
 
     @property
     @abstractmethod
@@ -246,7 +265,13 @@ class Source(ABC):
         return self.map_data(torch.Tensor.contiguous)
 
     def clone(self, **kwargs) -> "Source":
-        """Return a new view with replacements, sharing fields that are not replaced."""
+        """Return a new view with replacements, sharing fields that are not replaced.
+
+        The result is validated like a new source: replacement ``values`` with another number of
+        time steps must come with a matching ``time`` (or ``time=None`` when the steps have no
+        single time, e.g. a time aggregate). To pick time steps, use :meth:`select_time`, which
+        keeps the time axis in step; to move the data along time, :meth:`translate_time`.
+        """
         return replace(self, **kwargs)
 
     def _metadata_kwargs(self) -> dict[str, Any]:
@@ -257,6 +282,7 @@ class Source(ABC):
             "layout": self.layout,
             "statistics": self.statistics,
             "metadata": self.metadata,
+            "time": self.time,
         }
 
     def _select_variable_metadata(self, indices: Sequence[int] | torch.Tensor | slice) -> dict[str, Any]:
@@ -287,6 +313,37 @@ class Source(ABC):
                 msg = f"Unsupported dimension for selection: {dim!r}. Supported dimensions are 'time' and 'variables'."
                 raise ValueError(msg)
         return source
+
+    def with_time(self, time: TimeAxis | None) -> "Source":
+        """Return the same data described by another time axis (``None`` to forget it)."""
+        return self.clone(time=time)
+
+    def rebase_time(self, delta: datetime.timedelta) -> "Source":
+        """Return the same data with its times measured from a reference moved on by ``delta``.
+
+        The time offsets drop by ``delta`` and the reference dates advance by it, so the
+        absolute time of every step is unchanged (:meth:`TimeAxis.rebase`). Tabular sources also
+        shift their point timedeltas. Used when a task moves its reference time, e.g. to measure
+        the targets of a rollout step from that step's forecast time.
+        """
+        if not delta:
+            return self
+        return self.clone(time=None if self.time is None else self.time.rebase(delta), **self._rebased_payload(delta))
+
+    def translate_time(self, delta: datetime.timedelta) -> "Source":
+        """Return the same data moved on in time by ``delta``: same offsets, reference dates ``delta`` later.
+
+        The data is the caller's: this only records that the steps now hold the times ``delta``
+        later (:meth:`TimeAxis.translate`), e.g. the input windows of the next rollout step.
+        """
+        if not delta or self.time is None:
+            return self
+        return self.clone(time=self.time.translate(delta))
+
+    def _rebased_payload(self, delta: datetime.timedelta) -> dict[str, Any]:
+        """Return the payload fields that :meth:`rebase_time` must also re-measure; none by default."""
+        del delta
+        return {}
 
     def to(
         self,
@@ -559,6 +616,10 @@ class BaseTemplate(ABC):
         Free-form per-source metadata, passed on to the built source. Kept unchanged by
         :meth:`select_variables` and :meth:`with_variables`: per-variable entries are the
         caller's to update.
+    time : TimeAxis, optional
+        When the time steps (gridded) or windows (tabular) to decode are, as for
+        :class:`Source`: one offset per step, shared by every sample, and one reference date per
+        sample. ``None`` when unknown. The built source carries it.
     """
 
     name: str
@@ -566,11 +627,39 @@ class BaseTemplate(ABC):
     layout: TensorLayout
     statistics: Mapping[str, Any] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    time: TimeAxis | None = None
 
     def __post_init__(self) -> None:
         if self.variables is None or len(set(self.variables)) != len(self.variables):
             msg = f"{self.__class__.__name__} {self.name!r} requires unique variable names."
             raise ValueError(msg)
+        _check_time(self)
+
+    def with_time(self, time: TimeAxis | None) -> "BaseTemplate":
+        """Return the same nodes described by another time axis (``None`` to forget it)."""
+        return replace(self, time=time)
+
+    def rebase_time(self, delta: datetime.timedelta) -> "BaseTemplate":
+        """Return the same nodes with their times measured from a reference moved on by ``delta``.
+
+        See :meth:`Source.rebase_time`.
+        """
+        if not delta:
+            return self
+        return replace(
+            self, time=None if self.time is None else self.time.rebase(delta), **self._rebased_payload(delta)
+        )
+
+    def translate_time(self, delta: datetime.timedelta) -> "BaseTemplate":
+        """Return the same nodes moved on in time by ``delta``. See :meth:`Source.translate_time`."""
+        if not delta or self.time is None:
+            return self
+        return replace(self, time=self.time.translate(delta))
+
+    def _rebased_payload(self, delta: datetime.timedelta) -> dict[str, Any]:
+        """Return the node fields that :meth:`rebase_time` must also re-measure; none by default."""
+        del delta
+        return {}
 
     @property
     def n_variables(self) -> int:
@@ -585,6 +674,7 @@ class BaseTemplate(ABC):
             "layout": self.layout,
             "statistics": self.statistics,
             "metadata": self.metadata,
+            "time": self.time,
         }
 
     def select_variables(self, indices: Sequence[int] | torch.Tensor | slice) -> "BaseTemplate":
@@ -649,3 +739,13 @@ class BaseTemplate(ABC):
         The source's variables, statistics and metadata are the template's.
         """
         ...
+
+
+def _check_time(obj: Source | BaseTemplate) -> None:
+    """Raise unless the time axis of ``obj`` is a :class:`TimeAxis` matching its time and batch sizes."""
+    if obj.time is None:
+        return
+    if not isinstance(obj.time, TimeAxis):
+        msg = f"{obj.__class__.__name__} {obj.name!r}: time must be a TimeAxis or None, got {type(obj.time).__name__}."
+        raise TypeError(msg)
+    obj.time.check(f"{obj.__class__.__name__} {obj.name!r}", obj.time_size, obj.batch_size)

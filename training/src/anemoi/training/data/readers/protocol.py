@@ -71,5 +71,11 @@ class DataReader(Protocol):
     def get_sample(self, sequence: int, positions: TimeIndices) -> BaseSample:
         """Return the sample at ``positions`` of ``sequence``."""
 
-    def measure_from_reference(self, sample: BaseSample, reference: int, positions: TimeIndices) -> BaseSample:
-        """Return ``sample`` with its point times measured from the reference position."""
+    def measure_from_reference(
+        self,
+        sample: BaseSample,
+        sequence: int,
+        reference_date: np.datetime64,
+        positions: TimeIndices,
+    ) -> BaseSample:
+        """Return ``sample``, read at ``positions`` of ``sequence``, with its times measured from ``reference_date``."""

@@ -33,7 +33,6 @@ from anemoi.models.distributed.utils import model_is_distributed
 LOGGER = logging.getLogger(__name__)
 
 
-# No slots=True: it rebuilds the class, which breaks the zero-argument super() in __post_init__.
 @dataclass(frozen=True, eq=False, kw_only=True)
 class GriddedSource(Source):
     """Gridded data source: every sample of the batch shares one grid.
@@ -55,9 +54,7 @@ class GriddedSource(Source):
     # How a source's axes collapse into ``(nodes, features)``.
     FLATTEN_PATTERN = "(batch ensemble grid) (time variables)"
 
-    def __post_init__(self):
-        super().__post_init__()
-
+    def _validate_payload(self) -> None:
         if isinstance(self.values, list):
             msg = f"{self.__class__.__name__} values must be a single tensor, not a list."
             raise TypeError(msg)
@@ -342,11 +339,8 @@ class GriddedSource(Source):
         Parameters
         ----------
         indices : int, slice, or sequence of int
-            Positions along the logical *time* axis. For gridded datasets
-            this indexes ``layout.time`` directly. For sparse observation
-            datasets it picks the corresponding boundary slices from
-            ``boundaries`` (per sample), updating data, coordinates,
-            timedeltas and the boundary list consistently.
+            Positions along ``layout.time``. The time axis is indexed alongside,
+            still measured from the same reference time.
 
         Returns
         -------
@@ -361,7 +355,7 @@ class GriddedSource(Source):
         idx_list = _index_list(indices, self.values.shape[self.layout.time])
         idx = torch.as_tensor(idx_list, dtype=torch.long, device=self.values.device)
         new_data = self.values.index_select(self.layout.time, idx)
-        return self.clone(values=new_data)
+        return self.clone(values=new_data, time=None if self.time is None else self.time.select(idx_list))
 
     def tree(self, prefix: str = "") -> Tree:
         """Return a tree representation of the gridded source.
@@ -387,6 +381,9 @@ class GriddedSource(Source):
 
         if self.shard_sizes is not None:
             tree.add(f"Shard sizes: {self.shard_sizes}")
+
+        if self.time is not None:
+            tree.add(f"Time: {self.time}")
 
         return tree
 
