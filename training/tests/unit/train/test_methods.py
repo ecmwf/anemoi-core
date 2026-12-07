@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
@@ -2524,10 +2525,20 @@ def test_flow_matching_training_uses_model_output_target_layout(
     assert captured["target_vars"] == len(data_indices["data"].model.output.full)
 
 
+class _ReferencePredictionMode(StatePredictionMode):
+    """State targets with a reference, as the tendency prediction mode gives them."""
+
+    def prepare_target(self, batch: Batch, x: Batch) -> PreparedPredictionTarget:
+        prepared = super().prepare_target(batch, x)
+        return dataclasses.replace(prepared, reference=prepared.metric_target.map_data(lambda data: data + 1.0))
+
+
+@pytest.mark.parametrize("prediction_mode", [StatePredictionMode, _ReferencePredictionMode], ids=["state", "reference"])
 def test_transport_validation_returns_conditioned_target_for_plotting(
     monkeypatch: pytest.MonkeyPatch,
+    prediction_mode: type[StatePredictionMode],
 ) -> None:
-    """TransportTraining returns the validation conditioned target consumed by PlotSample."""
+    """TransportTraining returns the validation conditioned target, and the reference if any, for the plots."""
 
     class _DummyTransportObjective:
         def __init__(self) -> None:
@@ -2584,11 +2595,19 @@ def test_transport_validation_returns_conditioned_target_for_plotting(
         post_processors={"data": Processors([], inverse=True)},
     )
     objective = _DummyTransportObjective()
-    forecaster._prediction_mode = StatePredictionMode(forecaster)
+    forecaster._prediction_mode = prediction_mode(forecaster)
     forecaster._transport_objective = objective
     forecaster.is_first_step = False
     forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
+    prepare_target = forecaster._prediction_mode.prepare_target
+    prepared_targets = []
+
+    def _record_prepare_target(batch: Batch, x: Batch) -> PreparedPredictionTarget:
+        prepared_targets.append(prepare_target(batch, x))
+        return prepared_targets[-1]
+
+    monkeypatch.setattr(forecaster._prediction_mode, "prepare_target", _record_prepare_target)
 
     def _compute_loss_metrics_stub(
         y_pred: Batch,
@@ -2618,6 +2637,11 @@ def test_transport_validation_returns_conditioned_target_for_plotting(
         objective.noisy_target["data"].values,
     )
     assert auxiliary_output["data"].values.requires_grad is False
+    reference = prepared_targets[-1].reference
+    if reference is None:
+        assert "plot_input" not in output.plot_kwargs
+    else:
+        torch.testing.assert_close(output.plot_kwargs["plot_input"]["data"].values, reference["data"].values)
 
 
 def test_flow_matching_tendency_training_step_uses_model_output_velocity_target(
@@ -2877,6 +2901,9 @@ def test_tendency_prediction_mode_reads_input_only_sparse_obs() -> None:
         def compute_tendency(self, _dataset_name: str, state: Source, *_args: Any) -> Source:
             return state.map_data(lambda data: data - 1.0)
 
+        def check_reference_alignment(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
     mode = TendencyPredictionMode.__new__(TendencyPredictionMode)
     mode._tendency_statistics = {"data": [{"mean": 1.0}]}
     mode.module = SimpleNamespace(
@@ -2914,6 +2941,9 @@ def test_tendency_prediction_mode_only_the_network_target_is_imputed() -> None:
 
         def compute_tendency(self, _dataset_name: str, state: Source, *_args: Any) -> Source:
             return state.map_data(lambda data: data - 1.0)
+
+        def check_reference_alignment(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
 
     mode = TendencyPredictionMode.__new__(TendencyPredictionMode)
     mode._tendency_statistics = {"data": [{"mean": 1.0}]}
@@ -3023,6 +3053,45 @@ def test_tendency_prediction_mode_requires_tendency_model() -> None:
 
     with pytest.raises(TypeError, match="needs a tendency transport model"):
         mode._resolve_tendency_statistics()
+
+
+def _downscaler_tend_model(hres_forcing: list[str]) -> AnemoiTransportTendModelEncProcDec:
+    """A tendency model predicting ``hres`` as tendencies against ``lres``."""
+    model = AnemoiTransportTendModelEncProcDec.__new__(AnemoiTransportTendModelEncProcDec)
+    torch.nn.Module.__init__(model)
+    model.tendency_reference = {"hres": "lres"}
+    model.data_indices = {
+        "lres": _make_minimal_index_collection({"2t": 0}, forcing=["2t"]),
+        "hres": _make_minimal_index_collection(
+            {name: index for index, name in enumerate([*hres_forcing, "2t"])},
+            forcing=hres_forcing,
+            diagnostic=["2t"],
+        ),
+    }
+    return model
+
+
+def test_tendency_prediction_mode_reference_from_another_dataset_needs_tendency_statistics_file() -> None:
+    """Without the file the reader's own tendency statistics (changes over time) would be used silently."""
+    mode = TendencyPredictionMode.__new__(TendencyPredictionMode)
+    reader_statistics = {"6h": {"mean": [0.0]}, "lead_times": ["6h"]}
+    mode.module = SimpleNamespace(
+        model=SimpleNamespace(model=_downscaler_tend_model(hres_forcing=["lsm"])),
+        statistics_tendencies={"lres": reader_statistics, "hres": reader_statistics},
+    )
+
+    with pytest.raises(ValueError, match=r"\['hres'\] take their tendency reference.*tendency_statistics_file"):
+        mode._resolve_tendency_statistics()
+
+
+def test_transport_training_rejects_a_reference_from_another_dataset_without_inputs() -> None:
+    """A limitation of anemoi-inference, checked by the training module, so also without config validation."""
+    model = _downscaler_tend_model(hres_forcing=[])
+    module = TransportTraining.__new__(TransportTraining)
+    module.__dict__.update(model=SimpleNamespace(model=model), data_indices=model.data_indices)
+
+    with pytest.raises(NotImplementedError, match=r"\['hres'\] .*no input variables.*anemoi-inference"):
+        module._check_inference_support()
 
 
 def test_flow_matching_training_compute_dataset_loss_metrics_uses_data_full_state(
