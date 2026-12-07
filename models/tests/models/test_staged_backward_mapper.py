@@ -13,7 +13,6 @@
 with the work split across ranks and on a single device.
 """
 
-import os
 from functools import partial
 
 import pytest
@@ -21,6 +20,7 @@ import torch
 from hydra.errors import InstantiationException
 from omegaconf import DictConfig
 from omegaconf import OmegaConf
+from torch_geometric.data import HeteroData
 
 from anemoi.models.layers.graph_provider import DynamicGraphProvider
 from anemoi.models.layers.graph_provider import NoOpGraphProvider
@@ -37,6 +37,7 @@ from anemoi.models.layers.processor import TransformerProcessor
 from anemoi.models.layers.stage_layout import StageLayout
 from anemoi.models.models.encoder_processor_decoder import AnemoiModelEncProcDec
 from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
+from anemoi.models.models.staged_decoder import StagedDecoderEdges
 from anemoi.models.utils.config import COORDS_DIM
 from anemoi.models.utils.graphs import build_graph
 from anemoi.utils.config import DotDict
@@ -56,6 +57,12 @@ NARROW_CHANNELS = 8  # Channels of the narrow stages shared with the sharding te
 LATENT_CHANNELS = 16
 
 
+@pytest.fixture(autouse=True)
+def _graphs_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build the graphs on the CPU, where the model's parameters start; the setting is undone after each test."""
+    monkeypatch.setenv("ANEMOI_GRAPHS_FORCE_CPU", "1")
+
+
 def _build(
     config: DictConfig,
     graph_layout: str | None,
@@ -67,7 +74,6 @@ def _build(
 
     The model is cast to the sharding tests' float64 and carries the grid coordinates their synthetic batches use.
     """
-    os.environ["ANEMOI_GRAPHS_FORCE_CPU"] = "1"
     latitudes, longitudes = _points_on_sphere(NUM_GRID_POINTS, torch.Generator().manual_seed(0))
     graph_config = _graph_config(latitudes, longitudes, max_obs_neighbours=4096, big_decoder=graph_layout)
     knn = {"_target_": "anemoi.graphs.edges.KNNEdges", "num_nearest_neighbours": 3}
@@ -424,6 +430,27 @@ def _gnn_layer(target: str, channels: int, **extra) -> dict:
 
 def _gnn_mapper(channels: int) -> dict:
     return _gnn_layer("anemoi.models.layers.mapper.GNNBackwardMapper", channels)
+
+
+def test_stage_missing_edges_for_one_dataset_names_them() -> None:
+    """A GNN processor after the target mapper of a decoder for two grids, with edges on grid ``a`` only."""
+    layout = StageLayout.from_config(
+        [
+            {"mapper": _gnn_mapper(NARROW_CHANNELS), "nodes": "target"},
+            {"processor": _gnn_layer("anemoi.models.layers.processor.GNNProcessor", NARROW_CHANNELS)},
+        ]
+    )
+    graph = HeteroData()
+    for name, num_nodes in (("hidden", 4), ("a", 5), ("b", 6)):
+        graph[name].x = torch.zeros(num_nodes, 2)
+    graph["a", "to", "a"].edge_index = torch.tensor([[0, 1, 2], [1, 2, 0]])
+    graph["a", "to", "a"].edge_length = torch.ones(3, 1)
+    graph["a", "to", "a"].edge_dirs = torch.ones(3, 2)
+    routes = {name: layout.route("hidden", name) for name in ("a", "b")}
+    edges = StagedDecoderEdges(layout, routes, graph, DotDict({}))
+
+    assert isinstance(edges["1"]["b"], NoOpGraphProvider)
+    assert edges.edge_dims() == [0, edges["1"]["a"].edge_dim]
 
 
 def test_gnn_processor_on_the_target_runs_on_a_single_device() -> None:

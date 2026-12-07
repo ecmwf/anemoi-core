@@ -112,10 +112,18 @@ class StagedDecoderEdges(torch.nn.ModuleDict):
         return list(self[str(index)].values()) if str(index) in self else []
 
     def edge_dims(self) -> list[int]:
-        """Number of features per edge of each stage; zero for stages without edges and for the mapper onto the target."""
+        """Number of features per edge of each stage; zero for stages without edges and for the mapper onto the target.
+
+        Only the providers that hand out edges count: a stage whose edges are missing between some of its node sets
+        is refused later, by ``check_stage_layers``, with an error that names them.
+        """
         edge_dims = []
         for index in range(self.num_stages):
-            dims = {provider.edge_dim for provider in self.stage_providers(index)}
+            dims = {
+                provider.edge_dim
+                for provider in self.stage_providers(index)
+                if not isinstance(provider, NoOpGraphProvider)
+            }
             if len(dims) > 1:
                 raise ValueError(
                     f"Stage {index} runs on node sets whose edges carry different numbers of edge features "
