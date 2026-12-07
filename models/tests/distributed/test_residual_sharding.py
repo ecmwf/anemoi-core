@@ -27,12 +27,13 @@ import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-from distributed_runner import run_distributed_test
 from torch_geometric.data import HeteroData
 
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
 from anemoi.models.distributed.balanced_partition import get_partition_range
 from anemoi.models.layers.residual import SpectralOrnsteinConnection
+
+from ._distributed_runner import _run_distributed_test
 
 NLAT = 8
 ATOL = 1e-11
@@ -144,7 +145,7 @@ def _test_sharded_matches_unsharded(
 def test_spectral_ornstein_sharded_matches_unsharded(
     truncate: bool, anti_aliasing: bool, distributed_backend: str, distributed_world_size: int
 ) -> None:
-    run_distributed_test(
+    _run_distributed_test(
         _test_sharded_matches_unsharded,
         backend=distributed_backend,
         world_size=distributed_world_size,
@@ -176,7 +177,7 @@ def _test_too_few_variables_rank(
 def test_spectral_ornstein_rejects_more_ranks_than_truncated_variables(
     distributed_backend: str, distributed_world_size: int
 ) -> None:
-    run_distributed_test(
+    _run_distributed_test(
         _test_too_few_variables_rank,
         backend=distributed_backend,
         world_size=distributed_world_size,
