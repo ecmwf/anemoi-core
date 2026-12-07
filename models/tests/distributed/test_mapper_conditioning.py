@@ -179,6 +179,7 @@ def _check_transport_conditioning(*, rank, world_size, device, group) -> None:
     torch.nn.Module.__init__(model)
     model.hidden_names = ["hidden"]
     model.dataset2hidden = {"data": "hidden"}
+    model.dataset2encoder = {}  # "data" has no encoder that concatenates it to another dataset
     model.static_graph_geometry = stub_graph_geometry(hidden=hidden_nodes)
     model.dynamic_node_attributes = {}
     model.residual = torch.nn.ModuleDict()  # no residual connection
