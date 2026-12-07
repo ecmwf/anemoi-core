@@ -154,11 +154,14 @@ class PaddedFFT(RingFFTBase):
         key = (modes, device)
         if key not in self._plans:
             table = self._table(device)
+            # Collect rings by their padded length (padded up to a "Bluestein-preferred" length)
             by_size = {}
             for ring, n in enumerate(self.lengths):
                 by_size.setdefault(_padded_length(n + min(modes, n // 2 + 1) - 1), []).append(ring)
             groups, start, offset = [], torch.empty(self.nlat, dtype=torch.int64), 0
             for size, rings in sorted(by_size.items()):
+                # Number of Fourier orders to keep for this group: the most that any of its rings
+                # holds. Rings that hold fewer are masked to zero above their own limit.
                 taken = max(min(modes, self.lengths[ring] // 2 + 1) for ring in rings)
                 groups.append(_Group(size, rings, offset, table["ring_length"], modes, taken))
                 start[rings] = offset + size * torch.arange(len(rings))
@@ -215,7 +218,11 @@ class PaddedFFT(RingFFTBase):
         weight = 1.0 / group.n.to(torch.float64) if weight_by_length else _multiplicity(m, group.n).to(torch.float64)
         return self._order_chirp(group, group.taken, weight, 1.0, real)
 
-    def _field_groups(self, batch: int, buffer: int) -> list[slice]:
+    def _field_chunks(self, batch: int, buffer: int) -> list[slice]:
+        """Chunk the batch of fields so the padded buffer fits within _MAX_BUFFER_VALUES.
+
+        A field that exceeds the limit on its own gets a chunk to itself. Nothing more can be done.
+        """
         step = max(1, _MAX_BUFFER_VALUES // max(buffer, 1))
         return [slice(start, min(start + step, batch)) for start in range(0, batch, step)]
 
@@ -223,10 +230,13 @@ class PaddedFFT(RingFFTBase):
         """Compute (1 / n) sum over k of x[k] exp(-2 pi i m k / n) for m < modes, ``[batch, ring, modes]``."""
         real, batch = x.dtype, x.shape[0]
         groups, index, buffer_size = self._plan(modes, x.device)
+        # Compute the chirp at every grid point
         chirp = self._chirp(real, x.device)
         out = x.new_zeros((batch, self.nlat, modes), dtype=_complex_type(real))
-        for fields in self._field_groups(batch, buffer_size):
+        # Loop over chunks of fields that fit within _MAX_BUFFER_VALUES
+        for fields in self._field_chunks(batch, buffer_size):
             buffer = torch.view_as_complex(self._pack(x[fields], torch.view_as_real(chirp), index, buffer_size))
+            # Loop over groups of equal-length padded rings
             for group in groups:
                 taken = group.taken
                 kernel = group.data(
@@ -255,7 +265,7 @@ class PaddedFFT(RingFFTBase):
         groups, index, buffer_size = self._plan(modes, a.device)
         chirp = self._chirp(real, a.device)
         out = a.real.new_empty((batch, self.points))
-        for fields in self._field_groups(batch, buffer_size):
+        for fields in self._field_chunks(batch, buffer_size):
             buffer = a.new_zeros((fields.stop - fields.start, buffer_size))
             for group in groups:
                 taken = group.taken
