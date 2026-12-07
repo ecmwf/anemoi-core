@@ -12,6 +12,7 @@ import logging
 from abc import ABC
 from typing import Optional
 
+import torch
 from torch import Tensor
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import offload_wrapper
@@ -41,6 +42,7 @@ from anemoi.models.layers.utils import compute_mlp_hidden_dim
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.models.layers.utils import maybe_checkpoint
 from anemoi.models.layers.utils import refuse_dropout_when_sharded
+from anemoi.models.utils.compile import CompiledCallPrepass
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -514,7 +516,7 @@ class GNNProcessor(BaseProcessor):
         return x
 
 
-class GraphTransformerProcessor(BaseProcessor):
+class GraphTransformerProcessor(CompiledCallPrepass, BaseProcessor):
     """Processor."""
 
     def __init__(
@@ -665,6 +667,64 @@ class GraphTransformerProcessor(BaseProcessor):
         self._cached_halo_cache_specs = cache_specs
         return halo_info
 
+    def _prepare_edges(
+        self,
+        x: Tensor,
+        shard_info: GraphShardInfo,
+        edge_attr: Tensor,
+        edge_index: Adj,
+        model_comm_group: Optional[ProcessGroup] = None,
+        edges_are_dst_sorted: bool = True,
+    ) -> tuple[int, Tensor, Adj, GraphShardInfo]:
+        """Sort and shard edges as the processor blocks expect them."""
+        size = sum(shard_info.nodes) if shard_info.nodes_are_sharded() else x.size(0)
+        edge_attr, edge_index = ensure_edges_are_dst_sorted(
+            edge_attr,
+            edge_index,
+            num_dst=size,
+            edges_are_sharded=shard_info.edges_are_sharded(),
+            model_comm_group=model_comm_group,
+            edges_are_dst_sorted=edges_are_dst_sorted,
+        )
+
+        if not shard_info.edges_are_sharded():  # ensure edges are sharded
+            edge_attr, edge_index, edge_shard_sizes = shard_edges_1hop(
+                edge_attr, edge_index, size, size, model_comm_group, edges_are_dst_sorted=edges_are_dst_sorted
+            )
+            shard_info = GraphShardInfo(nodes=shard_info.nodes, edges=edge_shard_sizes)
+
+        # Heads sharding needs full edge_index (nodes are full, only heads are sharded)
+        if self.shard_strategy == "heads":
+            edge_index = gather_tensor(edge_index, 1, shard_info.edges, model_comm_group)
+
+        return size, edge_attr, edge_index, shard_info
+
+    @torch.no_grad()
+    def compile_prepass(
+        self,
+        x: Tensor,
+        batch_size: int,
+        shard_info: GraphShardInfo,
+        edge_attr: Tensor,
+        edge_index: Adj,
+        model_comm_group: Optional[ProcessGroup] = None,
+        edges_are_dst_sorted: bool = True,
+        *args,
+        **kwargs,
+    ) -> None:
+        """Build the halo-exchange info eagerly before a compiled call.
+
+        With model sharding, the processor caches the halo info on first use. Building it needs communication
+        and changes the module, which is not permitted inside a checkpointed region under torch.compile.
+        Does nothing when the halo info is already cached.
+        """
+        if self.shard_strategy != "edges" or not model_is_distributed(model_comm_group):
+            return
+        _, _, edge_index, shard_info = self._prepare_edges(
+            x, shard_info, edge_attr, edge_index, model_comm_group, edges_are_dst_sorted
+        )
+        self._get_or_build_cached_halo_info(x, edge_index, shard_info, batch_size, model_comm_group)
+
     def forward(
         self,
         x: Tensor,
@@ -709,27 +769,12 @@ class GraphTransformerProcessor(BaseProcessor):
             Processed node features.
         """
         refuse_dropout_when_sharded(self, model_comm_group)
-        size = sum(shard_info.nodes) if shard_info.nodes_are_sharded() else x.size(0)
-        edge_attr, edge_index = ensure_edges_are_dst_sorted(
-            edge_attr,
-            edge_index,
-            num_dst=size,
-            edges_are_sharded=shard_info.edges_are_sharded(),
-            model_comm_group=model_comm_group,
-            edges_are_dst_sorted=edges_are_dst_sorted,
+        size, edge_attr, edge_index, shard_info = self._prepare_edges(
+            x, shard_info, edge_attr, edge_index, model_comm_group, edges_are_dst_sorted
         )
 
-        if not shard_info.edges_are_sharded():  # ensure edges are sharded
-            edge_attr, edge_index, edge_shard_sizes = shard_edges_1hop(
-                edge_attr, edge_index, size, size, model_comm_group, edges_are_dst_sorted=edges_are_dst_sorted
-            )
-            shard_info = GraphShardInfo(nodes=shard_info.nodes, edges=edge_shard_sizes)
-
-        # Heads sharding needs full edge_index (nodes are full, only heads are sharded)
         halo_info = None
-        if self.shard_strategy == "heads":
-            edge_index = gather_tensor(edge_index, 1, shard_info.edges, model_comm_group)
-        else:  # shard strategy "edges" w/ halo-exchange
+        if self.shard_strategy == "edges":  # halo-exchange
             halo_info = self._get_or_build_cached_halo_info(
                 x,
                 edge_index,

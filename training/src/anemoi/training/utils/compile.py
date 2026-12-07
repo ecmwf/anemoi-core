@@ -8,6 +8,8 @@
 # nor does it submit to any jurisdiction.
 import logging
 import os
+import tempfile
+from pathlib import Path
 
 import torch
 from omegaconf import DictConfig
@@ -121,6 +123,76 @@ def _check_gradient_checkpointing(model_config: DictConfig) -> bool:
     )
 
 
+def _block_distant_fusion() -> None:
+    """Prevent inductor from fusing nodes which are far apart in the graph.
+
+    With activation checkpointing, inductor can fuse the early partial sum of a gradient
+    (e.g. of edge_attr, which is shared by all processor layers) with the final sum at the end
+    of the backward graph. Scheduling the fused node pulls the remaining input-gradient chain
+    ahead of it and defers all weight-gradient computations to the end of the graph, keeping
+    the activations of every remaining layer alive (~2x peak memory for n320 with a level-7 mesh).
+
+    torch's scheduler already has a heuristic for this (Scheduler.are_long_distant_nodes) but
+    does not use it (torch 2.9). This patches Scheduler.can_fuse to apply it.
+    """
+    from torch._inductor.scheduler import BaseSchedulerNode
+    from torch._inductor.scheduler import Scheduler
+
+    if getattr(Scheduler.can_fuse, "_anemoi_blocks_distant_fusion", False):
+        return
+    if not hasattr(Scheduler, "are_long_distant_nodes"):
+        LOGGER.warning("torch._inductor Scheduler.are_long_distant_nodes not found, not blocking distant fusions.")
+        return
+
+    can_fuse = Scheduler.can_fuse
+
+    def can_fuse_unless_distant(self: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+        if self.are_long_distant_nodes(node1, node2):
+            return False
+        return can_fuse(self, node1, node2)
+
+    can_fuse_unless_distant._anemoi_blocks_distant_fusion = True
+    Scheduler.can_fuse = can_fuse_unless_distant
+
+
+def apply_compile_fusion_fix(fusion_fix: str) -> None:
+    """Apply a workaround for inductor fusions which inflate backward memory.
+
+    'block_distant_fusion' (default): don't fuse nodes far apart in the graph, see _block_distant_fusion.
+    'no_split_sums': raise inductor's realize thresholds so large sums (e.g. gradients of tensors
+        shared by many layers) are not split into partial sums that can be fused across the graph.
+        Only uses public inductor config, but generates slower code.
+    'none': leave inductor unchanged.
+    """
+    if fusion_fix == "block_distant_fusion":
+        _block_distant_fusion()
+    elif fusion_fix == "no_split_sums":
+        import torch._inductor.config
+
+        torch._inductor.config.realize_acc_reads_threshold = 64
+        torch._inductor.config.realize_opcount_threshold = 1000
+    elif fusion_fix != "none":
+        msg = f"Unknown compile_fusion_fix '{fusion_fix}', expected 'block_distant_fusion', 'no_split_sums' or 'none'."
+        raise ValueError(msg)
+    LOGGER.info("torch.compile fusion fix: %s", fusion_fix)
+
+
+def set_activation_memory_budget(budget: float | None) -> None:
+    """Set the fraction of activations torch.compile saves for backward, recomputing the rest.
+
+    Applies to compiled regions only. None keeps torch's default (1.0, save everything).
+    """
+    if budget is None:
+        return
+    if not 0.0 <= budget <= 1.0:
+        msg = f"compile_activation_memory_budget must be in [0, 1], got {budget}."
+        raise ValueError(msg)
+    import torch._functorch.config
+
+    torch._functorch.config.activation_memory_budget = float(budget)
+    LOGGER.info("torch.compile activation memory budget: %s", budget)
+
+
 def prepare_compilation(
     model: torch.nn.Module,
     model_config: DictConfig,
@@ -128,6 +200,18 @@ def prepare_compilation(
 ) -> torch.nn.Module:
     """Reads model_config and marks the matching submodules in model for compilation."""
     _set_num_threads(16)  # Set the number of threads for PyTorch and OMP
+    # Let dynamo call the logger methods eagerly. Otherwise logging calls in compiled modules cause graph breaks.
+    torch._dynamo.config.ignore_logger_methods.add(logging.Logger.info)
+    torch._dynamo.config.ignore_logger_methods.add(logging.Logger.warning)
+    # Prevent the warning "The AccumulateGrad node's stream does not match the stream of the node that produced
+    # the incoming gradient." at the start of the backward pass when the full processor is compiled.
+    # Only available in torch > 2.9.
+    if hasattr(torch.autograd.graph, "set_warn_on_accumulate_grad_stream_mismatch"):
+        torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False)
+    if hasattr(torch._inductor.config.triton, "mix_order_reduction"):
+        # Prevent a bug in torch 2.10 that silently computes incorrect gradients.
+        # See https://github.com/pytorch/pytorch/issues/193061
+        torch._inductor.config.triton.mix_order_reduction = False
 
     gradient_checkpointing_enabled = _check_gradient_checkpointing(model_config)
     if gradient_checkpointing_enabled:
@@ -161,6 +245,8 @@ def prepare_compilation(
     if hasattr(model_config, "compile"):
         model = mark_for_compilation(model, model_config.compile)
         _check_env_and_warn()  # warn if env settings interfere with compilation
+        apply_compile_fusion_fix(getattr(model_config, "compile_fusion_fix", "block_distant_fusion"))
+        set_activation_memory_budget(getattr(model_config, "compile_activation_memory_budget", None))
     recompile_limit = getattr(model_config, "recompile_limit", None)
     if hasattr(training_config, "recompile_limit"):
         LOGGER.warning(
@@ -176,3 +262,79 @@ def prepare_compilation(
             torch._dynamo.config.accumulated_cache_size_limit,
         )
     return model
+
+
+def configure_compile_cache_environment() -> None:
+    """Set portable torch.compile cache settings before the model compiles.
+
+    If TORCHINDUCTOR_CACHE_DIR is not set, the inductor cache goes to '$TMPDIR/anemoi_compile_cache'
+    (a fast local file system on most clusters). If TMPDIR is not set, it goes to the system temporary directory.
+
+    Inductor writes the local-autotune setting into the Python code that it generates. The local autotune
+    cache path comes from the absolute path of that file. Thus, this path is not portable between ranks
+    which have different TMPDIR locations. This function disables the local autotune cache to prevent this problem.
+    """
+    if "TORCHINDUCTOR_CACHE_DIR" not in os.environ:
+        tmpdir = os.environ.get("TMPDIR") or tempfile.gettempdir()
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(Path(tmpdir) / "anemoi_compile_cache")
+    torch._inductor.config.autotune_local_cache = False
+
+
+def load_compile_cache(compile_cache_file: str | None) -> None:
+    """Load the torch.compile cache from a file, if the file exists.
+
+    The file fills these caches:
+        FXGraphCache: graph-based IR components used during compilation.
+        TritonCache: Triton compilation results, for example cubin files.
+        InductorCache: a bundle of FXGraphCache and TritonCache.
+        AOTAutogradCache: joint forward and backward graphs.
+        PGO-cache: dynamic shape decisions, to decrease the number of recompilations.
+        AutotuningCache: benchmark results of different inductor-generated Triton kernels.
+
+    The caches are in '$TORCHINDUCTOR_CACHE_DIR', see configure_compile_cache_environment.
+    """
+    if compile_cache_file is None:
+        LOGGER.info("No torch.compile cache file is specified. Loading is skipped.")
+        return
+    configure_compile_cache_environment()
+
+    path = Path(compile_cache_file)
+    if not path.exists():
+        LOGGER.info("No torch.compile cache found at %s", compile_cache_file)
+        return
+    if not path.is_file():
+        LOGGER.warning("The torch.compile cache '%s' is not a file. Loading is skipped.", compile_cache_file)
+        return
+
+    LOGGER.info("Loading torch.compile cache from %s", compile_cache_file)
+    cache_info = torch.compiler.load_cache_artifacts(path.read_bytes())
+    if cache_info is not None:
+        LOGGER.debug("Loaded torch.compile cache info: %s", cache_info)
+
+
+def save_compile_cache(compile_cache_file: str | None) -> None:
+    """Save the torch.compile cache to one file. Only rank 0 writes the file.
+
+    Keep the file on a persistent file system (for example $SCRATCH), to use it again in other runs.
+    load_compile_cache then copies the contents into the fast local cache directory,
+    which prevents recompilation and makes startup faster.
+    """
+    if compile_cache_file is None:
+        LOGGER.info("No torch.compile cache file is specified. Saving is skipped.")
+        return
+    configure_compile_cache_environment()
+
+    if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+        return
+
+    artifacts = torch.compiler.save_cache_artifacts()
+    if artifacts is None:
+        LOGGER.info("No torch.compile cache artifacts to save.")
+        return
+    artifact_bytes, cache_info = artifacts
+
+    path = Path(compile_cache_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(artifact_bytes)
+    LOGGER.info("Saved torch.compile cache to %s", compile_cache_file)
+    LOGGER.debug("Torch compile cache info: %s", cache_info)

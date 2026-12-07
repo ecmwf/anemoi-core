@@ -138,6 +138,7 @@ def _request_send_nodes(recv_nodes_by_rank: tuple[Tensor, ...], model_comm_group
     return send_nodes.split(send_counts)
 
 
+@torch._dynamo.disable()
 def build_halo_info(
     partition: GraphPartition,
     edge_index: Tensor,

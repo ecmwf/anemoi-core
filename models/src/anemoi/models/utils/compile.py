@@ -103,3 +103,32 @@ def mark_for_compilation(model: Module, compile_config: DictConfig | None) -> Mo
     LOGGER.info("The following modules will be compiled: %s", str(unique(compiled_modules)))
 
     return model
+
+
+class CompiledCallPrepass:
+    """Mixin for modules which need an eager pre-pass before their compiled forward.
+
+    Some modules cache data-dependent metadata (e.g. chunking plans or halo-exchange info) which
+    cannot be built inside a compiled region, or inside a checkpointed region of one. After
+    `module.compile()`, `compile_prepass(*args, **kwargs)` is run eagerly before every compiled
+    call, so the caches are populated before dynamo traces forward. Must come before nn.Module
+    in the class bases.
+    """
+
+    def compile_prepass(self, *args, **kwargs) -> None:
+        """Run eagerly before each compiled call with the forward arguments. Should be cheap once cached."""
+
+    def compile(self, *args, **kwargs) -> None:
+        super().compile(*args, **kwargs)
+        self._compiled_forward_impl = self._compiled_call_impl
+        self._compiled_call_impl = self._compiled_call_with_prepass
+
+    def _compiled_call_with_prepass(self, *args, **kwargs):
+        self.compile_prepass(*args, **kwargs)
+        return self._compiled_forward_impl(*args, **kwargs)
+
+    def __getstate__(self) -> dict:
+        # like nn.Module, which drops _compiled_call_impl, don't pickle the compiled forward
+        state = super().__getstate__()
+        state.pop("_compiled_forward_impl", None)
+        return state
