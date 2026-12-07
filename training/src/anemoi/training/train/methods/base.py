@@ -19,6 +19,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 from typing import Any
 
+import numpy as np
 import pytorch_lightning as pl
 import torch
 from hydra.utils import instantiate
@@ -34,6 +35,7 @@ from anemoi.models.distributed.balanced_partition import get_partition_range
 from anemoi.models.distributed.graph import gather_tensor
 from anemoi.models.interface import AnemoiModelInterface
 from anemoi.models.utils.config import get_multiple_datasets_config
+from anemoi.training.distributed.eq_redistribute import GridRedistributor
 from anemoi.training.losses import get_loss_function
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.loss import get_metric_ranges
@@ -972,6 +974,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         for dataset_name in self.dataset_names:
             if self.keep_batch_sharded and self.model_comm_group_size > 1:
                 self.grid_shard_sizes[dataset_name] = self.shard_sizes[dataset_name]
+                if os.environ.get("ANEMOI_GRID_PERM"):  # band reads -> renumbered-graph layout (one all-to-all)
+                    batch[dataset_name] = self._grid_redistributor(dataset_name)(batch[dataset_name], self.grid_dim)
                 start, end = get_partition_range(
                     partition_sizes=self.grid_shard_sizes[dataset_name],
                     partition_id=self.reader_group_rank,
@@ -982,6 +986,19 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 self.grid_shard_slice[dataset_name] = None
                 batch[dataset_name] = self.allgather_batch(batch[dataset_name], self.shard_sizes[dataset_name])
         return batch
+
+    def _grid_redistributor(self, dataset_name: str) -> GridRedistributor:
+        if not hasattr(self, "_grid_redistributors"):
+            self._grid_redistributors = {}
+        if dataset_name not in self._grid_redistributors:
+            new2old = np.load(os.environ["ANEMOI_GRID_PERM"])
+            self._grid_redistributors[dataset_name] = GridRedistributor(
+                new2old,
+                self.shard_sizes[dataset_name],
+                self.reader_group_rank,
+                self.reader_groups[self.reader_group_id],
+            )
+        return self._grid_redistributors[dataset_name]
 
     def transfer_batch_to_device(
         self,
