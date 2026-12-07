@@ -15,7 +15,13 @@ from torch import nn
 from anemoi.models.data import TensorLayout
 from anemoi.models.layers.aggregator import PointwiseCrossAttentionAggregator
 from anemoi.models.models.encoder_processor_decoder import AnemoiModelEncProcDec
+from anemoi.models.utils.config import COORDS_DIM
 from tests.batch_builders import build_batch
+from tests.models.test_hierarchical_model import N_LAT
+from tests.models.test_hierarchical_model import N_LON
+from tests.models.test_hierarchical_model import N_STEP_OUTPUT
+from tests.models.test_hierarchical_model import build_interface
+from tests.models.test_hierarchical_model import forward_inputs
 
 
 class _AggregationReached(RuntimeError):
@@ -169,7 +175,6 @@ def _model_for_encoder_build(strategy: str, in_dims: dict[str, int]) -> _SharedE
 @pytest.mark.parametrize(
     ("strategy", "node_embedder", "match"),
     [
-        ("joint", LINEAR_NODE_EMBEDDER, "planned but not yet supported"),
         ("concat", None, "unsupported dataset_fusing_strategy"),
         ("sequential", None, "needs a projecting node embedder"),
         ("sequential", NOOP_NODE_EMBEDDER, "needs a projecting node embedder"),
@@ -184,10 +189,13 @@ def test_validate_fusing_strategy_rejects_invalid_settings(
         AnemoiModelEncProcDec._validate_fusing_strategy("shared", config)
 
 
-def test_validate_fusing_strategy_ignores_node_embedder_for_none(caplog: pytest.LogCaptureFixture) -> None:
-    config = _encoder_config("none", ["dataset_a"], LINEAR_NODE_EMBEDDER)["shared"]
+@pytest.mark.parametrize("strategy", ["none", "concat_channels"])
+def test_validate_fusing_strategy_ignores_node_embedder_for_none_and_concat_channels(
+    strategy: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = _encoder_config(strategy, ["dataset_a"], LINEAR_NODE_EMBEDDER)["shared"]
 
-    assert AnemoiModelEncProcDec._validate_fusing_strategy("shared", config) == "none"
+    assert AnemoiModelEncProcDec._validate_fusing_strategy("shared", config) == strategy
     assert "LinearNodeEmbedder is ignored and NoOpNodeEmbedder is used instead" in caplog.text
 
 
@@ -305,3 +313,30 @@ def test_sequential_projects_each_source_through_its_node_embedder(legacy_module
         for value, name in enumerate(["dataset_a", "dataset_b"], start=1):
             expected = node_embedder[name](torch.full((1, 4), float(value)))
             torch.testing.assert_close(model.latent_aggregator.latents[name], expected)
+
+
+def test_concat_channels_encoder_joins_datasets_on_the_same_grid() -> None:
+    """A real model with two gridded datasets on the same nodes and one 'concat_channels' encoder: only the
+    first dataset adds the node coordinates, and the forward pass decodes both.
+    """
+    datasets = {"era5": True, "aux": True}
+    model_interface = build_interface(
+        ["hidden_1"],
+        datasets,
+        concat_channels=("era5", "aux"),
+        model_target="anemoi.models.models.AnemoiModelEncProcDec",
+    )
+    model = model_interface.model
+    assert type(model) is AnemoiModelEncProcDec
+    assert list(model.encoder_graph_provider) == ["era5"]
+    assert model.input_dim["aux"] == model.input_dim["era5"] - COORDS_DIM
+    assert model.encoder["concat_channels"].in_channels_src == model.input_dim["era5"] + model.input_dim["aux"]
+
+    batch, forcings, templates = forward_inputs(model_interface, datasets, batch_size=2)
+    with torch.no_grad():
+        out = model(batch, forcings, templates)
+
+    assert set(out.keys()) == set(datasets)
+    for name in datasets:
+        assert out[name].values.shape == (2, N_STEP_OUTPUT, 1, N_LAT * N_LON, len(out[name].variables))
+        assert torch.all(torch.isfinite(out[name].values))
