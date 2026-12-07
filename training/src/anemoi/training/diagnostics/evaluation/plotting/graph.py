@@ -79,7 +79,7 @@ def _has_trainable_edge_params(provider: Any) -> bool:
     return trainable_parameter is not None
 
 
-def get_edge_trainable_modules(model: Any, dataset_name: str) -> dict[tuple[str, str], Any]:
+def get_edge_trainable_modules(model: Any, dataset_name: str) -> dict[tuple[str, ...], Any]:
     """Extract trainable edge modules for a given dataset.
 
     Parameters
@@ -91,9 +91,10 @@ def get_edge_trainable_modules(model: Any, dataset_name: str) -> dict[tuple[str,
 
     Returns
     -------
-    dict[tuple[str, str], Any]
+    dict[tuple[str, ...], Any]
         Mapping from ``(src_nodes, dst_nodes)`` to graph mapper module,
-        for each edge-set that has a trainable parameter.
+        for each edge-set that has a trainable parameter. The edge sets of the stages of a staged decoder are
+        keyed by ``(src_nodes, dst_nodes, stage)``, where ``stage`` names the stage.
     """
     from anemoi.models.models import AnemoiModelEncProcDecHierarchical
 
@@ -117,6 +118,19 @@ def get_edge_trainable_modules(model: Any, dataset_name: str) -> dict[tuple[str,
         provider = _resolve_edge_provider(getattr(model, provider_name, None), provider_key)
         if _has_trainable_edge_params(provider):
             trainable_modules[edge_key()] = provider
+    # The stages of a staged decoder keep their edges apart from its mapper onto the dataset. Several stages can
+    # run on the same node sets, so their keys also name the stage.
+    stage_providers = getattr(model, "decoder_stage_graph_provider", None)
+    stage_edges = (
+        _resolve_edge_provider(stage_providers, model.dataset2decoder.get(dataset_name)) if stage_providers else None
+    )
+    if stage_edges is not None and dataset_name in stage_edges.routes:
+        for stage in stage_edges.routes[dataset_name]:
+            if stage.maps_onto_target:
+                continue
+            provider = stage_edges[str(stage.index)][stage.edges_key]
+            if _has_trainable_edge_params(provider):
+                trainable_modules[(stage.src, stage.dst, f"decoder stage {stage.index}")] = provider
     return trainable_modules
 
 
@@ -296,7 +310,7 @@ def plot_graph_node_features(
 
 def plot_graph_edge_features(
     node_attributes: NamedNodesAttributes,
-    trainable_modules: dict[tuple[str, str], Tensor],
+    trainable_modules: dict[tuple[str, ...], Tensor],
     q_extreme_limit: float = 0.05,
     node_coordinates: dict[str, Tensor] | None = None,
 ) -> Figure:
@@ -306,8 +320,9 @@ def plot_graph_edge_features(
     ----------
     node_attributes: NamedNodesAttributes
         Node attributes object.
-    trainable_modules: dict[tuple[str, str], torch.Tensor]
-        Edge trainable tensors.
+    trainable_modules: dict[tuple[str, ...], torch.Tensor]
+        Edge trainable tensors, keyed by ``(src_nodes, dst_nodes)`` or, for a decoder stage,
+        ``(src_nodes, dst_nodes, stage)``.
     q_extreme_limit : float, optional
         Plot top & bottom quantile of edges trainable values, by default 0.05 (5%).
     node_coordinates: dict[str, torch.Tensor]
@@ -327,7 +342,8 @@ def plot_graph_edge_features(
     figsize = (ncols * 4, nrows * 3)
     fig, ax = plt.subplots(nrows, ncols, figsize=figsize, layout=LAYOUT)
 
-    for row, ((src, dst), graph_mapper) in enumerate(trainable_modules.items()):
+    for row, ((src, dst, *stage), graph_mapper) in enumerate(trainable_modules.items()):
+        edge_label = f"{src} -> {dst}" + (f" ({stage[0]})" if stage else "")
         src_coords = node_coordinates[src].cpu().numpy()
         dst_coords = node_coordinates[dst].cpu().numpy()
         edge_index = graph_mapper.edge_index_base.cpu().numpy()
@@ -351,7 +367,7 @@ def plot_graph_edge_features(
                 src_coords[edge_index[0, mask]][:, ::-1],
                 dst_coords[edge_index[1, mask]][:, ::-1],
                 feature[mask],
-                title=f"{src} -> {dst} trainable feature #{i + 1}",
+                title=f"{edge_label} trainable feature #{i + 1}",
             )
 
     return fig
@@ -362,7 +378,7 @@ def graph_plot_fn(
     dataset_name: str,
     node_attributes: NamedNodesAttributes,
     node_trainable_tensors: dict[str, Tensor],
-    edge_trainable_modules: dict[tuple[str, str], Any],
+    edge_trainable_modules: dict[tuple[str, ...], Any],
     q_extreme_limit: float = 0.05,
     settings: PlottingSettings | None = None,
     node_coordinates: dict[str, Tensor] | None = None,

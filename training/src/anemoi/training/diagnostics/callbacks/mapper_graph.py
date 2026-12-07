@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Export runtime encoder and decoder mapper graphs."""
+"""Export runtime encoder and decoder mapper graphs, and those of the stages of staged decoders."""
 
 from __future__ import annotations
 
@@ -87,6 +87,27 @@ class MapperGraphExport(Callback):
         provider.capture_next_graph(source_name, target_name)
         self._armed_providers.append((dataset_name, role, provider))
 
+    def _arm_decoder_stages(self, model: torch.nn.Module) -> None:
+        """Arm the edge providers of the stages of each staged decoder, apart from its mapper onto the dataset.
+
+        Datasets that run a stage on the same node sets share its provider, which is armed once.
+        """
+        armed = set()
+        for stage_edges in getattr(model, "decoder_stage_graph_provider", {}).values():
+            for dataset_name, stages in stage_edges.routes.items():
+                for stage in stages:
+                    if stage.maps_onto_target:
+                        continue
+                    provider = stage_edges[str(stage.index)][stage.edges_key]
+                    if id(provider) in armed:
+                        continue
+                    armed.add(id(provider))
+                    # The dataset's own nodes are named as for the mapper onto them.
+                    source_name, target_name = (
+                        f"{dataset_name}_output" if name == dataset_name else name for name in (stage.src, stage.dst)
+                    )
+                    self._arm_provider(provider, dataset_name, f"decoder_stage{stage.index}", source_name, target_name)
+
     def on_train_batch_start(
         self,
         trainer: pl.Trainer,
@@ -119,6 +140,7 @@ class MapperGraphExport(Callback):
                 model.decoder_source_nodes(dataset_name),
                 f"{dataset_name}_output",
             )
+        self._arm_decoder_stages(model)
 
         if not self._armed_providers:
             LOGGER.warning("MapperGraphExport found no dynamic encoder or decoder graph providers.")
