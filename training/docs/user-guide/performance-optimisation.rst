@@ -343,10 +343,33 @@ The processor is a large component of the overall runtime. Both the
 GraphTransformer and Transformer processors support multiple backends
 which have different performance characteristics.
 
-For the Transformer processor, the Triton backend is the default. It
-implements the flash attention algorithm in Triton, supports sliding
-windows, and runs on Nvidia and AMD GPUs. It is the default for the
-processor:
+For the GraphTransformer processor, the 'triton' backend is the fastest.
+To use the 'triton' backend set the following config option:
+
+.. code::
+
+   model.processor.graph_attention_backend: "triton"
+
+Triton is the default backend when using the GraphTransformer processor.
+However it requires the 'triton' library to be installed. On AMD systems
+the library is called 'pytorch-triton-rocm'. Triton is not officially
+supported on CPUs.
+
+The Transformer processor can use neighbourhood attention, with
+dedicated Triton kernels on octahedral, HEALPix and icosahedral grids.
+Each query attends only to the points around it.
+
+Select the implementation in the processor configuration and add
+the ``neighbourhood`` section described in :ref:`neighbourhood-attention`.
+
+.. code::
+
+   model.processor.attention_implementation: 'neighbourhood'
+
+For attention over the whole grid or a sliding window, the Transformer
+processor uses the Triton backend by default. It implements the flash
+attention algorithm in Triton, supports sliding windows, and runs on
+Nvidia and AMD GPUs:
 
 .. code::
 
@@ -375,19 +398,6 @@ of versions 4, 3 and 2 is used. We don’t support dropout:
 
    model.processor.attention_implementation: 'flash_attention'
 
-
-For the GraphTransformer processor, the 'triton' backend is the fastest.
-To use the 'triton' backend set the following config option:
-
-.. code::
-
-   model.processor.graph_attention_backend: "triton"
-
-Triton is the default backend when using the GraphTransformer processor.
-However it requires the 'triton' library to be installed. On AMD systems
-the library is called 'pytorch-triton-rocm'. Triton is not officially
-supported on CPUs.
-
 .. note::
 
    The attention backend for both the Transformer and GraphTransformer
@@ -407,6 +417,9 @@ supported on CPUs.
    are the same as the corresponding config options (e.g.
    ``triton_attention``, ``flash_attention``, ``scaled_dot_product_attention`` for the
    Transformer; ``triton``, ``pyg`` for the GraphTransformer).
+
+   Only the model configuration can select neighbourhood attention,
+   because it requires a ``neighbourhood`` section.
 
 Compiling
 =========

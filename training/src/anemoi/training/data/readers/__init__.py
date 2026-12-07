@@ -43,7 +43,10 @@ def create_reader(config: dict | DictConfig) -> DataReader:
     if trajectory_config is not None:
         sampling = _as_dict(trajectory_config.get("sampling")) if isinstance(trajectory_config, dict) else None
         LOGGER.info("Creating TrajectoryDataReader...")
-        return TrajectoryDataReader(**reader_config, sampling=sampling)
+        return TrajectoryDataReader(
+            **reader_config,
+            sampling=sampling,
+        )
 
     if "window" in reader_config["dataset_config"] and "frequency" in reader_config["dataset_config"]:
         LOGGER.info("Creating TabularDataReader...")
