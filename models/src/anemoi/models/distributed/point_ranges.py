@@ -23,7 +23,7 @@ import torch
 from torch import Tensor
 from torch.distributed.distributed_c10d import ProcessGroup
 
-from anemoi.models.distributed.primitives import _alltoallwrapper
+from anemoi.models.distributed.primitives import _alltoall_lists
 
 
 @dataclass(frozen=True)
@@ -121,15 +121,13 @@ class _FetchPoints(torch.autograd.Function):
         ctx.send_indices, ctx.recv_counts, ctx.own_part, ctx.group = send_indices, recv_counts, own_part, group
         ctx.shape = x.shape
         send = [x[idx].contiguous() for idx in send_indices]
-        recv = [x.new_empty((count, *x.shape[1:])) for count in recv_counts]
-        _alltoallwrapper(recv, send, group=group)
+        recv = _alltoall_lists(send, [(count, *x.shape[1:]) for count in recv_counts], group)
         return x[own_part], torch.cat(recv)
 
     @staticmethod
     def backward(ctx, grad_own: Tensor, grad_received: Tensor) -> tuple[Tensor, None, None, None, None]:
         send = [g.contiguous() for g in torch.split(grad_received, list(ctx.recv_counts))]
-        recv = [grad_received.new_empty((len(idx), *grad_received.shape[1:])) for idx in ctx.send_indices]
-        _alltoallwrapper(recv, send, group=ctx.group)
+        recv = _alltoall_lists(send, [(len(idx), *grad_received.shape[1:]) for idx in ctx.send_indices], ctx.group)
         if ctx.own_part == slice(0, ctx.shape[0]):
             # A copy: autograd may share grad_own with other nodes, and the received gradients are added below.
             grad_x = grad_own.clone(memory_format=torch.contiguous_format)

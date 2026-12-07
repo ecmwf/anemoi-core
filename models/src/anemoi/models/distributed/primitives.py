@@ -353,6 +353,21 @@ def _resolve_group_name(group: Optional[ProcessGroup]) -> str:
     return group.group_name
 
 
+def _alltoall_lists(
+    input_list: list[Tensor], output_shapes: list[tuple[int, ...]], group: ProcessGroup
+) -> list[Tensor]:
+    """List-based all-to-all that torch.compile can trace.
+
+    Sends ``input_list[r]`` to rank ``r`` and returns the tensors received from each rank,
+    with the shapes ``output_shapes``. All tensors must have the same number of dimensions.
+    The call goes through the custom operator ``anemoi_distributed::alltoall``, because
+    torch.compile cannot trace ``dist.all_to_all`` with list inputs.
+    """
+    ndim = input_list[0].dim()
+    output_shapes_flat = [size for shape in output_shapes for size in shape]
+    return _alltoall_op(input_list, output_shapes_flat, ndim, _resolve_group_name(group))
+
+
 def _alltoall_transpose(
     input_: Tensor,
     dim_split: int,
@@ -451,9 +466,7 @@ def _halo_exchange(
         return x
 
     send_list = [x[idx].contiguous() for idx in send_indices]
-    recv_list = [torch.empty((count, *x.shape[1:]), dtype=x.dtype, device=x.device) for count in recv_counts]
-
-    _alltoallwrapper(recv_list, send_list, group=group)
+    recv_list = _alltoall_lists(send_list, [(count, *x.shape[1:]) for count in recv_counts], group)
 
     return torch.cat([x] + recv_list, dim=0)
 
@@ -502,13 +515,8 @@ def _halo_exchange_bwd(
     # reverse exchange: send halo grads to originating ranks,
     # receive grads for inner nodes we sent in the forward pass
     send_counts = [idx.size(0) for idx in send_indices]
-    recv_list = [
-        torch.empty((count, *grad_output.shape[1:]), dtype=grad_output.dtype, device=grad_output.device)
-        for count in send_counts
-    ]
     send_list = [g.contiguous() for g in halo_grads]
-
-    _alltoallwrapper(recv_list, send_list, group=group)
+    recv_list = _alltoall_lists(send_list, [(count, *grad_output.shape[1:]) for count in send_counts], group)
 
     # scatter-add: accumulate received gradients into local grad
     all_recv = torch.cat(recv_list, dim=0)
