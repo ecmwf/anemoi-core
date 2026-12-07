@@ -160,7 +160,8 @@ def _uses_dropout(module: nn.Module) -> bool:
         if isinstance(submodule, _DROPOUT_MODULES) and submodule.p > 0:
             return True
         dropout_p = getattr(submodule, "dropout_p", None)
-        if isinstance(dropout_p, int | float) and dropout_p > 0:
+        # A tuple, not "int | float": torch.compile cannot trace isinstance with a union type.
+        if isinstance(dropout_p, (int, float)) and dropout_p > 0:
             return True
     return False
 
