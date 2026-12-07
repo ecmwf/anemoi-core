@@ -84,6 +84,36 @@ splits the samples of a distributed sampler into batches with torchdata's
 ``BatchSampler``, which remembers its position so that training can resume
 in the middle of an epoch.
 
+Mixed Frequencies
+-----------------
+
+The ``mixed_frequency.yaml`` configuration extends ``multi.yaml`` with a 6-hour
+model timestep and datasets at 12-hour and 6-hour frequencies. Select the policy
+with::
+
+   dataloader:
+     loading_policy:
+       _target_: anemoi.training.data.loading.MixedFrequencyLoadingPolicy
+       frequency: ${task.timestep}
+
+Keep each dataset's native frequency in its ``dataset_config.frequency``.
+Only task offsets that are multiples of that frequency are loaded for that
+dataset. Each rollout step must have the same number of targets per dataset;
+a dataset without targets must have no decoder or training loss.
+
+Samples follow the highest-frequency reader's anchors. When a requested time
+falls between native timestamps, the most recent available timestamp is used,
+including for targets. Its age may not exceed the dataset frequency, or the
+policy's optional ``tolerance``. Samples outside that tolerance are excluded.
+Trajectory datasets are not supported by this policy.
+
+Alignment stores native timestamp positions per anchor and loaded window on
+the CPU, so its memory use grows with the number of anchors and windows.
+
+Mixed-frequency checkpoint metadata records the dataset-specific windows.
+Inference runners that derive all times from a timestep and window length
+must be updated to consume these sparse offsets before using such checkpoints.
+
 Multi-Domain
 ------------
 

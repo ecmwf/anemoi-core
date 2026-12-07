@@ -1558,7 +1558,8 @@ def test_ensemble_plot_adapter_prepare_loss_batch():
     assert torch.equal(result["data"], batch["data"])
 
 
-def test_ensemble_plot_adapter_delegates_to_inner():
+@pytest.mark.parametrize("dataset_name", [None, "fine"])
+def test_ensemble_plot_adapter_delegates_to_inner(dataset_name):
     """Test that EnsemblePlotAdapterWrapper delegates iter_plot_samples and other methods to inner."""
     task = MagicMock()
     inner = MagicMock()
@@ -1578,8 +1579,8 @@ def test_ensemble_plot_adapter_delegates_to_inner():
     data = np.zeros((5, 100, 10))
     output = np.zeros((3, 100, 10))
     reference = np.zeros((1, 100, 10))
-    list(adapter.iter_plot_samples(data, output, input_data=reference))
-    inner.iter_plot_samples.assert_called_once_with(data, output, input_data=reference)
+    list(adapter.iter_plot_samples(data, output, input_data=reference, dataset_name=dataset_name))
+    inner.iter_plot_samples.assert_called_once_with(data, output, input_data=reference, dataset_name=dataset_name)
 
     inner.plots_reference_input = True
     assert adapter.plots_reference_input
