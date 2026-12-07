@@ -9,8 +9,6 @@
 
 """Check that a model refuses layers its graph or its datasets cannot serve."""
 
-import os
-
 import pytest
 import torch
 from omegaconf import DictConfig
@@ -30,9 +28,14 @@ from ..distributed.test_model_sharding_gradients import _statistics
 TRANSFORMER_CHANNELS = 16
 
 
+@pytest.fixture(autouse=True)
+def _graphs_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build the graphs on the CPU, where the model's parameters start; the setting is undone after each test."""
+    monkeypatch.setenv("ANEMOI_GRAPHS_FORCE_CPU", "1")
+
+
 def _build(config: DictConfig, drop_edges: tuple[tuple[str, str], ...] = ()) -> AnemoiModelEncProcDec:
     """Build a model on the sharding tests' graph of a grid and observations, without the edges in ``drop_edges``."""
-    os.environ["ANEMOI_GRAPHS_FORCE_CPU"] = "1"
     latitudes, longitudes = _points_on_sphere(NUM_GRID_POINTS, torch.Generator().manual_seed(0))
     graph_config = _graph_config(latitudes, longitudes, max_obs_neighbours=4096)
     graph_config.edges = [
