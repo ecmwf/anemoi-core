@@ -7,8 +7,11 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import pytest
 import torch
+from omegaconf import OmegaConf
 
+from anemoi.training.utils.compile import _check_gradient_checkpointing
 from anemoi.training.utils.compile import subset_tensor
 
 
@@ -79,3 +82,31 @@ def test_subset_tensor_tensor_indices_are_moved_to_input_device_and_long_dtype()
     assert subset_index.dtype == torch.long
     torch.testing.assert_close(subset_index, expected_index)
     assert subset_dim == -1
+
+
+@pytest.mark.parametrize(
+    ("stage_settings", "expected"),
+    [
+        ([{"gradient_checkpointing": False}, {"gradient_checkpointing": False}], False),
+        ([{"gradient_checkpointing": False}, {"gradient_checkpointing": True}], True),
+    ],
+)
+def test_gradient_checkpointing_is_found_in_decoder_stages(stage_settings: list[dict], expected: bool) -> None:
+    model_config = OmegaConf.create(
+        {
+            "processor": {"gradient_checkpointing": False},
+            "encoders": {"0": {"mapper": {"gradient_checkpointing": False}}},
+            "decoders": {
+                "0": {
+                    "mapper": {
+                        "stages": [
+                            {"mapper": stage_settings[0], "nodes": "target"},
+                            {"processor": stage_settings[1]},
+                        ],
+                    },
+                },
+            },
+        },
+    )
+
+    assert _check_gradient_checkpointing(model_config) is expected
