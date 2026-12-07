@@ -161,6 +161,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         Number of output timesteps predicted by the model for each dataset and location.
     keep_batch_sharded : bool
         Whether to keep input batches split across GPUs instead of gathering them.
+    loss_gradient_checkpointing : bool
+        Whether the loss and metrics are recomputed in the backward pass (``training.loss_gradient_checkpointing``).
 
     Distributed Training
     --------------------
@@ -182,6 +184,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
     - `create_scalers`
 
     """
+
+    loss_gradient_checkpointing: bool = True
 
     def __init__(
         self,
@@ -272,6 +276,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         self._scaling_values_log = {}  # dict of dict[str, float]
         self.loss = torch.nn.ModuleDict()
         self.metrics = torch.nn.ModuleDict()
+        self.loss_gradient_checkpointing = config.training.loss_gradient_checkpointing
 
         dataset_variable_groups = get_multiple_datasets_config(self.config.training.variable_groups)
         loss_configs = self._build_loss_configs()
@@ -1411,11 +1416,25 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         step_output = self._step(batch)
         train_loss = step_output.loss
 
+        # The per-step value is logged without synchronisation, because a blocking
+        # all-reduce at every step slows down training at large rank counts.
+        # The epoch value is synchronised once per epoch.
+        name = "train_" + self._get_loss_name() + "_loss"
         self.log(
-            "train_" + self._get_loss_name() + "_loss",
+            name + "_step",
+            train_loss,
+            on_epoch=False,
+            on_step=True,
+            prog_bar=True,
+            logger=self.logger_enabled,
+            batch_size=batch.batch_size,
+            sync_dist=False,
+        )
+        self.log(
+            name + "_epoch",
             train_loss,
             on_epoch=True,
-            on_step=True,
+            on_step=False,
             prog_bar=True,
             logger=self.logger_enabled,
             batch_size=batch.batch_size,

@@ -84,8 +84,8 @@ YAML configuration:
 Combined with the ``source_mask_attr_name`` / ``target_mask_attr_name``
 arguments, it can be confined to the nodes crossing the global/regional
 boundary of a stretched grid. A global data node deep in the global interior
-is never a mutual neighbour of a regional node, so a single masked builder
-produces only the genuine boundary edges:
+is never a mutual neighbour of a regional node, so a single masked edge
+connection builder produces only the genuine boundary edges:
 
 .. code:: yaml
 
