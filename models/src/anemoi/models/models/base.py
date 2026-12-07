@@ -10,6 +10,7 @@
 
 import logging
 from abc import abstractmethod
+from enum import StrEnum
 from typing import Optional
 
 import torch
@@ -40,18 +41,26 @@ from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
 
-# Encoder dataset-fusing strategies currently implemented.
-# - "none": no fusion; the node embedder (``model.encoders.<name>.node_embedder``) is a NoOpNodeEmbedder, so the
-#   mapper takes a source dataset's assembled input directly. Normally one source dataset per encoder; several
-#   are accepted only if they have the same number of input channels and at most one of them is present per batch
-#   (e.g. multi-domain training).
-# - "sequential": a projecting node embedder (e.g. LinearNodeEmbedder) projects every source dataset onto a
-#   common number of input channels; each is then encoded in its own pass with the shared mapper weights, and the
-#   per-dataset latents are combined by the latent aggregator.
-SUPPORTED_FUSING_STRATEGIES = {"none", "sequential"}
 
-# Strategies that are documented but not implemented yet.
-PLANNED_FUSING_STRATEGIES = {"joint"}
+class DatasetFusingStrategy(StrEnum):
+    """How an encoder combines its source datasets (``model.encoders.<name>.dataset_fusing_strategy``).
+
+    - ``none``: no fusion; the node embedder (``model.encoders.<name>.node_embedder``) is a NoOpNodeEmbedder, so
+      the mapper takes a source dataset's assembled input directly. Normally one source dataset per encoder;
+      several are accepted only if they have the same number of input channels and at most one of them is
+      present per batch (e.g. multi-domain training).
+    - ``sequential``: a projecting node embedder (e.g. LinearNodeEmbedder) projects every source dataset onto a
+      common number of input channels; each is then encoded in its own pass with the shared mapper weights, and
+      the per-dataset latents are combined by the latent aggregator.
+    - ``concat_channels``: all source datasets sit on the same grid nodes. Their assembled inputs are
+      concatenated along the channels, node by node, and encoded in one pass with the encoder edges of the
+      first source dataset, which gives one latent per encoder. The node embedder is a NoOpNodeEmbedder, as
+      for ``none``.
+    """
+
+    NONE = "none"
+    SEQUENTIAL = "sequential"
+    CONCAT_CHANNELS = "concat_channels"
 
 
 class BaseGraphModel(nn.Module):
@@ -276,7 +285,7 @@ class BaseGraphModel(nn.Module):
         """Builds the dataset routing for encoders."""
         self.dataset2encoder: dict[str, str] = {}
         self.encoder2datasets: dict[str, list[str]] = {}
-        self.encoder_fusing_strategy: dict[str, str] = {}
+        self.encoder_fusing_strategy: dict[str, DatasetFusingStrategy] = {}
         # Width of the source latent returned by encoders whose mapper updates its source nodes
         # (e.g. GNNForwardMapper); other mappers pass the source input through.
         self.encoder_src_latent_dim: dict[str, int] = {}
@@ -301,27 +310,23 @@ class BaseGraphModel(nn.Module):
         self.input_datasets = list(self.dataset2encoder.keys())
 
     @staticmethod
-    def _validate_fusing_strategy(encoder_name: str, encoder_config: DotDict) -> str:
+    def _validate_fusing_strategy(encoder_name: str, encoder_config: DotDict) -> DatasetFusingStrategy:
         """Return the encoder's fusing strategy after checking it against its node embedder setting.
 
         Also enforced by the config schema, but repeated here so that models built without
         config validation fail just as early.
         """
-        strategy = encoder_config.get("dataset_fusing_strategy", "none")
+        configured = encoder_config.get("dataset_fusing_strategy", DatasetFusingStrategy.NONE)
         node_embedder_config = encoder_config.get("node_embedder")
-        if strategy in PLANNED_FUSING_STRATEGIES:
+        try:
+            strategy = DatasetFusingStrategy(configured)
+        except ValueError:
             msg = (
-                f"Encoder '{encoder_name}' sets dataset_fusing_strategy '{strategy}', which is planned but "
-                f"not yet supported. Valid options are: {sorted(SUPPORTED_FUSING_STRATEGIES)}."
+                f"Encoder '{encoder_name}' has unsupported dataset_fusing_strategy '{configured}'. "
+                f"Valid options are: {[str(option) for option in DatasetFusingStrategy]}."
             )
-            raise ValueError(msg)
-        if strategy not in SUPPORTED_FUSING_STRATEGIES:
-            msg = (
-                f"Encoder '{encoder_name}' has unsupported dataset_fusing_strategy '{strategy}'. "
-                f"Valid options are: {sorted(SUPPORTED_FUSING_STRATEGIES)}."
-            )
-            raise ValueError(msg)
-        if strategy == "sequential" and is_noop_node_embedder_config(node_embedder_config):
+            raise ValueError(msg) from None
+        if strategy == DatasetFusingStrategy.SEQUENTIAL and is_noop_node_embedder_config(node_embedder_config):
             msg = (
                 f"Encoder '{encoder_name}' uses dataset_fusing_strategy 'sequential', which needs a projecting "
                 "node embedder (not NoOpNodeEmbedder), e.g.\n"
@@ -330,14 +335,49 @@ class BaseGraphModel(nn.Module):
                 "      num_channels: 512"
             )
             raise ValueError(msg)
-        if strategy == "none" and not is_noop_node_embedder_config(node_embedder_config):
+        if strategy in (
+            DatasetFusingStrategy.NONE,
+            DatasetFusingStrategy.CONCAT_CHANNELS,
+        ) and not is_noop_node_embedder_config(node_embedder_config):
             LOGGER.warning(
-                "Encoder '%s' uses dataset_fusing_strategy 'none'; its node embedder %s is ignored and "
+                "Encoder '%s' uses dataset_fusing_strategy '%s'; its node embedder %s is ignored and "
                 "NoOpNodeEmbedder is used instead.",
                 encoder_name,
+                strategy,
                 node_embedder_config.get("_target_"),
             )
         return strategy
+
+    def _encoded_latent_names(self) -> list[str]:
+        """Names of the latents the encoders produce, in config order.
+
+        One per source dataset, except that a 'concat_channels' encoder produces a single latent for all its
+        source datasets, named after the first one.
+        """
+        names = []
+        for encoder_name, datasets in self.encoder2datasets.items():
+            concatenated = self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.CONCAT_CHANNELS
+            names.extend(datasets[:1] if concatenated else datasets)
+        return names
+
+    def _concat_channels_follower(self, dataset_name: str) -> bool:
+        """Whether ``dataset_name`` is concatenated to, and encoded on the edges of, an earlier source dataset."""
+        encoder_name = self.dataset2encoder.get(dataset_name)
+        if encoder_name is None or self.encoder_fusing_strategy[encoder_name] != DatasetFusingStrategy.CONCAT_CHANNELS:
+            return False
+        return self.encoder2datasets[encoder_name][0] != dataset_name
+
+    def _with_coordinates(self, dataset_name: str) -> bool:
+        """Whether the encoder rows of ``dataset_name`` carry its node coordinates.
+
+        A 'concat_channels' follower sits on the same nodes as the first source dataset of its encoder, whose rows
+        already carry them.
+        """
+        return not self._concat_channels_follower(dataset_name)
+
+    def _coordinates_dim(self, dataset_name: str) -> int:
+        """Number of coordinate columns in the encoder rows of ``dataset_name``."""
+        return COORDS_DIM if self._with_coordinates(dataset_name) else 0
 
     def _build_decoder_routing(self, decoders_config: DotDict) -> None:
         """Builds the dataset routing for decoders."""
@@ -376,7 +416,7 @@ class BaseGraphModel(nn.Module):
         """Build the latent aggregator."""
         latent_aggregator_channels = {
             dataset_name: self.encoder[self.dataset2encoder[dataset_name]].hidden_dim
-            for dataset_name in self.input_datasets
+            for dataset_name in self._encoded_latent_names()
         }
 
         self.latent_aggregator = instantiate(
@@ -413,6 +453,10 @@ class BaseGraphModel(nn.Module):
             self.num_output_channels[dataset_name] = len(dataset_indices.model.output)
 
             self.input_dim[dataset_name] = self._calculate_input_dim(dataset_name)
+
+        # A decoder target feature can read the input of other datasets (the concatenated input of a
+        # 'concat_channels' encoder), so the target dimensions follow once every input dimension is known.
+        for dataset_name in data_indices:
             self.target_dim[dataset_name] = self._calculate_target_dim(dataset_name)
             self.output_dim[dataset_name] = self._calculate_output_dim(dataset_name)
 
@@ -426,7 +470,7 @@ class BaseGraphModel(nn.Module):
     def _calculate_input_dim(self, dataset_name: str) -> int:
         return (
             time_steps_per_node(self, dataset_name, self.n_step_input) * self.num_input_channels[dataset_name]
-            + COORDS_DIM
+            + self._coordinates_dim(dataset_name)
             + self.node_attributes.num_trainable_parameters.get(dataset_name, 0)
             + self.dynamic_node_attribute_dims.get(dataset_name, 0)
         )
