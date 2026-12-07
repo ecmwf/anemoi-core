@@ -90,17 +90,21 @@ residual connection, so the model output is used as it is.
            step: -1
          cerra: null
 
-Only datasets that have a decoder get a residual connection. An entry
-for a dataset that is only encoded is not built, and a warning is
-logged. With ``condition_on_residual``, the ensemble model needs a
-residual connection for every dataset it decodes.
+Only datasets that the model both encodes and decodes get a residual
+connection: it is computed from the dataset's input and added to its
+output. An entry for a dataset that is only encoded or only decoded is
+not built, and a warning is logged. An entry for a name that is not one
+of the model's datasets raises an error. With ``condition_on_residual``,
+the ensemble model needs a residual connection for every dataset it
+decodes.
 
 The tendency model does not add the residual connection to its output.
 It predicts the change from a reference state, and the residual
 connection gives that state: ``SkipConnection`` the latest input state,
 ``TruncatedConnection`` a smoothed one. So the tendency model needs a
 residual connection for every dataset it predicts, and it raises an
-error when one is missing.
+error when one is missing. It can only predict datasets it also
+encodes, because the reference state comes from the dataset's input.
 
 ``TruncatedConnection`` supports two modes, both via the
 ``truncation_config`` key:

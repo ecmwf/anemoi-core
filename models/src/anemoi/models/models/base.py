@@ -536,17 +536,25 @@ class BaseGraphModel(nn.Module):
     ) -> None:
         """Instantiate the per-dataset residual connection modules.
 
-        Only datasets the model decodes get a residual connection, because only they have an output to
-        add it to. A dataset set to ``null`` in ``model.residual.datasets``, or left out of it, has none.
+        Only datasets the model both encodes and decodes get a residual connection: it is computed from
+        the dataset's input and added to its output. A dataset set to ``null`` in ``model.residual.datasets``,
+        or left out of it, has none.
         """
         self.residual = torch.nn.ModuleDict()
         for dataset_name, residual_config in residual_configs.items():
+            if dataset_name not in self.dataset_names:
+                msg = (
+                    f"model.residual configures a residual connection for dataset '{dataset_name}', which is "
+                    f"not one of the model's datasets {self.dataset_names}."
+                )
+                raise ValueError(msg)
+
             if residual_config is None:
                 LOGGER.info("Dataset '%s' has no residual connection.", dataset_name)
-            elif dataset_name not in self.target_datasets:
+            elif dataset_name not in self.input_datasets or dataset_name not in self.target_datasets:
                 LOGGER.warning(
-                    "model.residual configures a residual connection for dataset '%s', which has no decoder. "
-                    "It is not built; remove model.residual.datasets.%s.",
+                    "model.residual configures a residual connection for dataset '%s', which the model does not "
+                    "both encode and decode. It is not built; remove model.residual.datasets.%s.",
                     dataset_name,
                     dataset_name,
                 )

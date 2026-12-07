@@ -877,11 +877,19 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         self._check_tendency_references()
 
     def _check_tendency_references(self) -> None:
-        """Check that every predicted dataset has a residual connection.
+        """Check that every predicted dataset has a reference state for its tendency.
 
-        The residual connection gives the reference state the tendency is measured from (see
-        :meth:`reference_state`), so a predicted dataset without one has no tendency.
+        The reference state is the dataset's latest input passed through its residual connection (see
+        :meth:`reference_state`), so a predicted dataset needs to be encoded and to have a residual connection.
         """
+        not_encoded = [name for name in self.target_datasets if name not in self.input_datasets]
+        if not_encoded:
+            msg = (
+                f"The tendency model cannot predict datasets {not_encoded}, which it does not encode: they have "
+                "no input state for the tendency to be measured from."
+            )
+            raise ValueError(msg)
+
         missing = [name for name in self.target_datasets if name not in self.residual]
         if missing:
             msg = (
@@ -1246,7 +1254,8 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
     ) -> dict[str, torch.Tensor]:
         """Project the latest input state to the variables needed as the tendency reference.
 
-        The tendency model predicts changes relative to this reference state.
+        The tendency model predicts changes relative to this reference state. ``x`` holds the datasets the
+        model predicts; each has a residual connection (see :meth:`_check_tendency_references`).
 
         Parameters
         ----------

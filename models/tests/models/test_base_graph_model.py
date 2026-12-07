@@ -132,28 +132,43 @@ def test_base_graph_model_builds_with_omegaconf_config() -> None:
     assert model.target_dim["data"] == 4
 
 
-def _residual_model(target_datasets: list[str]) -> DummyGraphModel:
+SKIP_CONNECTION = {"_target_": "anemoi.models.layers.residual.SkipConnection"}
+
+
+def _residual_model() -> DummyGraphModel:
+    """era5 and cerra are encoded and decoded, forcing is only encoded, analysis is only decoded."""
     model = DummyGraphModel.__new__(DummyGraphModel)
     nn.Module.__init__(model)
-    model.target_datasets = target_datasets
+    model.dataset_names = ["era5", "cerra", "forcing", "analysis"]
+    model.input_datasets = ["era5", "cerra", "forcing"]
+    model.target_datasets = ["era5", "cerra", "analysis"]
     model.is_dataset_static = {}
-    model.statistics = {"era5": None, "cerra": None, "forcing": None}
-    model.data_indices = {"era5": None, "cerra": None, "forcing": None}
+    model.statistics = dict.fromkeys(model.dataset_names)
+    model.data_indices = dict.fromkeys(model.dataset_names)
     return model
 
 
-def test_residual_is_built_only_for_configured_decoded_datasets(caplog: pytest.LogCaptureFixture) -> None:
-    skip = {"_target_": "anemoi.models.layers.residual.SkipConnection"}
-    model = _residual_model(target_datasets=["era5", "cerra"])
+def test_residual_is_built_only_for_configured_encoded_and_decoded_datasets(caplog: pytest.LogCaptureFixture) -> None:
+    model = _residual_model()
 
     model._build_residual(
-        OmegaConf.create({"era5": skip, "cerra": None, "forcing": skip}),
+        OmegaConf.create(
+            {"era5": SKIP_CONNECTION, "cerra": None, "forcing": SKIP_CONNECTION, "analysis": SKIP_CONNECTION}
+        ),
         HeteroData(),
         sparse_projector_config={},
     )
 
     assert set(model.residual) == {"era5"}
-    assert "dataset 'forcing', which has no decoder" in caplog.text
+    assert "dataset 'forcing', which the model does not both encode and decode" in caplog.text
+    assert "dataset 'analysis', which the model does not both encode and decode" in caplog.text
+
+
+def test_residual_for_an_unknown_dataset_is_rejected() -> None:
+    model = _residual_model()
+
+    with pytest.raises(ValueError, match="dataset 'ear5', which is not one of the model's datasets"):
+        model._build_residual(OmegaConf.create({"ear5": SKIP_CONNECTION}), HeteroData(), sparse_projector_config={})
 
 
 def test_base_graph_model_accepts_omegaconf_hidden_node_lists() -> None:

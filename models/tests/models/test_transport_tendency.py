@@ -322,10 +322,21 @@ def test_reference_state_is_latest_prognostic_input_with_its_statistics() -> Non
 
 def test_tendency_model_requires_a_residual_for_every_predicted_dataset() -> None:
     model = _tendency_model()
+    model.input_datasets = ["data", "other"]
     model.target_datasets = ["data", "other"]
     model.residual = torch.nn.ModuleDict({"data": DummyResidual()})
 
     with pytest.raises(ValueError, match=r"needs a residual connection for datasets \['other'\]"):
+        model._check_tendency_references()
+
+
+def test_tendency_model_rejects_predicted_datasets_it_does_not_encode() -> None:
+    model = _tendency_model()
+    model.input_datasets = ["data"]
+    model.target_datasets = ["data", "analysis"]
+    model.residual = torch.nn.ModuleDict({"data": DummyResidual()})
+
+    with pytest.raises(ValueError, match=r"cannot predict datasets \['analysis'\], which it does not encode"):
         model._check_tendency_references()
 
 
