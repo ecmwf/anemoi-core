@@ -88,3 +88,29 @@ def test_noise_conditioning_requires_graph_data() -> None:
             edge_weight_attribute="gauss_weight",
             graph_data=None,
         )
+
+
+@pytest.mark.parametrize("projected", [False, True])
+def test_noise_conditioning_without_noise_is_deterministic(projected: bool) -> None:
+    """inject_noise=False feeds zeros: every call and member gets the same conditioning, noise_mlp(0)."""
+    kwargs = {}
+    hidden_nodes = 4
+    if projected:
+        graph, noise_edges_name = _build_noise_graph()
+        kwargs = {"noise_edges_name": noise_edges_name, "edge_weight_attribute": "gauss_weight", "graph_data": graph}
+    injector = NoiseConditioning(
+        noise_std=4, noise_channels_dim=2, noise_mlp_hidden_dim=4, layer_kernels={}, **kwargs
+    )
+    batch_size, ensemble_size = 1, 3
+    x = torch.zeros((batch_size * ensemble_size * hidden_nodes, 8))
+    call = {"x": x, "batch_size": batch_size, "ensemble_size": ensemble_size, "grid_size": hidden_nodes}
+
+    _, quiet_a = injector(**call, grid_shard_sizes=None, inject_noise=False)
+    _, quiet_b = injector(**call, grid_shard_sizes=None, inject_noise=False)
+    _, noisy = injector(**call, grid_shard_sizes=None)
+
+    assert quiet_a.shape == noisy.shape
+    torch.testing.assert_close(quiet_a, quiet_b)
+    expected = injector.noise_mlp(torch.zeros(1, injector.noise_channels)).expand_as(quiet_a)
+    torch.testing.assert_close(quiet_a, expected)
+    assert not torch.allclose(noisy, quiet_a)

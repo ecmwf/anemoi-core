@@ -31,7 +31,10 @@ METRIC_RANGE_DTYPE = dict[str, list[int]]
 NESTED_LOSSES = ["anemoi.training.losses.MultiscaleLossWrapper"]
 WRAPPED_LOSSES = ["anemoi.training.losses.aggregate.TimeAggregateLossWrapper"]
 # Wrappers that read loss-only target variables: kept outside the inner loss's variable mappers.
-TARGET_LAYOUT_WRAPPERS = ["anemoi.training.losses.ObsSourceWeightedLoss"]
+TARGET_LAYOUT_WRAPPERS = [
+    "anemoi.training.losses.ObsSourceWeightedLoss",
+    "anemoi.training.losses.ObsErrorPerturbedLoss",
+]
 LOGGER = logging.getLogger(__name__)
 
 

@@ -105,6 +105,11 @@ class DAForecasterSchema(BaseModel):
         "Score only the final forecast step in validation: the validation loss and metrics come from that "
         "step alone instead of averaging / logging every rollout step."
     )
+    da_inject_noise: bool = Field(default=True, example=[True, False])
+    (
+        "Draw ensemble noise during the DA cycles. False runs the DA cycles of stochastic models deterministically "
+        "(zero noise) and perturbs only the forecast steps. No effect on deterministic models."
+    )
 
 
 class AutoencoderTaskSchema(BaseModel):

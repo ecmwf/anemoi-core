@@ -25,6 +25,7 @@ from .mse import MSELoss
 from .multiscale import MultiscaleLossWrapper
 from .nan_aware_mse import BandNaNAwareMSELoss
 from .nan_aware_mse import NaNAwareMSELoss
+from .obs_error import ObsErrorPerturbedLoss
 from .obs_source_weighted import ObsSourceWeightedLoss
 from .obs_source_weighted import ObsSourceWeightedMSELoss
 from .refractivity import RefractivityOperatorLoss
@@ -59,6 +60,7 @@ __all__ = [
     "MSELoss",
     "MultiscaleLossWrapper",
     "NaNAwareMSELoss",
+    "ObsErrorPerturbedLoss",
     "ObsSourceWeightedLoss",
     "ObsSourceWeightedMSELoss",
     "PowerSpectrumLoss",

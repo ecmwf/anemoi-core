@@ -1363,3 +1363,59 @@ def test_plot_loss_corrected_defaults_to_contribution_plot():
 
     assert PlotLossCorrected(parameter_groups={}).plot_fn is loss_contribution_plot_fn
     assert LossCurvePlot(parameter_groups={}).plot_fn is loss_plot_fn
+
+
+def _corrector_module(n_members: int = 3) -> tuple[MagicMock, torch.Tensor]:
+    """A DA-like pl_module whose 'data' corrector adds the first corrector variable to every output."""
+    from types import SimpleNamespace
+
+    pl_module = MagicMock()
+    steps = [{"rollout_step": 0, "is_da": True}, {"rollout_step": 1, "is_da": False}]
+    pl_module.task.steps.return_value = steps
+    batch_target = torch.zeros(1, 1, 1, 6, 4)
+    batch_target[..., 3] = 5.0  # corrector variable (e.g. scan geometry) at the target time
+    pl_module.task.get_targets.return_value = {"data": batch_target}
+    corrector_index = SimpleNamespace(corrector=torch.tensor([3]))
+    pl_module.data_indices = {"data": SimpleNamespace(data=SimpleNamespace(input=corrector_index))}
+
+    class _Corrector(torch.nn.Module):
+        def forward(self, y_hat: torch.Tensor, cvars: torch.Tensor) -> torch.Tensor:
+            assert cvars.shape[2] == y_hat.shape[2]  # broadcast across members
+            return y_hat + cvars[..., :1]
+
+    pl_module.corrector = torch.nn.ModuleDict({"data": _Corrector()})
+    preds = [{"data": torch.ones(1, 1, n_members, 6, 2)} for _ in steps]
+    return pl_module, preds
+
+
+def test_correct_predictions_applies_corrector_per_step():
+    from anemoi.training.diagnostics.callbacks.plot import correct_predictions
+
+    pl_module, preds = _corrector_module()
+    out = correct_predictions(pl_module, preds, {"data": torch.zeros(1)}, ["data"])
+    assert torch.allclose(out[0]["data"], torch.full_like(preds[0]["data"], 6.0))  # DA step corrected too
+    assert torch.allclose(out[1]["data"], torch.full_like(preds[1]["data"], 6.0))
+    assert torch.allclose(preds[1]["data"], torch.ones_like(preds[1]["data"]))  # inputs untouched
+    batch = {"data": torch.zeros(1)}
+    only_fc = correct_predictions(pl_module, preds, batch, ["data"], select=lambda kw: not kw["is_da"])
+    assert torch.allclose(only_fc[0]["data"], preds[0]["data"])
+    pl_module.corrector = torch.nn.ModuleDict()
+    assert correct_predictions(pl_module, preds, {"data": torch.zeros(1)}, ["data"])[1]["data"] is preds[1]["data"]
+
+
+def test_batch_output_plot_corrected_option():
+    from anemoi.training.diagnostics.callbacks.plot import BatchOutputPlot
+    from anemoi.training.diagnostics.evaluation.plotting.batch_output import sample_plot_fn
+
+    pl_module, preds = _corrector_module()
+    kwargs = {
+        "plot_fn": sample_plot_fn,
+        "tag_infix": "sample",
+        "sample_idx": 0,
+        "parameters": ["a"],
+        "dataset_names": ["data"],
+    }
+    corrected = BatchOutputPlot(**kwargs)._adjust_predictions(pl_module, preds, {"data": torch.zeros(1)})
+    assert torch.allclose(corrected[1]["data"], torch.full_like(preds[1]["data"], 6.0))
+    raw = BatchOutputPlot(corrected=False, **kwargs)._adjust_predictions(pl_module, preds, {"data": torch.zeros(1)})
+    assert raw is preds

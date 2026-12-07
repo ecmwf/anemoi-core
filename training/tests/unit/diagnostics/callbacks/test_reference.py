@@ -82,6 +82,7 @@ def _setup(
     steps: list[str] | None = None,
     fields: dict[str, np.ndarray] | None = None,
     pred_offset: dict[str, float] | None = None,
+    member_noise: list[float] | None = None,
     **kwargs: Any,
 ) -> tuple[ReferenceComparisonPlot, Any, Any]:
     fields = FIELD if fields is None else fields
@@ -113,7 +114,14 @@ def _setup(
         offset = pred_offset or {}
         pred = np.stack([fields[name] + offset.get(name, 0.0) for name in outputs], axis=-1)
         pred = torch.tensor(pred, dtype=torch.float64)
-        preds = [{"data": pred.view(1, 1, 1, grid, len(outputs))} for _ in task.steps("validation")]
+        if member_noise is None:
+            pred = pred.view(1, 1, 1, grid, len(outputs))
+        else:  # one member per entry: the fields plus white noise of that standard deviation
+            rng = np.random.default_rng(0)
+            pred = torch.stack(
+                [pred + torch.tensor(rng.normal(0.0, std, tuple(pred.shape))) for std in member_noise],
+            ).view(1, 1, len(member_noise), grid, len(outputs))
+        preds = [{"data": pred} for _ in task.steps("validation")]
         return SimpleNamespace(predictions=preds)
 
     pl_module = SimpleNamespace(
@@ -509,3 +517,46 @@ def _check_epoch_end_with_member_gather(rank: int, store_path: str) -> None:
 def test_epoch_end_runs_the_forward_on_every_rank(tmp_path: Path) -> None:
     """The ensemble forward gathers members across ranks, so rank 0 cannot run it alone (control_ens hang)."""
     mp.spawn(_check_epoch_end_with_member_gather, args=(str(tmp_path / "process_group"),), nprocs=2, join=True)
+
+
+def test_ensemble_spectra_off_by_default() -> None:
+    callback, trainer, pl_module = _setup(member_noise=[1.0, 1.0])
+    result = callback.compute(trainer, pl_module)
+    assert "ensemble_spectra" not in result
+    assert not [key for key in callback.scores(result) if key.startswith("val_ref_spec")]
+
+
+def test_ensemble_spectra_scores_and_figure(tmp_path: Path) -> None:
+    callback, trainer, pl_module = _setup(
+        member_noise=[0.0, 5.0, 5.0],
+        ensemble_spectra=True,
+        spectral_bands=[4, 8],
+        score_dates=["2025-01-03T00:00"],
+    )
+    callback.save_basedir = str(tmp_path)
+    result = callback.compute(trainer, pl_module)
+    stats = result["ensemble_spectra"]["rstep0"]["z_500"]
+    assert stats["n_cases"] == 2  # plotted and score-only dates
+    assert stats["n_members"] == 3
+    assert stats["members"].shape == (3, len(stats["ref"]))
+    scores = callback.scores(result)
+    bands = ["l1-3", "l4-7", "l8+"]
+    for var in ("z_500", "t_850"):
+        for band in bands:
+            assert f"val_ref_spec_ratio/members/{band}/{var}/rstep0" in scores
+            assert f"val_ref_spec_ratio/ensmean/{band}/{var}/rstep0" in scores
+            assert f"val_ref_spec_ssr/{band}/{var}/rstep0" in scores
+    # member 0 equals the reference; the noisy members add small-scale power
+    assert scores["val_ref_spec_ratio/members/l8+/t_850/rstep0"] > 1.5
+    # the existing member-0 scores are unchanged
+    assert scores["val_ref_rmse/z_500/rstep0"] == pytest.approx(0.0, abs=1e-2)
+    callback._plot(SimpleNamespace(logger=None), pl_module, ["data"], epoch=0, result=result)
+    assert len(list((tmp_path / "plots").glob("ref_spectra_rstep0_epoch000.jpg"))) == 1
+
+
+def test_ensemble_spectra_single_member_has_no_ssr() -> None:
+    callback, trainer, pl_module = _setup(ensemble_spectra=True)
+    result = callback.compute(trainer, pl_module)
+    scores = callback.scores(result)
+    assert scores["val_ref_spec_ratio/ensmean/l1-9/z_500/rstep0"] == pytest.approx(1.0, rel=1e-6)
+    assert not [key for key in scores if key.startswith("val_ref_spec_ssr")]

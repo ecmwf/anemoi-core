@@ -400,3 +400,30 @@ def test_wrapper_around_combined_loss() -> None:
         loss(_ens_pred(di), data_output, pred_layout="model_output", target_layout="data_output"),
         value,
     )
+
+
+def test_wrapper_weights_a_functional_loss_like_the_mse_loss() -> None:
+    """Around a plain MAE (deterministic pre-training) the wrapper applies the same element weights."""
+    di = _rpt_indices()
+    weights = {"amv": 0.0, "aircraft": 1.0, "sonde": 2.0}
+    config = DictConfig(
+        {
+            "_target_": "anemoi.training.losses.ObsSourceWeightedLoss",
+            "reportype_variable": "sonde_reportype",
+            "weights": weights,
+            "loss_fn": {"_target_": "anemoi.training.losses.MAELoss", "scalers": ["node_weights"], "ignore_nans": True},
+        },
+    )
+    scalers = {"node_weights": ((TensorDim.GRID.value,), torch.full((GRID,), 1.0 / GRID))}
+    wrapper = get_loss_function(config, scalers=scalers, data_indices=di, normalizer=_raw_normalizer())
+    reference = ObsSourceWeightedMSELoss(
+        data_indices=di, reportype_variable="sonde_reportype", weights=weights, normalizer=_raw_normalizer(),
+    )
+    full = _rpt_target(di, [3.0, 3.0, 1.5, NAN])
+    pred = torch.ones((1, 1, 1, GRID, len(di.model.output.full)))  # |pred - target| = 1 where observed
+    got = wrapper(pred, full, squash=False, pred_layout="model_output", target_layout="data_full")
+    w = reference.element_weights(full)[0, 0, 0]
+    pos = di.model.output.name_to_index
+    col = reference.weighted_names.index("u_850")
+    assert got[pos["u_850"]].item() == pytest.approx(w[:, col].sum().item() / GRID)
+    assert got[pos["z_850"]].item() == pytest.approx(1 / GRID)

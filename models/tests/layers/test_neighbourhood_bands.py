@@ -252,7 +252,7 @@ def test_encoder_and_decoder_in_bands_match_the_whole_grid(
         return dict(
             in_channels_src=5,
             in_channels_dst=6,
-            hidden_dim=NUM_CHANNELS,
+            num_channels=NUM_CHANNELS,
             num_chunks=1,
             num_heads=2,
             mlp_hidden_ratio=2,

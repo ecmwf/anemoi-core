@@ -3451,6 +3451,52 @@ def test_da_ensemble_training_forwards_rollout_step(monkeypatch: pytest.MonkeyPa
     assert single._step_forward_kwargs({"rollout_step": 3}) == {}
 
 
+@pytest.mark.parametrize("da_inject_noise", [True, False])
+def test_da_ensemble_training_noise_only_in_forecast_steps(
+    monkeypatch: pytest.MonkeyPatch,
+    da_inject_noise: bool,
+) -> None:
+    """With da_inject_noise False the DA cycles call the model with inject_noise=False."""
+    data_indices = _data_indices_single()
+    task = DAForecaster(
+        multistep_input=1,
+        multistep_output=1,
+        timestep="6h",
+        rollout={"start": 2, "maximum": 2},
+        da_cycles=2,
+        da_loss_weight=0.5,
+        da_inject_noise=da_inject_noise,
+    )
+    module = _make_da_ensemble_training(task, data_indices)
+    module.output_mask = {"data": NoOutputMask()}
+
+    dummy_y = {"data": torch.zeros(1, 1, 1, 4, len(_NAME_TO_INDEX))}
+    monkeypatch.setattr("torch.utils.checkpoint.checkpoint", lambda fn, *a, **kw: fn(*a, **kw))
+    monkeypatch.setattr(task, "get_targets", lambda *_a, **_kw: dummy_y)
+    monkeypatch.setattr(module, "compute_loss_metrics", lambda *_a, **_kw: (torch.tensor(0.0), {}, dummy_y))
+    monkeypatch.setattr(task, "advance_input", lambda x, *_a, **_kw: x)
+
+    inject: list[bool] = []
+
+    class _NoiseRecorder:
+        """Wraps the stub model. __call__ must live on the class to be dispatched."""
+
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        def __call__(self, x: Any, **kwargs: Any) -> Any:
+            inject.append(kwargs.pop("inject_noise", True))
+            return self.inner(x, **kwargs)
+
+    module.model = _NoiseRecorder(module.model)
+
+    batch = {"data": torch.randn(1, 3, 1, 4, len(_NAME_TO_INDEX))}
+    module._step(batch, validation_mode=False)
+
+    # 2 DA cycles, then 2 forecast steps; the forecast steps always draw noise.
+    assert inject == ([True] * 4 if da_inject_noise else [False, False, True, True])
+
+
 def test_da_ensemble_training_da_weight_zero_normalises_by_forecast_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

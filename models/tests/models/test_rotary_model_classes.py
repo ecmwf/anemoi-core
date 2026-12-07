@@ -67,6 +67,7 @@ def mapper(direction: str, layer_kernels: dict) -> dict:
     target = "TransformerForwardMapper" if direction == "forward" else "TransformerBackwardMapper"
     return {
         "_target_": f"anemoi.models.layers.mapper.{target}",
+        "num_channels": NUM_CHANNELS,
         "qk_norm": False,
         "layer_kernels": layer_kernels,
         **TRANSFORMER,
@@ -79,16 +80,30 @@ def base_config(model_target: str, hidden_nodes_name, processor_kernels=None, ma
             "model": {
                 "num_channels": NUM_CHANNELS,
                 "model": {"_target_": model_target, "hidden_nodes_name": hidden_nodes_name, "latent_skip": True},
-                "trainable_parameters": {"data": 0, "hidden": 0, "data2hidden": 0, "hidden2data": 0},
+                "node_trainable_parameters": {"data": 0, "hidden": 0},
                 "processor": {
                     "_target_": "anemoi.models.layers.processor.TransformerProcessor",
+                    "num_channels": NUM_CHANNELS,
                     "num_layers": 2,
                     "qk_norm": True,
                     "layer_kernels": processor_kernels or {},
                     **TRANSFORMER,
                 },
-                "encoder": mapper("forward", mapper_kernels or {}),
-                "decoder": {**mapper("backward", mapper_kernels or {}), "initialise_data_extractor_zero": False},
+                "encoders": {
+                    "0": {
+                        "source_datasets": ["data"],
+                        "dataset_fusing_strategy": "not_supported",
+                        "mapper": mapper("forward", mapper_kernels or {}),
+                    },
+                },
+                "latent_aggregator": {"_target_": "anemoi.models.layers.aggregator.SumAggregator"},
+                "decoders": {
+                    "0": {
+                        "target_datasets": ["data"],
+                        "target_node_features": ["encoded_data"],
+                        "mapper": {**mapper("backward", mapper_kernels or {}), "initialise_data_extractor_zero": False},
+                    },
+                },
                 "residual": {"_target_": "anemoi.models.layers.residual.SkipConnection", "step": -1},
                 "bounding": [],
                 "output_mask": {"_target_": "anemoi.training.utils.masks.NoOutputMask"},
@@ -113,7 +128,7 @@ def data_indices() -> dict[str, IndexCollection]:
 def build(model_class, config: DictConfig, hidden_names: list[str], **extra):
     torch.manual_seed(0)
     return model_class(
-        model_config=config,
+        model_config=config.model,
         data_indices=data_indices(),
         statistics={"data": None},
         n_step_input=2,
@@ -135,7 +150,9 @@ def attention_layers(model) -> list[MultiHeadSelfAttention]:
 
 def without_rotary(config: DictConfig) -> DictConfig:
     config = copy.deepcopy(config)
-    for part in [config.model.processor, config.model.encoder, config.model.decoder]:
+    parts = [config.model.processor, config.model.encoders["0"].mapper, config.model.decoders["0"].mapper]
+    parts += [config.model[name] for name in ("upscale_mapper", "downscale_mapper") if name in config.model]
+    for part in parts:
         part.rotary_embeddings = None
     return config
 
@@ -236,6 +253,9 @@ def hierarchical_case():
     config = base_config("anemoi.models.models.AnemoiModelEncProcDecHierarchical", names)
     config.model.enable_hierarchical_level_processing = True
     config.model.level_process_num_layers = 1
+    # The level mappers take their widths from the level they map to or from.
+    config.model.upscale_mapper = {k: v for k, v in mapper("forward", {}).items() if k != "num_channels"}
+    config.model.downscale_mapper = {k: v for k, v in mapper("backward", {}).items() if k != "num_channels"}
     return AnemoiModelEncProcDecHierarchical, config, names, {}, run_deterministic
 
 
@@ -271,6 +291,6 @@ def test_hierarchical_levels_turn_with_their_own_head_size():
     assert model.processor.proc[0].attention.rotary.head_dim == 32
     level_head_dims = {name: p.proc[0].attention.rotary.head_dim for name, p in model.down_level_processor.items()}
     assert level_head_dims == {"hidden_0": 8, "hidden_1": 16}
-    # Upscaling from hidden_1 to the finer hidden_0: hidden_0 queries, hidden_1 keys.
-    upscale = model.upscale["hidden_1"].proc.attention.rotary
-    assert (upscale.query_cos.shape[0], upscale.key_cos.shape[0]) == (HIDDEN[0].num_points, HIDDEN[1].num_points)
+    # Downscaling from hidden_1 to the finer hidden_0: hidden_0 queries, hidden_1 keys.
+    downscale = model.downscale["hidden_0"].proc.attention.rotary
+    assert (downscale.query_cos.shape[0], downscale.key_cos.shape[0]) == (HIDDEN[0].num_points, HIDDEN[1].num_points)

@@ -16,6 +16,7 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import DictConfig
 from torch import Tensor
+from torch import nn
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch_geometric.data import HeteroData
 
@@ -25,6 +26,8 @@ from anemoi.models.distributed.shapes import DatasetShardSizes
 from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.layers.output_smoother import OutputSmoother
+from anemoi.models.layers.output_smoother import match_variables
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.utils.config import DotDict
 
@@ -73,6 +76,40 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             graph_data=self._graph_data,
             sparse_projector_num_chunks=model_config.get("sparse_projector", {}).get("num_chunks", 1),
         )
+        self._build_output_smoothers(model_config.get("output_smoothing") or {})
+
+    def _build_output_smoothers(self, smoothing_config: dict) -> None:
+        """Optional fixed Gaussian low-pass of selected outputs, per dataset (``model.output_smoothing``).
+
+        ``{dataset: {variables: [fnmatch patterns], num_nearest_neighbours: int, sigma: radians}}``; the
+        data node name defaults to the dataset name (``node_name`` overrides it).
+        """
+        self.output_smoothers = nn.ModuleDict()
+        for dataset_name, cfg in smoothing_config.items():
+            if dataset_name not in self.data_indices:
+                msg = f"output_smoothing: unknown dataset {dataset_name!r}, expected one of {self.dataset_names}."
+                raise ValueError(msg)
+            name_to_index = self.data_indices[dataset_name].model.output.name_to_index
+            variables = match_variables(list(name_to_index), list(cfg["variables"]))
+            if not variables:
+                msg = f"output_smoothing: {list(cfg['variables'])} match no output of {dataset_name}."
+                raise ValueError(msg)
+            self.output_smoothers[dataset_name] = OutputSmoother(
+                self._graph_data,
+                cfg.get("node_name", dataset_name),
+                [name_to_index[v] for v in variables],
+                num_nearest_neighbours=cfg["num_nearest_neighbours"],
+                sigma=cfg["sigma"],
+            )
+            LOGGER.info(
+                "Output smoothing of %s (%d variables, sigma %.4g rad = %.0f km, %d neighbours): %s",
+                dataset_name,
+                len(variables),
+                cfg["sigma"],
+                cfg["sigma"] * 6371.0,
+                cfg["num_nearest_neighbours"],
+                ", ".join(variables),
+            )
 
     def _calculate_input_dim(self, dataset_name: str) -> int:
         base_input_dim = super()._calculate_input_dim(dataset_name)
@@ -169,6 +206,11 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             )
             x_out[..., self._internal_output_idx[dataset_name]] += x_skip[..., self._internal_input_idx[dataset_name]]
 
+        # optional fixed low-pass of selected outputs (getattr: models pickled before it existed)
+        output_smoothers = getattr(self, "output_smoothers", {})
+        if dataset_name in output_smoothers:
+            x_out = output_smoothers[dataset_name](x_out)
+
         for bounding in self.boundings[dataset_name]:
             # bounding performed in the order specified in the config file
             x_out = bounding(x_out)
@@ -183,6 +225,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         grid_shard_sizes: DatasetShardSizes | None = None,
         decoder_forcings: Optional[dict[str, Tensor]] = None,
         skip_input: Optional[dict[str, Tensor]] = None,
+        inject_noise: bool = True,
         **kwargs,
     ) -> dict[str, Tensor]:
         """Forward operator.
@@ -205,6 +248,9 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
         skip_input : Optional[dict[str, Tensor]], optional
             Per-dataset source of the additive skip connection, in place of ``x``.
             Must match ``x`` in shape. The encoder still sees ``x``.
+        inject_noise : bool, optional
+            Perturb the processor with random noise. False runs the step deterministically
+            (zero noise through the noise injector), e.g. for DA cycles. By default True.
         **kwargs
             Additional keyword arguments
 
@@ -302,6 +348,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             grid_size=self.node_attributes.num_nodes[hidden_name],
             grid_shard_sizes=shard_sizes_hidden,
             model_comm_group=model_comm_group,
+            inject_noise=inject_noise,
         )
 
         (

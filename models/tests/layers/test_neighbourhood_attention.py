@@ -261,7 +261,7 @@ def _mapper_kwargs(**kwargs):
     return dict(
         in_channels_src=5,
         in_channels_dst=6,
-        hidden_dim=16,
+        num_channels=16,
         num_chunks=1,
         num_heads=2,
         mlp_hidden_ratio=2,
@@ -296,6 +296,7 @@ def _processor_schema(**kwargs):
     return dict(
         _target_="anemoi.models.layers.processor.TransformerProcessor",
         cpu_offload=False,
+        num_channels=512,
         num_chunks=1,
         mlp_hidden_ratio=4,
         num_heads=16,

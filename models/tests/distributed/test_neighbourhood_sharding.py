@@ -27,7 +27,6 @@ import math
 import pytest
 import torch
 import torch.distributed as dist
-from distributed_runner import run_distributed_test
 
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
@@ -37,6 +36,8 @@ from anemoi.models.layers.mapper import TransformerForwardMapper
 from anemoi.models.layers.processor import TransformerProcessor
 from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.layers.utils import load_layer_kernels
+
+from ._distributed_runner import _run_distributed_test
 
 NUM_CHANNELS = 32
 COND_CHANNELS = 3
@@ -129,7 +130,6 @@ def _build(case: str, num_bands: int, backend: str, conditional: bool):
         layer = TransformerProcessor(num_layers=2, num_chunks=2, node_coords=_grid_coords(hidden), **common)
         layer.gradient_checkpointing = True
         return layer
-    common["hidden_dim"] = common.pop("num_channels")
     if kind == "encoder":
         layer = TransformerForwardMapper(
             in_channels_src=5,
@@ -281,7 +281,7 @@ def _split_matches_one_gpu_rank(
 def test_split_across_gpus_matches_one_gpu(
     case: str, variant: str, distributed_backend: str, distributed_world_size: int
 ) -> None:
-    run_distributed_test(
+    _run_distributed_test(
         _split_matches_one_gpu_rank,
         backend=distributed_backend,
         world_size=distributed_world_size,

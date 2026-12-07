@@ -111,7 +111,7 @@ def _encoder(backend: str, data_coords, hidden_coords) -> TransformerForwardMapp
     return TransformerForwardMapper(
         in_channels_src=5,
         in_channels_dst=6,
-        hidden_dim=64,
+        num_channels=64,
         num_chunks=1,
         num_heads=4,
         mlp_hidden_ratio=2,

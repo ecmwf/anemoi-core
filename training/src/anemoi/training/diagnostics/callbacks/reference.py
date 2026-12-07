@@ -33,6 +33,13 @@ from pytorch_lightning.utilities import rank_zero_only
 from scipy.spatial import Delaunay
 
 from anemoi.training.diagnostics.callbacks.plot import BasePerEpochPlotCallback
+from anemoi.training.diagnostics.evaluation.ensemble_spectra import BAND_EDGES
+from anemoi.training.diagnostics.evaluation.ensemble_spectra import EnsembleSpectra
+from anemoi.training.diagnostics.evaluation.ensemble_spectra import band_scores
+from anemoi.training.diagnostics.evaluation.ensemble_spectra import band_slices
+from anemoi.training.diagnostics.evaluation.ensemble_spectra import gauss_legendre_nodes
+from anemoi.training.diagnostics.evaluation.ensemble_spectra import sh_coefficients
+from anemoi.training.diagnostics.evaluation.ensemble_spectra import spread_skill
 from anemoi.training.diagnostics.evaluation.geospatial.projections import MapProjection
 from anemoi.training.diagnostics.evaluation.plotting.sample import single_plot
 from anemoi.training.diagnostics.evaluation.plotting.settings import LAYOUT
@@ -85,19 +92,37 @@ class SpectralGrid:
     ----------
     lat, lon : np.ndarray
         Node coordinates in degrees, shape (grid,).
+    gauss_legendre : bool, optional
+        Put the output rows on the Gauss-Legendre latitudes (``zeros_weights`` then holds the
+        pyshtools quadrature) instead of equally spaced rows between the extreme node latitudes.
+        Needed for an exact spherical-harmonic expansion (see ``evaluation.ensemble_spectra``);
+        the default keeps the rows the existing spectra were computed on. Default False.
+        When every node lies on a Gauss-Legendre row (reduced Gaussian grids such as O96), each
+        output row is interpolated periodically in longitude along its own input row instead of
+        through the triangulation: target points then lie exactly on the input rows, where
+        point location in a triangulation is ill-conditioned (float32 graph coordinates put
+        the targets alternately just above and below a row, a strong even/odd sawtooth in l).
     """
 
-    def __init__(self, lat: np.ndarray, lon: np.ndarray) -> None:
+    # Nodes within this distance (degrees) of a Gauss-Legendre latitude count as on that row.
+    ROW_TOLERANCE_DEG = 1e-3
+
+    def __init__(self, lat: np.ndarray, lon: np.ndarray, gauss_legendre: bool = False) -> None:
         lon = np.mod(np.asarray(lon, dtype=np.float64), 360.0)
         lat = np.asarray(lat, dtype=np.float64)
         # One output row per input latitude row (192 for O96), capped for scattered grids.
         n_lat = min(len(np.unique(np.round(lat, 6))), 2 * int(np.sqrt(len(lat) / 2)))
         n_lon = 2 * n_lat - 1  # Gauss-Legendre layout expected by compute_spectra
-        mesh_lon, mesh_lat = np.meshgrid(
-            np.linspace(0.0, 360.0, n_lon, endpoint=False),
-            np.linspace(lat.max(), lat.min(), n_lat),
-        )
+        self.zeros_weights = None
+        self.row_wise = False
+        if gauss_legendre:
+            rows, self.zeros_weights = gauss_legendre_nodes(n_lat)
+        else:
+            rows = np.linspace(lat.max(), lat.min(), n_lat)
+        mesh_lon, mesh_lat = np.meshgrid(np.linspace(0.0, 360.0, n_lon, endpoint=False), rows)
         self.shape = mesh_lon.shape
+        if gauss_legendre and self._init_row_wise(lat, lon, rows, mesh_lon[0]):
+            return
 
         east, west = np.nonzero(lon > 330.0)[0], np.nonzero(lon < 30.0)[0]
         self._source = np.concatenate((np.arange(len(lon)), east, west))
@@ -114,6 +139,35 @@ class SpectralGrid:
         self._weights = np.column_stack((bary, 1.0 - bary.sum(axis=1)))
         self._vertices = tri.simplices[simplex]
 
+    def _init_row_wise(self, lat: np.ndarray, lon: np.ndarray, rows: np.ndarray, target_lon: np.ndarray) -> bool:
+        """Set up periodic linear interpolation along each row if every node lies on one of ``rows``."""
+        row_of = np.argmin(np.abs(lat[:, None] - rows[None, :]), axis=1)
+        if np.abs(lat - rows[row_of]).max() > self.ROW_TOLERANCE_DEG:
+            return False
+        counts = np.bincount(row_of, minlength=len(rows))
+        if counts.min() < 2:
+            return False
+        vertices = np.empty((len(rows), len(target_lon), 2), dtype=np.int64)
+        weights = np.empty((len(rows), len(target_lon), 2))
+        for i in range(len(rows)):
+            nodes = np.nonzero(row_of == i)[0]
+            nodes = nodes[np.argsort(lon[nodes], kind="stable")]
+            row_lon = lon[nodes]
+            # Bracketing nodes (periodic): right = first node east of the target, left = the one before.
+            right = np.searchsorted(row_lon, target_lon, side="right") % len(nodes)
+            left = (right - 1) % len(nodes)
+            gap = np.mod(row_lon[right] - row_lon[left], 360.0)
+            gap = np.where(gap == 0.0, 360.0, gap)
+            frac = np.mod(target_lon - row_lon[left], 360.0) / gap
+            vertices[i] = np.stack([nodes[left], nodes[right]], axis=-1)
+            weights[i] = np.stack([1.0 - frac, frac], axis=-1)
+        self._source = np.arange(len(lat))
+        self._vertices = vertices.reshape(-1, 2)
+        self._weights = weights.reshape(-1, 2)
+        self._inside = np.ones(len(self._vertices), dtype=bool)
+        self.row_wise = True
+        return True
+
     def interpolate(self, field: np.ndarray) -> np.ndarray:
         """Return ``field`` on the regular grid; points outside the hull get the field mean."""
         values = np.asarray(field, dtype=np.float64)[self._source]
@@ -122,8 +176,15 @@ class SpectralGrid:
         return regular.reshape(self.shape)
 
     def spectra(self, fields: list[np.ndarray]) -> list[np.ndarray]:
-        """Return the power per total wavenumber of each field."""
+        """Return the power of each field per zonal wavenumber m (as ``compute_spectra`` sums over the degree)."""
         return [np.asarray(compute_spectra(self.interpolate(field))) for field in fields]
+
+    def coefficients(self, field: np.ndarray) -> np.ndarray:
+        """Spherical-harmonic coefficients ``(2, l, m)`` of ``field``; needs ``gauss_legendre=True``."""
+        if self.zeros_weights is None:
+            msg = "SpectralGrid.coefficients needs a grid built with gauss_legendre=True."
+            raise ValueError(msg)
+        return sh_coefficients(self.interpolate(field), self.zeros_weights)
 
 
 def regular_grid_spectra(lat: np.ndarray, lon: np.ndarray, fields: list[np.ndarray]) -> list[np.ndarray]:
@@ -192,6 +253,18 @@ class ReferenceComparisonPlot(BasePerEpochPlotCallback):
     ``mask_below_ground`` (default on) drops points where the level pressure exceeds the
     reference ``sp``, for both prediction and reference.
 
+    ``ensemble_spectra: true`` keeps every ensemble member (the maps and the scores above use member
+    0) and, over all dates (plotted and score-only) and every variable, accumulates the power per
+    total wavenumber of the reference, each member and the ensemble mean, the error spectra
+    (ens mean - ref, member - ref) and the spread spectrum (see
+    :mod:`anemoi.training.diagnostics.evaluation.ensemble_spectra`). One ``ref_spectra_{step}``
+    figure shows them per variable, with the ratios to the reference and the spread-skill ratio per
+    wavenumber, and per wavenumber band (``spectral_bands``: interior band edges, default
+    10, 20, 40, 60, 90) it logs ``val_ref_spec_ratio/{members,ensmean}/{band}/{var}/{step}`` (power
+    summed over the band, relative to the reference; members: mean of the member ratios) and
+    ``val_ref_spec_ssr/{band}/{var}/{step}``. Cost: one spherical-harmonic transform per member and
+    date and variable, plus one for the reference, on the training thread.
+
     The model forward runs synchronously; only figure rendering goes through the (possibly
     asynchronous) plot executor. Every rank runs the forward, because an ensemble model
     gathers its members across the ranks of an ensemble group inside the step; only rank 0
@@ -211,6 +284,8 @@ class ReferenceComparisonPlot(BasePerEpochPlotCallback):
       bands: true                                       # optional: NH / Tropics / SH scores
       band_variables: [z_500, t_850]                    # optional: subset scored per band
       scores: [rmse]                                    # optional: add bias, highk_ratio
+      ensemble_spectra: true                            # optional: member / ens-mean spectra
+      spectral_bands: [10, 20, 40, 60, 90]              # optional: band edges in total wavenumber
       zonal:                                            # optional: zonal-mean dynamics
         sections: true
         thermal_wind: true
@@ -238,6 +313,8 @@ class ReferenceComparisonPlot(BasePerEpochPlotCallback):
         scores: list[str] | None = None,
         zonal: dict | None = None,
         mean_maps: bool = False,
+        ensemble_spectra: bool = False,
+        spectral_bands: list[int] | None = None,
     ) -> None:
         super().__init__(
             every_n_epochs=every_n_epochs,
@@ -283,6 +360,9 @@ class ReferenceComparisonPlot(BasePerEpochPlotCallback):
         self._grid_checked = False
         self._spectral_grid: SpectralGrid | None = None
         self._zonal_grid: ZonalGrid | None = None
+        self.ensemble_spectra = ensemble_spectra
+        self.spectral_bands = tuple(BAND_EDGES if spectral_bands is None else sorted(spectral_bands))
+        self._gl_grid: SpectralGrid | None = None
 
     @property
     def reference(self) -> Any:
@@ -402,6 +482,7 @@ class ReferenceComparisonPlot(BasePerEpochPlotCallback):
 
         post_processors = pl_module.model.post_processors[name]
         cases = []
+        ens_spectra: dict[tuple[str, str], EnsembleSpectra] = {}
         plotted = set(self.dates)
         for date in self.dates + self.score_dates:
             index = self._anchor_index(dataset, reader, date)
@@ -421,8 +502,10 @@ class ReferenceComparisonPlot(BasePerEpochPlotCallback):
                     continue
                 offset = task.get_output_offsets(**step_kwargs)[-1]
                 valid_time = date + np.timedelta64(int(offset / datetime.timedelta(seconds=1)), "s")
-                pred = post_processors(prediction[name].detach(), in_place=False)[0, -1, 0].float().cpu().numpy()
+                members = post_processors(prediction[name].detach(), in_place=False)[0, -1].float().cpu().numpy()
+                pred = members[0]
                 ref = self._reference_row(valid_time, ref_vars)
+                self._add_ensemble_spectra(ens_spectra, label, members, ref, out_index, (lat, lon))
                 fields = {
                     var: (pred[:, out_index[var]].astype(np.float64), ref[ref_var])
                     for var, ref_var in self.variables.items()
@@ -447,9 +530,55 @@ class ReferenceComparisonPlot(BasePerEpochPlotCallback):
         # combination hung debug jobs 33953861/33956258 after the first epoch's figures).
         self._attach_spectra(cases, lat, lon)
         result = {"lat": lat, "lon": lon, "cases": cases}
+        result.update(self._ensemble_spectra_result(ens_spectra, selected))
         if self.mean_maps:
             result["mean_maps"] = self._mean_maps(cases, lat, selected)
         return self._attach_zonal(result, levels, selected)
+
+    def _add_ensemble_spectra(
+        self,
+        ens_spectra: dict[tuple[str, str], EnsembleSpectra],
+        step: str,
+        members: np.ndarray,
+        ref: dict[str, np.ndarray],
+        out_index: dict[str, int],
+        latlon: tuple[np.ndarray, np.ndarray],
+    ) -> None:
+        """Expand every member and the reference of one date once, and accumulate their spectra per variable.
+
+        No-op unless ``ensemble_spectra``. A failure switches the option off (logged) instead of
+        raising: a diagnostic must not end a run.
+        """
+        if not self.ensemble_spectra:
+            return
+        try:
+            if self._gl_grid is None:
+                self._gl_grid = SpectralGrid(*latlon, gauss_legendre=True)
+            for var, ref_var in self.variables.items():
+                member_coeffs = np.stack(
+                    [self._gl_grid.coefficients(member[:, out_index[var]].astype(np.float64)) for member in members],
+                )
+                ref_coeffs = self._gl_grid.coefficients(np.asarray(ref[ref_var], dtype=np.float64))
+                ens_spectra.setdefault((var, step), EnsembleSpectra()).add(member_coeffs, ref_coeffs)
+        except Exception:
+            LOGGER.exception("ReferenceComparisonPlot: ensemble spectra failed; switched off.")
+            self.ensemble_spectra = False
+            ens_spectra.clear()
+
+    def _ensemble_spectra_result(
+        self,
+        ens_spectra: dict[tuple[str, str], EnsembleSpectra],
+        steps: list[str],
+    ) -> dict[str, dict]:
+        """``{"ensemble_spectra": {step: {var: mean stats over the dates}}}``, or ``{}`` when the option is off."""
+        if not self.ensemble_spectra:
+            return {}
+        return {
+            "ensemble_spectra": {
+                step: {var: ens_spectra[var, step].result() for var in self.variables if (var, step) in ens_spectra}
+                for step in steps
+            },
+        }
 
     def _attach_spectra(self, cases: list[dict], lat: np.ndarray, lon: np.ndarray) -> None:
         """Add pred, ref and pred - ref spectra of every variable to the plotted cases."""
@@ -588,8 +717,28 @@ class ReferenceComparisonPlot(BasePerEpochPlotCallback):
                     ratio = float(np.mean(p_pred[k] / np.maximum(p_ref[k], np.finfo(float).tiny)))
                     add(f"val_ref_highk_ratio/{var}/{step}", ratio)
         scores = {key: float(np.mean(values)) for key, values in sums.items()}
+        scores.update(self.ensemble_spectra_scores(result))
         for step, summary in result.get("zonal", {}).items() if self.zonal and self.zonal["log_scores"] else ():
             scores.update({f"val_ref_zonal/{key}/{step}": value for key, value in self.zonal_scores(summary).items()})
+        return scores
+
+    def ensemble_spectra_scores(self, result: dict) -> dict[str, float]:
+        """Per-band spectral ratios and spread-skill ratios of ``result["ensemble_spectra"]`` (empty when off)."""
+        scores = {}
+        for step, per_var in result.get("ensemble_spectra", {}).items():
+            for var, stats in per_var.items():
+                try:
+                    bands = band_scores(stats, self.spectral_bands)
+                except Exception:
+                    LOGGER.exception("ReferenceComparisonPlot: ensemble spectral scores failed for %s %s.", var, step)
+                    continue
+                for band, value in bands["ratio_members"].items():
+                    scores[f"val_ref_spec_ratio/members/{band}/{var}/{step}"] = value
+                for band, value in bands["ratio_ensmean"].items():
+                    scores[f"val_ref_spec_ratio/ensmean/{band}/{var}/{step}"] = value
+                if stats["n_members"] > 1:
+                    for band, value in bands["ssr"].items():
+                        scores[f"val_ref_spec_ssr/{band}/{var}/{step}"] = value
         return scores
 
     def zonal_scores(self, summary: dict) -> dict[str, float]:
@@ -682,6 +831,60 @@ class ReferenceComparisonPlot(BasePerEpochPlotCallback):
         for step, summary in result.get("zonal", {}).items():
             fig = self._plot_zonal(step, summary, n_dates=len(self.dates) + len(self.score_dates))
             self._output_figure(trainer.logger, fig, epoch=epoch, tag=f"zonal_{step}", exp_log_tag="val_ref")
+
+        for step, per_var in result.get("ensemble_spectra", {}).items():
+            if per_var:
+                fig = self._plot_ensemble_spectra(step, per_var)
+                self._output_figure(trainer.logger, fig, epoch=epoch, tag=f"ref_spectra_{step}", exp_log_tag="val_ref")
+
+    def _plot_ensemble_spectra(self, step: str, per_var: dict[str, dict]) -> plt.Figure:
+        """A row per variable: power | ratio to the reference | error and spread | spread-skill, by wavenumber."""
+        fig, axes = plt.subplots(len(per_var), 4, figsize=(22, 3.4 * len(per_var)), layout=LAYOUT, squeeze=False)
+        stats = next(iter(per_var.values()))
+        n_members, n_cases = stats["n_members"], stats["n_cases"]
+        for row, (var, stats) in enumerate(per_var.items()):
+            k = np.arange(1, len(stats["ref"]))
+            edges = [band.start for band in band_slices(len(stats["ref"]), self.spectral_bands).values()][1:]
+            ref = np.maximum(stats["ref"][1:], np.finfo(float).tiny)
+
+            ax = axes[row, 0]
+            for i, member in enumerate(stats["members"]):
+                ax.loglog(k, member[1:], color="C0", lw=0.6, alpha=0.6, label="members" if i == 0 else None)
+            ax.loglog(k, stats["mean"][1:], color="C3", lw=1.8, label="ens mean")
+            ax.loglog(k, stats["ref"][1:], color="k", lw=1.4, label="reference")
+            ax.set_title(f"power {var} {step}")
+            ax.set_ylabel("$P(l)$")
+
+            ax = axes[row, 1]
+            for i, member in enumerate(stats["members"]):
+                ax.semilogx(k, member[1:] / ref, color="C0", lw=0.6, alpha=0.6, label="members" if i == 0 else None)
+            ax.semilogx(k, stats["mean"][1:] / ref, color="C3", lw=1.8, label="ens mean")
+            ax.set_yscale("log")
+            ax.axhline(1.0, color="k", lw=0.8)
+            ax.set_title(f"power / reference {var}")
+
+            ax = axes[row, 2]
+            ax.loglog(k, stats["err_members"][1:], color="C0", label="member - ref")
+            ax.loglog(k, stats["err_mean"][1:], color="C3", label="ens mean - ref")
+            if "spread" in stats:
+                ax.loglog(k, stats["spread"][1:], color="C2", label="spread (member - mean)")
+            ax.loglog(k, stats["ref"][1:], color="k", lw=0.8, ls=":", label="reference")
+            ax.set_title(f"error and spread {var}")
+
+            ax = axes[row, 3]
+            ax.semilogx(k, spread_skill(stats)[1:], color="C2")
+            ax.axhline(1.0, color="k", lw=0.8)
+            ax.set_ylim(0.0, 3.0)
+            ax.set_title(f"spread-skill ratio {var}")
+
+            for ax in axes[row]:
+                for edge in edges:
+                    ax.axvline(edge, color="grey", lw=0.4, ls="--")
+                ax.set_xlabel("total wavenumber $l$")
+            for ax in axes[row, :3]:
+                ax.legend(fontsize="small")
+        fig.suptitle(f"ensemble spectra vs reference, {step}: {n_members} members, mean over {n_cases} dates")
+        return fig
 
     def _plot_mean_maps(self, step: str, maps: dict, x: np.ndarray, y: np.ndarray, lat_rows: np.ndarray) -> plt.Figure:
         """One row per variable: bias map | RMSE map | zonal-mean bias and RMSE against latitude."""

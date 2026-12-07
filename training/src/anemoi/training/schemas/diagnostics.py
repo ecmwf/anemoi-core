@@ -245,10 +245,37 @@ class BatchOutputPlotSchema(PydanticBaseModel):
     "Region of interest to restrict plots to."
     steps: list[str] | None = Field(default=None, examples=[["rstep7"]])
     "Forecast step labels to plot (e.g. ``rstep7``). ``None`` plots every forecast step."
+    corrected: bool = Field(default=True)
+    "Plot predictions with the training-time corrector applied (DA with ``training.corrector``)."
+
+
+class DAIncrementPlotSchema(PydanticBaseModel):
+    """Config schema for :class:`~anemoi.training.diagnostics.callbacks.da_increments.DAIncrementPlot`."""
+
+    model_config = {"extra": "forbid", "populate_by_name": True}
+
+    target_: Literal["anemoi.training.diagnostics.callbacks.da_increments.DAIncrementPlot"] = Field(alias="_target_")
+    "DAIncrementPlot object from anemoi training diagnostics callbacks."
+    parameters: list[str]
+    "Model output variables to plot and score."
+    sample_idx: int = Field(default=0)
+    "Index of the sample within the batch to plot."
+    dataset_names: list[str] = Field(default_factory=lambda: ["data"], examples=["data"])
+    "List of dataset names to plot. Defaults to ``['data']``."
+    every_n_batches: int | None = Field(default=None)
+    "Batch frequency to plot at; statistics accumulate over every validation batch."
+    output_dir: str | None = Field(default=None)
+    "Directory for field dumps and statistics; defaults to ``<plots dir>/da_increments``."
+    save_fields: bool = Field(default=True)
+    "Save the fields of every plotted batch as ``.npz``."
 
 
 PlotCallbacks = Annotated[
-    GraphFeaturePlotSchema | LossCurvePlotSchema | PlotLossCorrectedSchema | BatchOutputPlotSchema,
+    GraphFeaturePlotSchema
+    | LossCurvePlotSchema
+    | PlotLossCorrectedSchema
+    | BatchOutputPlotSchema
+    | DAIncrementPlotSchema,
     Field(discriminator="target_"),
 ]
 

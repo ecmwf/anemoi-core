@@ -299,7 +299,7 @@ def test_mapper_turns_destination_queries_and_source_keys():
     encoder = TransformerForwardMapper(
         in_channels_src=5,
         in_channels_dst=6,
-        hidden_dim=16,
+        num_channels=16,
         num_chunks=1,
         num_heads=2,
         mlp_hidden_ratio=2,
@@ -321,7 +321,7 @@ def test_mapper_without_coordinates_is_rejected():
         TransformerForwardMapper(
             in_channels_src=5,
             in_channels_dst=6,
-            hidden_dim=16,
+            num_channels=16,
             num_chunks=1,
             num_heads=2,
             mlp_hidden_ratio=2,
@@ -336,6 +336,7 @@ def test_mapper_without_coordinates_is_rejected():
 
 COMMON = dict(
     cpu_offload=False,
+    num_channels=512,
     num_chunks=1,
     mlp_hidden_ratio=4,
     num_heads=16,

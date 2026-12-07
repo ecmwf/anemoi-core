@@ -412,7 +412,10 @@ def test_sp_anchor_exact_for_tv_linear_in_log_p(sp_statistics: dict) -> None:
 
 def test_sp_anchor_gradients(sp_statistics: dict) -> None:
     layer = _sp_layer(sp_statistics)
-    leaf = torch.randn(1, 6, len(SP_NAME_TO_INDEX), requires_grad=True)
+    leaf = torch.randn(1, 6, len(SP_NAME_TO_INDEX), generator=torch.Generator().manual_seed(0))
+    # Normalised sp -1..2 is 870-1140 hPa: 1000 hPa is above ground at some points, so t_1000 gets a gradient.
+    leaf[..., SP_NAME_TO_INDEX["sp"]] = torch.tensor([-1.0, 0.0, 0.5, 1.0, 1.5, 2.0])
+    leaf.requires_grad_()
     _, df = _sp_inputs(sp_statistics, {}, torch.full((1, 6), 500.0, dtype=torch.float64), (1, 6))
     layer(leaf.clone(), decoder_forcing=df)[..., SP_NAME_TO_INDEX["z_500"]].sum().backward()
     g = leaf.grad[0]

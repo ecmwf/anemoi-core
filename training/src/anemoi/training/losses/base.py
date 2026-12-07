@@ -410,6 +410,7 @@ class FunctionalLoss(BaseLoss):
         grid_shard_slice: slice | None = None,
         group: ProcessGroup | None = None,
         squash_mode: Squash_mode = "avg",
+        element_weights: torch.Tensor | None = None,
         **_kwargs,
     ) -> torch.Tensor:
         """Calculates the area-weighted scaled loss.
@@ -433,6 +434,9 @@ class FunctionalLoss(BaseLoss):
             Distributed group, by default None.
         squash_mode : {"avg", "sum"}, optional
             Reduction mode for the variable dimension, by default ``"avg"``.
+        element_weights : torch.Tensor, optional
+            Point-wise weights broadcastable to the element-wise loss (e.g. the observation-source weights of
+            :class:`~anemoi.training.losses.obs_source_weighted.ObsSourceWeightedLoss`), by default None.
         **_kwargs
             Additional keyword arguments.
 
@@ -445,5 +449,7 @@ class FunctionalLoss(BaseLoss):
         pred, target = self.mask_nans(pred, target)
 
         out = self.calculate_difference(pred, target)
+        if element_weights is not None:
+            out = out * element_weights.to(out.dtype)
         out = self.scale(out, scaler_indices, without_scalers=without_scalers, grid_shard_slice=grid_shard_slice)
         return self.reduce(out, squash, group=group if is_sharded else None, squash_mode=squash_mode)

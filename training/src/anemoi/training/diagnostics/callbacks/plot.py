@@ -15,6 +15,7 @@ import threading
 import traceback
 from abc import ABC
 from abc import abstractmethod
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -845,6 +846,73 @@ class LossCurvePlot(BasePerBatchPlotCallback):
         return pl_module.plot_adapter.prepare_loss_batch(batch)
 
 
+def correct_predictions(
+    pl_module: pl.LightningModule,
+    predictions: list[dict[str, torch.Tensor]],
+    batch: dict[str, torch.Tensor],
+    dataset_names: list[str],
+    select: Callable[[dict], bool] | None = None,
+) -> list[dict[str, torch.Tensor]]:
+    """Apply each dataset's training-time corrector to gathered predictions.
+
+    The corrector (``pl_module.corrector``, DA training) maps the model's raw instrument predictions to what
+    the instrument would observe, from the target-time corrector variables (viewing geometry, report type,
+    ...) read from the batch, as in the corrected loss. Datasets without a corrector, and task steps
+    rejected by ``select``, pass through unchanged. Runs without autograd on full-grid gathered tensors.
+
+    Parameters
+    ----------
+    pl_module : pl.LightningModule
+        The training module (provides ``corrector``, ``task`` and ``data_indices``).
+    predictions : list[dict[str, torch.Tensor]]
+        Gathered predictions, one dict per validation task step.
+    batch : dict[str, torch.Tensor]
+        Gathered, normalised batch.
+    dataset_names : list[str]
+        Datasets to correct.
+    select : Callable[[dict], bool], optional
+        Filter on the task-step kwargs; all steps when None.
+
+    Returns
+    -------
+    list[dict[str, torch.Tensor]]
+        Predictions with the corrector applied.
+    """
+    correctors = getattr(pl_module, "corrector", {})
+    adjusted = [dict(pred) for pred in predictions]
+    if len(correctors) == 0:
+        return adjusted
+    for i, task_kwargs in enumerate(pl_module.task.steps("validation")):
+        if i >= len(predictions) or (select is not None and not select(task_kwargs)):
+            continue
+        for dataset_name in dataset_names:
+            # correctors may be an nn.ModuleDict (no .get()), so SIM401 does not apply here.
+            corrector = correctors[dataset_name] if dataset_name in correctors else None  # noqa: SIM401
+            if corrector is None or dataset_name not in predictions[i] or dataset_name not in batch:
+                continue
+
+            y_true = pl_module.task.get_targets(
+                batch={dataset_name: batch[dataset_name]},
+                data_indices=pl_module.data_indices,
+                **task_kwargs,
+            )[dataset_name]
+            corrector_idx = pl_module.data_indices[dataset_name].data.input.corrector.to(device=y_true.device)
+            corrector_vars = y_true.index_select(-1, corrector_idx)
+            y_hat = predictions[i][dataset_name]
+            # The target carries a single member while an ensemble prediction carries several;
+            # the corrector concatenates the two along the variable axis, so broadcast the
+            # metadata across members (as DATrainingMixin._apply_corrector does).
+            n_members = y_hat.shape[TensorDim.ENSEMBLE_DIM]
+            if corrector_vars.shape[TensorDim.ENSEMBLE_DIM] != n_members:
+                corrector_vars = corrector_vars.expand(-1, -1, n_members, -1, -1)
+            # Gathered full-grid tensors on rank 0, so no comm group /
+            # shard sizes are needed. Plot-only: no backward pass follows,
+            # so skip building the autograd graph for this GNN forward.
+            with torch.no_grad():
+                adjusted[i][dataset_name] = corrector(y_hat, corrector_vars)
+    return adjusted
+
+
 class PlotLossCorrected(LossCurvePlot):
     """Per-variable loss plot with the training-time corrector applied to predictions.
 
@@ -873,38 +941,13 @@ class PlotLossCorrected(LossCurvePlot):
         # Only rank 0 plots, so skip the corrector forward elsewhere.
         if rank_zero_only.rank != 0:
             return predictions
-
-        correctors = getattr(pl_module, "corrector", {})
-        adjusted = [dict(pred) for pred in predictions]
-        for i, task_kwargs in enumerate(pl_module.task.steps("validation")):
-            if task_kwargs.get("is_da", False) or not self._step_selected(pl_module, task_kwargs):
-                continue
-            for dataset_name in self.dataset_names:
-                # correctors may be an nn.ModuleDict (no .get()), so SIM401 does not apply here.
-                corrector = correctors[dataset_name] if dataset_name in correctors else None  # noqa: SIM401
-                if corrector is None:
-                    continue
-
-                y_true = pl_module.task.get_targets(
-                    batch={dataset_name: batch[dataset_name]},
-                    data_indices=pl_module.data_indices,
-                    **task_kwargs,
-                )[dataset_name]
-                corrector_idx = pl_module.data_indices[dataset_name].data.input.corrector.to(device=y_true.device)
-                corrector_vars = y_true.index_select(-1, corrector_idx)
-                y_hat = predictions[i][dataset_name]
-                # The target carries a single member while an ensemble prediction carries several;
-                # the corrector concatenates the two along the variable axis, so broadcast the
-                # metadata across members (as DATrainingMixin._apply_corrector does).
-                n_members = y_hat.shape[TensorDim.ENSEMBLE_DIM]
-                if corrector_vars.shape[TensorDim.ENSEMBLE_DIM] != n_members:
-                    corrector_vars = corrector_vars.expand(-1, -1, n_members, -1, -1)
-                # Gathered full-grid tensors on rank 0, so no comm group /
-                # shard sizes are needed. Plot-only: no backward pass follows,
-                # so skip building the autograd graph for this GNN forward.
-                with torch.no_grad():
-                    adjusted[i][dataset_name] = corrector(y_hat, corrector_vars)
-        return adjusted
+        return correct_predictions(
+            pl_module,
+            predictions,
+            batch,
+            self.dataset_names,
+            select=lambda kw: not kw.get("is_da", False) and self._step_selected(pl_module, kw),
+        )
 
 
 class BasePlotAdditionalMetrics(BasePerBatchPlotCallback):
@@ -1091,6 +1134,7 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
         focus_area: dict | None = None,
         plotting_settings: PlottingSettings | None = None,
         steps: list[str] | None = None,
+        corrected: bool = True,
     ) -> None:
         """Initialise the BatchOutputPlot callback.
 
@@ -1117,6 +1161,10 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
         steps : list[str] | None, optional
             Forecast step labels to plot (``task.get_metric_name`` without the
             leading underscore, e.g. ``rstep7``). None plots every forecast step.
+        corrected : bool, optional
+            Plot the predictions with the training-time corrector applied (DA training with
+            ``training.corrector``): instrument outputs then carry the target's viewing geometry and are
+            directly comparable with the observed targets. No effect without a corrector. Default True.
         """
         super().__init__(
             sample_idx=sample_idx,
@@ -1132,9 +1180,22 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
         self.with_auxiliary = with_auxiliary
         self._members = members
         self.steps = [s.lstrip("_") for s in steps] if steps is not None else None
+        self.corrected = corrected
 
     def _get_process_members(self) -> int | list[int] | None:
         return self._members
+
+    def _adjust_predictions(
+        self,
+        pl_module: pl.LightningModule,
+        predictions: list[dict[str, torch.Tensor]],
+        batch: dict[str, torch.Tensor],
+    ) -> list[dict[str, torch.Tensor]]:
+        """Apply the corrector to the gathered predictions when ``corrected`` (every step, DA cycles too)."""
+        # Only rank 0 plots, so skip the corrector forward elsewhere.
+        if not self.corrected or rank_zero_only.rank != 0:
+            return predictions
+        return correct_predictions(pl_module, predictions, batch, self.dataset_names)
 
     def _plot_kwargs_from_output(
         self,

@@ -904,6 +904,10 @@ class ReducedGridAttentionTriton(torch.autograd.Function):
         return dq, dk, dv, None, None, None
 
 
+# Not traced by torch.compile: the host-side tile tables are lru_cached and built from cached properties of a
+# frozen dataclass, which Dynamo cannot trace (InternalTorchDynamoError when a model compiles its whole processor).
+# The kernels are hand-written Triton, so compiling around them loses nothing; the caller graph-breaks here.
+@torch.compiler.disable
 def reduced_grid_attention(
     q: torch.Tensor,
     k: torch.Tensor,

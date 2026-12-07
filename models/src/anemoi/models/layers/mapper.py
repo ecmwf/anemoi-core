@@ -1383,7 +1383,7 @@ class TransformerBaseMapper(BaseMapper, ABC):
             softcap=softcap,
             neighbourhood=grid_neighbourhood,
             rotary=build_spherical_rotary(
-                rotary_embeddings, (attn_channels or hidden_dim) // num_heads, dst_node_coords, src_node_coords
+                rotary_embeddings, (attn_channels or num_channels) // num_heads, dst_node_coords, src_node_coords
             ),
         )
 

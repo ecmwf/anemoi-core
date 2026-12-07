@@ -27,6 +27,7 @@ HIDDEN_GRID = ReducedGrid.octahedral(4)
 NUM_CHANNELS = 32
 
 TRANSFORMER = {
+    "num_channels": NUM_CHANNELS,
     "num_chunks": 1,
     "num_heads": 4,
     "mlp_hidden_ratio": 2,
@@ -69,7 +70,7 @@ def _model_config(neighbourhood: dict) -> DictConfig:
                     "hidden_nodes_name": "hidden",
                     "latent_skip": True,
                 },
-                "trainable_parameters": {"data": 0, "hidden": 0, "data2hidden": 0, "hidden2data": 0},
+                "node_trainable_parameters": {"data": 0, "hidden": 0},
                 "processor": {
                     "_target_": "anemoi.models.layers.processor.TransformerProcessor",
                     "num_layers": 2,
@@ -77,15 +78,28 @@ def _model_config(neighbourhood: dict) -> DictConfig:
                     "neighbourhood": {**neighbourhood, "kernel_size": [3, 5]},
                     **TRANSFORMER,
                 },
-                "encoder": {
-                    "_target_": "anemoi.models.layers.mapper.TransformerForwardMapper",
-                    "neighbourhood": {**neighbourhood, "kernel_size": [5, 7]},
-                    **TRANSFORMER,
+                "encoders": {
+                    "0": {
+                        "source_datasets": ["data"],
+                        "dataset_fusing_strategy": "not_supported",
+                        "mapper": {
+                            "_target_": "anemoi.models.layers.mapper.TransformerForwardMapper",
+                            "neighbourhood": {**neighbourhood, "kernel_size": [5, 7]},
+                            **TRANSFORMER,
+                        },
+                    },
                 },
-                "decoder": {
-                    "_target_": "anemoi.models.layers.mapper.TransformerBackwardMapper",
-                    "neighbourhood": {**neighbourhood, "kernel_size": [3, 5]},
-                    **TRANSFORMER,
+                "latent_aggregator": {"_target_": "anemoi.models.layers.aggregator.SumAggregator"},
+                "decoders": {
+                    "0": {
+                        "target_datasets": ["data"],
+                        "target_node_features": ["encoded_data"],
+                        "mapper": {
+                            "_target_": "anemoi.models.layers.mapper.TransformerBackwardMapper",
+                            "neighbourhood": {**neighbourhood, "kernel_size": [3, 5]},
+                            **TRANSFORMER,
+                        },
+                    },
                 },
                 "residual": {"_target_": "anemoi.models.layers.residual.SkipConnection", "step": -1},
                 "bounding": [],
@@ -106,7 +120,7 @@ def _build(graph: HeteroData | None = None, neighbourhood: dict | None = None) -
     # Checks the configuration as training does before building the model.
     BaseModelSchema(**OmegaConf.to_container(config.model))
     return AnemoiModelEncProcDec(
-        model_config=config,
+        model_config=config.model,
         data_indices=_data_indices(),
         statistics={"data": None},
         n_step_input=2,
@@ -168,18 +182,18 @@ def test_rotary_embeddings_reach_encoder_processor_and_decoder():
     from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
 
     config = _model_config({"grid": "octahedral", "backend": "sdpa"})
-    for part in (config.model.processor, config.model.encoder, config.model.decoder):
+    for part in (config.model.processor, config.model.encoders["0"].mapper, config.model.decoders["0"].mapper):
         part.rotary_embeddings = {"max_frequency": 30.0, "backend": "torch"}
     BaseModelSchema(**OmegaConf.to_container(config.model))
     model = AnemoiModelEncProcDec(
-        model_config=config,
+        model_config=config.model,
         data_indices=_data_indices(),
         statistics={"data": None},
         n_step_input=2,
         n_step_output=1,
         graph_data=_graph(),
     )
-    encoder, decoder = model.encoder["data"].proc.attention.rotary, model.decoder["data"].proc.attention.rotary
+    encoder, decoder = model.encoder["0"].proc.attention.rotary, model.decoder["0"].proc.attention.rotary
     processor = {layer.attention.rotary for layer in model.processor.proc}
     assert len(processor) == 1 and isinstance(next(iter(processor)), SphericalRotaryEmbedding)
     # The encoder turns hidden queries and data keys; the decoder the other way round.

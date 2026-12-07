@@ -47,8 +47,14 @@ class DAEnsembleTraining(DATrainingMixin, EnsembleTraining):
         ``rollout_step`` is continuous across the DA cycles and the forecast, and the
         ensemble model clamps it to ``min(1, fcstep)``, so only the first DA cycle is
         conditioned as the initial step.
+
+        With ``task.da_inject_noise`` False the DA cycles run without noise
+        (``inject_noise=False``); only the forecast steps are perturbed.
         """
-        return {"rollout_step": task_kwargs["rollout_step"]}
+        kwargs = {"rollout_step": task_kwargs["rollout_step"]}
+        if task_kwargs.get("is_da", False) and not getattr(self.task, "da_inject_noise", True):
+            kwargs["inject_noise"] = False
+        return kwargs
 
     def _output_prediction(
         self,

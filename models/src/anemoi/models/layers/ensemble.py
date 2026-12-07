@@ -50,6 +50,7 @@ class BaseNoiseInjector(nn.Module, ABC):
         grid_shard_sizes: ShardSizes,
         noise_dtype: torch.dtype = torch.float32,
         model_comm_group: Optional[ProcessGroup] = None,
+        inject_noise: bool = True,
     ) -> tuple[Tensor, Optional[Tensor]]:
         """Forward pass for noise injection.
 
@@ -69,6 +70,9 @@ class BaseNoiseInjector(nn.Module, ABC):
             Data type for noise tensor
         model_comm_group : ProcessGroup, optional
             Model communication group
+        inject_noise : bool, optional
+            If False, the step gets no random perturbation: implementations feed zeros where
+            they would draw noise, so the conditioning is the same for every member. By default True.
 
         Returns
         -------
@@ -100,6 +104,7 @@ class NoOpNoiseInjector(BaseNoiseInjector):
         grid_shard_sizes: ShardSizes,
         noise_dtype: torch.dtype = torch.float32,
         model_comm_group: Optional[ProcessGroup] = None,
+        inject_noise: bool = True,
     ) -> tuple[Tensor, None]:
         """Pass through input unchanged with no noise."""
         return x, None
@@ -182,6 +187,7 @@ class NoiseConditioning(BaseNoiseInjector):
         grid_shard_sizes: ShardSizes,
         noise_dtype: torch.dtype = torch.float32,
         model_comm_group: Optional[ProcessGroup] = None,
+        inject_noise: bool = True,
     ) -> tuple[Tensor, Tensor]:
 
         noise_shape = (
@@ -191,7 +197,12 @@ class NoiseConditioning(BaseNoiseInjector):
             self.noise_channels,
         )
 
-        noise = torch.randn(size=noise_shape, dtype=noise_dtype, device=x.device) * self.noise_std
+        if inject_noise:
+            noise = torch.randn(size=noise_shape, dtype=noise_dtype, device=x.device) * self.noise_std
+        else:
+            # A deterministic step: zero noise through the same projection and MLP, so the
+            # conditioning keeps its shape (and the collectives their order) on every rank.
+            noise = torch.zeros(size=noise_shape, dtype=noise_dtype, device=x.device)
         noise.requires_grad = False
 
         if self.noise_graph_provider is not None:
@@ -280,6 +291,7 @@ class NoiseInjector(BaseNoiseInjector):
         grid_shard_sizes: ShardSizes,
         noise_dtype: torch.dtype = torch.float32,
         model_comm_group: Optional[ProcessGroup] = None,
+        inject_noise: bool = True,
     ) -> tuple[Tensor, None]:
         """Generate noise and inject it into the input tensor.
 
@@ -299,6 +311,8 @@ class NoiseInjector(BaseNoiseInjector):
             Data type for noise tensor
         model_comm_group : ProcessGroup, optional
             Model communication group
+        inject_noise : bool, optional
+            If False, zero noise is projected in place of a random draw, by default True
 
         Returns
         -------
@@ -313,6 +327,7 @@ class NoiseInjector(BaseNoiseInjector):
             grid_shard_sizes=grid_shard_sizes,
             noise_dtype=noise_dtype,
             model_comm_group=model_comm_group,
+            inject_noise=inject_noise,
         )
 
         return (

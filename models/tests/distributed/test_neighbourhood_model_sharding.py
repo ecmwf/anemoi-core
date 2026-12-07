@@ -24,7 +24,6 @@ import math
 import pytest
 import torch
 import torch.distributed as dist
-from distributed_runner import run_distributed_test
 from omegaconf import DictConfig
 from omegaconf import OmegaConf
 from torch_geometric.data import HeteroData
@@ -33,6 +32,8 @@ from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
 from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.models import AnemoiModelEncProcDec
+
+from ._distributed_runner import _run_distributed_test
 
 NUM_CHANNELS = 32
 COMPLETE_ON_EVERY_RANK = ("trainable", "no_gradscaling")
@@ -55,6 +56,7 @@ def _grid_coords(grid: ReducedGrid) -> torch.Tensor:
 
 def _transformer(family: str, kernel_size, num_bands: int, backend: str) -> dict:
     return {
+        "num_channels": NUM_CHANNELS,
         "num_chunks": 1,
         "num_heads": 2,  # head dim 16, the smallest the Triton kernels take
         "mlp_hidden_ratio": 2,
@@ -81,22 +83,35 @@ def _build(case: str, num_bands: int, backend: str) -> AnemoiModelEncProcDec:
                     "hidden_nodes_name": "hidden",
                     "latent_skip": True,
                 },
-                "trainable_parameters": {"data": 4, "hidden": 4, "data2hidden": 0, "hidden2data": 0},
+                "node_trainable_parameters": {"data": 4, "hidden": 4},
                 "processor": {
                     "_target_": "anemoi.models.layers.processor.TransformerProcessor",
                     "num_layers": 2,
                     "qk_norm": True,
                     **_transformer(family, (7, 13) if family == "octahedral" else (5, 5), num_bands, backend),
                 },
-                "encoder": {
-                    "_target_": "anemoi.models.layers.mapper.TransformerForwardMapper",
-                    "qk_norm": True,
-                    **_transformer(family, (5, 5), num_bands, backend),
+                "encoders": {
+                    "0": {
+                        "source_datasets": ["data"],
+                        "dataset_fusing_strategy": "not_supported",
+                        "mapper": {
+                            "_target_": "anemoi.models.layers.mapper.TransformerForwardMapper",
+                            "qk_norm": True,
+                            **_transformer(family, (5, 5), num_bands, backend),
+                        },
+                    },
                 },
-                "decoder": {
-                    "_target_": "anemoi.models.layers.mapper.TransformerBackwardMapper",
-                    "qk_norm": True,
-                    **_transformer(family, (3, 5), num_bands, backend),
+                "latent_aggregator": {"_target_": "anemoi.models.layers.aggregator.SumAggregator"},
+                "decoders": {
+                    "0": {
+                        "target_datasets": ["data"],
+                        "target_node_features": ["encoded_data"],
+                        "mapper": {
+                            "_target_": "anemoi.models.layers.mapper.TransformerBackwardMapper",
+                            "qk_norm": True,
+                            **_transformer(family, (3, 5), num_bands, backend),
+                        },
+                    },
                 },
                 "residual": {"_target_": "anemoi.models.layers.residual.SkipConnection", "step": -1},
                 "bounding": [],
@@ -111,7 +126,7 @@ def _build(case: str, num_bands: int, backend: str) -> AnemoiModelEncProcDec:
     data_config = DictConfig({"forcing": ["force"], "diagnostic": ["diag"], "target": []})
     data_indices = {"data": IndexCollection(data_config, {"prog0": 0, "prog1": 1, "force": 2, "diag": 3})}
     return AnemoiModelEncProcDec(
-        model_config=config,
+        model_config=config.model,
         data_indices=data_indices,
         statistics={"data": None},
         n_step_input=2,
@@ -194,7 +209,7 @@ def _model_matches_one_gpu_rank(rank, world_size, device, group, case, num_bands
 def test_split_model_matches_one_gpu(
     case: str, num_bands: int, input_split: bool, distributed_backend: str, distributed_world_size: int
 ) -> None:
-    run_distributed_test(
+    _run_distributed_test(
         _model_matches_one_gpu_rank,
         backend=distributed_backend,
         world_size=distributed_world_size,

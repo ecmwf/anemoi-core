@@ -52,6 +52,7 @@ class DAForecaster(Forecaster):
         da_grad_cycles: int | None = None,
         checkpoint_steps: int = 0,
         validation_last_step_only: bool = False,
+        da_inject_noise: bool = True,
         **kwargs,
     ) -> None:
         self.da_cycles = da_cycles
@@ -72,6 +73,9 @@ class DAForecaster(Forecaster):
         # Validation scores only the final forecast step (loss and metrics), so a long
         # validation rollout reports the lead time of interest rather than an average.
         self.validation_last_step_only = validation_last_step_only
+        # Whether stochastic (ensemble) models draw noise during the DA cycles. False runs
+        # the DA cycles deterministically and perturbs only the forecast steps.
+        self.da_inject_noise = da_inject_noise
         super().__init__(
             multistep_input,
             multistep_output,
@@ -90,12 +94,13 @@ class DAForecaster(Forecaster):
         if da_cycles > 0:
             LOGGER.info(
                 "DAForecaster: da_cycles=%d, da_grad_cycles=%d, checkpoint_steps=%d, da_loss_weight=%.3f, "
-                "da_flow_dependent_skip=%s",
+                "da_flow_dependent_skip=%s, da_inject_noise=%s",
                 da_cycles,
                 self.da_grad_cycles,
                 checkpoint_steps,
                 da_loss_weight,
                 da_flow_dependent_skip,
+                da_inject_noise,
             )
             if da_loss_weight > 0 and self.da_grad_cycles < da_cycles:
                 LOGGER.warning(
