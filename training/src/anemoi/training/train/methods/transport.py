@@ -18,6 +18,7 @@ from anemoi.models.layers.utils import maybe_checkpoint
 from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
 from anemoi.models.transport.objectives import EDMDiffusionModelObjective
 from anemoi.models.transport.objectives import FlowMatchingModelObjective
+from anemoi.training.data.tendency_statistics import check_tendency_reference
 from anemoi.training.diagnostics.callbacks.plot_adapter import EnsemblePlotAdapterWrapper
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.methods.edm_diffusion import EDMDiffusionTransportObjective
@@ -26,6 +27,7 @@ from anemoi.training.train.methods.transport_base import PreparedPredictionTarge
 from anemoi.training.train.methods.transport_base import TransportObjective
 from anemoi.training.train.step_output import TrainingStepOutput
 from anemoi.training.utils.index_space import IndexSpace
+from anemoi.training.utils.inference_support import check_inference_support
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -105,7 +107,10 @@ class StatePredictionMode(PredictionMode):
 
 
 class TendencyPredictionMode(PredictionMode):
-    """Prediction mode where the model learns changes from the latest input state.
+    """Prediction mode where the model learns changes against a reference state.
+
+    The reference is the latest input of the dataset itself or of another dataset, see
+    ``AnemoiTransportTendModelEncProcDec.reference_state``.
 
     A tendency is normalised like any other source, by the state processors, as a source
     carrying the tendency statistics of its lead time; see
@@ -128,14 +133,44 @@ class TendencyPredictionMode(PredictionMode):
                 f"(AnemoiTransportTendModelEncProcDec), got {type(self._tendency_model).__name__}."
             )
             raise TypeError(msg)
+        self._check_tendency_references()
         statistics = self.module.statistics_tendencies
         if statistics is None:
             msg = "Tendency statistics are required for tendency-based transport models."
             raise ValueError(msg)
-        return {
-            dataset_name: self._tendency_model.tendency_statistics(dataset_name, statistics.get(dataset_name))
-            for dataset_name in self._tendency_model.target_datasets
-        }
+        resolved = {}
+        for dataset_name in self._tendency_model.target_datasets:
+            try:
+                resolved[dataset_name] = self._tendency_model.tendency_statistics(
+                    dataset_name,
+                    statistics.get(dataset_name),
+                )
+            except ValueError as error:
+                path = self._tendency_statistics_file(dataset_name)
+                if path is None:
+                    raise
+                msg = (
+                    f"{error} They come from dataloader.training.datasets.{dataset_name}.tendency_statistics_file "
+                    f"({path}): add the variables learned as tendencies to it."
+                )
+                raise ValueError(msg) from error
+        return resolved
+
+    def _check_tendency_references(self) -> None:
+        """Check that a dataset with a tendency reference from another dataset has a statistics file.
+
+        Such a dataset needs ``dataloader.training.datasets.<name>.tendency_statistics_file``: its reader's tendency
+        statistics describe changes over time, not differences to the other dataset.
+        """
+        check_tendency_reference(
+            self._tendency_model.tendency_reference,
+            {name: self._tendency_statistics_file(name) for name in self._tendency_model.data_indices},
+        )
+
+    def _tendency_statistics_file(self, dataset_name: str) -> str | None:
+        """The file the tendency statistics of ``dataset_name`` come from, if any (recorded by its reader)."""
+        statistics = (self.module.statistics_tendencies or {}).get(dataset_name) or {}
+        return statistics.get("file")
 
     def prepare_target(
         self,
@@ -151,12 +186,19 @@ class TendencyPredictionMode(PredictionMode):
             msg = "Tendency prediction mode is not implemented for predicting sparse observation datasets."
             raise NotImplementedError(msg)
 
-        # The latest input state, which turns states into tendencies and tendencies back into states.
+        # The reference state in physical units, which turns states into tendencies and back.
         reference = self._tendency_model.reference_state(
             x,
             {name: self.module._grid_shard_sizes(view) for name, view in x.items()},
             self.module.model_comm_group,
+            self.module.model.post_processors,
         )
+        for dataset_name, state in raw_state_target.items():
+            self._tendency_model.check_reference_alignment(
+                dataset_name,
+                state,
+                reference[dataset_name],
+            )
 
         def tendencies(states: Batch) -> Batch:
             data_output = self.module.get_data_output_target(states)
@@ -237,11 +279,19 @@ class TransportTraining(BaseTrainingModule):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._validate_single_step_task()
+        self._check_inference_support()
         # The model decides both: its class says whether it predicts states or tendencies, and its
         # objective says how the target is made noisy.
         self._prediction_mode = self._get_prediction_mode_cls()(self)
         self._transport_objective = self._get_transport_objective_cls()(self)
         self._transport_objective.check_losses(self.loss)
+
+    def _check_inference_support(self) -> None:
+        """Reject configurations that train but that anemoi-inference cannot run, also without config validation."""
+        check_inference_support(
+            getattr(self.model.model, "tendency_reference", None) or {},
+            {name: list(indices.model.input.name_to_index) for name, indices in self.data_indices.items()},
+        )
 
     def _validate_single_step_task(self) -> None:
         """Reject rollout configs: transport steps train and validate on the first rollout step only."""
@@ -492,6 +542,12 @@ class TransportTraining(BaseTrainingModule):
                 dataset_name: target.map_data(torch.Tensor.detach)
                 for dataset_name, target in conditioned_endpoint.items()
             }
+            if prepared_target.reference is not None:
+                # The state the tendencies are added to, shown as the input of the predicted datasets.
+                plot_kwargs["plot_input"] = {
+                    dataset_name: reference.map_data(torch.Tensor.detach)
+                    for dataset_name, reference in prepared_target.reference.items()
+                }
             endpoint_prediction = self.transport_objective.reconstruct_endpoint(prediction, prepared_objective)
             metric_prediction = self.prediction_mode.reconstruct_prediction(endpoint_prediction, prepared_target)
             metric_target = self.prediction_mode.prepare_metric_target(prepared_target)

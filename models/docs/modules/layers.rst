@@ -114,6 +114,50 @@ The model checks its layers when it is built:
    :no-undoc-members:
    :show-inheritance:
 
+*************************
+ Neighbourhood Attention
+*************************
+
+.. automodule:: anemoi.models.layers.neighbourhood_attention
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Reduced grids
+=============
+
+.. automodule:: anemoi.models.layers.reduced_grid_neighbourhood
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+.. automodule:: anemoi.models.layers.reduced_grid
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Refined icosahedron
+===================
+
+.. automodule:: anemoi.models.layers.icosahedral_neighbourhood
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+.. automodule:: anemoi.models.layers.icosahedral_grid
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+*******************
+ Rotary Embeddings
+*******************
+
+.. automodule:: anemoi.models.layers.spherical_rotary
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 ************************
  Multi-Layer Perceptron
 ************************
