@@ -112,6 +112,8 @@ INVALID_REMAPPER_CONFIGS = {
     "unknown kwarg": ({"power": ["x"], "method_kwargs": {"power": {"lamda": 0.1}}}, "Unknown argument"),
     "variables not a list": ({"log1p": "x"}, "must map to a list of variable names"),
     "variables not names": ({"log1p": [1, 2]}, "must map to a list of variable names"),
+    "variable under two methods": ({"log1p": ["tp"], "sqrt": ["tp"]}, "listed under several remapper methods"),
+    "variable under a method and none": ({"log1p": ["tp"], "none": ["tp"]}, "listed under several remapper methods"),
 }
 
 

@@ -255,6 +255,13 @@ class RemapperSchema(BaseModel):
             if variables is not None and not (is_names and all(isinstance(v, str) for v in variables)):
                 msg = f"Remapper method {method!r} must map to a list of variable names, got {variables!r}."
                 raise ValueError(msg)
+        seen: dict[str, str] = {}
+        for method, variables in self.model_extra.items():
+            for variable in variables or []:
+                if variable in seen:
+                    msg = f"Variable {variable!r} is listed under several remapper methods: {seen[variable]!r} and {method!r}."
+                    raise ValueError(msg)
+                seen[variable] = method
         return self
 
 
