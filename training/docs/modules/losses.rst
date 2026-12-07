@@ -406,8 +406,11 @@ device, mainly for CPU tests).
 
 ``checkpoint_scales: True`` recomputes each scale in the backward pass instead
 of keeping it, so the memory no longer grows with the number of scales, at the
-cost of extra smoothing passes. This works in both modes and helps for large
-ensembles on fine grids.
+cost of extra smoothing passes. This works in both modes. Whether it pays off
+depends on the grid, the ensemble size and the number of scales, so measure it
+for your setup. Turning it on together with ``gradient_checkpointing`` on
+``per_scale_loss`` is not recommended: that checkpoint keeps the smoothed
+fields of every scale in memory, which undoes most of the saving.
 
 File-based mode, for precomputed ``.npz`` matrices:
 

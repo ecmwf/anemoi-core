@@ -161,6 +161,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         Number of output timesteps predicted by the model for each dataset and location.
     keep_batch_sharded : bool
         Whether to keep input batches split across GPUs instead of gathering them.
+    loss_gradient_checkpointing : bool
+        Whether the loss and metrics are recomputed in the backward pass (``training.loss_gradient_checkpointing``).
 
     Distributed Training
     --------------------
@@ -182,6 +184,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
     - `create_scalers`
 
     """
+
+    loss_gradient_checkpointing: bool = True
 
     def __init__(
         self,
@@ -272,6 +276,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         self._scaling_values_log = {}  # dict of dict[str, float]
         self.loss = torch.nn.ModuleDict()
         self.metrics = torch.nn.ModuleDict()
+        self.loss_gradient_checkpointing = config.training.loss_gradient_checkpointing
 
         dataset_variable_groups = get_multiple_datasets_config(self.config.training.variable_groups)
         loss_configs = self._build_loss_configs()

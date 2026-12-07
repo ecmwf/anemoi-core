@@ -76,6 +76,10 @@ strategy:
 # don't enable this by default until it's been tested and proven beneficial
 loss_gradient_scaling: False
 
+# recompute the loss and metrics in the backward pass instead of keeping their intermediate results;
+# single losses can also be recomputed on their own with `gradient_checkpointing: True` in their config
+loss_gradient_checkpointing: True
+
 
 # Validation metrics calculation,
 # This may be a list, in which case all metrics will be calculated

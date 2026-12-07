@@ -119,6 +119,9 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
                     num_channels=self.hidden_dims[nodes_name],
                     edge_dim=self.down_level_processor_graph_providers[nodes_name].edge_dim,
                     num_layers=model_config.level_process_num_layers,
+                    **self._processor_node_coords(
+                        f"down level processor '{nodes_name}'", model_config.processor, nodes=[nodes_name]
+                    ),
                 )
 
                 self.up_level_processor_graph_providers[nodes_name] = self._build_graph_provider(
@@ -130,6 +133,9 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
                     num_channels=self.hidden_dims[nodes_name],
                     edge_dim=self.up_level_processor_graph_providers[nodes_name].edge_dim,
                     num_layers=model_config.level_process_num_layers,
+                    **self._processor_node_coords(
+                        f"up level processor '{nodes_name}'", model_config.processor, nodes=[nodes_name]
+                    ),
                 )
 
         # Main processor at the last hidden level
@@ -141,6 +147,7 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
             _recursive_=False,  # Avoids instantiation of layer_kernels here
             num_channels=self.hidden_dims[hidden_names[-1]],
             edge_dim=self.processor_graph_provider.edge_dim,
+            **self._processor_node_coords("processor", model_config.processor, nodes=[hidden_names[-1]]),
         )
 
         # Upscale: hidden level i -> i + 1, keyed by the source level
@@ -157,6 +164,12 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
                 in_channels_dst=COORDS_DIM + self.node_attributes.num_trainable_parameters.get(dst_nodes_name, 0),
                 num_channels=self.hidden_dims[dst_nodes_name],
                 edge_dim=self.upscale_graph_providers[src_nodes_name].edge_dim,
+                **self._mapper_node_coords(
+                    f"upscale mapper '{src_nodes_name}' -> '{dst_nodes_name}'",
+                    model_config.upscale_mapper,
+                    src_nodes=[src_nodes_name],
+                    dst_nodes=[dst_nodes_name],
+                ),
             )
 
         # Downscale: hidden level i + 1 -> i, keyed by the destination level. Its destination input is what
@@ -179,6 +192,12 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
                 num_channels=self.hidden_dims[src_nodes_name],
                 out_channels_dst=self.hidden_dims[dst_nodes_name],
                 edge_dim=self.downscale_graph_providers[dst_nodes_name].edge_dim,
+                **self._mapper_node_coords(
+                    f"downscale mapper '{src_nodes_name}' -> '{dst_nodes_name}'",
+                    model_config.downscale_mapper,
+                    src_nodes=[src_nodes_name],
+                    dst_nodes=[dst_nodes_name],
+                ),
             )
 
         # Decoders: first hidden level -> data
@@ -215,6 +234,12 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
                 in_channels_dst=decoder_in_channels_dst[0],
                 out_channels_dst=decoder_output_channels_dst[0],
                 edge_dim=self.decoder_graph_provider[decoder_config.target_datasets[0]].edge_dim,
+                **self._mapper_node_coords(
+                    f"decoder '{decoder_name}'",
+                    decoder_config.mapper,
+                    src_nodes=[hidden_names[0]],
+                    dst_nodes=decoder_config.target_datasets,
+                ),
             )
 
     def _hidden_node_sets(self) -> list[str]:

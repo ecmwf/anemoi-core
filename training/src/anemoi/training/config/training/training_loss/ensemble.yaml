@@ -9,6 +9,11 @@ datasets:
     # Neighbour list: multiscale_config: {num_nearest_neighbours: 128, sigmas: [0.0157, 0.0078, 0.0039]}
     multiscale_config: null  # null = single scale, no smoothing
     weights: [1.0]
+    # recompute each scale (smoothing and per-scale loss) on its own in the backward pass;
+    # saves memory at the cost of extra compute time
+    checkpoint_scales: False
+    # recompute this whole loss in the backward pass instead of keeping its intermediate results
+    gradient_checkpointing: False
     per_scale_loss:
       _target_: anemoi.training.losses.CRPS
       scalers: ['pressure_level', 'general_variable', 'node_weights', 'time_steps']
@@ -21,6 +26,7 @@ datasets:
       ignore_nans: True
       no_autocast: True
       alpha: 0.95
+      gradient_checkpointing: False
 
       # # To remap predicted variables to different target variables (e.g. model output
       # # 'tp' vs. observation 'imerg'), add predicted_variables / target_variables and,
