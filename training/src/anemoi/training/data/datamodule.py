@@ -78,7 +78,12 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
 
     @cached_property
     def statistics_tendencies(self) -> dict[str, dict | None] | None:
-        """Return tendency statistics from all training datasets."""
+        """Return tendency statistics from all training datasets.
+
+        Each reader gives them per lead time, from the dataset itself or from its
+        ``tendency_statistics_file``, which is recorded under ``"file"`` so that the training module can
+        check that a dataset with a tendency reference from another dataset uses one.
+        """
         lead_times = [frequency_to_string(step) for step in self.task.get_output_offsets()]
 
         stats_by_dataset: dict[str, dict | None] = {}
@@ -87,6 +92,8 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
             if all(stats is None for stats in stats_by_lead.values()):
                 stats_by_dataset[dataset_name] = None
                 continue
+            if reader.tendency_statistics_file is not None:
+                stats_by_lead["file"] = reader.tendency_statistics_file
             stats_by_lead["lead_times"] = lead_times
             stats_by_dataset[dataset_name] = stats_by_lead
 
