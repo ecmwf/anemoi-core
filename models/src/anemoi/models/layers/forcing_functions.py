@@ -61,9 +61,11 @@ class ForcingCondition:
 def insolation(cos_julian_day, sin_julian_day, cos_local_time, sin_local_time, latitude, shift_hours: float = 0.0):
     """Insolation ``shift_hours`` after the time of the forcings, ``latitude`` in radians.
 
-    The formula of the ``insolation`` forcing of earthkit-data, written with the ``cos/sin_julian_day`` and
+    This must match the definition of the ``insolation`` forcing of earthkit-data, which is what anemoi datasets
+    contain and what inference computes. It is a copy of that formula, written with the ``cos/sin_julian_day`` and
     ``cos/sin_local_time`` forcings: the hour angle is the local-time angle minus pi plus the equation-of-time
-    correction, so the longitude is not needed.
+    correction, so the longitude is not needed. The only check against drift is ``test_insolation_matches_earthkit``,
+    which is skipped when earthkit-data is not installed.
     """
     day = 2 * math.pi * shift_hours / (24 * DAYS_PER_YEAR)  # a shift also moves the day angle
     cj = cos_julian_day * math.cos(day) - sin_julian_day * math.sin(day)
