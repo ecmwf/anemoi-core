@@ -219,7 +219,10 @@ class ForcingMaskBounding(NormalizedReluBounding):
 
     def forward(self, x: "Source", target_forcings: "Source | None" = None) -> "Source":
         if target_forcings is None:
-            raise ValueError(f"{self.__class__.__name__} needs the output-time forcings (target_forcings).")
+            raise ValueError(
+                f"{self.__class__.__name__} needs the output-time forcings (target_forcings), but the runner did "
+                "not supply them. anemoi-inference does not yet pass target forcings."
+            )
         indices = self._get_indices(x.name_to_index).to(x.device)
         fill = self._compute_norm_min_val(x.name_to_index, x.statistics).to(x.device)
         return x.apply_func(self.bound, indices=indices, norm_min_val=fill, condition=self.mask(target_forcings))

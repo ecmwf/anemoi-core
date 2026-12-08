@@ -128,7 +128,7 @@ def test_config_and_schema() -> None:
         ForcingMaskBoundingSchema.model_validate(config | {"normalizer": ["none", "none"]})
     with pytest.raises(ValueError, match="Unknown operator"):
         ForcingCondition("lsm", operator="eq")
-    with pytest.raises(ValueError, match="target_forcings"):
+    with pytest.raises(ValueError, match="runner did not supply them"):
         bounding(_pred())  # the forcings are required
 
 
