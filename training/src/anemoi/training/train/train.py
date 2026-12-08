@@ -419,6 +419,9 @@ class AnemoiTrainer(ABC):
             LOGGER.info("The following submodules will NOT be trained: %s", self.config.training.submodules_to_freeze)
             for submodule_name in self.config.training.submodules_to_freeze:
                 is_found = freeze_submodule_by_name(model.model.model, submodule_name)
+                if not is_found:
+                    # Training-method modules that live outside the model (e.g. the DA "corrector")
+                    is_found = freeze_submodule_by_name(model, submodule_name)
                 if is_found:
                     LOGGER.info("%s frozen successfully.", submodule_name.upper())
                 else:
