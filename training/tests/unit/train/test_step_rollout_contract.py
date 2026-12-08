@@ -96,6 +96,7 @@ def make_module(num_steps: int) -> SingleTraining:
     module.model = types.SimpleNamespace(pre_processors=passthrough, post_processors=passthrough)
     module.output_mask = {"data": None}
     module.model_comm_group = None
+    module.loss_gradient_scaler = None
 
     module.forward_kwargs: list[dict[str, Any]] = []
     module.loss_metric_kwargs: list[dict[str, Any]] = []
