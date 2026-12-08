@@ -9,8 +9,11 @@
 
 """The folded-edge Triton GT gives the attention of the plain GT fed with the edge embeddings ``a W^T + b``."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
+import torch.nn.functional as F
 
 from anemoi.models.layers.conv import GraphTransformerConv
 from anemoi.models.triton.utils import edge_index_to_csc
@@ -49,7 +52,10 @@ def random_bipartite_graph(n_src: int, n_dst: int, max_degree: int, seed: int) -
     return torch.tensor(edges, dtype=torch.long).t().contiguous()
 
 
-def make_inputs(n_src, n_dst, h, c, d, num_edges, dtype=torch.float32):
+NORM_EPS = 1e-5
+
+
+def make_inputs(n_src, n_dst, h, c, d, num_edges, dtype=torch.float32, qk_norm=False):
     tensors = {
         "query": torch.randn(n_dst, h, c),
         "key": torch.randn(n_src, h, c),
@@ -58,14 +64,43 @@ def make_inputs(n_src, n_dst, h, c, d, num_edges, dtype=torch.float32):
         "weight": torch.randn(h, c, d) / d**0.5,
         "bias": torch.randn(h, c),
     }
+    if qk_norm:
+        # Queries and keys with an offset and a spread of their own, so the norms have work to do.
+        tensors["query"] = 3 * tensors["query"] + 2
+        tensors["key"] = 0.5 * tensors["key"] - 1
+        tensors.update(
+            q_gamma=1 + 0.3 * torch.randn(c),
+            q_beta=0.3 * torch.randn(c),
+            k_gamma=1 + 0.3 * torch.randn(c),
+            k_beta=0.3 * torch.randn(c),
+        )
     return {name: t.to(dtype).requires_grad_() for name, t in tensors.items()}
+
+
+def layer_norms(inputs):
+    """Stand-ins for the query and key layer norms, holding the test's own scale and shift tensors."""
+    if "q_gamma" not in inputs:
+        return None, None
+    c = inputs["query"].shape[-1]
+    return tuple(
+        SimpleNamespace(weight=inputs[f"{x}_gamma"], bias=inputs[f"{x}_beta"], eps=NORM_EPS, normalized_shape=(c,))
+        for x in ("q", "k")
+    )
 
 
 def run_folded(inputs, edge_index, n_src, n_dst):
     csc, perm, reverse = edge_index_to_csc(edge_index, num_nodes=(n_src, n_dst), reverse=True)
     edge_attr = inputs["edge_attr"] if perm is None else inputs["edge_attr"][perm]
     return graph_transformer_folded_attention_conv(
-        inputs["query"], inputs["key"], inputs["value"], edge_attr, inputs["weight"], inputs["bias"], csc, reverse
+        inputs["query"],
+        inputs["key"],
+        inputs["value"],
+        edge_attr,
+        inputs["weight"],
+        inputs["bias"],
+        csc,
+        reverse,
+        *layer_norms(inputs),
     )
 
 
@@ -77,9 +112,12 @@ def edge_embeddings(inputs):
 def run_reference(inputs, edge_index):
     """Float64 PyG attention with the edge embeddings built in full."""
     double = {name: t.detach().double().requires_grad_() for name, t in inputs.items()}
-    out = GraphTransformerConv(out_channels=double["query"].shape[-1])(
-        double["query"], double["key"], double["value"], edge_embeddings(double), edge_index
-    )
+    query, key = double["query"], double["key"]
+    c = query.shape[-1]
+    if "q_gamma" in double:
+        query = F.layer_norm(query, (c,), double["q_gamma"], double["q_beta"], NORM_EPS)
+        key = F.layer_norm(key, (c,), double["k_gamma"], double["k_beta"], NORM_EPS)
+    out = GraphTransformerConv(out_channels=c)(query, key, double["value"], edge_embeddings(double), edge_index)
     return double, out
 
 
@@ -91,6 +129,7 @@ def gradients(out, inputs, d_out):
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("qk_norm", [False, True], ids=["no_norm", "qk_norm"])
 @pytest.mark.parametrize(
     "n_src,n_dst,h,c,d",
     [
@@ -101,10 +140,10 @@ def gradients(out, inputs, d_out):
         (40, 30, 16, 64, 11),  # the processor's shape
     ],
 )
-def test_folded_matches_reference(n_src, n_dst, h, c, d):
-    """Output and the gradients of queries, keys, values, edge attributes and the edge projection."""
+def test_folded_matches_reference(n_src, n_dst, h, c, d, qk_norm):
+    """Output and the gradients of queries, keys, values, edge attributes, the edge projection and the norms."""
     edge_index = random_bipartite_graph(n_src, n_dst, max_degree=min(n_src, 9), seed=n_src * h + d)
-    inputs = make_inputs(n_src, n_dst, h, c, d, edge_index.shape[1])
+    inputs = make_inputs(n_src, n_dst, h, c, d, edge_index.shape[1], qk_norm=qk_norm)
     d_out = torch.randn(n_dst, h, c)
 
     out = run_folded(inputs, edge_index, n_src, n_dst)
@@ -153,8 +192,9 @@ def test_folded_matches_plain_kernel_in_bfloat16():
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("qk_norm", [False, True], ids=["no_norm", "qk_norm"])
 @pytest.mark.parametrize("h,c,d", [(2, 4, 4), (6, 6, 11)])
-def test_folded_attention_opcheck(h, c, d):
+def test_folded_attention_opcheck(h, c, d, qk_norm):
     """Schema, fake implementation and autograd registration of the custom op."""
     n_src, n_dst = 5, 9
     edge_index = random_bipartite_graph(n_src, n_dst, max_degree=4, seed=h)
@@ -162,16 +202,20 @@ def test_folded_attention_opcheck(h, c, d):
         edge_index, num_nodes=(n_src, n_dst), reverse=True
     )
     m = edge_index.shape[1]
+    norms = [torch.randn(c, requires_grad=True) if qk_norm else None for _ in range(4)]
     args = (
         torch.randn(n_dst, h, c, requires_grad=True),
-        torch.randn(n_dst, h, d, requires_grad=True),
         torch.randn(n_src, h, c, requires_grad=True),
         torch.randn(n_src, h, c, requires_grad=True),
         torch.randn(m, d, requires_grad=True),
+        torch.randn(d, h, c, requires_grad=True),
+        *norms,
         row,
         colptr,
         rowptr,
         edge_ids,
         edge_dst,
+        NORM_EPS,
+        NORM_EPS,
     )
     torch.library.opcheck(graph_transformer_folded_attention, args)

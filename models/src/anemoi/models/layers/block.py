@@ -680,6 +680,21 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         """
         return self.graph_attention_backend == "triton_folded_edges"
 
+    @property
+    def fuses_qk_norm(self) -> bool:
+        """Whether the attention kernel applies the query and key norms itself.
+
+        The folded-edge kernels apply layer norms over each head's channels while loading the queries
+        and keys, so the normalised queries and keys are never stored. Other norms run before the
+        attention.
+        """
+        return (
+            self.folds_edge_projection
+            and self.qk_norm
+            and isinstance(self.q_norm, nn.LayerNorm)
+            and isinstance(self.k_norm, nn.LayerNorm)
+        )
+
     def edge_projection(self, heads: slice) -> tuple[Tensor, Tensor]:
         """Weight (heads, channels, edge_dim) and bias (heads, channels) of ``lin_edge`` for the given heads."""
         weight = self.lin_edge.weight.view(self.num_heads, self.out_channels_conv, -1)[heads]
@@ -734,7 +749,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         return query, key, value, edges
 
     def _apply_qk_norm(self, query: Tensor, key: Tensor) -> tuple[Tensor, Tensor]:
-        if self.qk_norm:
+        if self.qk_norm and not self.fuses_qk_norm:
             query = self.q_norm(query)
             key = self.k_norm(key)
 
@@ -890,7 +905,8 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             edges = edges.index_select(0, perm)
 
         if self.folds_edge_projection:
-            return self.conv(query, key, value, edges, *self.edge_projection(heads), csc, reverse)
+            norms = (self.q_norm, self.k_norm) if self.fuses_qk_norm else (None, None)
+            return self.conv(query, key, value, edges, *self.edge_projection(heads), csc, reverse, *norms)
         return self.conv(query, key, value, edges, csc, reverse)
 
     def attention_block(
