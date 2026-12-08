@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from anemoi.models.layers.conv import GraphTransformerConv
 from anemoi.models.triton.utils import edge_index_to_csc
@@ -157,6 +158,22 @@ def test_folded_matches_reference(n_src, n_dst, h, c, d, qk_norm):
         torch.testing.assert_close(
             grad.double(), ref_grads[name], atol=2e-4, rtol=2e-4, msg=lambda m, n=name: f"{n}: {m}"
         )
+
+
+@pytest.mark.parametrize("qk_norm", [False, True], ids=["no_norm", "qk_norm"])
+def test_folded_gradients_under_activation_checkpointing(qk_norm):
+    """Recomputing the forward pass in the backward gives the same gradients as keeping it."""
+    n_src, n_dst, h, c, d = 40, 30, 2, 8, 5
+    edge_index = random_bipartite_graph(n_src, n_dst, max_degree=6, seed=3)
+    inputs = make_inputs(n_src, n_dst, h, c, d, edge_index.shape[1], qk_norm=qk_norm)
+    d_out = torch.randn(n_dst, h, c)
+
+    grads = gradients(run_folded(inputs, edge_index, n_src, n_dst), inputs, d_out)
+    out = checkpoint(run_folded, inputs, edge_index, n_src, n_dst, use_reentrant=False)
+    checkpointed = gradients(out, inputs, d_out)
+
+    for name, grad in grads.items():
+        torch.testing.assert_close(checkpointed[name], grad, msg=lambda m, n=name: f"{n}: {m}")
 
 
 @pytest.mark.slow

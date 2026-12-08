@@ -7,10 +7,12 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""A sharded graph transformer mapper gives the same results with the folded-edge Triton backend as with the plain one.
+"""Sharded graph transformer mappers and processors give the same results with the folded-edge Triton backend as
+with the plain one.
 
 With heads sharding, every rank gathers the raw edge attributes and works on its own heads' slice of
-the edge projection, so the edge gradients are added up over the ranks.
+the edge projection, so the edge gradients are added up over the ranks. With q/k norms, the folded
+kernels apply them to the heads each rank holds.
 """
 
 from copy import deepcopy
@@ -18,17 +20,21 @@ from itertools import product
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
 from anemoi.models.distributed.graph import shard_tensor
+from anemoi.models.distributed.khop_edges import sort_edge_index_by_dst
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
+from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.layers.mapper import GraphTransformerForwardMapper
+from anemoi.models.layers.processor import GraphTransformerProcessor
 from anemoi.models.layers.utils import load_layer_kernels
 
 from ._distributed_runner import _run_distributed_test
 
 
-def _check_folded_mapper(*, rank, world_size, device, group, shard_strategy) -> None:
+def _check_folded_mapper(*, rank, world_size, device, group, shard_strategy, qk_norm) -> None:
     torch.manual_seed(42)
     config = dict(
         in_channels_src=4,
@@ -39,6 +45,7 @@ def _check_folded_mapper(*, rank, world_size, device, group, shard_strategy) -> 
         mlp_hidden_ratio=2,
         edge_dim=5,
         edge_pre_mlp=True,
+        qk_norm=qk_norm,
         gradient_checkpointing=False,
         layer_kernels=load_layer_kernels(instance=False),
         shard_strategy=shard_strategy,
@@ -102,16 +109,83 @@ def _check_folded_mapper(*, rank, world_size, device, group, shard_strategy) -> 
             torch.testing.assert_close(folded_grad, plain_grad, atol=1e-4, rtol=1e-4, msg=lambda m, n=name: f"{n}: {m}")
 
 
+def _check_folded_processor(*, rank, world_size, device, group, shard_strategy, qk_norm) -> None:
+    # An odd number of heads, so heads sharding gives the ranks different numbers of heads.
+    num_heads = 2 * world_size + 1
+    num_channels = 8 * num_heads
+    num_nodes = 12 * world_size + 5
+    edge_dim = 5
+
+    # Random edges into all but the last two nodes, which have none.
+    generator = torch.Generator().manual_seed(0)
+    dst = torch.randint(0, num_nodes - 2, (8 * num_nodes,), generator=generator)
+    src = torch.randint(0, num_nodes, (8 * num_nodes,), generator=generator)
+    edge_index, perm = sort_edge_index_by_dst(torch.stack((src, dst)), max_value=num_nodes)
+    edge_attr = torch.randn(edge_index.shape[1], edge_dim, generator=generator)[perm].to(device)
+    edge_index = edge_index.to(device)
+    x = torch.randn(num_nodes, num_channels, generator=generator).to(device)
+    weights = torch.randn(num_nodes, num_channels, generator=generator).to(device)
+
+    torch.manual_seed(1)
+    config = dict(
+        num_layers=2,
+        num_channels=num_channels,
+        num_chunks=1,
+        num_heads=num_heads,
+        mlp_hidden_ratio=2,
+        qk_norm=qk_norm,
+        cpu_offload=False,
+        layer_kernels=load_layer_kernels(instance=False),
+        edge_dim=edge_dim,
+        shard_strategy=shard_strategy,
+    )
+    plain = GraphTransformerProcessor(**config, graph_attention_backend="triton").to(device)
+    folded = GraphTransformerProcessor(**config, graph_attention_backend="triton_folded_edges").to(device)
+    folded.load_state_dict(plain.state_dict())
+    reference = deepcopy(plain)
+
+    # Reference: the whole graph in one process.
+    x_full = x.clone().requires_grad_()
+    expected = reference(x_full, 1, GraphShardInfo(), edge_attr, edge_index, model_comm_group=None)
+    (expected * weights).sum().backward()
+    expected_grads = {name: parameter.grad for name, parameter in reference.named_parameters()}
+
+    sizes = get_balanced_partition_sizes(num_nodes, world_size)
+    local_nodes = slice(sum(sizes[:rank]), sum(sizes[: rank + 1]))
+    shard_info = GraphShardInfo(nodes=sizes, edges=None)
+    tolerances = {"atol": 1e-4, "rtol": 1e-4}
+
+    results = []
+    for processor in (plain, folded):
+        x_local = x[local_nodes].clone().requires_grad_()
+        edges = edge_attr.clone().requires_grad_()
+        out = processor(x_local, 1, shard_info, edges, edge_index, model_comm_group=group)
+        torch.testing.assert_close(out, expected[local_nodes], **tolerances)
+        (out * weights[local_nodes]).sum().backward()
+        torch.testing.assert_close(x_local.grad, x_full.grad[local_nodes], **tolerances)
+        for name, parameter in processor.named_parameters():
+            # Each rank holds its share of the parameter gradients; together they make the whole.
+            grad = parameter.grad.clone()
+            dist.all_reduce(grad, group=group)
+            torch.testing.assert_close(grad, expected_grads[name], **tolerances, msg=lambda m, n=name: f"{n}: {m}")
+        results.append(edges.grad)
+
+    torch.testing.assert_close(results[1], results[0], **tolerances, msg=lambda m: f"edge_attr: {m}")
+
+
 @pytest.mark.distributed
+@pytest.mark.parametrize("qk_norm", [False, True], ids=["no_norm", "qk_norm"])
 @pytest.mark.parametrize("shard_strategy", ["edges", "heads"])
-def test_folded_edges_mapper_matches_plain_triton_when_sharded(
-    distributed_backend, distributed_world_size, shard_strategy
+@pytest.mark.parametrize("layer", ["mapper", "processor"])
+def test_folded_edges_matches_plain_triton_when_sharded(
+    distributed_backend, distributed_world_size, layer, shard_strategy, qk_norm
 ) -> None:
     if distributed_backend != "nccl":
         pytest.skip("The Triton kernels run on GPUs only.")
     _run_distributed_test(
-        _check_folded_mapper,
+        _check_folded_mapper if layer == "mapper" else _check_folded_processor,
         backend=distributed_backend,
         world_size=distributed_world_size,
         shard_strategy=shard_strategy,
+        qk_norm=qk_norm,
     )

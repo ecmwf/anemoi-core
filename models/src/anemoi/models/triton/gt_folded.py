@@ -851,9 +851,10 @@ def _graph_transformer_folded_attention_backward_fake(
 
 
 def _graph_transformer_folded_attention_backward(ctx, d_out, d_out_a, *_unused_output_grads):
-    grads = graph_transformer_folded_attention_backward(d_out, d_out_a, *ctx.saved_tensors)
-    dq, dk, dv, da, dwt, *norm_grads = grads
-    norms = ctx.saved_tensors[5:9]
+    # Activation checkpointing allows the saved tensors to be read only once.
+    saved = ctx.saved_tensors
+    dq, dk, dv, da, dwt, *norm_grads = graph_transformer_folded_attention_backward(d_out, d_out_a, *saved)
+    norms = saved[5:9]
     norm_grads = tuple(grad if t is not None else None for grad, t in zip(norm_grads, norms, strict=True))
     return (dq, dk, dv, da, dwt, *norm_grads, None, None, None, None, None, None, None)
 
