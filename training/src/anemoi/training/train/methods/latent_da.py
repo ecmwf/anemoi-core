@@ -185,6 +185,21 @@ class LatentDATraining(SingleTraining):
         )
         return loss, metrics
 
+    def _score_step(
+        self,
+        y_pred: dict[str, torch.Tensor],
+        batch: dict[str, torch.Tensor],
+        rollout_step: int,
+        validation_mode: bool,
+        metrics: dict,
+    ) -> torch.Tensor | None:
+        """Score a decoded step against its DATA_OUTPUT targets; adds the step's metrics to ``metrics``."""
+        y = self.task.get_targets(batch, rollout_step=rollout_step)
+        y_target = {name: v.index_select(-1, self._loss_target_idx(name, v.device)) for name, v in y.items()}
+        loss, metrics_next = self._score(y_pred, y_target, rollout_step, validation_mode)
+        metrics.update(metrics_next)
+        return loss
+
     def _analysis_loss(
         self,
         model: AnemoiLatentDAModel,
@@ -222,7 +237,10 @@ class LatentDATraining(SingleTraining):
 
         input_times = list(self.task.get_batch_input_indices())
         task_steps = self.task.steps("validation" if validation_mode else "training")
-        n_forecast = max(1, sum(1 for s in task_steps if not s.get("is_da", False)))
+        # Validation may score only the final step: every step is still decoded (the plot
+        # callbacks index predictions by step), but earlier steps add no loss or metrics.
+        last_step_only = validation_mode and getattr(self.task, "validation_last_step_only", False)
+        n_forecast = 1 if last_step_only else max(1, sum(1 for s in task_steps if not s.get("is_da", False)))
         analysis_at = self._analysis_times_this_step(input_times, task_steps) if use_analysis else set()
 
         # Spin-up over the input window: assimilate each input time in turn.
@@ -235,23 +253,22 @@ class LatentDATraining(SingleTraining):
             if t in analysis_at:
                 analysis_losses.append(self._analysis_loss(model, z, x_t, t, kw))
 
-        for task_kwargs in task_steps:
+        for i, task_kwargs in enumerate(task_steps):
             is_da = task_kwargs.get("is_da", False)
             rollout_step = task_kwargs["rollout_step"]
             (t,) = self.task.get_batch_output_indices(rollout_step=rollout_step)
             x_t = self._x_at(batch, t)
             z = model.step(z, x_t, **kw)
-            weight = self.task.da_loss_weight if is_da else 1.0
+            score = not (last_step_only and i < len(task_steps) - 1)
+            weight = (self.task.da_loss_weight if is_da else 1.0) if score else 0.0
             if weight > 0 or validation_mode:
                 # Training discards predictions, so a zero-weight background is never decoded.
                 y_pred = model.decode(z, x_t, **kw)
-                y = self.task.get_targets(batch, rollout_step=rollout_step)
-                y_target = {name: v.index_select(-1, self._loss_target_idx(name, v.device)) for name, v in y.items()}
-                loss_next, metrics_next = self._score(y_pred, y_target, rollout_step, validation_mode)
-                if loss_next is not None and weight > 0:
-                    loss = loss + weight * loss_next
-                metrics.update(metrics_next)
                 y_preds.append(y_pred)
+                if score:
+                    loss_next = self._score_step(y_pred, batch, rollout_step, validation_mode, metrics)
+                    if loss_next is not None and weight > 0:
+                        loss = loss + weight * loss_next
             if is_da:
                 z = model.assimilate(z, x_t, **kw)
                 if t in analysis_at:
