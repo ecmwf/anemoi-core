@@ -263,10 +263,13 @@ class PaddedFFT(RingFFTBase):
         """
         real, batch, modes = a.real.dtype, a.shape[0], a.shape[-1]
         groups, index, buffer_size = self._plan(modes, a.device)
+        # Compute the chirp at every grid point
         chirp = self._chirp(real, a.device)
         out = a.real.new_empty((batch, self.points))
+        # Loop over chunks of fields that fit within _MAX_BUFFER_VALUES
         for fields in self._field_chunks(batch, buffer_size):
             buffer = a.new_zeros((fields.stop - fields.start, buffer_size))
+            # Loop over groups of equal-length padded rings
             for group in groups:
                 taken = group.taken
                 weights = group.data(
