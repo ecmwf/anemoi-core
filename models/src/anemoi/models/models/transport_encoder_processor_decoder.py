@@ -113,6 +113,10 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         dynamic_graph_config: DotDict,
         data_indices: dict,
         statistics: dict,
+        n_step_input: int,
+        n_step_output: int,
+        graph_data: HeteroData,
+        variable_metadata: Optional[dict] = None,
         n_step_input: dict[str, int],
         n_step_output: dict[str, int],
     ) -> None:
@@ -135,6 +139,7 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             statistics=statistics,
             n_step_input=n_step_input,
             n_step_output=n_step_output,
+            variable_metadata=variable_metadata,
         )
 
         self._assert_no_boundings()
@@ -895,6 +900,10 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         dynamic_graph_config: DotDict,
         data_indices: dict,
         statistics: dict,
+        n_step_input: int,
+        n_step_output: int,
+        graph_data: HeteroData,
+        variable_metadata: Optional[dict] = None,
         n_step_input: dict[str, int],
         n_step_output: dict[str, int],
     ) -> None:
@@ -926,6 +935,8 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             statistics=statistics,
             n_step_input=n_step_input,
             n_step_output=n_step_output,
+            graph_data=graph_data,
+            variable_metadata=variable_metadata,
         )
 
         self._check_predicted_datasets("model.tendency_reference", configured_references)

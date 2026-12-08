@@ -26,6 +26,7 @@ from anemoi.models.preprocessing import Processors
 from anemoi.models.preprocessing.spatial import SpatialPreprocessor
 from anemoi.models.utils.config import get_multiple_datasets_config
 from anemoi.models.utils.graphs import build_graph
+from anemoi.models.variable.variablevocabular import VariableVocabulary
 from anemoi.utils.config import DotDict
 
 
@@ -155,6 +156,31 @@ class AnemoiModelInterface(torch.nn.Module):
                     f"got {type(projector)}"
                 )
             self.spatial_pre_processors[dataset_name] = projector
+
+        # Instantiate the model
+        # Only pass _target_ and _convert_ from model config to avoid passing nested model settings as kwargs.
+        model_instantiate_config = {
+            "_target_": self.config.model.model._target_,
+            "_convert_": getattr(self.config.model.model, "_convert_", "none"),
+        }
+        dataset_metadata = {
+            dataset_name: self.metadata["dataset"].get(dataset_name, {}).get("variables_metadata", {})
+            for dataset_name in self.data_indices
+        }
+        if self.config.model.get("input_transform"):
+            VariableVocabulary.from_datasets(dataset_metadata)
+        variable_metadata = {name: entry for metadata in dataset_metadata.values() for name, entry in metadata.items()}
+        self.model = instantiate(
+            model_instantiate_config,
+            model_config=self.config.model,
+            data_indices=self.data_indices,
+            statistics=self.statistics,
+            graph_data=self.graph_data,
+            n_step_input=self.n_step_input,
+            n_step_output=self.n_step_output,
+            variable_metadata=variable_metadata,
+            _recursive_=False,  # Disables recursive instantiation by Hydra
+        )
 
         # Use the forward method of the model directly
         self.forward = self.model.forward
