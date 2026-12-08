@@ -22,6 +22,7 @@ from anemoi.training.losses import CombinedLoss
 from anemoi.training.losses import CrossEntropyLoss
 from anemoi.training.losses import get_loss_function
 from anemoi.training.schemas.training import CombinedLossSchema
+from anemoi.training.schemas.training import CrossEntropyLossSchema
 from anemoi.training.utils.enums import TensorDim
 
 GRID = 7
@@ -60,31 +61,37 @@ def _expected_ce(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     return ce.mean(dim=2).sum(dim=(1, 2)).mean()
 
 
-def test_worked_example() -> None:
-    # class 1 observed; member 1 gave it 10 %, member 2 gave it 0.1 %
+def _expected_ensemble_mean_ce(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Cross-entropy of the members' mean probability, summed over time and grid, averaged over the batch."""
+    mean_probs = pred.softmax(-1).mean(dim=2)
+    ce = -(target[:, :, 0] * mean_probs.log()).sum(dim=-1)
+    return ce.sum(dim=(1, 2)).mean()
+
+
+@pytest.mark.parametrize(
+    ("ensemble_mean", "expected"),
+    [(False, (-math.log(0.10) - math.log(0.001)) / 2), (True, -math.log((0.10 + 0.001) / 2))],
+    ids=["per_member", "ensemble_mean"],
+)
+def test_worked_example(ensemble_mean: bool, expected: float) -> None:
+    # class 1 observed; member 1 gave it 10 %, member 2 gave it 0.1 %. By default each member is
+    # scored and the losses averaged; with ensemble_mean the members' mean probability is scored.
     pred = torch.tensor([[0.90, 0.10], [0.999, 0.001]])[None, None, :, None, :]
     target = torch.tensor([0.0, 1.0])[None, None, None, None, :]
-    loss = CrossEntropyLoss()(_src(pred), _src(target), squash_mode="sum")
-    assert loss.item() == pytest.approx((-math.log(0.10) - math.log(0.001)) / 2, rel=1e-5)
+    loss = CrossEntropyLoss(ensemble_mean=ensemble_mean)(_src(pred), _src(target), squash_mode="sum")
+    assert loss.item() == pytest.approx(expected, rel=1e-5)
 
 
-@pytest.mark.parametrize("ens", [1, 3])
-@pytest.mark.parametrize("soft", [False, True], ids=["one_hot", "soft"])
-def test_equals_torch_cross_entropy(ens: int, soft: bool) -> None:
-    pred, target = _random_inputs(ens=ens, soft=soft)
-    loss = CrossEntropyLoss()(_src(pred.softmax(-1)), _src(target), squash_mode="sum")
-    torch.testing.assert_close(loss, _expected_ce(pred, target))
-
-
-def test_softmax_bounding_gives_torch_cross_entropy_gradient() -> None:
-    """With a SoftmaxBounding in front, loss and gradient equal torch's cross-entropy on the logits."""
+@pytest.mark.parametrize("ensemble_mean", [False, True])
+def test_softmax_bounding_gives_torch_cross_entropy(ensemble_mean: bool) -> None:
+    """With a SoftmaxBounding in front, loss and gradient equal a cross-entropy on the logits from torch."""
     pred, target = _random_inputs(ens=3, soft=True)
     logits = pred.clone().requires_grad_()
     reference = pred.clone().requires_grad_()
     bounding = SoftmaxBounding(variables=[f"class_{index}" for index in range(pred.shape[-1])])
 
-    loss = CrossEntropyLoss()(bounding(_src(logits)), _src(target), squash_mode="sum")
-    expected = _expected_ce(reference, target)
+    loss = CrossEntropyLoss(ensemble_mean=ensemble_mean)(bounding(_src(logits)), _src(target), squash_mode="sum")
+    expected = (_expected_ensemble_mean_ce if ensemble_mean else _expected_ce)(reference, target)
     loss.backward()
     expected.backward()
     torch.testing.assert_close(loss, expected)
@@ -130,11 +137,12 @@ def test_rejects_class_count_mismatch() -> None:
         CrossEntropyLoss()(_src(pred.softmax(-1)), _src(target[..., :3]))
 
 
+@pytest.mark.parametrize("ensemble_mean", [False, True])
 @pytest.mark.parametrize("nan_in", ["target", "pred"])
-def test_ignore_nans_drops_the_grid_point(nan_in: str) -> None:
+def test_ignore_nans_drops_the_grid_point(nan_in: str, ensemble_mean: bool) -> None:
     pred, target = _random_inputs(ens=3)
     pred = pred.softmax(-1)
-    loss = CrossEntropyLoss(ignore_nans=True)
+    loss = CrossEntropyLoss(ignore_nans=True, ensemble_mean=ensemble_mean)
     dropped = target.clone()
     dropped[0, 0, 0, 2] = 0.0
     expected = loss(_src(pred), _src(dropped))
@@ -144,11 +152,12 @@ def test_ignore_nans_drops_the_grid_point(nan_in: str) -> None:
     else:
         pred[0, 0, 1, 2, 0] = float("nan")
 
-    assert torch.isnan(CrossEntropyLoss()(_src(pred), _src(target)))
+    assert torch.isnan(CrossEntropyLoss(ensemble_mean=ensemble_mean)(_src(pred), _src(target)))
     torch.testing.assert_close(loss(_src(pred), _src(target)), expected)
 
 
-def test_tabular_source_without_ensemble_axis() -> None:
+@pytest.mark.parametrize("ensemble_mean", [False, True])
+def test_tabular_source_without_ensemble_axis(ensemble_mean: bool) -> None:
     pred, target = _random_inputs(ens=1)
     pred, target = pred[0, 0, 0], target[0, 0, 0]  # (observations, classes)
 
@@ -164,7 +173,7 @@ def test_tabular_source_without_ensemble_axis() -> None:
             timedeltas=[torch.zeros(data.shape[0])],
         )
 
-    loss = CrossEntropyLoss()(view(pred.softmax(-1)), view(target), squash_mode="sum")
+    loss = CrossEntropyLoss(ensemble_mean=ensemble_mean)(view(pred.softmax(-1)), view(target), squash_mode="sum")
     torch.testing.assert_close(loss, F.cross_entropy(pred, target))
 
 
@@ -172,9 +181,17 @@ def test_built_from_config_inside_combined_loss() -> None:
     config = {
         "_target_": "anemoi.training.losses.combined.CombinedLoss",
         "scalers": ["grid"],
-        "losses": [{"_target_": "anemoi.training.losses.CrossEntropyLoss", "ignore_nans": True}],
+        "losses": [
+            {
+                "_target_": "anemoi.training.losses.CrossEntropyLoss",
+                "ignore_nans": True,
+                "eps": 1e-5,
+                "ensemble_mean": True,
+            },
+        ],
     }
     schema = CombinedLossSchema.model_validate(config)
+    assert isinstance(schema.losses[0], CrossEntropyLossSchema)
     loss = get_loss_function(
         DictConfig(schema.model_dump(by_alias=True)),
         scalers={"grid": (TensorDim.GRID, torch.ones(GRID))},
@@ -182,4 +199,6 @@ def test_built_from_config_inside_combined_loss() -> None:
     assert isinstance(loss, CombinedLoss)
     assert isinstance(loss.losses[0], CrossEntropyLoss)
     assert loss.losses[0].ignore_nans is True
+    assert loss.losses[0].eps == 1e-5
+    assert loss.losses[0].ensemble_mean is True
     assert "grid" in loss.losses[0].scaler

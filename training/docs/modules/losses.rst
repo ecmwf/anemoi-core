@@ -276,6 +276,21 @@ differ where their predicted weather differs, but the loss itself creates
  no spread. Each member's output is a usable probability on its own, and
  the forecast probability is the mean of the members' probabilities.
 
+With ``ensemble_mean: true`` the loss scores the mean of the members'
+probabilities instead, ``-sum_c q(c) log(mean_m sum_m p_m(c))``. This scores the
+ensemble as a whole: members can disagree at less cost as long as their mean
+is right, but the loss still has no term that rewards spread. Only the mean
+over the members is then a calibrated probability, not each member on its
+own, so running with a different number of members than in training can
+change the forecast probabilities. With a single member, both give the same
+loss.
+
+.. code:: yaml
+
+   - _target_: anemoi.training.losses.CrossEntropyLoss
+     predicted_variables: [ptype_rain, ptype_snow, ptype_sleet]
+     ensemble_mean: true
+
 With ``ignore_nans: true`` a grid point where any class of the target, or of
 the prediction (of any member), is NaN does not contribute to the loss.
 

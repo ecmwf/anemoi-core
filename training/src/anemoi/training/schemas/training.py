@@ -556,6 +556,13 @@ class BinaryCrossEntropyLossSchema(BaseLossSchema):
     "Predictions are clamped to [eps, 1 - eps]."
 
 
+class CrossEntropyLossSchema(BaseLossSchema):
+    eps: float = Field(default=1e-6, gt=0.0, lt=1.0)
+    "Predicted probabilities are clamped to at least eps."
+    ensemble_mean: bool = False
+    "Score the mean of the ensemble members' probabilities instead of each member on its own."
+
+
 class SpectralProjectionConfigSchema(BaseModel):
     """Configuration for sparse projection applied before the spectral transform.
 
@@ -659,6 +666,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
     "anemoi.training.losses.HuberLoss": "huber",
     "anemoi.training.losses.BinaryCrossEntropyLoss": "bce",
+    "anemoi.training.losses.CrossEntropyLoss": "cross_entropy",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
 }
 
@@ -686,6 +694,7 @@ class CombinedLossSchema(BaseLossSchema):
             Annotated[BaseLossSchema, Tag("base")]
             | Annotated[HuberLossSchema, Tag("huber")]
             | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
+            | Annotated[CrossEntropyLossSchema, Tag("cross_entropy")]
             | Annotated[CRPSSchema, Tag("crps")]
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
             | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
@@ -746,6 +755,7 @@ LossSchemas = Annotated[
     Annotated[BaseLossSchema, Tag("base")]
     | Annotated[HuberLossSchema, Tag("huber")]
     | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
+    | Annotated[CrossEntropyLossSchema, Tag("cross_entropy")]
     | Annotated[CombinedLossSchema, Tag("combined")]
     | Annotated[CRPSSchema, Tag("crps")]
     | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]

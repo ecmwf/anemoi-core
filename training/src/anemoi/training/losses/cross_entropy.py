@@ -44,7 +44,7 @@ class CrossEntropyLoss(BaseLoss):
 
     name: str = "cross_entropy"
 
-    def __init__(self, eps: float = 1e-6, ignore_nans: bool = False, **kwargs) -> None:
+    def __init__(self, eps: float = 1e-6, ensemble_mean: bool = False, ignore_nans: bool = False, **kwargs) -> None:
         r"""Cross-entropy loss for a categorical variable.
 
         The prediction holds class probabilities, not logits: configure a ``SoftmaxBounding``
@@ -59,10 +59,17 @@ class CrossEntropyLoss(BaseLoss):
         (a straight-through clamp). With a softmax output the gradient is exact for probabilities above
         :math:`\epsilon`; below it, it keeps the right sign and shrinks roughly as :math:`p / \epsilon`.
 
+        By default each ensemble member is scored on its own. With ``ensemble_mean=True`` the mean of the members'
+        probabilities is scored instead (see the loss documentation for more information). With a single member,
+        or a source without an ensemble axis, both are the same.
+
         Parameters
         ----------
         eps : float, optional
             Lower clamp of the predicted probabilities, by default 1e-6.
+        ensemble_mean : bool, optional
+            Score the mean of the ensemble members' probabilities instead of each member on its own,
+            by default False.
         ignore_nans : bool, optional
             Ignore grid points where the target (any class) or the prediction (any class or member) is NaN,
             by default False.
@@ -72,6 +79,7 @@ class CrossEntropyLoss(BaseLoss):
             msg = f"eps must be in (0, 1), got {eps}."
             raise ValueError(msg)
         self.eps = float(eps)
+        self.ensemble_mean = bool(ensemble_mean)
         # Plain attributes, not buffers: they must not appear in the state_dict.
         self._probabilities_checked = False
         self._probability_error: torch.Tensor | None = None
@@ -157,7 +165,10 @@ class CrossEntropyLoss(BaseLoss):
         valid_counts: torch.Tensor | None = None,
         **_kwargs,
     ) -> torch.Tensor:
-        """Per-class term ``-q(c) log p(c)``, averaged over any ensemble members, then scaled and reduced.
+        """Per-class term ``-q(c) log p(c)``, over any ensemble members, then scaled and reduced.
+
+        With an ensemble, the term is averaged over the members, or with ``ensemble_mean`` computed from the
+        members' mean probability.
 
         ``pred`` holds the probabilities (of every member, with an ensemble) and ``target`` the class distribution,
         with the classes along the variables axis of ``layout``.
@@ -186,6 +197,10 @@ class CrossEntropyLoss(BaseLoss):
             )
             target = target.masked_fill(nan_point, 0.0)
             pred = pred.masked_fill(nan_point, 1.0)
+
+        if ensemble is not None and self.ensemble_mean:
+            # Score the ensemble-mean probability; the mean over members below is then over one member
+            pred = pred.mean(dim=ensemble, keepdim=True)
 
         # Straight-through clamp: the forward value is clamped to [eps, inf), the gradient passes through unchanged.
         pred = pred + (pred.clamp_min(self.eps) - pred).detach()
