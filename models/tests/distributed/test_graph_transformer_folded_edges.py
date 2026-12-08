@@ -24,6 +24,7 @@ import torch.distributed as dist
 
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
 from anemoi.models.distributed.graph import shard_tensor
+from anemoi.models.distributed.khop_edges import shard_edges_1hop
 from anemoi.models.distributed.khop_edges import sort_edge_index_by_dst
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.distributed.shapes import GraphShardInfo
@@ -102,14 +103,20 @@ def _check_folded_mapper(*, rank, world_size, device, group, shard_strategy, qk_
             (out * weights[dst_slice]).sum().backward()
             for value, expected_value in zip(inputs, full, strict=True):
                 torch.testing.assert_close(value.grad, expected_value.grad, atol=1e-4, rtol=1e-4)
-            results.append([edges.grad] + [parameter.grad for parameter in mapper.parameters()])
+            # The backends split the parameter gradients differently over the ranks (with heads sharding,
+            # folded gives each rank its own heads' share of the edge projection), so compare the sums
+            # over the ranks, which is what training adds up.
+            parameter_grads = [parameter.grad.clone() for parameter in mapper.parameters()]
+            for grad in parameter_grads:
+                dist.all_reduce(grad, group=group)
+            results.append([edges.grad] + parameter_grads)
 
         names = ["edge_attr"] + [name for name, _ in plain.named_parameters()]
         for name, plain_grad, folded_grad in zip(names, *results, strict=True):
             torch.testing.assert_close(folded_grad, plain_grad, atol=1e-4, rtol=1e-4, msg=lambda m, n=name: f"{n}: {m}")
 
 
-def _check_folded_processor(*, rank, world_size, device, group, shard_strategy, qk_norm) -> None:
+def _check_folded_processor(*, rank, world_size, device, group, shard_strategy, qk_norm, pre_sharded) -> None:
     # An odd number of heads, so heads sharding gives the ranks different numbers of heads.
     num_heads = 2 * world_size + 1
     num_channels = 8 * num_heads
@@ -152,7 +159,11 @@ def _check_folded_processor(*, rank, world_size, device, group, shard_strategy, 
 
     sizes = get_balanced_partition_sizes(num_nodes, world_size)
     local_nodes = slice(sum(sizes[:rank]), sum(sizes[: rank + 1]))
-    shard_info = GraphShardInfo(nodes=sizes, edges=None)
+    edge_shard_sizes = None
+    if pre_sharded:
+        # Each rank passes only the edges into its own nodes.
+        edge_attr, edge_index, edge_shard_sizes = shard_edges_1hop(edge_attr, edge_index, num_nodes, num_nodes, group)
+    shard_info = GraphShardInfo(nodes=sizes, edges=edge_shard_sizes)
     tolerances = {"atol": 1e-4, "rtol": 1e-4}
 
     results = []
@@ -173,19 +184,33 @@ def _check_folded_processor(*, rank, world_size, device, group, shard_strategy, 
     torch.testing.assert_close(results[1], results[0], **tolerances, msg=lambda m: f"edge_attr: {m}")
 
 
+# Edge-sharded processors exchange halo nodes between ranks; they get either the whole edge list or
+# each rank's own edges.
+CASES = [
+    pytest.param("mapper", "edges", False, id="mapper-edges"),
+    pytest.param("mapper", "heads", False, id="mapper-heads"),
+    pytest.param("processor", "edges", False, id="processor-edges"),
+    pytest.param("processor", "edges", True, id="processor-edges-pre_sharded"),
+    pytest.param("processor", "heads", False, id="processor-heads"),
+]
+
+
 @pytest.mark.distributed
 @pytest.mark.parametrize("qk_norm", [False, True], ids=["no_norm", "qk_norm"])
-@pytest.mark.parametrize("shard_strategy", ["edges", "heads"])
-@pytest.mark.parametrize("layer", ["mapper", "processor"])
+@pytest.mark.parametrize("layer,shard_strategy,pre_sharded", CASES)
 def test_folded_edges_matches_plain_triton_when_sharded(
-    distributed_backend, distributed_world_size, layer, shard_strategy, qk_norm
+    distributed_backend, distributed_world_size, layer, shard_strategy, pre_sharded, qk_norm
 ) -> None:
     if distributed_backend != "nccl":
         pytest.skip("The Triton kernels run on GPUs only.")
+    check, extra = (
+        (_check_folded_mapper, {}) if layer == "mapper" else (_check_folded_processor, {"pre_sharded": pre_sharded})
+    )
     _run_distributed_test(
-        _check_folded_mapper if layer == "mapper" else _check_folded_processor,
+        check,
         backend=distributed_backend,
         world_size=distributed_world_size,
         shard_strategy=shard_strategy,
         qk_norm=qk_norm,
+        **extra,
     )
