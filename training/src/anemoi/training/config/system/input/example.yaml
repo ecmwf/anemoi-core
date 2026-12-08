@@ -5,5 +5,3 @@ graph: ???
 loss_matrices_path: null
 truncation: null
 truncation_inv: null
-# File that keeps the torch.compile cache between runs, e.g. ${oc.env:SCRATCH}/torch-compile-cache.pt
-compile_cache: null

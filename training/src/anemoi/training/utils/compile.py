@@ -280,7 +280,18 @@ def configure_compile_cache_environment() -> None:
     torch._inductor.config.autotune_local_cache = False
 
 
-def load_compile_cache(compile_cache_file: str | None) -> None:
+def compile_cache_file(cache_dir: Path, model_comm_group_rank: int, model_comm_group_size: int) -> Path:
+    """Return the torch.compile cache file of a rank in the model communication group.
+
+    With model sharding, each rank of a model communication group compiles different shapes (for example,
+    different edge counts). The ranks with the same position in all model communication groups compile the
+    same shapes. Thus, there is one file for each position. The group size is in the file name, because a
+    different group size gives different shapes.
+    """
+    return Path(cache_dir) / f"model_rank_{model_comm_group_rank}_of_{model_comm_group_size}.pt"
+
+
+def load_compile_cache(compile_cache_file: Path) -> None:
     """Load the torch.compile cache from a file, if the file exists.
 
     The file fills these caches:
@@ -293,40 +304,30 @@ def load_compile_cache(compile_cache_file: str | None) -> None:
 
     The caches are in '$TORCHINDUCTOR_CACHE_DIR', see configure_compile_cache_environment.
     """
-    if compile_cache_file is None:
-        LOGGER.info("No torch.compile cache file is specified. Loading is skipped.")
-        return
-    configure_compile_cache_environment()
-
     path = Path(compile_cache_file)
     if not path.exists():
-        LOGGER.info("No torch.compile cache found at %s", compile_cache_file)
+        LOGGER.info("No torch.compile cache found at %s", path)
         return
     if not path.is_file():
-        LOGGER.warning("The torch.compile cache '%s' is not a file. Loading is skipped.", compile_cache_file)
+        LOGGER.warning("The torch.compile cache '%s' is not a file. Loading is skipped.", path)
         return
 
-    LOGGER.info("Loading torch.compile cache from %s", compile_cache_file)
+    LOGGER.info("Loading torch.compile cache from %s", path)
     cache_info = torch.compiler.load_cache_artifacts(path.read_bytes())
     if cache_info is not None:
         LOGGER.debug("Loaded torch.compile cache info: %s", cache_info)
 
 
-def save_compile_cache(compile_cache_file: str | None) -> None:
-    """Save the torch.compile cache to one file. Only rank 0 writes the file.
+def save_compile_cache(compile_cache_file: Path) -> None:
+    """Save the torch.compile cache of this process to one file.
 
     Keep the file on a persistent file system (for example $SCRATCH), to use it again in other runs.
     load_compile_cache then copies the contents into the fast local cache directory,
     which prevents recompilation and makes startup faster.
+
+    The file is written to a temporary file first and then renamed. Thus, a run that reads the file
+    at the same time never reads a file that is not complete.
     """
-    if compile_cache_file is None:
-        LOGGER.info("No torch.compile cache file is specified. Saving is skipped.")
-        return
-    configure_compile_cache_environment()
-
-    if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
-        return
-
     artifacts = torch.compiler.save_cache_artifacts()
     if artifacts is None:
         LOGGER.info("No torch.compile cache artifacts to save.")
@@ -335,6 +336,8 @@ def save_compile_cache(compile_cache_file: str | None) -> None:
 
     path = Path(compile_cache_file)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(artifact_bytes)
-    LOGGER.info("Saved torch.compile cache to %s", compile_cache_file)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as tmp_file:
+        tmp_file.write(artifact_bytes)
+    Path(tmp_file.name).replace(path)
+    LOGGER.info("Saved torch.compile cache to %s", path)
     LOGGER.debug("Torch compile cache info: %s", cache_info)

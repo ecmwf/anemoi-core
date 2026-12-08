@@ -32,7 +32,6 @@ from anemoi.training.checkpoint.runner import run_checkpoint_pipeline
 from anemoi.training.data.datamodule import AnemoiDatasetsDataModule
 from anemoi.training.diagnostics.callbacks import CallbacksContext
 from anemoi.training.diagnostics.callbacks import get_callbacks
-from anemoi.training.diagnostics.callbacks.compile import CompileCache
 from anemoi.training.diagnostics.logger import get_mlflow_logger
 from anemoi.training.diagnostics.logger import get_wandb_logger
 from anemoi.training.distributed.strategy import BaseDDPStrategy
@@ -40,7 +39,6 @@ from anemoi.training.schemas.base_schema import BaseSchema
 from anemoi.training.schemas.base_schema import UnvalidatedBaseSchema
 from anemoi.training.schemas.base_schema import convert_to_omegaconf
 from anemoi.training.tasks.base import BaseTask
-from anemoi.training.utils.compile import configure_compile_cache_environment
 from anemoi.training.utils.compile import prepare_compilation
 from anemoi.training.utils.hydra import instantiate_with_runtime_kwargs
 from anemoi.training.utils.jsonify import map_config_to_primitives
@@ -460,6 +458,8 @@ class AnemoiTrainer(ABC):
             wandb_enabled=getattr(getattr(self.config.diagnostics.log, "wandb", None), "enabled", False),
             mlflow_enabled=getattr(getattr(self.config.diagnostics.log, "mlflow", None), "enabled", False),
             weight_averaging_config=getattr(self.config.training, "weight_averaging", None),
+            compile_enabled=getattr(self.config.model, "compile", None) is not None,
+            compile_cache_dir=getattr(self.config.system.output, "compile_cache", None),
         )
         return get_callbacks(callbacks_context)
 
@@ -722,16 +722,9 @@ class AnemoiTrainer(ABC):
         """Training entry point."""
         LOGGER.debug("Setting up trainer..")
 
-        callbacks = self.callbacks
-        compile_cache_file = (self.config.system.get("input") or {}).get("compile_cache")
-        if compile_cache_file is not None:
-            # Do this before the model compiles: inductor writes this setting into the code that it generates.
-            configure_compile_cache_environment()
-            callbacks = [*callbacks, CompileCache(str(compile_cache_file))]
-
         trainer = pl.Trainer(
             accelerator=self.accelerator,
-            callbacks=callbacks,
+            callbacks=self.callbacks,
             deterministic=self.config.training.deterministic,
             detect_anomaly=self.config.diagnostics.debug.anomaly_detection,
             strategy=self.strategy,

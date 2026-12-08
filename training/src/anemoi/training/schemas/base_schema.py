@@ -50,6 +50,8 @@ def expand_paths(config_system: Union[SystemSchema, DictConfig]) -> Union[System
         config_system.output.plots = root_output_path / output_config.plots
     if output_config.profiler:
         config_system.output.profiler = root_output_path / output_config.profiler
+    if getattr(output_config, "compile_cache", None):
+        config_system.output.compile_cache = root_output_path / output_config.compile_cache
 
     # LogsSchema
     config_system.output.logs.root = (

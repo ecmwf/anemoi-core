@@ -11,3 +11,6 @@ checkpoints:
   every_n_minutes: anemoi-by_time-epoch_{epoch:03d}-step_{step:06d}
 plots: plots
 profiler: profiler
+# Directory that keeps the torch.compile cache between runs (relative to root, or absolute).
+# null disables the cache. Example: compile_cache
+compile_cache: null

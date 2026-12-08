@@ -12,6 +12,7 @@ import logging
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import timedelta
+from pathlib import Path
 
 from hydra.errors import InstantiationException
 from hydra.utils import instantiate
@@ -21,6 +22,8 @@ from pytorch_lightning.callbacks import Callback
 from pytorch_lightning.callbacks import TQDMProgressBar
 
 from anemoi.training.diagnostics.callbacks.checkpoint import AnemoiCheckpoint
+from anemoi.training.diagnostics.callbacks.compile import CompileCache
+from anemoi.training.diagnostics.callbacks.compile import CompileCUDAGraphSteps
 from anemoi.training.diagnostics.callbacks.optimiser import LearningRateMonitor
 from anemoi.training.diagnostics.callbacks.plot import PlottingSettings
 from anemoi.training.diagnostics.callbacks.provenance import ParentUUIDCallback
@@ -63,6 +66,10 @@ class CallbacksContext:
         Whether MLflow logging is enabled
     weight_averaging_config : DictConfig | None
         Weight averaging configuration (config.training.weight_averaging), or None if not set
+    compile_enabled : bool
+        Whether modules of the model are compiled (config.model.compile is set)
+    compile_cache_dir : Path | None
+        Directory of the torch.compile cache (config.system.output.compile_cache), or None to disable the cache
     """
 
     diagnostics: DictConfig
@@ -71,6 +78,18 @@ class CallbacksContext:
     wandb_enabled: bool
     mlflow_enabled: bool
     weight_averaging_config: DictConfig | None = field(default=None)
+    compile_enabled: bool = False
+    compile_cache_dir: Path | None = None
+
+
+def _get_compile_callbacks(context: CallbacksContext) -> list[Callback]:
+    """Get the torch.compile callbacks: CUDA graph steps when compile is enabled, and the compile cache if set."""
+    if not context.compile_enabled:
+        return []
+    callbacks: list[Callback] = [CompileCUDAGraphSteps()]
+    if context.compile_cache_dir is not None:
+        callbacks.append(CompileCache(context.compile_cache_dir))
+    return callbacks
 
 
 def _get_checkpoint_callback(diagnostics_cfg: DictConfig, checkpoint_paths_cfg: DictConfig) -> list[AnemoiCheckpoint]:
@@ -308,6 +327,9 @@ def get_callbacks(context: CallbacksContext) -> list[Callback]:
 
     # Progress bar callback
     trainer_callbacks.extend(_get_progress_bar_callback(diagnostics_cfg))
+
+    # torch.compile callbacks (CUDA graph steps, compile cache)
+    trainer_callbacks.extend(_get_compile_callbacks(context))
 
     # ParentUUIDCallback only fires when Lightning loads the checkpoint (a warm start via
     # ckpt_path since that's the only case where Lightning loads the file).

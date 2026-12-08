@@ -48,8 +48,6 @@ class InputSchema(PydanticBaseModel):
     "Path to the inverse truncation matrix file."
     loss_matrices_path: Path | None = None
     "Path to the directory containing smoothing matrices for the multiscale loss"
-    compile_cache: Path | None = None
-    "Path of the file that keeps the torch.compile cache between runs. None disables the cache."
 
 
 class CheckpointsSchema(BaseModel):
@@ -84,6 +82,8 @@ class OutputSchema(BaseModel):
     "Path to the plots directory."
     profiler: Path | None
     "Path to the profiler directory."
+    compile_cache: Path | None = None
+    "Directory that keeps the torch.compile cache between runs, one file for each model rank. None disables it."
 
 
 class SystemSchema(BaseModel):
