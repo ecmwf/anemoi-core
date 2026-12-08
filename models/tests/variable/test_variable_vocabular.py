@@ -439,5 +439,29 @@ def test_from_dict_preserves_ids() -> None:
     )
 
 
-if __name__ == "__main__":
-    test_from_dict_preserves_ids()
+@pytest.mark.parametrize(
+    "device",
+    [
+        torch.device("cpu"),
+        pytest.param(
+            torch.device("cuda:0"),
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(),
+                reason="CUDA is unavailable.",
+            ),
+        ),
+    ],
+)
+def test_metadata_device(
+    single_metadata: VariableVocabulary,
+    variables: list[str],
+    device: torch.device,
+) -> None:
+    """Verify that all metadata tensors are created on the requested device."""
+    metadata = single_metadata.get_variables(
+        variables,
+        device=device,
+    )
+
+    for field in fields(metadata):
+        assert getattr(metadata, field.name).device == device

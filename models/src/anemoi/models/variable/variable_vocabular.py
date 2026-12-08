@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 from typing import Literal
+from typing import Optional
 
 import torch
 
@@ -462,6 +463,7 @@ class VariableVocabulary:
     def get_variables(
         self,
         names: str | list[str],
+        device: Optional[torch.device] = None,
     ) -> DomainVariableMetadata:
         """Return tensorized metadata for the requested domain variables.
 
@@ -473,7 +475,9 @@ class VariableVocabulary:
         ----------
         names : str | list[str]
             Variable name or ordered list of variable names.
-
+        device : torch.device, optional
+            Device on which to construct the metadata tensors.
+            If None, use the default PyTorch device.
         Returns
         -------
         DomainVariableMetadata
@@ -494,7 +498,7 @@ class VariableVocabulary:
 
         specs = [self.specification_by_name[name] for name in names]
 
-        return self.tensorize(specs)
+        return self.tensorize(specs, device=device)
 
     # ------------------------------------------------------------------
     # Tensorization
@@ -503,6 +507,7 @@ class VariableVocabulary:
     def tensorize(
         self,
         specs: list[VariableSpecification],
+        device: Optional[torch.device] = None,
     ) -> DomainVariableMetadata:
         """Convert variable specifications to model-ready metadata tensors.
 
@@ -515,7 +520,9 @@ class VariableVocabulary:
         ----------
         specs : list[VariableSpecification]
             Ordered variable specifications to tensorize.
-
+        device : torch.device, optional
+            Device on which to construct the metadata tensors.
+            If None, use the default PyTorch device.
         Returns
         -------
         DomainVariableMetadata
@@ -531,6 +538,7 @@ class VariableVocabulary:
                     for spec in specs
                 ],
                 dtype=torch.long,
+                device=device,
             ),
             vertical_type_ids=torch.tensor(
                 [
@@ -542,6 +550,7 @@ class VariableVocabulary:
                     for spec in specs
                 ],
                 dtype=torch.long,
+                device=device,
             ),
             temporal_operator_ids=torch.tensor(
                 [
@@ -553,6 +562,7 @@ class VariableVocabulary:
                     for spec in specs
                 ],
                 dtype=torch.long,
+                device=device,
             ),
             # ----------------------------------------------------------
             # Continuous
@@ -570,6 +580,7 @@ class VariableVocabulary:
                     for spec in specs
                 ],
                 dtype=torch.float32,
+                device=device,
             ),
             temporal_windows=torch.tensor(
                 [
@@ -581,6 +592,7 @@ class VariableVocabulary:
                     for spec in specs
                 ],
                 dtype=torch.float32,
+                device=device,
             ),
             # ----------------------------------------------------------
             # Missing-value masks
@@ -592,14 +604,17 @@ class VariableVocabulary:
                     for spec in specs
                 ],
                 dtype=torch.bool,
+                device=device,
             ),
             has_temporal_window=torch.tensor(
                 [spec.temporal_window is not None for spec in specs],
                 dtype=torch.bool,
+                device=device,
             ),
             is_forcing=torch.tensor(
                 [spec.kind == "forcing" for spec in specs],
                 dtype=torch.bool,
+                device=device,
             ),
         )
 
