@@ -55,6 +55,26 @@ latitude and longitude coordinates of the source and target nodes.
    same version of `anemoi-graphs` is used for both training and
    inference/finetuning to avoid compatibility issues.
 
+With the old behaviour (``legacy: True``, the default), the vector
+for a given compass bearing turns with the target node's longitude.
+
+The new behaviour (``legacy: False``) gives a unit vector (east,
+north) at the target node pointing towards the source node. These are
+the wind component axes, so the same bearing gives the same vector at
+any longitude. The vector is zero if the source is within about 64 m
+of the target or its antipode.
+
+.. code:: yaml
+
+   edges:
+     - source_name: ...
+       target_name: ...
+       edge_builders: ...
+       attributes:
+         edge_dirs:
+            _target_: anemoi.graphs.edges.attributes.EdgeDirection
+            legacy: False
+
 ***********************
  Directional Harmonics
 ***********************
@@ -64,6 +84,12 @@ edge directions, providing a periodic encoding of the angle between
 source and target nodes. For each order :math:`m` from 1 to the
 specified maximum, it computes :math:`\sin(m\psi)` and
 :math:`\cos(m\psi)` where :math:`\psi` is the edge direction angle.
+
+The old behaviour (``legacy: True``, the default) uses the old edge
+direction. In the new behaviour
+(``legacy: False``), :math:`\psi` is the compass bearing from target
+to source. Order 1 equals ``EdgeDirection`` with ``legacy: False``.
+Edges without a bearing give zeros.
 
 .. code:: yaml
 
@@ -75,6 +101,7 @@ specified maximum, it computes :math:`\sin(m\psi)` and
          dir_harmonics:
             _target_: anemoi.graphs.edges.attributes.DirectionalHarmonics
             order: 3
+            legacy: False
 
 ***********************
  Radial Basis Features
@@ -188,3 +215,42 @@ the decoder:
         comes_from_cutout: # Assigned name to the edge attribute, can be different than node_attr_name
           _target_: anemoi.graphs.edges.attributes.AttributeFromTargetNode
           node_attr_name: cutout
+
+************
+ Timedeltas
+************
+
+Dynamic mapper edges can carry the signed observation offset directly
+as one scaled scalar. Input values are seconds relative to the sample
+reference date; the default ``scale_seconds: 3600`` exposes signed
+hours.
+
+The endpoint must be explicit. Encoder edges read observation
+timedeltas from their source nodes:
+
+.. code:: yaml
+
+   - source_name: observations
+     target_name: hidden
+     edge_builders: ...
+     attributes:
+       timedeltas:
+         _target_: anemoi.graphs.edges.attributes.Timedeltas
+         node_axis: source
+         scale_seconds: 3600
+
+Decoder edges read them from their target nodes:
+
+.. code:: yaml
+
+   - source_name: hidden
+     target_name: observations
+     edge_builders: ...
+     attributes:
+       timedeltas:
+         _target_: anemoi.graphs.edges.attributes.Timedeltas
+         node_axis: target
+         scale_seconds: 3600
+
+Do not configure this attribute on hidden-to-hidden processor edges or
+other static edges.

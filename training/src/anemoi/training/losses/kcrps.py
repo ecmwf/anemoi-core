@@ -9,7 +9,9 @@
 
 
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext
+from typing import TYPE_CHECKING
 from typing import Literal
 
 import einops
@@ -19,6 +21,10 @@ from torch.distributed.distributed_c10d import ProcessGroup
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.base import Squash_mode
 from anemoi.training.utils.enums import TensorDim
+
+if TYPE_CHECKING:
+    from anemoi.models.data import Source
+    from anemoi.models.data import TensorLayout
 
 LOGGER = logging.getLogger(__name__)
 
@@ -74,10 +80,16 @@ class CRPS(BaseLoss):
             msg = f"Unknown CRPS backend {backend!r}. Expected one of: 'naive', 'stable'."
             raise ValueError(msg)
 
-    def mask_nans(self, pred: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def mask_nans(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        layout: "TensorLayout",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Mask CRPS inputs while preserving each tensor's ensemble size."""
-        target_nan_mask = torch.isnan(target).any(dim=TensorDim.ENSEMBLE_DIM, keepdim=True)
-        pred_nan_mask = torch.isnan(pred).any(dim=TensorDim.ENSEMBLE_DIM, keepdim=True)
+        ensemble_dim = layout.axis(TensorDim.ENSEMBLE_DIM)
+        target_nan_mask = torch.isnan(target).any(dim=ensemble_dim, keepdim=True)
+        pred_nan_mask = torch.isnan(pred).any(dim=ensemble_dim, keepdim=True)
         nan_mask = target_nan_mask | pred_nan_mask
         target = target.masked_fill(nan_mask, 0.0)
         pred = pred.masked_fill(nan_mask, 0.0)
@@ -116,13 +128,36 @@ class CRPS(BaseLoss):
         ens_size = preds.shape[-1]
         assert ens_size > 1, "Ensemble size must be greater than 1."
 
-        if backend == "naive":
-            return self._kernel_crps_naive(preds, targets, alpha)
-        if backend == "stable":
-            return self._kernel_crps_stable(preds, targets, alpha)
+        if backend not in ("naive", "stable"):
+            msg = f"Unknown CRPS backend {backend!r}. Expected one of: 'naive', 'stable'."
+            raise ValueError(msg)
+        kernel = self._kernel_crps_naive if backend == "naive" else self._kernel_crps_stable
 
-        msg = f"Unknown CRPS backend {backend!r}. Expected one of: 'naive', 'stable'."
-        raise ValueError(msg)
+        if not torch.is_grad_enabled():
+            return self._kernel_crps_in_chunks(kernel, preds, targets, alpha)
+        return kernel(preds, targets, alpha)
+
+    # Max elements of a pairwise tensor built at once when no gradients are needed (2**28 = 1 GiB in float32).
+    MAX_PAIRWISE_ELEMENTS = 2**28
+
+    def _kernel_crps_in_chunks(
+        self,
+        kernel: Callable,
+        preds: torch.Tensor,
+        targets: torch.Tensor,
+        alpha: float,
+    ) -> torch.Tensor:
+        """Run the kernel on chunks of its largest axis to bound memory; the kernel is pointwise there."""
+        axis = max(range(preds.ndim - 1), key=lambda i: preds.shape[i])
+        n = preds.shape[axis]
+        chunk = max(1, self.MAX_PAIRWISE_ELEMENTS // (preds.numel() // n * preds.shape[-1]))
+        if chunk >= n:
+            return kernel(preds, targets, alpha)
+        parts = [(i, min(chunk, n - i)) for i in range(0, n, chunk)]
+        return torch.cat(
+            [kernel(preds.narrow(axis, i, size), targets.narrow(axis, i, size), alpha) for i, size in parts],
+            dim=axis,
+        )
 
     @staticmethod
     def _kernel_crps_naive(preds: torch.Tensor, targets: torch.Tensor, alpha: float) -> torch.Tensor:
@@ -149,7 +184,7 @@ class CRPS(BaseLoss):
         diag = torch.eye(ens_size, dtype=torch.bool, device=preds.device)
         err_r = einops.repeat(
             torch.abs(preds - targets.unsqueeze(dim=-1)),
-            "batch t var latlon ens -> batch t var latlon n ens",
+            "... ens -> ... n ens",
             n=ens_size,
         )
 
@@ -161,8 +196,8 @@ class CRPS(BaseLoss):
 
     def forward(
         self,
-        y_pred: torch.Tensor,
-        y_target: torch.Tensor,
+        pred: "Source",
+        target: "Source",
         squash: bool = True,
         *,
         scaler_indices: tuple[int, ...] | None = None,
@@ -170,25 +205,65 @@ class CRPS(BaseLoss):
         grid_shard_slice: slice | None = None,
         group: ProcessGroup | None = None,
         squash_mode: Squash_mode = "avg",
+        **kwargs,
+    ) -> torch.Tensor:
+        return self._apply_pairwise(
+            pred,
+            target,
+            self._evaluate_loss_tensor,
+            squash=squash,
+            scaler_indices=scaler_indices,
+            without_scalers=without_scalers,
+            grid_shard_slice=grid_shard_slice,
+            group=group,
+            squash_mode=squash_mode,
+            **kwargs,
+        )
+
+    def _forward_impl(
+        self,
+        y_pred: torch.Tensor,
+        y_target: torch.Tensor,
+        layout: "TensorLayout",
+        squash: bool = True,
+        scaler_indices: tuple[int, ...] | None = None,
+        without_scalers: list[str] | list[int] | None = None,
+        grid_shard_slice: slice | None = None,
+        group: ProcessGroup | None = None,
+        squash_mode: Squash_mode = "sum",
+        valid_counts: torch.Tensor | None = None,
+        **_kwargs,
     ) -> torch.Tensor:
         is_sharded = grid_shard_slice is not None
+        ensemble_axis = layout.axis(TensorDim.ENSEMBLE_DIM, ndim=y_pred.ndim)
 
         if self.ignore_nans:
-            y_pred, y_target = self.mask_nans(y_pred, y_target)
-
-        y_target = einops.rearrange(y_target, "bs t 1 latlon v -> bs t v latlon 1")
-        y_pred = einops.rearrange(y_pred, "bs t e latlon v -> bs t v latlon e")
+            y_pred, y_target = self.mask_nans(y_pred, y_target, layout)
 
         context = (
             torch.amp.autocast(device_type=y_pred.device.type, enabled=False) if self.no_autocast else nullcontext()
         )
         with context:
-            crps = self._kernel_crps(y_pred, y_target)
+            # `_kernel_crps` requires the ensemble axis to be last
+            crps = self._kernel_crps(y_pred.movedim(ensemble_axis, -1), y_target.movedim(ensemble_axis, -1))
 
-        crps = einops.rearrange(crps, "bs t v latlon -> bs t 1 latlon v")
-        crps = self.scale(crps, scaler_indices, without_scalers=without_scalers, grid_shard_slice=grid_shard_slice)
+        crps = crps.unsqueeze(ensemble_axis)
+        crps = self.scale(
+            crps,
+            scaler_indices,
+            layout=layout,
+            without_scalers=without_scalers,
+            grid_shard_slice=grid_shard_slice,
+        )
 
-        return self.reduce(crps, squash=squash, squash_mode=squash_mode, group=group if is_sharded else None)
+        return self.reduce(
+            crps,
+            layout=layout,
+            squash=squash,
+            squash_mode=squash_mode,
+            group=group if is_sharded else None,
+            valid_counts=self._counts_like(valid_counts, crps, layout, scaler_indices),
+        )
 
     @property
     def name(self) -> str:
