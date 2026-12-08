@@ -56,7 +56,9 @@ def wrap(hook: Callable) -> Callable:
     if not _DIR:
         return hook
 
-    def probed(state: Any, bucket: Any) -> torch.futures.Future:
+    # No annotations on purpose: DistributedDataParallel.register_comm_hook rejects a hook whose `bucket` or return
+    # annotation is not the class itself, and the annotations of this module are strings.
+    def probed(state, bucket):  # noqa: ANN001, ANN202
         ready = _event()
         buf = bucket.buffer()
         rec = [len(_buckets), bucket.index(), buf.numel() * buf.element_size(), ready, None]

@@ -34,6 +34,18 @@ from anemoi.training.utils.seeding import get_base_seed
 LOGGER = logging.getLogger(__name__)
 
 
+def noop_comm_hook(state, bucket):  # noqa: ANN001, ANN202
+    """DDP communication hook that returns the local gradients of a bucket: no reduction (timing reference only).
+
+    Without annotations on purpose: DistributedDataParallel.register_comm_hook rejects a hook whose `bucket` or return
+    annotation is not exactly dist.GradBucket and torch.futures.Future[torch.Tensor].
+    """
+    del state
+    fut = torch.futures.Future()
+    fut.set_result(bucket.buffer())
+    return fut
+
+
 def register_gradient_scaling_hooks(
     model: torch.nn.Module,
     model_comm_group_size: float,
@@ -169,13 +181,7 @@ class BaseDDPStrategy(DDPStrategy):
         if comm_hook == "noop":
             LOGGER.warning("ANEMOI_DDP_COMM_HOOK=noop: gradients are NOT reduced (replicas and model shards diverge)")
 
-            def noop_hook(state: object, bucket: object) -> torch.futures.Future:
-                del state
-                fut = torch.futures.Future()
-                fut.set_result(bucket.buffer())
-                return fut
-
-            hook = noop_hook
+            hook = noop_comm_hook
         elif hasattr(self.precision_plugin, "get_ddp_communication_hook") and not bf16_grad_reduce:
             hook = self.precision_plugin.get_ddp_communication_hook()
         elif probe:
