@@ -47,8 +47,9 @@ class TrajectoryDataReader(GriddedDataReader):
         start: datetime.datetime | int | None = None,
         end: datetime.datetime | int | None = None,
         sampling: dict | None = None,
+        tendency_statistics_file: str | None = None,
     ) -> None:
-        super().__init__(dataset_config, start=start, end=end)
+        super().__init__(dataset_config, start=start, end=end, tendency_statistics_file=tendency_statistics_file)
         self.sampling = sampling if sampling is not None else {"stride": None}
 
     def _open_options(

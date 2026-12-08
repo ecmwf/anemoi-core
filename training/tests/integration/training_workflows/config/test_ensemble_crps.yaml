@@ -12,6 +12,9 @@ training:
           loss_matrices_path: ${system.input.loss_matrices_path}
           loss_matrices: ["o96_smoothing_o96.npz", null]
         weights: [1.0, 1.0]
+        gradient_checkpointing: True
+        per_scale_loss:
+          gradient_checkpointing: True
   validation_metrics:
     datasets:
       data:
