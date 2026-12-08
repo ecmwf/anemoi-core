@@ -119,6 +119,10 @@ class BaseGraphProvider(nn.Module, ABC):
     to mapper and processor layers. This allows for different strategies (static, dynamic, etc.).
     """
 
+    #: True if get_edges always gives the same edges for the same sizes. Compiled layers cache
+    #: plans derived from the edges by size, see ``mark_for_compilation``.
+    has_static_edges: bool = False
+
     @abstractmethod
     def get_edges(
         self,
@@ -181,6 +185,8 @@ class StaticGraphProvider(BaseGraphProvider):
     This provider owns all graph-related state including edge attributes,
     edge indices, and trainable parameters.
     """
+
+    has_static_edges = True
 
     # info on trainable layout versioning for migration:
     _TRAINABLE_LAYOUT_VERSION = 1
@@ -347,6 +353,8 @@ class NoOpGraphProvider(BaseGraphProvider):
     Returns an empty edge set and has edge_dim=0. Used when the mapper/processor
     does not require graph structure (e.g., pure attention-based models).
     """
+
+    has_static_edges = True
 
     def __init__(self) -> None:
         """Initialize NoOpGraphProvider."""
@@ -747,6 +755,8 @@ class ProjectionGraphProvider(BaseGraphProvider):
 
     Builds and stores sparse projection matrix from graph or file.
     """
+
+    has_static_edges = True
 
     def __init__(
         self,

@@ -12,14 +12,17 @@ import io
 import logging
 import os
 
+import pytest
 import torch
 from omegaconf import DictConfig
 from omegaconf import OmegaConf
 
 from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.layers.attention import MultiHeadSelfAttention
+from anemoi.models.layers.graph_provider import NoOpGraphProvider
 from anemoi.models.layers.normalization import ConditionalLayerNorm
 from anemoi.models.layers.utils import load_layer_kernels
+from anemoi.models.utils.compile import CompiledCallPrepass
 from anemoi.models.utils.compile import _get_compile_entry
 from anemoi.models.utils.compile import _meets_library_versions_for_compile
 from anemoi.models.utils.compile import mark_for_compilation
@@ -277,3 +280,63 @@ def test_compile_load_checkpoint() -> None:
 
     result = new_mhsa.forward(x, shard_info, batch_size)
     assert torch.allclose(result, result_compiled)
+
+
+class _PrepassModule(CompiledCallPrepass, torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 4)
+        self.prepass_calls = []
+
+    def compile_prepass(self, x: torch.Tensor, scale: float = 1.0) -> None:
+        self.prepass_calls.append(scale)
+
+    def forward(self, x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+        return self.linear(x) * scale
+
+
+def test_compiled_call_prepass_runs_before_compiled_forward() -> None:
+    """Make sure that compile_for_training runs the pre-pass eagerly, and that pickling drops the compiled forward."""
+    module = _PrepassModule()
+    x = torch.randn(3, 4)
+    expected = module(x, scale=2.0)
+    assert module.prepass_calls == []  # no pre-pass without compilation
+
+    module.compile_for_training(backend="eager")
+    torch.testing.assert_close(module(x, scale=2.0), expected)
+    assert module.prepass_calls == [2.0]
+
+    restored = torch.load(io.BytesIO(_save_to_bytes(module)), weights_only=False)
+    assert "forward" not in restored.__dict__
+    restored.prepass_calls = []
+    torch.testing.assert_close(restored(x, scale=2.0), expected)
+    assert restored.prepass_calls == []
+
+
+def _save_to_bytes(module: torch.nn.Module) -> bytes:
+    buffer = io.BytesIO()
+    torch.save(module, buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("static_edges", [True, False])
+def test_compile_refuses_prepass_modules_with_dynamic_edges(mocker, static_edges: bool) -> None:
+    """Make sure that modules which cache plans by graph size are not compiled when a graph can change."""
+    mocker.patch("anemoi.models.utils.compile._meets_library_versions_for_compile", return_value=True)
+    prepass_module = _PrepassModule()
+    provider = NoOpGraphProvider()
+    provider.has_static_edges = static_edges
+    model = torch.nn.ModuleDict({"mapper": prepass_module, "provider": provider})
+    mocker.patch(
+        "anemoi.models.utils.compile._get_compile_entry",
+        side_effect=lambda module, _: DictConfig({"module": "x"}) if module is prepass_module else None,
+    )
+    compile_for_training = mocker.patch.object(prepass_module, "compile_for_training")
+
+    if static_edges:
+        mark_for_compilation(model, OmegaConf.create([]))
+        compile_for_training.assert_called_once_with()
+    else:
+        with pytest.raises(ValueError, match="do not give static edges: provider"):
+            mark_for_compilation(model, OmegaConf.create([]))
+        compile_for_training.assert_not_called()

@@ -17,7 +17,6 @@ import torch.distributed as dist
 from torch_geometric.data import HeteroData
 
 from anemoi.models.distributed.khop_edges import build_graph_chunk_plan
-from anemoi.models.distributed.khop_edges import build_graph_partition
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.layers.graph_provider import create_graph_provider
@@ -66,27 +65,28 @@ def _sorted_edge_index(num_src: int, num_dst: int, num_edges: int, generator: to
 
 
 @pytest.mark.parametrize("num_parts", [1, 3])
-def test_graph_chunk_plan_matches_partition(num_parts: int) -> None:
-    """Make sure that the chunk plan gives the same subgraphs as GraphPartition.materialise."""
+def test_graph_chunk_plan_gives_chunk_subgraphs(num_parts: int) -> None:
+    """Make sure that each chunk of the plan holds the edges of its dst nodes, with local indices."""
     generator = torch.Generator().manual_seed(0)
     edge_index = _sorted_edge_index(NUM_SRC, NUM_DST, NUM_EDGES, generator)
-    x = (torch.randn(NUM_SRC, 4, generator=generator), torch.randn(NUM_DST, 4, generator=generator))
-    edge_attr = torch.randn(NUM_EDGES, 2, generator=generator)
 
-    partition = build_graph_partition(edge_index, num_parts, (NUM_SRC, NUM_DST))
     plan = build_graph_chunk_plan(edge_index, num_parts, (NUM_SRC, NUM_DST))
     assert plan.num_parts == num_parts
+    assert plan.dst_ranges[0][0] == 0 and plan.dst_ranges[-1][1] == NUM_DST
+    assert plan.edge_ranges[0][0] == 0 and plan.edge_ranges[-1][1] == NUM_EDGES
 
     for chunk_id in range(num_parts):
-        (x_src_ref, x_dst_ref), edge_attr_ref, edge_index_ref, _ = partition.materialise(
-            chunk_id, x, edge_attr, edge_index.clone()
-        )
         dst_start, dst_end = plan.dst_ranges[chunk_id]
         edge_start, edge_end = plan.edge_ranges[chunk_id]
-        torch.testing.assert_close(x[0][plan.src_ids[chunk_id]], x_src_ref)
-        torch.testing.assert_close(x[1][dst_start:dst_end], x_dst_ref)
-        torch.testing.assert_close(edge_attr[edge_start:edge_end], edge_attr_ref)
-        torch.testing.assert_close(plan.edge_indices[chunk_id], edge_index_ref)
+        in_chunk = (edge_index[1] >= dst_start) & (edge_index[1] < dst_end)
+        expected = edge_index[:, in_chunk]
+
+        assert in_chunk.nonzero().squeeze(1).tolist() == list(range(edge_start, edge_end))
+        torch.testing.assert_close(plan.src_ids[chunk_id], torch.unique(expected[0]))
+        # local indices map back to the global indices
+        chunk_edge_index = plan.edge_indices[chunk_id]
+        torch.testing.assert_close(plan.src_ids[chunk_id][chunk_edge_index[0]], expected[0])
+        torch.testing.assert_close(chunk_edge_index[1] + dst_start, expected[1])
 
 
 def _graph_provider(num_src: int, num_dst: int, device: torch.device):
@@ -112,7 +112,7 @@ def _compile_and_compare(module: torch.nn.Module, make_inputs, run) -> None:
     """
     torch._dynamo.reset()
     compiled = copy.deepcopy(module)
-    compiled.compile(fullgraph=True, dynamic=False)
+    compiled.compile_for_training(fullgraph=True, dynamic=False)
 
     for step in range(2):
         out_eager = run(module, make_inputs())
@@ -195,3 +195,63 @@ def test_graphtransformer_processor_compiles_fullgraph(single_rank_group) -> Non
         return m(x, 1, shard_info, edge_attr.detach(), edge_index, model_comm_group=single_rank_group)
 
     _compile_and_compare(processor, make_inputs, run)
+
+
+def _cpu_mapper() -> GraphTransformerForwardMapper:
+    return GraphTransformerForwardMapper(
+        in_channels_src=5,
+        in_channels_dst=6,
+        num_channels=NUM_CHANNELS,
+        num_chunks=2,
+        num_heads=4,
+        mlp_hidden_ratio=2,
+        edge_dim=3,
+        layer_kernels=load_layer_kernels(instance=False),
+    )
+
+
+def test_mapper_prepass_builds_plans_once_for_each_graph_size(mocker) -> None:
+    """Make sure that the mapper pre-pass builds plans for each new graph size, and only one time for each size."""
+    mapper = _cpu_mapper()
+    build = mocker.patch("anemoi.models.layers.mapper.build_graph_chunk_plan", wraps=build_graph_chunk_plan)
+    shard_info = BipartiteGraphShardInfo(src_nodes=None, dst_nodes=None, edges=None)
+    generator = torch.Generator().manual_seed(0)
+
+    for num_edges in [NUM_EDGES, NUM_EDGES // 2, NUM_EDGES]:
+        edge_index = _sorted_edge_index(NUM_SRC, NUM_DST, num_edges, generator)
+        x = (torch.randn(NUM_SRC, 5), torch.randn(NUM_DST, 6))
+        mapper.compile_prepass(x, 1, shard_info, torch.randn(num_edges, 3), edge_index)
+
+    assert build.call_count == 2
+    assert len(mapper._compiled_chunk_plans) == 2
+
+
+def test_processor_prepass_skips_edge_preparation_when_halo_is_cached(mocker) -> None:
+    """Make sure that the processor pre-pass does not sort and shard the edges again when the halo info is cached."""
+    processor = GraphTransformerProcessor(
+        num_layers=1,
+        num_channels=NUM_CHANNELS,
+        num_chunks=1,
+        num_heads=4,
+        mlp_hidden_ratio=2,
+        edge_dim=3,
+        layer_kernels=load_layer_kernels(instance=False),
+    )
+    mocker.patch("anemoi.models.layers.processor.model_is_distributed", return_value=True)
+    mocker.patch("anemoi.models.layers.processor.halo_cache_specs", return_value=("specs",))
+    prepare_edges = mocker.patch.object(processor, "_prepare_edges")
+    build_halo = mocker.patch.object(processor, "_get_or_build_cached_halo_info")
+    shard_info = GraphShardInfo(nodes=[NUM_DST, NUM_DST], edges=[NUM_EDGES, NUM_EDGES])
+    group = mocker.Mock()
+    x, edge_attr, edge_index = torch.randn(NUM_DST, NUM_CHANNELS), torch.randn(NUM_EDGES, 3), torch.zeros(2, NUM_EDGES)
+
+    processor._cached_halo_info, processor._cached_halo_cache_specs = object(), ("specs",)
+    processor.compile_prepass(x, 1, shard_info, edge_attr, edge_index, group)
+    prepare_edges.assert_not_called()
+    build_halo.assert_not_called()
+
+    processor._cached_halo_info = None
+    prepare_edges.return_value = (NUM_DST, edge_attr, edge_index, shard_info)
+    processor.compile_prepass(x, 1, shard_info, edge_attr, edge_index, group)
+    prepare_edges.assert_called_once()
+    build_halo.assert_called_once()

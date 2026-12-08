@@ -638,9 +638,9 @@ class GraphTransformerProcessor(CompiledCallPrepass, BaseProcessor):
             )
         assert shard_info.edges_are_sharded(), "Halo strategy requires edges to be sharded"
 
-        cache_specs = halo_cache_specs(shard_info, model_comm_group)
-        if self._cached_halo_info is not None and self._cached_halo_cache_specs == cache_specs:
+        if self._halo_info_is_cached(shard_info, model_comm_group):
             return self._cached_halo_info
+        cache_specs = halo_cache_specs(shard_info, model_comm_group)
 
         LOGGER.info(f"Building halo info for {self.__class__.__name__} with shard strategy 'edges'")
 
@@ -666,6 +666,12 @@ class GraphTransformerProcessor(CompiledCallPrepass, BaseProcessor):
         self._cached_halo_info = halo_info
         self._cached_halo_cache_specs = cache_specs
         return halo_info
+
+    def _halo_info_is_cached(self, shard_info: GraphShardInfo, model_comm_group: ProcessGroup) -> bool:
+        """True if the cached halo info is for these (sharded) shard sizes."""
+        return self._cached_halo_info is not None and self._cached_halo_cache_specs == halo_cache_specs(
+            shard_info, model_comm_group
+        )
 
     def _prepare_edges(
         self,
@@ -719,6 +725,9 @@ class GraphTransformerProcessor(CompiledCallPrepass, BaseProcessor):
         Does nothing when the halo info is already cached.
         """
         if self.shard_strategy != "edges" or not model_is_distributed(model_comm_group):
+            return
+        # with sharded edges, the cache key is known without the sort and shard of _prepare_edges
+        if shard_info.edges_are_sharded() and self._halo_info_is_cached(shard_info, model_comm_group):
             return
         _, _, edge_index, shard_info = self._prepare_edges(
             x, shard_info, edge_attr, edge_index, model_comm_group, edges_are_dst_sorted

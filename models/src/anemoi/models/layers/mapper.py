@@ -239,6 +239,8 @@ class GraphTransformerBaseMapper(CompiledCallPrepass, BaseMapper, ABC):
         self._compiled_chunk_plans: dict[tuple[int, int, int, int], GraphChunkPlan] = {}
         # local shard plans (model sharding) cached for use inside torch.compile, see get_local_shard_plan
         self._compiled_shard_plans: dict[tuple, LocalShardPlan] = {}
+        # input keys (see _plan_input_key) for which compile_prepass has built the plans
+        self._prepared_plan_keys: set[tuple] = set()
 
         Linear = self.layer_factory.Linear
 
@@ -282,7 +284,8 @@ class GraphTransformerBaseMapper(CompiledCallPrepass, BaseMapper, ABC):
         local_src_ids: Optional[Tensor] = None,
         local_edge_index: Optional[Adj] = None,
     ):
-        # only returns tensors, as this may run inside a checkpointed region under torch.compile
+        # takes and returns tensors only (not a LocalShardPlan), as this may run inside a checkpointed region
+        # under torch.compile
         x_dst = x[1]
         num_dst = sum(shard_info.dst_nodes) if shard_info.dst_is_sharded() else x_dst.size(0)
         edge_attr, edge_index = ensure_edges_are_dst_sorted(
@@ -303,8 +306,7 @@ class GraphTransformerBaseMapper(CompiledCallPrepass, BaseMapper, ABC):
             shard_info,
             model_comm_group,
             cond=cond,
-            local_src_ids=local_src_ids,
-            local_edge_index=local_edge_index,
+            local_plan=LocalShardPlan(local_src_ids, local_edge_index) if local_edge_index is not None else None,
         )
 
         return x_src, x_dst, edge_attr, edge_index, cond
@@ -357,7 +359,8 @@ class GraphTransformerBaseMapper(CompiledCallPrepass, BaseMapper, ABC):
         reused, assuming the graph structure is static for a given size.
 
         Note: the cache is only valid for graphs from a StaticGraphProvider. Compiled mappers fed
-        different edges of the same size (e.g. by a DynamicGraphProvider) would reuse a stale plan.
+        different edges of the same size (e.g. by a DynamicGraphProvider) would reuse a stale plan,
+        thus `mark_for_compilation` refuses to compile mappers in a model with dynamic edges.
         """
         num_chunks = max(self.num_chunks, NUM_CHUNKS_INFERENCE_MAPPER)
         if not use_cache:
@@ -369,12 +372,13 @@ class GraphTransformerBaseMapper(CompiledCallPrepass, BaseMapper, ABC):
         return self._build_and_cache_chunk_plan(key, edge_index, num_nodes)
 
     def compile_prepass(self, *args, **kwargs) -> None:
-        """Build the plans in an eager no-grad pre-pass before the first compiled call.
+        """Build the plans in an eager no-grad pre-pass before each compiled call.
 
         With the chunk plan (and local shard plan, with model sharding) cached before dynamo traces forward,
         the compiled graph is free of graph breaks and the first call does not need to run the mapper eagerly.
+        Each new graph size gets its plans. For a known size, this is only a look-up in a set.
         """
-        if self.shard_strategy == "edges" and not self._compiled_chunk_plans:
+        if self.shard_strategy == "edges":
             self.prepare_chunk_plan(*args, **kwargs)
 
     def __getstate__(self) -> dict:
@@ -382,6 +386,7 @@ class GraphTransformerBaseMapper(CompiledCallPrepass, BaseMapper, ABC):
         state = super().__getstate__()
         state["_compiled_chunk_plans"] = {}
         state["_compiled_shard_plans"] = {}
+        state["_prepared_plan_keys"] = set()
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -389,6 +394,24 @@ class GraphTransformerBaseMapper(CompiledCallPrepass, BaseMapper, ABC):
         # mappers pickled before the caches existed
         self.__dict__.setdefault("_compiled_chunk_plans", {})
         self.__dict__.setdefault("_compiled_shard_plans", {})
+        self.__dict__.setdefault("_prepared_plan_keys", set())
+
+    @staticmethod
+    def _plan_input_key(
+        x: PairTensor,
+        shard_info: BipartiteGraphShardInfo,
+        edge_index: Adj,
+        model_comm_group: Optional[ProcessGroup] = None,
+    ) -> tuple:
+        """Key of the mapper inputs which determine the cached plans, for a static graph."""
+        n_src = sum(shard_info.src_nodes) if shard_info.src_is_sharded() else x[0].size(0)
+        n_dst = sum(shard_info.dst_nodes) if shard_info.dst_is_sharded() else x[1].size(0)
+        comm = (
+            (model_comm_group.size(), torch.distributed.get_rank(group=model_comm_group))
+            if model_is_distributed(model_comm_group)
+            else (1, 0)
+        )
+        return (*comm, n_src, n_dst, edge_index.shape[1], shard_info.edges_are_sharded())
 
     @torch.no_grad()
     def prepare_chunk_plan(
@@ -403,7 +426,14 @@ class GraphTransformerBaseMapper(CompiledCallPrepass, BaseMapper, ABC):
         edges_are_dst_sorted: bool = True,
         **kwargs,
     ) -> None:
-        """Build and cache the plans for these inputs, without running the mapper (and without communication)."""
+        """Build and cache the plans for these inputs, without running the mapper (and without communication).
+
+        Does nothing when the plans for inputs of these sizes are already cached.
+        """
+        input_key = self._plan_input_key(x, shard_info, edge_index, model_comm_group)
+        if input_key in self._prepared_plan_keys:
+            return
+
         shard_partition = build_graph_partition_from_shard_info(edge_index, x, shard_info, model_comm_group)
         shard_plan = self.get_local_shard_plan(shard_partition, edge_index, shard_info, model_comm_group, True)
         if shard_plan is None:  # not sharded: the local graph is the full graph
@@ -422,6 +452,7 @@ class GraphTransformerBaseMapper(CompiledCallPrepass, BaseMapper, ABC):
             edge_index = shard_plan.edge_index
             num_nodes = (shard_plan.src_ids.numel(), shard_partition.dst_splits[my_rank])
         self.get_chunk_plan(edge_index, num_nodes, use_cache=True)
+        self._prepared_plan_keys.add(input_key)
 
     @torch.compiler.disable
     def _build_and_cache_chunk_plan(

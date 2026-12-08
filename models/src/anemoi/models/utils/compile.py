@@ -10,6 +10,7 @@
 import logging
 from functools import reduce
 from importlib.util import find_spec
+from types import MethodType
 
 import torch
 import torch_geometric
@@ -74,6 +75,7 @@ def mark_for_compilation(model: Module, compile_config: DictConfig | None) -> Mo
     if not _meets_library_versions_for_compile():
         return model
 
+    dynamic_providers = _dynamic_graph_providers(model)
     default_compile_options = {}
     compiled_modules = []
     # Loop through all modules
@@ -81,6 +83,12 @@ def mark_for_compilation(model: Module, compile_config: DictConfig | None) -> Mo
         entry = _get_compile_entry(module, compile_config)
         # entry is 'None' if compilation was not requested for this module
         if entry is not None:
+            if isinstance(module, CompiledCallPrepass) and dynamic_providers:
+                raise ValueError(
+                    f"Cannot compile {type(module).__name__} ('{name}'): it caches plans derived from the graph edges, "
+                    f"but these graph providers do not give static edges: {', '.join(dynamic_providers)}. "
+                    "Remove this module from the compile config."
+                )
             options = entry.get("options", default_compile_options)
 
             LOGGER.debug("%s will be compiled with the following options: %s", str(module), str(options))
@@ -105,30 +113,49 @@ def mark_for_compilation(model: Module, compile_config: DictConfig | None) -> Mo
     return model
 
 
+def _dynamic_graph_providers(model: Module) -> list[str]:
+    """Names of the graph providers in `model` whose edges can change for the same sizes."""
+    from anemoi.models.layers.graph_provider import BaseGraphProvider  # avoid a circular import
+
+    return [
+        name or type(module).__name__
+        for name, module in model.named_modules()
+        if isinstance(module, BaseGraphProvider) and not module.has_static_edges
+    ]
+
+
 class CompiledCallPrepass:
     """Mixin for modules which need an eager pre-pass before their compiled forward.
 
     Some modules cache data-dependent metadata (e.g. chunking plans or halo-exchange info) which
-    cannot be built inside a compiled region, or inside a checkpointed region of one. After
-    `module.compile()`, `compile_prepass(*args, **kwargs)` is run eagerly before every compiled
-    call, so the caches are populated before dynamo traces forward. Must come before nn.Module
-    in the class bases.
+    cannot be built inside a compiled region, or inside a checkpointed region of one.
+    `mark_for_compilation` calls `compile_for_training()`, which compiles `forward` and runs
+    `compile_prepass(*args, **kwargs)` eagerly before every compiled call, so the caches are
+    populated before dynamo traces forward.
+
+    `module.compile()` also works, but it does not run the pre-pass: the caches are then built
+    in a graph break on the first call. Must come before nn.Module in the class bases.
+
+    The caches are keyed by graph size only, so they assume static edges. `mark_for_compilation`
+    refuses to compile these modules when the model has a graph provider with dynamic edges.
     """
 
     def compile_prepass(self, *args, **kwargs) -> None:
         """Run eagerly before each compiled call with the forward arguments. Should be cheap once cached."""
 
-    def compile(self, *args, **kwargs) -> None:
-        super().compile(*args, **kwargs)
-        self._compiled_forward_impl = self._compiled_call_impl
-        self._compiled_call_impl = self._compiled_call_with_prepass
+    def compile_for_training(self, **options) -> None:
+        """Compile forward with `options` (passed to torch.compile) and run the pre-pass before each call."""
+        compiled_forward = torch.compile(MethodType(type(self).forward, self), **options)
 
-    def _compiled_call_with_prepass(self, *args, **kwargs):
-        self.compile_prepass(*args, **kwargs)
-        return self._compiled_forward_impl(*args, **kwargs)
+        def forward_with_prepass(*args, **kwargs):
+            self.compile_prepass(*args, **kwargs)
+            return compiled_forward(*args, **kwargs)
+
+        # an instance attribute takes precedence over the class forward in nn.Module.__call__
+        self.forward = forward_with_prepass
 
     def __getstate__(self) -> dict:
         # like nn.Module, which drops _compiled_call_impl, don't pickle the compiled forward
         state = super().__getstate__()
-        state.pop("_compiled_forward_impl", None)
+        state.pop("forward", None)
         return state

@@ -55,6 +55,7 @@ class GraphPartition:
 
     Enables O(1) slicing for both distributed sharding and local chunking
     by exploiting the fact that edges are already sorted by destination node.
+    For local chunking, see ``GraphChunkPlan``.
 
     Parameters
     ----------
@@ -80,62 +81,6 @@ class GraphPartition:
     dst_splits: list[int]
     edge_splits: list[int]
     src_splits: Optional[list[int]] = None
-
-    def materialise(
-        self,
-        partition_id: int,
-        x: PairTensor,
-        edge_attr: Tensor,
-        edge_index: Adj,
-        cond: Optional[PairTensor] = None,
-    ) -> tuple[PairTensor, Tensor, Adj, Tensor, Optional[PairTensor]]:
-        """Materialise a single partition by slicing nodes, edges and conditioning.
-
-        Pure local operation — no communication. Suitable for chunking within
-        a single device.
-
-        Parameters
-        ----------
-        partition_id : int
-            The partition to materialise.
-        x : PairTensor
-            Node features (src, dst).
-        edge_attr : Tensor
-            Edge attributes.
-        edge_index : Adj
-            Edge indices (assumed dst-sorted).
-        cond : tuple[Tensor, Tensor], optional
-            Conditioning tensors (cond_src, cond_dst).
-
-        Returns
-        -------
-        tuple[PairTensor, Tensor, Adj, Optional[PairTensor]]
-            (x_src_subset, x_dst_subset), edge_attr_subset, edge_index_relabeled,
-            cond subset (or None).
-        """
-        x_src, x_dst = x
-
-        # slice edges and dst nodes for this partition
-        edge_range = self._get_edge_range(partition_id)
-        edge_attr_subset = edge_attr[edge_range]
-        edge_index_subset = edge_index[:, edge_range].clone()  # clone to avoid in-place corruption
-
-        dst_range = self._get_dst_range(partition_id)
-        x_dst_subset = x_dst[dst_range]
-
-        # relabel dst indices to local [0, partition_dst_size)
-        self._relabel_dst_nodes(edge_index_subset, partition_id)
-
-        # drop src nodes with no edges in this partition
-        x_src_subset, edge_index_subset, src_ids = _drop_unconnected_src_nodes(x_src, edge_index_subset)
-
-        # subset conditioning if provided
-        cond_subset = None
-        if cond is not None:
-            cond_src, cond_dst = cond
-            cond_subset = (cond_src[src_ids], cond_dst[dst_range])
-
-        return (x_src_subset, x_dst_subset), edge_attr_subset, edge_index_subset, cond_subset
 
     def _get_edge_range(self, partition_id: int) -> slice:
         start, end = get_partition_range(self.edge_splits, partition_id)
@@ -212,10 +157,10 @@ def build_graph_partition(edge_index: Adj, num_parts: int, num_nodes: tuple[int,
 class GraphChunkPlan:
     """Precomputed per-chunk slicing metadata for local chunking of a dst-sorted graph.
 
-    Holds everything that `GraphPartition.materialise` derives from `edge_index`, so that
-    chunks can be extracted with plain slicing and indexing. Because the plan only depends on
-    the graph structure, it can be built once outside of a torch.compile region and reused,
-    avoiding the data-dependent ops (`.item()`, `torch.unique`) that cause graph breaks.
+    Holds everything that is derived from `edge_index` to extract a chunk, so that chunks can be
+    extracted with plain slicing and indexing. Because the plan only depends on the graph structure,
+    it can be built once outside of a torch.compile region and reused, avoiding the data-dependent
+    ops (`.item()`, `torch.unique`) that cause graph breaks.
 
     Parameters
     ----------
@@ -239,6 +184,7 @@ class GraphChunkPlan:
         return len(self.dst_ranges)
 
 
+@torch.compiler.disable
 def build_graph_chunk_plan(edge_index: Adj, num_parts: int, num_nodes: tuple[int, int]) -> GraphChunkPlan:
     """Build a GraphChunkPlan from a dst-sorted edge_index.
 
@@ -425,6 +371,7 @@ class LocalShardPlan:
     edge_index: Adj
 
 
+@torch.compiler.disable
 def build_local_shard_plan(
     partition: GraphPartition,
     edge_index: Adj,
@@ -483,14 +430,9 @@ def shard_graph_to_local(
     shard_info: BipartiteGraphShardInfo,
     model_comm_group: Optional[ProcessGroup] = None,
     cond: Optional[PairTensor] = None,
-    local_src_ids: Optional[Tensor] = None,
-    local_edge_index: Optional[Adj] = None,
+    local_plan: Optional[LocalShardPlan] = None,
 ) -> tuple[PairTensor, Tensor, Adj, BipartiteGraphShardInfo, Optional[PairTensor]]:
     """Shard graph tensors to the local rank using precomputed partition metadata.
-
-    If `local_src_ids` and `local_edge_index` (from `build_local_shard_plan`) are given, they are used
-    instead of deriving the local edge_index and connected src nodes from `edge_index`, which needs
-    data-dependent ops that cannot be compiled.
 
     Handles all communication (sync src, shard dst/edges) and returns
     the local subgraph with updated shard metadata.
@@ -512,6 +454,9 @@ def shard_graph_to_local(
     cond : tuple[Tensor, Tensor], optional
         Conditioning tensors (cond_src, cond_dst), with the same node ordering
         and sharding as the corresponding source and destination features.
+    local_plan : LocalShardPlan, optional
+        The local subgraph of this rank, from `build_local_shard_plan`. If None, it is built here.
+        Building it needs data-dependent ops, so give a cached plan when the caller is compiled.
 
     Returns
     -------
@@ -527,7 +472,6 @@ def shard_graph_to_local(
     )
 
     x_src, x_dst = x
-    my_rank = torch.distributed.get_rank(group=model_comm_group)
 
     # shard or validate dst nodes
     if shard_info.dst_is_sharded():
@@ -544,13 +488,11 @@ def shard_graph_to_local(
         )
     else:
         edge_attr = shard_tensor(edge_attr, 0, partition.edge_splits, model_comm_group)
-        if local_edge_index is None:
-            edge_index = shard_tensor(edge_index, 1, partition.edge_splits, model_comm_group)
 
-    if local_edge_index is None:
-        # relabel dst indices to local
-        edge_index = edge_index.clone()
-        partition._relabel_dst_nodes(edge_index, partition_id=my_rank)
+    # local edge_index (relabelled dst and src) and the src nodes connected to it
+    if local_plan is None:
+        local_plan = build_local_shard_plan(partition, edge_index, shard_info, model_comm_group)
+    src_ids, edge_index = local_plan.src_ids, local_plan.edge_index
 
     # gather x_src — always reduce in backward for correct gradients on halo nodes
     x_src_full = sync_tensor(
@@ -561,11 +503,7 @@ def shard_graph_to_local(
         gather_in_fwd=shard_info.src_is_sharded(),
     )
 
-    if local_edge_index is None:
-        x_src_local, edge_index, src_ids = _drop_unconnected_src_nodes(x_src_full, edge_index)
-    else:
-        src_ids, edge_index = local_src_ids, local_edge_index
-        x_src_local = x_src_full[src_ids]
+    x_src_local = x_src_full[src_ids]
 
     # same for conditioning [if cond is not None]
     cond_local = None
@@ -657,34 +595,6 @@ def _sort_edges_1hop_chunks_fast(
         edge_index_list.append(edge_index[:, edge_range])
 
     return edge_attr_list, edge_index_list
-
-
-# connected_src_nodes and therefore x_src_subset is a data-dependent quantity,
-# therefore we cannot use torch.compile on this function.
-@torch._dynamo.disable()
-def _drop_unconnected_src_nodes(x_src: Tensor, edge_index: Adj, in_place: bool = True) -> tuple[Tensor, Adj, Tensor]:
-    """Drop src nodes with no edges and relabel src indices to be contiguous.
-
-    Parameters
-    ----------
-    x_src : Tensor
-        Source node features.
-    edge_index : Adj
-        Edge index (row 0 will be modified in-place if in_place=True).
-    in_place : bool, optional
-        Whether to modify edge_index in-place (default: True).
-        If False, a clone is made before relabeling.
-
-    Returns
-    -------
-    tuple[Tensor, Adj, Tensor]
-        Subset of x_src, relabeled edge_index, indices of connected source nodes.
-    """
-    edge_index = edge_index if in_place else edge_index.clone()
-    connected_src_nodes, edge_index = _relabel_connected_src_nodes(edge_index, x_src.shape[0])
-    x_src_subset = x_src[connected_src_nodes]
-
-    return x_src_subset, edge_index, connected_src_nodes
 
 
 def _relabel_connected_src_nodes(edge_index: Adj, num_src: int) -> tuple[Tensor, Adj]:
