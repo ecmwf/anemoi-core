@@ -192,7 +192,7 @@ projection form is applied.
    layer_kernels:
       processor:
          LayerNorm:
-            _target_: anemoi.models.layers.normalization.TritonConditionalLayerNorm
+            _target_: anemoi.models.layers.normalization.ConditionalLayerNorm
             normalized_shape: ${model.num_channels}
             condition_shape: ${model.noise_injector.noise_channels_dim}
             zero_init: True
@@ -201,12 +201,14 @@ projection form is applied.
 
 In order to condition the latent space on the noise, we need to use a
 different layer norm in the processor, here the
-:class:`anemoi.models.layers.normalization.TritonConditionalLayerNorm`.
-It runs as fused GPU kernels, which are faster than the compiled
-PyTorch version and need no entry under ``compile``.
-:class:`anemoi.models.layers.normalization.ConditionalLayerNorm` computes
-the same in PyTorch and runs on any device. Both have the same
-parameters, so a model trained with one can be loaded with the other.
+:class:`anemoi.models.layers.normalization.ConditionalLayerNorm`.
+
+On GPUs,
+:class:`anemoi.models.layers.normalization.TritonConditionalLayerNorm`
+computes the same in fused Triton kernels, which are faster than the
+compiled PyTorch version and need no entry under ``compile``. Both
+classes have the same parameters, so a model trained with one can be
+loaded with the other.
 
 Changes in training config
 ==========================

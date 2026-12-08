@@ -56,7 +56,7 @@ processor:
   edge_pre_mlp: False
   layer_kernels:
     LayerNorm:
-      _target_: anemoi.models.layers.normalization.TritonConditionalLayerNorm # GPU kernels; ConditionalLayerNorm runs on any device
+      _target_: anemoi.models.layers.normalization.ConditionalLayerNorm
       normalized_shape: ${model.num_channels}
       condition_shape: ${model.noise_injector.noise_channels_dim}
       zero_init: True
@@ -183,6 +183,7 @@ attributes:
 # options (dict): a dict of further options which can be passed to torch.compile
 compile:
   - module: anemoi.models.layers.conv.GraphTransformerConv
+  - module: anemoi.models.layers.normalization.ConditionalLayerNorm
 
 # Bounding configuration
 bounding: #These are applied in order

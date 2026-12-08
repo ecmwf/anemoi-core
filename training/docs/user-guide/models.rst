@@ -456,6 +456,9 @@ config. Below is an example:
      options:
        dynamic: false
        mode: max-autotune
+   - module: anemoi.models.layers.normalization.ConditionalLayerNorm
+     options:
+       dynamic: false
 
 Under the 'compile' keyword, you provide a list of modules. These
 modules will be marked for compilation when the model is built. During

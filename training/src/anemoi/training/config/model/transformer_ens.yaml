@@ -54,7 +54,7 @@ processor:
   gradient_checkpointing: True
   layer_kernels:
     LayerNorm:
-      _target_: anemoi.models.layers.normalization.TritonConditionalLayerNorm # GPU kernels; ConditionalLayerNorm runs on any device
+      _target_: anemoi.models.layers.normalization.ConditionalLayerNorm
       normalized_shape: ${model.num_channels}
       condition_shape: ${model.noise_injector.noise_channels_dim}
       zero_init: True
@@ -178,6 +178,9 @@ compile:
     #options:
       #dynamic: false
       #mode: max-autotune # an example of setting the compilation mode
+  - module: anemoi.models.layers.normalization.ConditionalLayerNorm
+    options:
+      dynamic: false
 
 # Bounding configuration
 bounding: #These are applied in order
