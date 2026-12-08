@@ -470,9 +470,10 @@ class ConditionalLayerNormTriton(torch.autograd.Function):
                 MM_DTYPE=_DTYPES[ctx.matmul_dtype],
                 DOT_PRECISION="ieee" if common["FLOAT64"] else "tf32x3",
                 num_warps=_PARAM_TILES["num_warps"],
-                # Overlapping the loads of one step with the products of the last takes more
-                # shared memory than it saves time here.
-                num_stages=1,
+                # Two stages load the next step while the kernel calculates the current step.
+                # This is faster on Hopper and newer GPUs. On Ampere, the second stage uses
+                # too much shared memory and does not save time.
+                num_stages=2 if torch.cuda.get_device_capability(x.device)[0] >= 9 else 1,
                 **common,
             )
         grad_cond = part_cond.sum(dim=0).to(ctx.cond_dtype)
