@@ -25,6 +25,7 @@ from torch.utils.data import Sampler
 from torchdata.stateful_dataloader.sampler import BatchSampler
 from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
+from anemoi.models.models.base import DatasetFusingStrategy
 from anemoi.training.data.multidataset import MultiDataset
 from anemoi.training.data.readers import DataReader
 from anemoi.training.utils.seeding import SeedContext
@@ -139,11 +140,13 @@ class DataLoadingPolicy(ABC):
         return [frozenset(dataset_names)]
 
     def check_encoder_fusion(self, encoders: Mapping[str, Mapping], dataset_names: Sequence[str]) -> None:
-        """Check that no 'none' encoder can receive several of its source datasets in one batch.
+        """Check that each encoder gets the source datasets its fusing strategy can encode together.
 
         An encoder with ``dataset_fusing_strategy: "none"`` does not fuse, so it may list several
         ``source_datasets`` only if no batch holds more than one of them (e.g. multi-domain
-        training). The model enforces this per batch; this check catches it before the model is built.
+        training). A ``"concat_channels"`` encoder concatenates the channels of its source datasets
+        node by node, so a batch that holds one of them must hold all of them. The model enforces both
+        per batch; this check catches them before the model is built.
 
         Parameters
         ----------
@@ -155,13 +158,27 @@ class DataLoadingPolicy(ABC):
         Raises
         ------
         ValueError
-            If a batch can hold two or more source datasets of a 'none' encoder.
+            If a batch can hold two or more source datasets of a 'none' encoder, or only some of the
+            source datasets of a 'concat_channels' encoder.
         """
         groups = self.co_loaded_datasets(dataset_names)
         for encoder_name, encoder_config in encoders.items():
-            if encoder_config.get("dataset_fusing_strategy", "none") != "none":
-                continue
+            strategy = encoder_config.get("dataset_fusing_strategy", DatasetFusingStrategy.NONE)
             sources = list(encoder_config.get("source_datasets", []))
+            if strategy == DatasetFusingStrategy.CONCAT_CHANNELS:
+                for group in groups:
+                    missing = [name for name in sources if name not in group]
+                    if missing and len(missing) < len(sources):
+                        msg = (
+                            f"Encoder '{encoder_name}' has dataset_fusing_strategy 'concat_channels', which "
+                            f"concatenates the channels of its source datasets {sources} node by node, so every "
+                            "batch must hold all of them; with "
+                            f"{type(self).__name__} a batch of {sorted(group)} lacks {missing}."
+                        )
+                        raise ValueError(msg)
+                continue
+            if strategy != DatasetFusingStrategy.NONE:
+                continue
             for group in groups:
                 together = [name for name in sources if name in group]
                 if len(together) > 1:
