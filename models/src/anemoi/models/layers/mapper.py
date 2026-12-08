@@ -213,7 +213,7 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
         shard_strategy : str, optional
             Strategy to shard tensors, by default "edges"
         graph_attention_backend: str, by default "triton"
-            Backend to use for graph transformer conv, options are "triton" and "pyg"
+            Backend to use for graph transformer conv, options are "triton", "triton_folded_edges" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         """
@@ -557,7 +557,7 @@ class GraphTransformerForwardMapper(GraphTransformerBaseMapper):
         shard_strategy : str, optional
             Strategy to shard tensors, by default "edges"
         graph_attention_backend: str, by default "triton"
-            Backend to use for graph transformer conv, options are "triton" and "pyg"
+            Backend to use for graph transformer conv, options are "triton", "triton_folded_edges" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         """
@@ -681,7 +681,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         shard_strategy : str, optional
             Strategy to shard tensors, by default "edges"
         graph_attention_backend: str, by default "triton"
-            Backend to use for graph transformer conv, options are "triton" and "pyg"
+            Backend to use for graph transformer conv, options are "triton", "triton_folded_edges" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         """

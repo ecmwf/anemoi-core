@@ -828,3 +828,92 @@ def test_GraphTransformerMapperBlock_forward_backward(init_mapper, mapper_block)
         assert param.grad.shape == param.shape, (
             f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
         )
+
+
+def _dst_sorted_edges(n_src: int, n_dst: int, num_edges: int, generator: torch.Generator) -> torch.Tensor:
+    """Random edges sorted by destination; the last three destination nodes have none."""
+    edge_index = torch.stack(
+        (
+            torch.randint(0, n_src, (num_edges,), generator=generator),
+            torch.randint(0, n_dst - 3, (num_edges,), generator=generator),
+        )
+    )
+    edge_index = torch.unique(edge_index, dim=1)  # no repeated edges
+    return edge_index[:, torch.argsort(edge_index[1], stable=True)]
+
+
+def _graph_transformer_block(kind: str, backend: str, shard_strategy: str, edge_pre_mlp: bool, edge_dim: int):
+    block_class = GraphTransformerProcessorBlock if kind == "processor" else GraphTransformerMapperBlock
+    return block_class(
+        in_channels=64,
+        hidden_dim=96,
+        out_channels=64,
+        edge_dim=edge_dim,
+        layer_kernels=load_layer_kernels(),
+        num_heads=4,
+        qk_norm=True,
+        graph_attention_backend=backend,
+        edge_pre_mlp=edge_pre_mlp,
+        shard_strategy=shard_strategy,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("num_chunks", [1, 3], ids=["whole", "inference_chunks"])
+@pytest.mark.parametrize("edge_pre_mlp", [False, True], ids=["linear_edges", "edge_pre_mlp"])
+@pytest.mark.parametrize("shard_strategy", ["edges", "heads"])
+@pytest.mark.parametrize("kind", ["processor", "mapper"])
+def test_graph_transformer_block_folded_edges_matches_triton(
+    kind, shard_strategy, edge_pre_mlp, num_chunks, monkeypatch
+):
+    """The folded-edge backend gives the outputs and gradients of the plain Triton backend for the same weights."""
+    from anemoi.models.triton.utils import is_triton_available
+
+    if not torch.cuda.is_available() or not is_triton_available():
+        pytest.skip("needs CUDA and Triton")
+    if num_chunks > 1 and kind == "mapper":
+        pytest.skip("only the processor chunks its edges at inference")
+
+    device = torch.device("cuda")
+    generator = torch.Generator().manual_seed(0)
+    edge_dim = 11
+    n_src, n_dst = (50, 50) if kind == "processor" else (70, 40)
+    edge_index = _dst_sorted_edges(n_src, n_dst, 400, generator).to(device)
+    num_edges = edge_index.shape[1]
+
+    torch.manual_seed(0)
+    plain = _graph_transformer_block(kind, "triton", shard_strategy, edge_pre_mlp, edge_dim).to(device)
+    folded = _graph_transformer_block(kind, "triton_folded_edges", shard_strategy, edge_pre_mlp, edge_dim).to(device)
+    folded.load_state_dict(plain.state_dict())
+    monkeypatch.setattr(anemoi.models.layers.block, "NUM_CHUNKS_INFERENCE_PROCESSOR", num_chunks)
+    if num_chunks > 1:
+        plain.eval()
+        folded.eval()
+
+    x_src = torch.randn(n_src, 64, generator=generator).to(device)
+    x_dst = torch.randn(n_dst, 64, generator=generator).to(device)
+    edge_attr = torch.randn(num_edges, edge_dim, generator=generator).to(device)
+    target = torch.randn(n_dst, 64, generator=generator).to(device)
+
+    results = []
+    for block in (plain, folded):
+        inputs = [t.clone().requires_grad_() for t in (x_src, x_dst, edge_attr)]
+        if kind == "processor":
+            shard_info = GraphShardInfo(nodes=None, edges=None)
+            out, _ = block(inputs[1], inputs[2], edge_index, shard_info, batch_size=1, size=n_dst)
+            inputs = inputs[1:]
+        else:
+            shard_info = BipartiteGraphShardInfo(src_nodes=None, dst_nodes=None, edges=None)
+            (_, out), _ = block(
+                (inputs[0], inputs[1]), inputs[2], edge_index, shard_info, batch_size=1, size=(n_src, n_dst)
+            )
+        (out * target).sum().backward()
+        grads = [t.grad for t in inputs] + [p.grad for p in block.parameters()]
+        results.append((out.detach(), grads))
+
+    (plain_out, plain_grads), (folded_out, folded_grads) = results
+    torch.testing.assert_close(folded_out, plain_out, atol=2e-5, rtol=2e-5)
+    names = ["x_dst", "edge_attr"] if kind == "processor" else ["x_src", "x_dst", "edge_attr"]
+    names += [name for name, _ in plain.named_parameters()]
+    for name, folded_grad, plain_grad in zip(names, folded_grads, plain_grads, strict=True):
+        torch.testing.assert_close(folded_grad, plain_grad, atol=1e-4, rtol=1e-4, msg=lambda m, n=name: f"{n}: {m}")

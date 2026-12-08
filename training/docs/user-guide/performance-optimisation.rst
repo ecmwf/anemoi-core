@@ -388,6 +388,21 @@ However it requires the 'triton' library to be installed. On AMD systems
 the library is called 'pytorch-triton-rocm'. Triton is not officially
 supported on CPUs.
 
+The 'triton_folded_edges' backend uses less memory and is faster, most
+of all on graphs with many edges per node. The 'triton' backend projects
+the few attributes of every edge to a full-width edge embedding, one per
+layer, and stores it and its gradient for every edge. The
+'triton_folded_edges' backend applies that projection to the per-node
+inputs and outputs of the attention, so only the raw edge attributes are
+read and stored per edge. It also sends only these raw attributes
+between GPUs when the model is sharded. The weights are the same as for the
+other backends, so a checkpoint trained with one backend runs with any
+of them:
+
+.. code::
+
+   model.processor.graph_attention_backend: "triton_folded_edges"
+
 .. note::
 
    The attention backend for both the Transformer and GraphTransformer
@@ -406,7 +421,7 @@ supported on CPUs.
    The override is applied once on the first forward pass. Valid values
    are the same as the corresponding config options (e.g.
    ``triton_attention``, ``flash_attention``, ``scaled_dot_product_attention`` for the
-   Transformer; ``triton``, ``pyg`` for the GraphTransformer).
+   Transformer; ``triton``, ``triton_folded_edges``, ``pyg`` for the GraphTransformer).
 
 Compiling
 =========

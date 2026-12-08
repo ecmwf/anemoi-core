@@ -52,6 +52,7 @@ from anemoi.utils.config import DotDict
 
 if is_triton_available():
     from anemoi.models.triton.gt import graph_transformer_attention_conv
+    from anemoi.models.triton.gt_folded import graph_transformer_folded_attention_conv
 
 LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +61,11 @@ NUM_CHUNKS_INFERENCE = int(os.environ.get("ANEMOI_INFERENCE_NUM_CHUNKS", "1"))
 NUM_CHUNKS_INFERENCE_PROCESSOR = int(os.environ.get("ANEMOI_INFERENCE_NUM_CHUNKS_PROCESSOR", NUM_CHUNKS_INFERENCE))
 # Change attention implementation during inference runtime
 ATTENTION_BACKEND = os.environ.get("ANEMOI_INFERENCE_GRAPHTRANSFORMER_ATTENTION_BACKEND", "")
+
+# Backends of the graph transformer attention. "triton_folded_edges" applies the edge projection
+# per node inside the Triton kernel, so the edges carry only their raw attributes; see
+# anemoi.models.triton.gt_folded. All three give the same result for the same weights.
+GRAPH_ATTENTION_BACKENDS = ("triton", "triton_folded_edges", "pyg")
 
 
 class BaseBlock(nn.Module, ABC):
@@ -569,7 +575,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             A dict of layer implementations e.g. layer_kernels.Linear = "torch.nn.Linear"
             Defined in config/models/<model>.yaml
         graph_attention_backend: str, by default "triton"
-            Backend to use for graph transformer conv, options are "triton" and "pyg"
+            Backend to use for graph transformer conv, options are "triton", "triton_folded_edges" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         """
@@ -644,11 +650,9 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             )
             self.graph_attention_backend = ATTENTION_BACKEND
 
-        assert self.graph_attention_backend in [
-            "triton",
-            "pyg",
-        ], (
-            f"Backend '{self.graph_attention_backend}' not supported for GraphTransformerBlock, valid options are 'triton' and 'pyg'"
+        assert self.graph_attention_backend in GRAPH_ATTENTION_BACKENDS, (
+            f"Backend '{self.graph_attention_backend}' not supported for GraphTransformerBlock, "
+            f"valid options are {GRAPH_ATTENTION_BACKENDS}"
         )
 
         if not is_triton_available():
@@ -660,8 +664,27 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         if self.graph_attention_backend == "triton":
             LOGGER.info(f"{self.__class__.__name__} using triton graph attention backend.")
             self.conv = graph_transformer_attention_conv
+        elif self.graph_attention_backend == "triton_folded_edges":
+            LOGGER.info(f"{self.__class__.__name__} using triton graph attention backend with folded edges.")
+            self.conv = graph_transformer_folded_attention_conv
         else:
             self.conv = GraphTransformerConv(out_channels=self.out_channels_conv)
+
+    @property
+    def folds_edge_projection(self) -> bool:
+        """Whether the attention kernel applies the edge projection itself.
+
+        If so, the edges passed to the attention keep their raw attributes (one row of
+        ``edge_dim`` numbers per edge, shared by all heads) and ``lin_edge`` is applied per node
+        inside :func:`graph_transformer_folded_attention_conv`.
+        """
+        return self.graph_attention_backend == "triton_folded_edges"
+
+    def edge_projection(self, heads: slice) -> tuple[Tensor, Tensor]:
+        """Weight (heads, channels, edge_dim) and bias (heads, channels) of ``lin_edge`` for the given heads."""
+        weight = self.lin_edge.weight.view(self.num_heads, self.out_channels_conv, -1)[heads]
+        bias = self.lin_edge.bias.view(self.num_heads, self.out_channels_conv)[heads]
+        return weight, bias
 
     def run_node_dst_mlp(self, x, **layer_kwargs):
         return self.node_dst_mlp(self.layer_norm_mlp_dst(x, **layer_kwargs))
@@ -671,12 +694,20 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         x: OptPairTensor,
         edge_attr: Tensor,
     ):
+        # Check once at runtime if 'ANEMOI_INFERENCE_GRAPHTRANSFORMER_ATTENTION_BACKEND' env var has been set and
+        # update the backend if so. This happens before the edges are built, because their shape depends on it.
+        if ATTENTION_BACKEND != "" and not self._attention_backend_applied:
+            self.set_attention_function()
+            self._attention_backend_applied = True
+
         x_src, x_dst = x if isinstance(x, tuple) else (x, x)
 
         query = self.lin_query(x_dst)
         key = self.lin_key(x_src)
         value = self.lin_value(x_src)
-        edges = self.lin_edge(self.edge_pre_mlp(edge_attr))
+        edges = self.edge_pre_mlp(edge_attr)
+        if not self.folds_edge_projection:
+            edges = self.lin_edge(edges)
 
         return query, key, value, edges
 
@@ -687,15 +718,19 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         value: Tensor,
         edges: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        query, key, value, edges = (
+        query, key, value = (
             einops.rearrange(
                 t,
                 "nodes (heads vars) -> nodes heads vars",
                 heads=self.num_heads,
                 vars=self.out_channels_conv,
             )
-            for t in (query, key, value, edges)
+            for t in (query, key, value)
         )
+        if not self.folds_edge_projection:
+            edges = einops.rearrange(
+                edges, "edges (heads vars) -> edges heads vars", heads=self.num_heads, vars=self.out_channels_conv
+            )
         return query, key, value, edges
 
     def _apply_qk_norm(self, query: Tensor, key: Tensor) -> tuple[Tensor, Tensor]:
@@ -727,6 +762,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             edge_index,
             size,
             num_chunks,
+            heads=slice(0, self.num_heads),
             edges_are_dst_sorted=edges_are_dst_sorted,
         )
 
@@ -742,13 +778,17 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         batch_size: int,
         model_comm_group: Optional[ProcessGroup] = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, ShardSizes]:
-        """Shards qkv and edges along head dimension using all_to_all_transpose."""
+        """Shards qkv and edges along head dimension using all_to_all_transpose.
+
+        Raw edge attributes (see :attr:`folds_edge_projection`) are shared by all heads, so every
+        rank gathers all of them instead.
+        """
         if model_comm_group is not None:
             assert model_comm_group.size() == 1 or batch_size == 1, (
                 "Only batch size of 1 is supported when model is sharded across GPUs"
             )
 
-        query, key, value, edges = (
+        query, key, value = (
             einops.rearrange(
                 t,
                 "(batch grid) (heads vars) -> batch heads grid vars",
@@ -756,7 +796,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
                 vars=self.out_channels_conv,
                 batch=batch_size,
             )
-            for t in (query, key, value, edges)
+            for t in (query, key, value)
         )
 
         head_shard_sizes = get_shard_sizes(query, -3, model_comm_group)
@@ -764,13 +804,34 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         query = all_to_all_transpose(query, -3, head_shard_sizes, -2, shard_info.dst_nodes, model_comm_group)
         key = all_to_all_transpose(key, -3, head_shard_sizes, -2, shard_info.src_nodes, model_comm_group)
         value = all_to_all_transpose(value, -3, head_shard_sizes, -2, shard_info.src_nodes, model_comm_group)
-        edges = all_to_all_transpose(edges, -3, head_shard_sizes, -2, shard_info.edges, model_comm_group)
 
-        query, key, value, edges = (
-            einops.rearrange(t, "batch heads grid vars -> (batch grid) heads vars") for t in (query, key, value, edges)
+        if self.folds_edge_projection:
+            # Each rank adds the gradient of its own heads, so the backward pass sums over ranks.
+            edges = sync_tensor(edges, 0, shard_info.edges, model_comm_group)
+        else:
+            edges = einops.rearrange(
+                edges,
+                "(batch grid) (heads vars) -> batch heads grid vars",
+                heads=self.num_heads,
+                vars=self.out_channels_conv,
+                batch=batch_size,
+            )
+            edges = all_to_all_transpose(edges, -3, head_shard_sizes, -2, shard_info.edges, model_comm_group)
+            edges = einops.rearrange(edges, "batch heads grid vars -> (batch grid) heads vars")
+
+        query, key, value = (
+            einops.rearrange(t, "batch heads grid vars -> (batch grid) heads vars") for t in (query, key, value)
         )
 
         return query, key, value, edges, head_shard_sizes
+
+    def _local_heads(self, head_shard_sizes: ShardSizes, model_comm_group: Optional[ProcessGroup]) -> slice:
+        """Heads held by this rank after :meth:`shard_qkve_heads`."""
+        if not model_is_distributed(model_comm_group):
+            return slice(0, self.num_heads)
+        rank = model_comm_group.rank()
+        first = sum(head_shard_sizes[:rank])
+        return slice(first, first + head_shard_sizes[rank])
 
     def _forward_heads_sharded_attention(
         self,
@@ -799,6 +860,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             edge_index,
             size,
             num_chunks,
+            heads=self._local_heads(head_shard_sizes, model_comm_group),
             edges_are_dst_sorted=edges_are_dst_sorted,
         )
 
@@ -812,29 +874,24 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         edges: Tensor,
         edge_index: Adj,
         size: Union[int, tuple[int, int]],
+        heads: slice,
         edges_are_dst_sorted: bool = True,
     ) -> Tensor:
         # self.conv requires size to be a tuple
         conv_size = (size, size) if isinstance(size, int) else size
 
-        # Check once at runtime if 'ANEMOI_INFERENCE_GRAPHTRANSFORMER_ATTENTION_BACKEND' env var has been set and update backend if so
-        if ATTENTION_BACKEND != "" and not self._attention_backend_applied:
-            self.set_attention_function()
-            self._attention_backend_applied = True
+        if self.graph_attention_backend == "pyg":
+            return self.conv(query, key, value, edges, edge_index, conv_size)
 
-        if self.graph_attention_backend == "triton":
-            csc, perm, reverse = edge_index_to_csc(
-                edge_index, num_nodes=conv_size, reverse=True, edges_are_dst_sorted=edges_are_dst_sorted
-            )
+        csc, perm, reverse = edge_index_to_csc(
+            edge_index, num_nodes=conv_size, reverse=True, edges_are_dst_sorted=edges_are_dst_sorted
+        )
+        if perm is not None:
+            edges = edges.index_select(0, perm)
 
-            if perm is not None:
-                edges = edges.index_select(0, perm)
-
-            args_conv = (edges, csc, reverse)
-        else:
-            args_conv = (edges, edge_index, conv_size)
-
-        return self.conv(query, key, value, *args_conv)
+        if self.folds_edge_projection:
+            return self.conv(query, key, value, edges, *self.edge_projection(heads), csc, reverse)
+        return self.conv(query, key, value, edges, csc, reverse)
 
     def attention_block(
         self,
@@ -845,6 +902,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         edge_index: Adj,
         size: Union[int, tuple[int, int]],
         num_chunks: int,
+        heads: slice,
         edges_are_dst_sorted: bool = True,
     ) -> Tensor:
         # split 1-hop edges into chunks, compute self.conv chunk-wise
@@ -866,6 +924,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
                     edges=edge_attr_list[i],
                     edge_index=edge_index_list[i],
                     size=size,
+                    heads=heads,
                     edges_are_dst_sorted=edges_are_dst_sorted,
                 )
         else:
@@ -876,6 +935,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
                 edges=edges,
                 edge_index=edge_index,
                 size=size,
+                heads=heads,
                 edges_are_dst_sorted=edges_are_dst_sorted,
             )
 
@@ -960,7 +1020,7 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
         shard_strategy: str, by default "edges"
             Strategy to shard tensors
         graph_attention_backend: str, by default "triton"
-            Backend to use for graph transformer conv, options are "triton" and "pyg"
+            Backend to use for graph transformer conv, options are "triton", "triton_folded_edges" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         """
@@ -1120,7 +1180,7 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
         shard_strategy: str, by default "edges"
             Strategy to shard tensors, options are "edges" and "heads"
         graph_attention_backend: str, by default "triton"
-            Backend to use for graph transformer conv, options are "triton" and "pyg"
+            Backend to use for graph transformer conv, options are "triton", "triton_folded_edges" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         """

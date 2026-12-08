@@ -37,7 +37,7 @@ processor:
   cpu_offload: ${model.cpu_offload}
   gradient_checkpointing: True
   layer_kernels: ${model.layer_kernels}
-  graph_attention_backend: "triton"  # Options: "triton", "pyg"
+  graph_attention_backend: "triton"  # Options: "triton", "triton_folded_edges", "pyg"
   edge_pre_mlp: False
 
 encoders:
@@ -60,7 +60,7 @@ encoders:
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}
       shard_strategy: "edges"
-      graph_attention_backend: "triton"  # Options: "triton", "pyg"
+      graph_attention_backend: "triton"  # Options: "triton", "triton_folded_edges", "pyg"
       edge_pre_mlp: False
   regional: # user-defined key. It will appear in the state-dict
     source_datasets: [ "cerra" ]
@@ -81,7 +81,7 @@ encoders:
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}
       shard_strategy: "edges"
-      graph_attention_backend: "triton"  # Options: "triton", "pyg"
+      graph_attention_backend: "triton"  # Options: "triton", "triton_folded_edges", "pyg"
       edge_pre_mlp: False
 
 latent_aggregator:
@@ -106,7 +106,7 @@ decoders:
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}
       shard_strategy: "edges"
-      graph_attention_backend: "triton"  # Options: "triton", "pyg"
+      graph_attention_backend: "triton"  # Options: "triton", "triton_folded_edges", "pyg"
       edge_pre_mlp: False
   regional: # user-defined key. It will appear in the state-dict
     target_datasets: [ "cerra" ]
@@ -126,7 +126,7 @@ decoders:
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}
       shard_strategy: "edges"
-      graph_attention_backend: "triton"  # Options: "triton", "pyg"
+      graph_attention_backend: "triton"  # Options: "triton", "triton_folded_edges", "pyg"
       edge_pre_mlp: False
 
 

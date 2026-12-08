@@ -38,7 +38,7 @@ processor:
   gradient_checkpointing: True
   layer_kernels: ${model.layer_kernels}
   shard_strategy: "edges"
-  graph_attention_backend: "triton"  # Options: "triton", "pyg"
+  graph_attention_backend: "triton"  # Options: "triton", "triton_folded_edges", "pyg"
   edge_pre_mlp: False
 
 encoders:
@@ -61,7 +61,7 @@ encoders:
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}
       shard_strategy: "edges"
-      graph_attention_backend: "triton"  # Options: "triton", "pyg"
+      graph_attention_backend: "triton"  # Options: "triton", "triton_folded_edges", "pyg"
       edge_pre_mlp: False
 
 
@@ -87,7 +87,7 @@ decoders:
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}
       shard_strategy: "edges"
-      graph_attention_backend: "triton"  # Options: "triton", "pyg"
+      graph_attention_backend: "triton"  # Options: "triton", "triton_folded_edges", "pyg"
       edge_pre_mlp: False
 
 
