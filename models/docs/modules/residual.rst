@@ -90,21 +90,23 @@ residual connection, so the model output is used as it is.
            step: -1
          cerra: null
 
-Only datasets that the model both encodes and decodes get a residual
-connection: it is computed from the dataset's input and added to its
-output. An entry for a dataset that is only encoded or only decoded is
-not built, and a warning is logged. An entry for a name that is not one
-of the model's datasets raises an error. With ``condition_on_residual``,
-the ensemble model needs a residual connection for every dataset it
-decodes.
+Only datasets whose residual connection the model uses get one. Most
+models compute it from the dataset's input and add it to the dataset's
+output, so the dataset must be both encoded and decoded. An entry for
+any other dataset is not built, and a warning is logged. An entry for a
+name that is not one of the model's datasets raises an error. With
+``condition_on_residual``, the ensemble model needs a residual
+connection for every dataset it decodes.
 
 The tendency model does not add the residual connection to its output.
-It predicts the change from a reference state, and the residual
-connection gives that state: ``SkipConnection`` the latest input state,
-``TruncatedConnection`` a smoothed one. So the tendency model needs a
-residual connection for every dataset it predicts, and it raises an
-error when one is missing. It can only predict datasets it also
-encodes, because the reference state comes from the dataset's input.
+It predicts the change from a reference state, which the residual
+connection of the reference dataset builds from that dataset's input:
+``SkipConnection`` the latest input state, ``TruncatedConnection`` a
+smoothed one. Each predicted dataset is its own reference by default,
+and ``model.tendency_reference`` can name another dataset, such as the
+low-resolution input of a downscaler. So the tendency model builds the
+residual connection of every reference dataset, which it must encode,
+and raises an error when one is missing.
 
 ``TruncatedConnection`` supports two modes, both via the
 ``truncation_config`` key:

@@ -81,6 +81,24 @@ def _second_blocks(joined: torch.Tensor, first_sizes: Sequence[int], second_size
     return torch.cat(joined.split(sizes)[1::2], dim=0)
 
 
+def _same_points(first: torch.Tensor, second: torch.Tensor, atol: float = 1e-5) -> bool:
+    """Whether two ``(num_nodes, 2)`` sets of (latitude, longitude) radians are the same points, node by node.
+
+    The points are compared as unit vectors, so longitudes that differ by a full turn, and any longitude
+    at a pole, are the same point.
+    """
+    if first.shape != second.shape:
+        return False
+
+    def unit_vectors(coordinates: torch.Tensor) -> torch.Tensor:
+        latitudes, longitudes = coordinates.double().unbind(-1)
+        return torch.stack(
+            [latitudes.cos() * longitudes.cos(), latitudes.cos() * longitudes.sin(), latitudes.sin()], dim=-1
+        )
+
+    return torch.allclose(unit_vectors(first), unit_vectors(second), rtol=0, atol=atol)
+
+
 class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
     """Encoder-processor-decoder model conditioned on diffusion noise level or flow-matching time."""
 
@@ -181,7 +199,8 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
         A gridded dataset has the same nodes at input and target time, so each row holds both:
         ``[history | noisy target | coordinates | ...]``. A tabular dataset has different nodes, so
         each ``(sample, member)`` block holds its history rows, ``[history | 0 | ... | flag 0]``,
-        followed by its noisy-target rows, ``[0 | noisy target | ... | flag 1]``.
+        followed by its noisy-target rows, ``[0 | noisy target | ... | flag 1]``. The coordinates are
+        left out for a dataset that a 'concat_channels' encoder concatenates to the rows of an earlier source dataset.
         """
         assert dataset_name is not None, "dataset_name must be provided when using multiple datasets."
 
@@ -197,7 +216,9 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             flag = None
 
         grid_shard_sizes = nodes.shard_sizes
-        inputs = [values, latlons_to_sincos(nodes.coordinates)]
+        inputs = [values]
+        if self._with_coordinates(dataset_name):
+            inputs.append(latlons_to_sincos(nodes.coordinates))
         dynamic_node_attributes = self._encode_dynamic_node_attributes(dataset_name, nodes)
         if dynamic_node_attributes is not None:
             inputs.append(dynamic_node_attributes.to(device=values.device, dtype=values.dtype))
@@ -847,7 +868,22 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
 
 
 class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
-    """Transport model that predicts tendencies and converts them back to state fields."""
+    """Transport model that predicts tendencies and converts them back to state fields.
+
+    A tendency is the change of a predicted dataset against a reference state. By default the
+    reference is the dataset's own latest input. ``model.tendency_reference`` can name another
+    dataset for it (``{<predicted dataset>: <reference dataset>}``), such as a low-resolution
+    dataset projected onto the predicted dataset's grid by a spatial preprocessor. The reference
+    is built from that dataset's input by its own residual connection (``model.residual``), and
+    the predicted dataset's outputs that the reference dataset has as inputs under the same name
+    are learned as tendencies (:meth:`tendency_variables`). The other outputs are learned as states.
+
+    ``model.state_variables`` (``{<predicted dataset>: [<variable>, ...]}``) lists outputs that would
+    otherwise be tendencies but are learned as states, such as precipitation. A dataset that is its
+    own reference may only list prognostic variables (its diagnostics are states anyway). A dataset
+    with a reference from another dataset has no prognostic variables, and each of its outputs is
+    either an input of the reference dataset or listed in ``model.state_variables``.
+    """
 
     prediction_mode: ClassVar[str] = "tendency"
 
@@ -865,6 +901,24 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         model_config = DotDict(model_config)
 
         self.condition_on_residual = model_config.condition_on_residual
+        configured_references = dict(model_config.get("tendency_reference") or {})
+        self._configured_references = configured_references
+        other_references = {target: ref for target, ref in configured_references.items() if ref != target}
+        configured_states = dict(model_config.get("state_variables") or {})
+        if self.condition_on_residual and other_references:
+            msg = (
+                "condition_on_residual reads a dataset's own residual connection, so it cannot be combined with "
+                f"tendency references from other datasets ({other_references})."
+            )
+            raise ValueError(msg)
+        objective = model_config.model.transport.objective
+        if objective == "flow_matching" and other_references:
+            msg = (
+                "model.model.transport.objective 'flow_matching' is not supported with tendency references from "
+                f"other datasets ({other_references}) until it is tested; use 'edm_diffusion'."
+            )
+            raise ValueError(msg)
+
         super().__init__(
             model_config=model_config,
             static_graph_data=static_graph_data,
@@ -874,30 +928,212 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             n_step_input=n_step_input,
             n_step_output=n_step_output,
         )
-        self._check_tendency_references()
 
-    def _check_tendency_references(self) -> None:
-        """Check that every predicted dataset has a reference state for its tendency.
+        self._check_predicted_datasets("model.tendency_reference", configured_references)
+        self.state_variables = self._resolve_state_variables(configured_states, configured_references)
+        self.tendency_reference = self._resolve_tendency_reference(configured_references)
+        for target, reference in self.tendency_reference.items():
+            tendencies = self.tendency_variables(target)
+            states = [name for name in self.data_indices[target].model.output.ordered_names if name not in tendencies]
+            LOGGER.info(
+                "Dataset '%s' learns %s as tendencies against '%s' and %s as states.",
+                target,
+                tendencies,
+                reference,
+                states,
+            )
 
-        The reference state is the dataset's latest input passed through its residual connection (see
-        :meth:`reference_state`), so a predicted dataset needs to be encoded and to have a residual connection.
+    def _uses_residual(self, dataset_name: str) -> bool:
+        """Whether the model uses the residual connection of ``dataset_name``.
+
+        The residual connection of a dataset builds the tendency reference of the predicted datasets that
+        take it from this dataset, by default each predicted dataset itself (``model.tendency_reference``).
+        It is computed from the dataset's input, so the dataset must be encoded.
         """
-        not_encoded = [name for name in self.target_datasets if name not in self.input_datasets]
-        if not_encoded:
-            msg = (
-                f"The tendency model cannot predict datasets {not_encoded}, which it does not encode: they have "
-                "no input state for the tendency to be measured from."
-            )
-            raise ValueError(msg)
+        references = {self._configured_references.get(target, target) for target in self.target_datasets}
+        return dataset_name in self.input_datasets and dataset_name in references
 
-        missing = [name for name in self.target_datasets if name not in self.residual]
-        if missing:
-            msg = (
-                f"The tendency model needs a residual connection for datasets {missing}: it gives the reference "
-                "state the tendency is measured from. Configure one under model.residual.datasets, e.g. "
-                "anemoi.models.layers.residual.SkipConnection to measure from the latest input state."
+    def _check_predicted_datasets(self, option: str, configured: Mapping) -> None:
+        """Check that the keys of the per-dataset ``option`` are datasets the model predicts."""
+        unknown_targets = sorted(set(configured) - set(self.target_datasets))
+        if unknown_targets:
+            raise ValueError(
+                f"{option} names datasets the model does not predict: {unknown_targets}. "
+                f"Predicted datasets: {self.target_datasets}."
             )
-            raise ValueError(msg)
+
+    def _resolve_state_variables(
+        self, configured_states: Mapping[str, list[str]], configured_references: Mapping[str, str]
+    ) -> dict[str, list[str]]:
+        """Outputs of every predicted dataset learned as states instead of tendencies.
+
+        A dataset that is its own reference may only list prognostic variables: those are the ones it
+        would otherwise learn as tendencies.
+        """
+        self._check_predicted_datasets("model.state_variables", configured_states)
+        states = {}
+        for target in self.target_datasets:
+            listed = list(configured_states.get(target) or [])
+            outputs = list(self.data_indices[target].model.output.ordered_names)
+            not_outputs = [name for name in listed if name not in outputs]
+            if not_outputs:
+                raise ValueError(
+                    f"model.state_variables.{target} lists {not_outputs}, which are not outputs of '{target}' "
+                    f"({outputs})."
+                )
+            if configured_references.get(target, target) == target:
+                not_prognostic = [name for name in listed if name not in self.data_indices[target].prognostic]
+                if not_prognostic:
+                    raise ValueError(
+                        f"model.state_variables.{target} lists {not_prognostic}, which '{target}' does not learn as "
+                        "tendencies: a dataset that is its own reference learns only its prognostic variables as "
+                        "tendencies, and its other outputs as states anyway."
+                    )
+            states[target] = [name for name in outputs if name in listed]
+        return states
+
+    def _resolve_tendency_reference(self, configured_references: Mapping[str, str]) -> dict[str, str]:
+        """Return the reference dataset of every predicted dataset, checking the configured ones.
+
+        Needs :attr:`state_variables`. The keys of ``configured_references`` are checked in ``__init__``.
+        """
+        references = {target: configured_references.get(target, target) for target in self.target_datasets}
+        for target, reference in references.items():
+            if reference not in self.data_indices:
+                raise ValueError(
+                    f"Dataset '{target}' takes its tendency reference from '{reference}', which is not a dataset "
+                    f"of the model ({list(self.data_indices)})."
+                )
+            if reference not in self.input_datasets:
+                raise ValueError(
+                    f"Dataset '{target}' takes its tendency reference from '{reference}', which the model does not "
+                    "encode, so it has no input to build the reference from."
+                )
+            if reference not in self.residual:
+                raise ValueError(
+                    f"Dataset '{target}' takes its tendency reference from '{reference}', which needs a residual "
+                    f"connection: add model.residual.datasets.{reference}, e.g. "
+                    "anemoi.models.layers.residual.SkipConnection to build it from the latest input state."
+                )
+            if reference == target:
+                continue
+            prognostic = list(self.data_indices[target].prognostic)
+            if prognostic:
+                raise ValueError(
+                    f"Dataset '{target}' takes its tendency reference from '{reference}', so it cannot have "
+                    f"prognostic variables {prognostic}: they would feed the target into the model as an input. "
+                    f"Declare the inputs of '{target}' as forcings and its outputs as diagnostics (a variable that "
+                    "is in neither list is prognostic by default)."
+                )
+            reference_inputs = set(self.data_indices[reference].model.input.ordered_names)
+            unassigned = [
+                name
+                for name in self.data_indices[target].model.output.ordered_names
+                if name not in reference_inputs and name not in self.state_variables[target]
+            ]
+            if unassigned:
+                raise ValueError(
+                    f"Dataset '{target}' takes its tendency reference from '{reference}', but the outputs "
+                    f"{unassigned} of '{target}' are not inputs of '{reference}', so they cannot be learned as "
+                    f"tendencies: list them in model.state_variables.{target} to learn them as states."
+                )
+            if not self.tendency_variables(target, reference):
+                raise ValueError(
+                    f"Dataset '{target}' takes its tendency reference from '{reference}', but none of its outputs "
+                    f"is learned as a tendency against '{reference}'."
+                )
+            self._check_reference_steps(target, reference)
+            self._check_reference_grid(target, reference)
+        return references
+
+    def _check_reference_grid(self, target: str, reference: str) -> None:
+        """Check that the graph nodes of ``target`` and its reference ``reference`` are the same points.
+
+        The tendency is taken node by node, so the reference must sit on the target grid, e.g. on the
+        output grid of its spatial processor. Checked for every encoder fusing strategy.
+        """
+        if not (self.is_dataset_static.get(target, True) and self.is_dataset_static.get(reference, True)):
+            return
+        target_coordinates = self.graph_geometry.coordinates(target)
+        reference_coordinates = self.graph_geometry.coordinates(reference)
+        prefix = f"Dataset '{target}' takes its tendency reference from '{reference}'"
+        if reference_coordinates.shape[0] != target_coordinates.shape[0]:
+            raise ValueError(
+                f"{prefix}, but the graph has {reference_coordinates.shape[0]} nodes for '{reference}' and "
+                f"{target_coordinates.shape[0]} nodes for '{target}'. Build the '{reference}' node set on the "
+                f"grid of '{target}', e.g. on the output grid of its spatial processor."
+            )
+        if not _same_points(reference_coordinates, target_coordinates):
+            raise ValueError(
+                f"{prefix}, but the graph nodes of '{reference}' and '{target}' are not the same points. Build "
+                f"the '{reference}' node set on the grid of '{target}', in the same order, e.g. on the output "
+                "grid of its spatial processor."
+            )
+
+    def check_reference_alignment(self, dataset_name: str, state: "Source", reference: "Source") -> None:
+        """Check that ``reference`` lines up with ``state`` node by node before one is taken from the other.
+
+        Equal shard sizes matter most: a projector and a reader splitting the same grid differently across
+        ranks would misalign the grid points without any shape error.
+        """
+        if state.is_tabular or reference.is_tabular:
+            return
+        prefix = f"The tendency reference of dataset '{dataset_name}' (from '{self.tendency_reference[dataset_name]}')"
+        if reference.grid_size != state.grid_size:
+            raise ValueError(f"{prefix} has {reference.grid_size} grid points, but the target has {state.grid_size}.")
+        reference_shards = None if reference.shard_sizes is None else list(reference.shard_sizes)
+        state_shards = None if state.shard_sizes is None else list(state.shard_sizes)
+        if reference_shards != state_shards:
+            raise ValueError(
+                f"{prefix} is split across ranks with shard sizes {reference_shards}, but the target with "
+                f"{state_shards}, so their grid points do not line up."
+            )
+
+    def _check_reference_steps(self, target: str, reference: str) -> None:
+        """Check that each output step of ``target`` has a step of the reference from another dataset.
+
+        The two datasets describe the same times, so output step i is taken against input step i of the
+        reference dataset. With several output steps this needs a residual connection that pairs the steps
+        (``SkipConnection`` with ``step: matching``) and as many reference input steps as output steps.
+        """
+        n_step_output = self.n_step_output[target]
+        n_step_reference = self.n_step_input[reference]
+        if self.residual[reference].pairs_output_steps:
+            if n_step_reference != n_step_output:
+                raise ValueError(
+                    f"Dataset '{target}' takes output step i against input step i of '{reference}', but has "
+                    f"{n_step_output} output steps and '{reference}' has {n_step_reference} input steps."
+                )
+        elif n_step_output > 1:
+            raise ValueError(
+                f"Dataset '{target}' has {n_step_output} output steps and takes its tendency reference from "
+                f"'{reference}', so output step i is taken against input step i of '{reference}': set "
+                f"model.residual.datasets.{reference} to a SkipConnection with step: matching."
+            )
+
+    def tendency_variables(self, dataset_name: str, reference_name: str | None = None) -> list[str]:
+        """Output variables of ``dataset_name`` learned as tendencies, in model output order.
+
+        These are the outputs that the reference dataset has as model inputs under the same name,
+        except those listed in :attr:`state_variables`. For a dataset that is its own reference, they
+        are its prognostic variables, except those listed in :attr:`state_variables`.
+
+        Parameters
+        ----------
+        dataset_name : str
+            Predicted dataset.
+        reference_name : str, optional
+            Its reference dataset; by default the one in :attr:`tendency_reference`.
+        """
+        if reference_name is None:
+            reference_name = self.tendency_reference[dataset_name]
+        reference_inputs = set(self.data_indices[reference_name].model.input.ordered_names)
+        states = set(self.state_variables.get(dataset_name, ()))
+        return [
+            name
+            for name in self.data_indices[dataset_name].model.output.ordered_names
+            if name in reference_inputs and name not in states
+        ]
 
     def _calculate_input_dim(self, dataset_name: str) -> int:
         input_dim = super()._calculate_input_dim(dataset_name)
@@ -956,6 +1192,8 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
 
         ``statistics_tendencies`` holds one statistics mapping per lead time, listed in order under
         ``"lead_times"``. Each mapping has per-variable arrays over the dataset's full variable set.
+        The values of the variables learned as tendencies (:meth:`tendency_variables`) must be finite;
+        the other variables are learned as states and their values are not read.
         """
         n_step_output = self.n_step_output[dataset_name]
         if statistics_tendencies is None:
@@ -974,18 +1212,31 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         missing = [lead_time for lead_time in lead_times if statistics_tendencies.get(lead_time) is None]
         if missing:
             raise ValueError(f"Missing tendency statistics for dataset '{dataset_name}', lead times {missing}.")
+
+        name_to_index = self.data_indices[dataset_name].name_to_index
+        tendency_variables = self.tendency_variables(dataset_name)
+        positions = [name_to_index[name] for name in tendency_variables]
+        for lead_time in lead_times:
+            for key, values in statistics_tendencies[lead_time].items():
+                finite = np.isfinite(np.asarray(values, dtype=np.float64)[positions])
+                if not finite.all():
+                    bad = [name for name, ok in zip(tendency_variables, finite, strict=True) if not ok]
+                    raise ValueError(
+                        f"Tendency statistics '{key}' of dataset '{dataset_name}' at lead time {lead_time} are "
+                        f"missing or not finite for variables {bad}."
+                    )
         return [statistics_tendencies[lead_time] for lead_time in lead_times]
 
     def _as_tendency(self, dataset_name: str, source: "Source", tendency_statistics: Mapping) -> "Source":
-        """Return ``source`` with the tendency statistics on its prognostic variables.
+        """Return ``source`` with the tendency statistics on the variables learned as tendencies.
 
-        The other variables (diagnostics) keep their state statistics: the model predicts them as states.
+        The other variables keep their state statistics: the model predicts them as states.
         Statistic keys without a tendency counterpart are dropped, so a processor that needs them fails
         instead of normalising a tendency with state statistics.
         """
         data_indices = self.data_indices[dataset_name]
-        prognostic = set(data_indices.prognostic)
-        positions = [position for position, name in enumerate(source.variables) if name in prognostic]
+        tendency_set = set(self.tendency_variables(dataset_name))
+        positions = [position for position, name in enumerate(source.variables) if name in tendency_set]
         full_positions = [data_indices.name_to_index[source.variables[position]] for position in positions]
 
         statistics = {}
@@ -997,44 +1248,74 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             statistics[key] = mixed
         return source.clone(statistics=statistics)
 
-    def _prognostic_positions(self, dataset_name: str, state: "Source", reference: "Source") -> tuple[list, list]:
-        """Positions of the prognostic variables of ``state`` in ``state`` and in ``reference``."""
-        prognostic = set(self.data_indices[dataset_name].prognostic)
-        names = [name for name in state.variables if name in prognostic]
+    def _tendency_positions(self, dataset_name: str, state: "Source", reference: "Source") -> tuple[list, list]:
+        """Positions of the variables of ``state`` learned as tendencies, in ``state`` and in ``reference``."""
+        tendency_set = set(self.tendency_variables(dataset_name))
+        names = [name for name in state.variables if name in tendency_set]
         missing = [name for name in names if name not in reference.name_to_index]
         if missing:
-            raise ValueError(
-                f"The tendency reference of dataset '{dataset_name}' lacks prognostic variables {missing}."
-            )
+            raise ValueError(f"The tendency reference of dataset '{dataset_name}' lacks variables {missing}.")
         return [state.name_to_index[name] for name in names], [reference.name_to_index[name] for name in names]
+
+    @staticmethod
+    def _reference_steps(
+        dataset_name: str, reference: "Source", positions: list[int], n_steps: int
+    ) -> list[torch.Tensor]:
+        """The reference values of the variables at ``positions`` for each of the ``n_steps`` output steps.
+
+        Each entry is ``(batch, 1, ensemble, grid, variables)``. A reference with one time step serves
+        every output step; otherwise it has one step per output step.
+        """
+        if reference.time_size not in (1, n_steps):
+            raise ValueError(
+                f"The tendency reference of dataset '{dataset_name}' has {reference.time_size} time steps; "
+                f"expected 1 or one per output step ({n_steps})."
+            )
+        data = reference.select_variables(positions).values
+        if reference.time_size == 1:
+            return [data] * n_steps
+        return [data[:, step : step + 1] for step in range(n_steps)]
 
     def reference_state(
         self,
         x: Batch,
         grid_shard_sizes: DatasetShardSizes | None,
         model_comm_group: Optional[ProcessGroup],
+        post_processors: nn.ModuleDict,
     ) -> Batch:
-        """Return the tendency reference: the latest input state, truncated like the residual.
+        """Return the tendency reference of every predicted dataset, in physical units.
 
-        ``x`` holds the normalised model inputs. Each returned source is ``(batch, 1, ensemble, grid,
-        variables)`` over the prognostic input variables, with their statistics. Datasets the model
-        only reads have no tendency and get no reference.
+        ``x`` holds the normalised model inputs. The reference of a predicted dataset is built from
+        the input of its reference dataset (:attr:`tendency_reference`) by that dataset's residual
+        connection, and converted to physical units with that dataset's post-processors, which match
+        its normalisation. It holds the variables learned as tendencies (:meth:`tendency_variables`),
+        as ``(batch, time, ensemble, grid, variables)``. ``time`` is 1 when every output step is taken
+        against the same reference (by default the latest input step), and the number of output steps
+        when the residual connection pairs output step i with input step i (``pairs_output_steps``).
+        Missing values stay missing, and the processors that apply to predicted states only (output
+        constraints) are not applied. Datasets the model only reads have no tendency and get no
+        reference.
         """
-        predicted = {name: source for name, source in x.items() if name in self.target_datasets}
-        truncated = self.apply_residual_connections(
-            {name: source.values for name, source in predicted.items()},
-            grid_shard_sizes,
-            model_comm_group,
-        )
-        return x.with_sources(
-            {
-                name: source.clone(
-                    values=truncated[name][:, -1:],
-                    **source._select_variable_metadata(self.data_indices[name].model.input.prognostic),
-                )
-                for name, source in predicted.items()
-            },
-        )
+        references = {}
+        for target in self.target_datasets:
+            reference_name = self.tendency_reference[target]
+            source = x[reference_name]
+            shard_sizes = grid_shard_sizes[reference_name] if grid_shard_sizes is not None else None
+            connection = self.residual[reference_name]
+            connected = connection(
+                source.values, shard_sizes, model_comm_group, n_step_output=self.n_step_output[target]
+            )
+            assert connected.ndim == 5, "Residual must be (batch, time, ensemble, grid, vars)."
+            positions = [source.name_to_index[name] for name in self.tendency_variables(target)]
+            reference_data = connected[..., positions]
+            if not connection.pairs_output_steps:
+                # Every output step is taken against the same reference, so one step is enough.
+                reference_data = reference_data[:, -1:]
+            reference = source.clone(values=reference_data, **source._select_variable_metadata(positions))
+            references[target] = post_processors[reference_name](
+                reference, in_place=False, skip_imputation=True, skip_output_constraints=True
+            )
+        return x.with_sources(references)
 
     def compute_tendency(
         self,
@@ -1047,9 +1328,10 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
     ) -> "Source":
         """Turn normalised output states into normalised tendencies.
 
-        The prognostic variables of each output step are un-normalised, the reference is subtracted,
-        and the result is normalised again as a source carrying that step's tendency statistics
-        (:meth:`_as_tendency`). Diagnostic variables stay normalised states. The processors leave
+        The variables learned as tendencies (:meth:`tendency_variables`) of each output step are
+        un-normalised, the reference is subtracted, and the result is normalised again as a source
+        carrying that step's tendency statistics (:meth:`_as_tendency`). The other variables stay
+        normalised states. The processors leave
         missing values missing, so a gap in a state stays a gap in its tendency. The tendency is the
         raw change of the data, matching its statistics: the processors that apply to states only
         (output constraints such as ReLU bounds, and remappings such as ``sqrt``) are not applied to it,
@@ -1062,7 +1344,8 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         state : Source
             Normalised states, ``(batch, time, ensemble, grid, variables)`` with one time step per output step.
         reference : Source
-            Normalised reference state ``(batch, 1, ensemble, grid, variables)``, see :meth:`reference_state`.
+            Reference state in physical units, ``(batch, time, ensemble, grid, variables)`` with one
+            time step for all output steps or one per output step, see :meth:`reference_state`.
         tendency_statistics : list[Mapping]
             Tendency statistics of each output step, see :meth:`tendency_statistics`.
         pre_processors, post_processors : nn.Module
@@ -1080,24 +1363,20 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
                 f"Dataset '{dataset_name}' has {state.time_size} output steps but "
                 f"{len(tendency_statistics)} tendency statistics."
             )
-        state_positions, reference_positions = self._prognostic_positions(dataset_name, state, reference)
-        prognostic = torch.as_tensor(state_positions, dtype=torch.long, device=state.device)
+        state_positions, reference_positions = self._tendency_positions(dataset_name, state, reference)
+        tendency_index = torch.as_tensor(state_positions, dtype=torch.long, device=state.device)
 
-        # Only the prognostic variables have tendencies; the diagnostics are copied from ``state``.
+        # Only the variables learned as tendencies change; the others are copied from ``state``.
         state_physical = post_processors(
             state.select_variables(state_positions), in_place=False, skip_imputation=True, skip_output_constraints=True
         )
-        reference_physical = post_processors(
-            reference.select_variables(reference_positions),
-            in_place=False,
-            skip_imputation=True,
-            skip_output_constraints=True,
-        ).values
+        reference_physical = self._reference_steps(dataset_name, reference, reference_positions, state.time_size)
 
         steps = []
         for step, statistics in enumerate(tendency_statistics):
             step_state = state_physical.select(time=[step])
-            tendency = step_state.clone(values=step_state.values - reference_physical.to(step_state.values.dtype))
+            step_reference = reference_physical[step].to(step_state.values.dtype)
+            tendency = step_state.clone(values=step_state.values - step_reference)
             normalised = pre_processors(
                 self._as_tendency(dataset_name, tendency, statistics),
                 in_place=True,
@@ -1105,7 +1384,7 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
                 tendency=True,
             ).values
             step_output = state.select(time=[step]).values
-            steps.append(step_output.index_copy(-1, prognostic, normalised.to(step_output.dtype)))
+            steps.append(step_output.index_copy(-1, tendency_index, normalised.to(step_output.dtype)))
         return state.clone(values=torch.cat(steps, dim=1))
 
     def add_tendency_to_state(
@@ -1120,8 +1399,8 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         """Turn normalised tendencies back into states; the inverse of :meth:`compute_tendency`.
 
         The processors leave missing values missing, as in :meth:`compute_tendency`. As there, the
-        prognostic tendencies are converted without the processors that apply to states only
-        (``Processors(..., tendency=True)``), and the diagnostics are converted as states. Output
+        tendencies are converted without the processors that apply to states only
+        (``Processors(..., tendency=True)``), and the variables learned as states are converted as states. Output
         constraints (post-processors such as ReLU bounds) are not applied to the rebuilt states either:
         they constrain predicted states, so apply them by post-processing the normalised states (pass
         ``pre_processors``) like any state prediction, as :meth:`_sampled_to_physical` does.
@@ -1131,7 +1410,8 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         dataset_name : str
             Dataset of ``tendency``.
         reference : Source
-            Normalised reference state ``(batch, 1, ensemble, grid, variables)``, see :meth:`reference_state`.
+            Reference state in physical units, ``(batch, time, ensemble, grid, variables)`` with one
+            time step for all output steps or one per output step, see :meth:`reference_state`.
         tendency : Source
             Normalised tendencies, one time step per output step, carrying the state statistics of its variables.
         tendency_statistics : list[Mapping]
@@ -1154,36 +1434,29 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
                 f"Dataset '{dataset_name}' has {tendency.time_size} output steps but "
                 f"{len(tendency_statistics)} tendency statistics."
             )
-        tendency_positions, reference_positions = self._prognostic_positions(dataset_name, tendency, reference)
-        prognostic_set = set(tendency_positions)
-        diagnostic_positions = [i for i in range(tendency.n_variables) if i not in prognostic_set]
-        prognostic = torch.as_tensor(tendency_positions, dtype=torch.long, device=tendency.device)
-        diagnostic = torch.as_tensor(diagnostic_positions, dtype=torch.long, device=tendency.device)
-        reference_physical = post_processors(
-            reference.select_variables(reference_positions),
-            in_place=False,
-            skip_imputation=True,
-            skip_output_constraints=True,
-        ).values
+        tendency_positions, reference_positions = self._tendency_positions(dataset_name, tendency, reference)
+        tendency_set = set(tendency_positions)
+        state_positions = [i for i in range(tendency.n_variables) if i not in tendency_set]
+        tendency_index = torch.as_tensor(tendency_positions, dtype=torch.long, device=tendency.device)
+        as_state = torch.as_tensor(state_positions, dtype=torch.long, device=tendency.device)
+        reference_physical = self._reference_steps(dataset_name, reference, reference_positions, tendency.time_size)
 
         steps = []
         for step, statistics in enumerate(tendency_statistics):
             step_view = tendency.select(time=[step])
             step_tendency = self._as_tendency(dataset_name, step_view.select_variables(tendency_positions), statistics)
-            prognostic_state = post_processors(
-                step_tendency, in_place=False, skip_imputation=True, tendency=True
-            ).values
-            prognostic_state = prognostic_state + reference_physical.to(prognostic_state.dtype)
-            physical = prognostic_state.new_empty(step_view.values.shape)
-            physical.index_copy_(-1, prognostic, prognostic_state)
-            if diagnostic_positions:
-                diagnostic_state = post_processors(
-                    step_view.select_variables(diagnostic_positions),
+            tendency_state = post_processors(step_tendency, in_place=False, skip_imputation=True, tendency=True).values
+            tendency_state = tendency_state + reference_physical[step].to(tendency_state.dtype)
+            physical = tendency_state.new_empty(step_view.values.shape)
+            physical.index_copy_(-1, tendency_index, tendency_state)
+            if state_positions:
+                predicted_state = post_processors(
+                    step_view.select_variables(state_positions),
                     in_place=False,
                     skip_imputation=True,
                     skip_output_constraints=True,
                 ).values
-                physical.index_copy_(-1, diagnostic, diagnostic_state.to(physical.dtype))
+                physical.index_copy_(-1, as_state, predicted_state.to(physical.dtype))
             steps.append(physical)
 
         state = tendency.clone(values=torch.cat(steps, dim=1))
@@ -1203,7 +1476,7 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         pre_processors: Optional[nn.ModuleDict] = None,
         **kwargs,
     ) -> Batch:
-        """Turn sampled tendencies into states in physical units, added to the latest input state.
+        """Turn sampled tendencies into states in physical units, added to the tendency reference.
 
         The processors that apply to states only (output constraints such as ReLU bounds, and
         remappings, whose domains bound the states) apply to the states, not to the tendencies: when
@@ -1219,9 +1492,11 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             x,
             {name: source.grid_shard_sizes for name, source in x.items()},
             model_comm_group,
+            post_processors,
         )
 
         def to_physical(dataset_name: str, tendency: "Source") -> "Source":
+            self.check_reference_alignment(dataset_name, tendency, references[dataset_name])
             post = post_processors[dataset_name]
             add_kwargs = {
                 "dataset_name": dataset_name,
@@ -1245,41 +1520,3 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
         return sampled.with_sources(
             {dataset_name: to_physical(dataset_name, tendency) for dataset_name, tendency in sampled.items()},
         )
-
-    def apply_residual_connections(
-        self,
-        x: dict[str, torch.Tensor],
-        grid_shard_sizes: DatasetShardSizes | None,
-        model_comm_group: Optional[ProcessGroup],
-    ) -> dict[str, torch.Tensor]:
-        """Project the latest input state to the variables needed as the tendency reference.
-
-        The tendency model predicts changes relative to this reference state. ``x`` holds the datasets the
-        model predicts; each has a residual connection (see :meth:`_check_tendency_references`).
-
-        Parameters
-        ----------
-        x : dict[str, torch.Tensor]
-            Input tensor with shape {dataset_name: (batch, time, ensemble, grid, variables)}.
-        grid_shard_sizes : DatasetShardSizes
-            Per-dataset grid shard sizes used when the model grid is sharded.
-        model_comm_group : ProcessGroup
-            Communication group used by model-parallel grid sharding.
-
-        Returns
-        -------
-        dict[str, torch.Tensor]
-            Reference states containing the prognostic input variables.
-        """
-        x_skips = {}
-
-        for dataset_name, in_x in x.items():
-            grid_shard_sizes_i = grid_shard_sizes[dataset_name] if grid_shard_sizes is not None else None
-            x_skip = self.residual[dataset_name](
-                in_x, grid_shard_sizes_i, model_comm_group, n_step_output=self.n_step_output[dataset_name]
-            )
-            assert x_skip.ndim == 5, "Residual must be (batch, time, ensemble, grid, vars)."
-            # Keep only prognostic input variables, matching the tendency reference state.
-            x_skips[dataset_name] = x_skip[..., self.data_indices[dataset_name].model.input.prognostic]
-
-        return x_skips
