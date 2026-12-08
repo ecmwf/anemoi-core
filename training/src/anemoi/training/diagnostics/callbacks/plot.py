@@ -43,6 +43,7 @@ from anemoi.training.diagnostics.evaluation.plotting.protocols import validate_p
 from anemoi.training.diagnostics.evaluation.plotting.settings import init_plot_settings
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.utils import reduce_to_last_dim
+from anemoi.training.tasks.base import INIT_TIME_KEY
 from anemoi.training.train.step_output import TrainingStepOutput
 from anemoi.training.utils.index_space import IndexSpace
 
@@ -427,10 +428,11 @@ class BasePerBatchPlotCallback(BasePlotCallback):
         if batch_idx % self.every_n_batches == 0:
 
             batch = self._prepare_batch(pl_module, batch)
-            # gather tensors if necessary
+            # gather tensors if necessary; the initial dates of sparse batches are not a dataset
             batch = {
                 dataset_name: pl_module.allgather_batch(dataset_tensor, dataset_name)
                 for dataset_name, dataset_tensor in batch.items()
+                if dataset_name != INIT_TIME_KEY
             }
             preds = output.predictions
             if not isinstance(preds, list):

@@ -31,6 +31,7 @@ from anemoi.training.diagnostics.evaluation.plotting.graph import get_edge_train
 from anemoi.training.diagnostics.evaluation.plotting.loss import loss_plot_fn
 from anemoi.training.tasks import Forecaster
 from anemoi.training.tasks import TemporalDownscaler
+from anemoi.training.tasks.base import INIT_TIME_KEY
 from anemoi.training.train.step_output import TrainingStepOutput
 from anemoi.training.utils.masks import NoOutputMask
 
@@ -425,6 +426,41 @@ def test_plot_sample_uses_auxiliary_output_from_validation_output():
     torch.testing.assert_close(plotted_output.predictions[0]["data"], output.predictions[0]["data"])
     torch.testing.assert_close(plotted_auxiliary["data"], conditioned_target["data"])
     assert plotted_output.plot_kwargs == {}
+
+
+def test_plot_callback_skips_init_time_key_in_batch():
+    """The initial-date key of sparse (push-forward) batches is not a dataset: it is not gathered or plotted."""
+    callback = PlotSample(
+        sample_idx=0,
+        parameters=["a", "b"],
+        accumulation_levels_plot=[0.5],
+        dataset_names=["data"],
+    )
+
+    batch_size, n_ens, nlatlon, nvar = 2, 1, 20, 2
+    pl_module = _make_pl_module_forecaster(validation_rollout=1, nlatlon=nlatlon)
+    grid_sizes = {"data": nlatlon}
+
+    def allgather_batch(tensor: torch.Tensor, dataset_name: str) -> torch.Tensor:
+        _ = grid_sizes[dataset_name]  # KeyError for a non-dataset key, as in BaseGraphModule.allgather_batch
+        return tensor
+
+    pl_module.allgather_batch = allgather_batch
+    pl_module.model.post_processors = {"data": _IdentityProcessor()}
+
+    batch = {
+        "data": torch.randn(batch_size, 3, n_ens, nlatlon, nvar),
+        INIT_TIME_KEY: torch.tensor([1420070400, 1420156800], dtype=torch.int64),
+    }
+    output = _step_output([{"data": torch.zeros(batch_size, 1, n_ens, nlatlon, nvar)}])
+    trainer = MagicMock()
+    trainer.current_epoch = 0
+
+    callback.plot = MagicMock()
+    callback.on_validation_batch_end(trainer, pl_module, output, batch, batch_idx=0)
+
+    plotted_batch = callback.plot.call_args.args[4]
+    assert list(plotted_batch) == ["data"]
 
 
 def test_process_time_interpolator_output_shapes():
