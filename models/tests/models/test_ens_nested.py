@@ -520,6 +520,17 @@ def test_shuffled_source_reads_the_previous_sample(graph, models):
     assert torch.equal(_forecast(old, x)[0][0]["lam"].values, _forecast(latent, x)[0][0]["lam"].values)
 
 
+def test_fine_output_adds_the_residual(graph):
+    """The fine decoder's output is added to the regional dataset's residual connection."""
+    config = _model_config()
+    config.fine_level.decoder.mapper.initialise_data_extractor_zero = True
+    nested = _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+    x = _inputs(graph[0])
+    with torch.no_grad():
+        y = _step(nested, x, fcstep=0)
+    assert torch.equal(y["lam"].values, x["lam"].values[:, -1:])  # SkipConnection on the last input step
+
+
 def test_fine_stream_ignores_the_forecast_step_at_init(graph, models):
     """The fine weights that read the forecast step start at zero, and still learn from step 1 on."""
     nested = models[0]["latent"]

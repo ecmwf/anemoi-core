@@ -153,6 +153,12 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             return 0
         return super()._calculate_target_dim(dataset_name)
 
+    def encoded_input_dim(self, dataset_name: str) -> int:
+        # The fine encoder is not in the parent's encoder routing; it reads the dataset's own input.
+        if dataset_name == self.fine_dataset:
+            return self.input_dim[dataset_name]
+        return super().encoded_input_dim(dataset_name)
+
     def _static_coordinate_node_names(self) -> list[str]:
         return [*super()._static_coordinate_node_names(), self.fine_hidden_name]
 
@@ -382,9 +388,18 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         x_fine = shard_tensor(x_fine, 0, shard_sizes_fine, model_comm_group)
 
         # Encoder
-        data_coords, x_data, x_skip, shard_sizes_data, _, _ = self._assemble_input(
+        data_coords, x_data, _, shard_sizes_data, _, _ = self._assemble_input(
             batch[name], batch_size=batch_size, model_comm_group=model_comm_group, dataset_name=name
         )
+        # _assemble_input builds a residual only for datasets the parent decodes; the fine level decodes this one.
+        x_skip = None
+        if name in self.residual:
+            x_skip = self.residual[name](
+                batch[name].values,
+                grid_shard_sizes=shard_sizes_data,
+                model_comm_group=model_comm_group,
+                n_step_output=self.n_step_output[name],
+            )
         edge_attr, edge_index, edge_shard_sizes = self.fine_encoder_graph_provider.get_edges(
             batch_size=batch_size,
             src_coords=data_coords,
