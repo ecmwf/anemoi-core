@@ -22,7 +22,7 @@ model:
 layer_kernels:
   # The layer_kernels can be adjusted per model component, but are defined here for convenience.
   LayerNorm:
-    _target_: anemoi.models.layers.normalization.ConditionalLayerNorm
+    _target_: anemoi.models.layers.normalization.TritonConditionalLayerNorm # GPU kernels; ConditionalLayerNorm runs on any device
     normalized_shape: ${model.num_channels}
     condition_shape: ${model.model.transport.noise_cond_dim}
     zero_init: True

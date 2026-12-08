@@ -435,9 +435,6 @@ takes a list of modules to be compiled.
    #training/config/models/graphtransformer.yaml
    compile:
       - module: anemoi.models.layers.conv.GraphTransformerConv
-      - module: anemoi.models.layers.normalization.ConditionalLayerNorm
-        options:
-          dynamic: False
 
 For information on how to compile see the `compilation documentation`_
 for anemoi.
@@ -447,8 +444,9 @@ compilation:
 
 -  anemoi.models.layers.conv.GraphTransformerConv (when not using the
    triton backend)
--  anemoi.models.layers.normalization.ConditionalLayerNorm (when using
-   the ensemble model)
+-  anemoi.models.layers.normalization.ConditionalLayerNorm; on GPUs
+   anemoi.models.layers.normalization.TritonConditionalLayerNorm runs
+   fused kernels that are faster still without compilation
 -  torch.nn.LayerNorm
 
 Compiling can also decrease the peak memory required by fusing multiple
