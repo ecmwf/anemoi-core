@@ -1,0 +1,157 @@
+defaults:
+  - system: slurm
+  - data: zarr_no_insolation
+  - dataloader: native_grid
+  - model: graphtransformer
+  - graph: point_wise
+  - training: single
+  - task: forecaster
+  - diagnostics: evaluation
+  - override hydra/job_logging: none
+  - override hydra/hydra_logging: none
+  - _self_
+
+### 4km deterministic with an O800 hidden grid (2,588,800 nodes), the o-grid equivalent of an icosahedral lvl9 mesh
+### (2,621,442 nodes; the lvl9 multi-scale graph has 20.97M edges, in-degree 8). Hidden->hidden KNN 17 = 44.0M edges.
+### Paths (dataset, graph, hidden grid, output) are `???` here and set on the command line by portable/run_scaling.sh.
+
+config_validation: false
+
+diagnostics:
+  benchmark_profiler:
+    memory:
+      enabled: False
+      steps: 4 # wait warmup steps and then do steps (too many steps would lead to a big file)
+      warmup: 15
+      extra_plots: False
+      trace_rank0_only: True #set to true and it will profile rank 0 only. Reads SLURM_PROC_ID so won't work when not running via Slurm
+    snapshot:
+      enabled: False
+    model_summary:
+      enabled: False
+    speed:
+      enabled: True
+
+  print_memory_summary: True
+    
+  profiler: False
+  log:
+    mlflow:
+      enabled: False
+
+
+system:
+  input:
+    dataset: ???
+    truncation: null
+    truncation_inv: null
+    graph: ???
+  hardware:
+    num_gpus_per_model: 4
+
+data:
+  resolution: o2560
+
+graph:
+  overwrite: False # the graph is built offline by portable/build_graph.py
+  nodes:
+    hidden:
+      node_builder:
+        _target_: anemoi.graphs.nodes.NPZFileNodes
+        npz_file: ???   # written by portable/make_grid.py
+      attributes: ${graph.attributes.nodes}
+  edges:
+    - source_name: "data"
+      target_name: "hidden"
+      edge_builders:
+      - _target_: anemoi.graphs.edges.CutOffEdges
+        cutoff_factor: 0.6
+        source_mask_attr_name: null
+        target_mask_attr_name: null
+      attributes: ${graph.attributes.edges}
+    - source_name: "hidden"
+      target_name: "hidden"
+      edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 17 # 16 neighbours + self
+        source_mask_attr_name: null
+        target_mask_attr_name: null
+      attributes: ${graph.attributes.edges}
+    - source_name: "hidden"
+      target_name: "data"
+      edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 3
+        source_mask_attr_name: null
+        target_mask_attr_name: null
+      attributes: ${graph.attributes.edges}
+  attributes:
+    nodes:
+      area_weight:
+        _target_: anemoi.graphs.nodes.attributes.IsolatitudeAreaWeights
+        norm: unit-max
+    edges:
+      edge_length:
+        _target_: anemoi.graphs.edges.attributes.EdgeLength
+        norm: unit-std
+      edge_dirs:
+        _target_: anemoi.graphs.edges.attributes.EdgeDirection
+        norm: unit-std
+
+# NEW FEATURES START HERE:
+
+model:
+  num_channels: 2048
+  keep_batch_sharded: True
+  # no trainable node/edge parameters: avoids full-size gradient gathers and lets edges/partitions be cached
+  node_trainable_parameters:
+    data: 0
+    hidden: 0
+  edge_trainable_parameters:
+    data2hidden: 0
+    hidden2hidden: 0
+    hidden2data: 0
+  encoders:
+    "0":
+      mapper:
+        graph_attention_backend: "triton"
+        num_chunks: 16
+        shard_strategy: "edges"
+  decoders:
+    "0":
+      mapper:
+        graph_attention_backend: "triton"
+        num_chunks: 32
+        shard_strategy: "edges"
+  processor:
+    gradient_checkpointing: True
+    partitioning: balanced
+    graph_attention_backend: "triton"
+    num_chunks: 16
+    shard_strategy: "edges"
+  
+  # compile:
+  #   - module: anemoi.models.layers.processor.GraphTransformerProcessor
+  #     options:
+  #       dynamic: false
+  #       fullgraph: false
+
+dataloader:
+  ignore_dataset_dates: true # samples are drawn by index; the training and validation ranges overlap on purpose
+  read_group_size: ${system.hardware.num_gpus_per_model}
+# NEW FEATURES END HERE
+  prefetch_factor: 1
+  limit_batches:
+    training: 250
+    validation: 100
+  batch_size:
+    training: 1
+    validation: 1
+  num_workers:
+    training: 4
+    validation: 2
+training:
+  precision: 16-mixed
+  #ensemble_size_per_device: 1
+  max_epochs: 1
+  num_sanity_val_steps: 0

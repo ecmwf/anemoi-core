@@ -1,0 +1,7 @@
+# Both paths are set on the command line by portable/run_scaling.sh (from PASC27_DATASET and PASC27_GRAPHS in portable/env.sh).
+dataset: ???
+graph: ???
+truncation: null
+truncation_inv: null
+loss_matrices_path: null
+warm_start: null

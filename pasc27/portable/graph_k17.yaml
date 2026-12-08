@@ -1,0 +1,59 @@
+# Graph of the runs (same rules as the graph section of ../config/4km_o800.yaml):
+# data grid = the grid of the dataset; hidden grid = an octahedral grid written by make_grid.py.
+# Benchmark: O2560 and O800 (2,588,800 hidden nodes); reduced configuration (PASC27_SMOKE=1): O320 and O96.
+# encoder: data -> hidden, all data points within 0.6 of the hidden grid spacing (benchmark: 37.5 M edges)
+# processor: hidden -> hidden, 17 nearest neighbours including the node itself (44.0 M edges)
+# decoder: hidden -> data, the 3 nearest hidden nodes of every data point (78.9 M edges)
+# Paths and sizes come from the environment (env.sh): PASC27_DATASET, PASC27_BASE_GRAPHS, PASC27_HIDDEN_N.
+overwrite: True
+nodes:
+  data:
+    node_builder:
+      _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+      dataset:
+        dataset: ${oc.env:PASC27_DATASET}
+    attributes:
+      area_weight:
+        _target_: anemoi.graphs.nodes.attributes.SphericalAreaWeights
+        norm: unit-max
+        fill_value: 0
+  hidden:
+    node_builder:
+      _target_: anemoi.graphs.nodes.NPZFileNodes
+      npz_file: ${oc.env:PASC27_BASE_GRAPHS}/grid-o${oc.env:PASC27_HIDDEN_N}.npz
+    attributes:
+      area_weight:
+        _target_: anemoi.graphs.nodes.attributes.IsolatitudeAreaWeights
+        norm: unit-max
+edges:
+  - source_name: data
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.CutOffEdges
+        cutoff_factor: 0.6
+        source_mask_attr_name: null
+        target_mask_attr_name: null
+    attributes: &eattr
+      edge_length:
+        _target_: anemoi.graphs.edges.attributes.EdgeLength
+        norm: unit-std
+      edge_dirs:
+        _target_: anemoi.graphs.edges.attributes.EdgeDirection
+        norm: unit-std
+  - source_name: hidden
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 17
+        source_mask_attr_name: null
+        target_mask_attr_name: null
+    attributes: *eattr
+  - source_name: hidden
+    target_name: data
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 3
+        source_mask_attr_name: null
+        target_mask_attr_name: null
+    attributes: *eattr
+post_processors: []
