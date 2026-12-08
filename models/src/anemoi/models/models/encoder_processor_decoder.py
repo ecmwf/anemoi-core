@@ -32,12 +32,14 @@ from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.bounding import apply_boundings
+from anemoi.models.layers.graph_provider import BaseGraphProvider
 from anemoi.models.layers.graph_provider import create_graph_provider
 from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET
 from anemoi.models.layers.node_embedder import NoOpNodeEmbedder
 from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
 from anemoi.models.layers.processor import NoOpProcessor
 from anemoi.models.models import BaseGraphModel
+from anemoi.models.models.base import DatasetFusingStrategy
 from anemoi.utils.config import DotDict
 
 if TYPE_CHECKING:
@@ -46,6 +48,14 @@ if TYPE_CHECKING:
     from anemoi.models.data.sources.base import Source
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _uses_node_positions(component_config: DotDict) -> bool:
+    """Whether a processor or mapper config asks for layers built on node positions."""
+    return (
+        component_config.get("attention_implementation") == "neighbourhood"
+        or component_config.get("rotary_embeddings") is not None
+    )
 
 
 def latlons_to_sincos(latlon: torch.Tensor) -> torch.Tensor:
@@ -137,19 +147,29 @@ def _mismatched_edge_dims_message(encoder_name: str, edge_dims: dict[str, int]) 
     )
 
 
+def _mismatched_concat_channels_rows_message(encoder_name: str, rows: dict[str, tuple]) -> str:
+    """Explain why the source datasets of a 'concat_channels' encoder cannot be concatenated node by node."""
+    return (
+        f"Encoder '{encoder_name}' has dataset_fusing_strategy 'concat_channels', which concatenates the channels "
+        "of its source datasets node by node, so they must have the same nodes, split the same way across ranks. "
+        "Got (rows, shard sizes):\n" + "\n".join(f"      {name}: {value}" for name, value in rows.items())
+    )
+
+
 @dataclass(frozen=True)
 class EncoderSource:
     """One source dataset, assembled and paired with its encoder edges.
 
     Produced by _prepare_encoder_source and consumed by the fusing strategies, so that
-    assembling a source is done identically however it is later encoded.
+    assembling a source is done identically however it is later encoded. A source that a
+    'concat_channels' encoder encodes on the edges of its first source dataset has no edges of its own.
     """
 
     dataset_name: str
     x_data_latent: Tensor
     x_skip: Tensor | None
-    edge_attr: Tensor
-    edge_index: Tensor
+    edge_attr: Tensor | None
+    edge_index: Tensor | None
     shard_info: BipartiteGraphShardInfo
 
 
@@ -222,7 +242,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         """
         if "encoder_src_projection" in self._modules:
             return self._projecting_node_embedder(encoder_name) is not None
-        return self.encoder_fusing_strategy[encoder_name] == "sequential"
+        return self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.SEQUENTIAL
 
     def _project_source(
         self,
@@ -263,18 +283,26 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         self.encoder = torch.nn.ModuleDict()
         for encoder_name, encoder_config in encoders_config.items():
-            in_dims = {d: self.input_dim[d] for d in self.encoder2datasets[encoder_name]}
-            edge_dims = {d: self.encoder_graph_provider[d].edge_dim for d in self.encoder2datasets[encoder_name]}
+            source_datasets = self.encoder2datasets[encoder_name]
+            strategy = self.encoder_fusing_strategy[encoder_name]
+            in_dims = {d: self.input_dim[d] for d in source_datasets}
+            edge_dims = {
+                d: self.encoder_graph_provider[d].edge_dim for d in source_datasets if d in self.encoder_graph_provider
+            }
             if len(set(edge_dims.values())) > 1:
                 raise ValueError(_mismatched_edge_dims_message(encoder_name, edge_dims))
 
             node_embedder_config = encoder_config.get("node_embedder")
-            if self.encoder_fusing_strategy[encoder_name] == "none":
-                # 'none' never projects: null or another node embedder falls back to the pass-through one.
+            if strategy in (DatasetFusingStrategy.NONE, DatasetFusingStrategy.CONCAT_CHANNELS):
+                # 'none' and 'concat_channels' never project: null or another node embedder falls back to the
+                # pass-through one.
                 if node_embedder_config is None or not is_noop_node_embedder_config(node_embedder_config):
                     node_embedder_config = DotDict({"_target_": NOOP_NODE_EMBEDDER_TARGET})
-                if len(set(in_dims.values())) > 1:
-                    raise ValueError(_mismatched_input_dims_message(encoder_name, in_dims))
+            if strategy == DatasetFusingStrategy.CONCAT_CHANNELS:
+                # The mapper takes the concatenated input of all source datasets, as one source.
+                in_dims = {source_datasets[0]: self.encoded_input_dim(source_datasets[0])}
+            elif strategy == DatasetFusingStrategy.NONE and len(set(in_dims.values())) > 1:
+                raise ValueError(_mismatched_input_dims_message(encoder_name, in_dims))
             layer_kernels = node_embedder_config.get("layer_kernels") or encoder_config.mapper.get("layer_kernels")
             node_embedder = instantiate(
                 node_embedder_config,
@@ -291,12 +319,79 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 in_channels_src=in_channels_src,
                 in_channels_dst=self.input_dim_latent,
                 edge_dim=next(iter(edge_dims.values())),
+                **self._mapper_node_coords(
+                    f"encoder '{encoder_name}'",
+                    encoder_config.mapper,
+                    src_nodes=self.encoder2datasets[encoder_name],
+                    dst_nodes=[self.dataset2hidden[d] for d in self.encoder2datasets[encoder_name]],
+                ),
             )
+
+    def encoded_input_dim(self, dataset_name: str) -> int:
+        """Input channels the encoder mapper takes for ``dataset_name``.
+
+        The dataset's assembled input channels, or for a 'concat_channels' encoder those of all its source
+        datasets together (with the coordinates only once, from the first source dataset).
+        """
+        encoder_name = self.dataset2encoder[dataset_name]
+        if self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.CONCAT_CHANNELS:
+            return sum(self.input_dim[d] for d in self.encoder2datasets[encoder_name])
+        return self.input_dim[dataset_name]
+
+    def _check_concat_channels_sources(self, static_graph: HeteroData, atol: float = 1e-6) -> None:
+        """Check that the source datasets of each 'concat_channels' encoder sit on the same grid nodes.
+
+        Coordinates are compared with a tolerance, since a node set built on the output grid of a
+        spatial processor may be rounded differently from the native one.
+        """
+        for encoder_name, datasets in self.encoder2datasets.items():
+            if self.encoder_fusing_strategy[encoder_name] != DatasetFusingStrategy.CONCAT_CHANNELS:
+                continue
+            tabular = [d for d in datasets if not self.is_dataset_static.get(d, True)]
+            if tabular:
+                raise ValueError(
+                    f"Encoder '{encoder_name}' has dataset_fusing_strategy 'concat_channels', which concatenates the "
+                    f"channels of its source datasets node by node, but {tabular} have no fixed grid. Use "
+                    "'sequential' for them."
+                )
+            lead = static_graph[datasets[0]].x
+            for dataset_name in datasets[1:]:
+                coordinates = static_graph[dataset_name].x
+                if coordinates.shape != lead.shape or not torch.allclose(coordinates, lead, rtol=0, atol=atol):
+                    raise ValueError(
+                        f"Encoder '{encoder_name}' has dataset_fusing_strategy 'concat_channels', which concatenates "
+                        f"the channels of its source datasets node by node, but the nodes of '{dataset_name}' "
+                        f"({coordinates.shape[0]}) differ from those of '{datasets[0]}' ({lead.shape[0]}). Build both node sets on the same grid, "
+                        "e.g. on the output grid of a spatial processor."
+                    )
+
+    @staticmethod
+    def _create_graph_provider(
+        src_name: str,
+        dst_name: str,
+        layer_config: DotDict,
+        static_graph: HeteroData,
+        dynamic_graph_config: DotDict,
+    ) -> BaseGraphProvider:
+        """Build the graph provider for the edges from ``src_name`` to ``dst_name`` of the layer ``layer_config``."""
+        edge_type = (src_name, "to", dst_name)
+        return create_graph_provider(
+            graph=_edges_or_none(static_graph, edge_type),
+            edge_attribute_names=layer_config.get("sub_graph_edge_attributes"),
+            **dynamic_graph_config.get(edge_type, {}),
+            src_size=static_graph[src_name].num_nodes,
+            dst_size=static_graph[dst_name].num_nodes,
+            trainable_size=layer_config.get("trainable_size", 0),
+        )
 
     def _build_encoding_graphproviders(
         self, encoders_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict
     ) -> None:
-        """Builds the graph providers for the encoding networks."""
+        """Builds the graph providers for the encoding networks.
+
+        A dataset that a 'concat_channels' encoder encodes on the edges of its first source dataset gets none.
+        """
+        self._check_concat_channels_sources(static_graph)
 
         self.encoder_graph_provider = torch.nn.ModuleDict()
         for dataset_name in self.dataset_names:
@@ -305,18 +400,16 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                     f"Dataset {dataset_name} is not part of the input as it doesn't have a corresponding encoder."
                 )
                 continue
+            if self._concat_channels_follower(dataset_name):
+                continue
 
             encoder_config = encoders_config[self.dataset2encoder[dataset_name]]
-            hidden_name = self.dataset2hidden[dataset_name]
-
-            # Create graph providers
-            self.encoder_graph_provider[dataset_name] = create_graph_provider(
-                graph=_edges_or_none(static_graph, (dataset_name, "to", hidden_name)),
-                edge_attribute_names=encoder_config.mapper.get("sub_graph_edge_attributes"),
-                **dynamic_graph_config.get((dataset_name, "to", hidden_name), {}),
-                src_size=static_graph[dataset_name].num_nodes,
-                dst_size=static_graph[hidden_name].num_nodes,
-                trainable_size=encoder_config.mapper.get("trainable_size", 0),
+            self.encoder_graph_provider[dataset_name] = self._create_graph_provider(
+                dataset_name,
+                self.dataset2hidden[dataset_name],
+                encoder_config.mapper,
+                static_graph,
+                dynamic_graph_config,
             )
 
     def _build_processing_graphproviders(
@@ -326,13 +419,8 @@ class AnemoiModelEncProcDec(BaseGraphModel):
 
         self.processor_graph_provider = torch.nn.ModuleDict()
         for hidden_name in self.hidden_names:
-            self.processor_graph_provider[hidden_name] = create_graph_provider(
-                graph=_edges_or_none(static_graph, (hidden_name, "to", hidden_name)),
-                edge_attribute_names=processor_config.get("sub_graph_edge_attributes"),
-                **dynamic_graph_config.get((hidden_name, "to", hidden_name), {}),
-                src_size=static_graph[hidden_name].num_nodes,
-                dst_size=static_graph[hidden_name].num_nodes,
-                trainable_size=processor_config.get("trainable_size", 0),
+            self.processor_graph_provider[hidden_name] = self._create_graph_provider(
+                hidden_name, hidden_name, processor_config, static_graph, dynamic_graph_config
             )
 
     def _build_processing_networks(self, processor_config: DotDict) -> None:
@@ -346,6 +434,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             processor_config,
             _recursive_=False,  # Avoids instantiation of layer_kernels here
             edge_dim=processor_edge_dim,
+            **self._processor_node_coords("processor", processor_config, nodes=self.hidden_names),
         )
 
         assert (
@@ -369,14 +458,12 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 continue
 
             decoder_config = decoders_config[self.dataset2decoder[dataset_name]]
-            hidden_name = self.dataset2hidden[dataset_name]
-            self.decoder_graph_provider[dataset_name] = create_graph_provider(
-                graph=_edges_or_none(static_graph, (hidden_name, "to", dataset_name)),
-                edge_attribute_names=decoder_config.mapper.get("sub_graph_edge_attributes"),
-                **dynamic_graph_config.get((hidden_name, "to", dataset_name), {}),
-                src_size=static_graph[hidden_name].num_nodes,
-                dst_size=static_graph[dataset_name].num_nodes,
-                trainable_size=decoder_config.mapper.get("trainable_size", 0),
+            self.decoder_graph_provider[dataset_name] = self._create_graph_provider(
+                self.dataset2hidden[dataset_name],
+                dataset_name,
+                decoder_config.mapper,
+                static_graph,
+                dynamic_graph_config,
             )
 
     def _build_decoding_networks(self, decoders_config: DotDict) -> None:
@@ -406,6 +493,12 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 in_channels_dst=decoder_in_channels_dst[0],
                 out_channels_dst=decoder_output_channels_dst[0],
                 edge_dim=decoder_edge_dims[0],
+                **self._mapper_node_coords(
+                    f"decoder '{decoder_name}'",
+                    decoder_config.mapper,
+                    src_nodes=[self.dataset2hidden[d] for d in decoder_config.target_datasets],
+                    dst_nodes=decoder_config.target_datasets,
+                ),
             )
 
     def _build_networks(self, model_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict) -> None:
@@ -420,6 +513,35 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         self._build_decoding_graphproviders(model_config.decoders, static_graph, dynamic_graph_config)
         self._build_decoding_networks(model_config.decoders)
 
+    def _mapper_node_coords(
+        self, component: str, mapper_config: DotDict, src_nodes: list[str], dst_nodes: list[str]
+    ) -> dict[str, Tensor]:
+        """Source and destination node coordinates for a mapper that uses node positions, else nothing."""
+        if not _uses_node_positions(mapper_config):
+            return {}
+        return {
+            "src_node_coords": self._shared_coordinates(component, src_nodes),
+            "dst_node_coords": self._shared_coordinates(component, dst_nodes),
+        }
+
+    def _processor_node_coords(self, component: str, processor_config: DotDict, nodes: list[str]) -> dict[str, Tensor]:
+        """Node coordinates for a processor that uses node positions, else nothing."""
+        if not _uses_node_positions(processor_config):
+            return {}
+        return {"node_coords": self._shared_coordinates(component, nodes)}
+
+    def _shared_coordinates(self, component: str, nodes: list[str]) -> Tensor:
+        """Coordinates of the node sets one component runs on, which must all be the same nodes."""
+        try:
+            return self.graph_geometry.shared_coordinates(nodes)
+        except KeyError as err:
+            raise ValueError(
+                f"The {component} uses node positions (neighbourhood attention or rotary embeddings), which only "
+                f"gridded datasets and hidden meshes have. {err.args[0]}"
+            ) from err
+        except ValueError as err:
+            raise ValueError(f"The {component} uses node positions, so it needs one set of nodes. {err}") from err
+
     def _assemble_input(
         self,
         x: "Source",
@@ -433,7 +555,9 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         grid_shard_sizes = x_flat.shard_sizes
         batch_sizes = gathered_batch_sizes(x_flat.batch_sizes, grid_shard_sizes)
 
-        if dataset_name in self.residual:
+        # Only a dataset with a decoder has outputs to add its residual connection to. A dataset the model
+        # only reads can still have one, to build the reference another dataset's tendencies are taken against.
+        if dataset_name in self.residual and dataset_name in self.dataset2decoder:
             x_skip = self.residual[dataset_name](
                 x.values,
                 grid_shard_sizes=grid_shard_sizes,
@@ -443,7 +567,9 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         else:
             x_skip = None
 
-        inputs = [x_flat.values, latlons_to_sincos(x_flat.coordinates)]
+        inputs = [x_flat.values]
+        if self._with_coordinates(dataset_name):
+            inputs.append(latlons_to_sincos(x_flat.coordinates))
         dynamic_node_attributes = self._encode_dynamic_node_attributes(dataset_name, x_flat)
         if dynamic_node_attributes is not None:
             inputs.append(dynamic_node_attributes.to(device=x_flat.values.device, dtype=x_flat.values.dtype))
@@ -668,6 +794,16 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         samples in its batch have observations.
         """
         data_coords, x_data_latent, x_skip, shard_sizes_data, data_batch_sizes, data_timedeltas = assembled
+        if self._concat_channels_follower(dataset_name):
+            # Encoded on the edges of the first source dataset of its 'concat_channels' encoder.
+            return EncoderSource(
+                dataset_name=dataset_name,
+                x_data_latent=x_data_latent,
+                x_skip=x_skip,
+                edge_attr=None,
+                edge_index=None,
+                shard_info=BipartiteGraphShardInfo(src_nodes=shard_sizes_data, dst_nodes=shard_sizes_hidden),
+            )
         if data_coords.shape[0] == 0:
             LOGGER.debug(
                 "No data points for dataset %s in the batch (data_coords.shape = %s), "
@@ -775,6 +911,112 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             **(mapper_kwargs or {}),
         )
 
+    def _initial_hidden_latent(
+        self,
+        hidden_name: str,
+        *,
+        batch_size: int,
+        device: torch.device,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> tuple[Tensor, Tensor, ShardSizes]:
+        """The starting latent of a hidden mesh: its coordinates and trainable parameters, one copy per sample.
+
+        Returns the mesh coordinates, the latent (sharded across the model group) and its shard sizes.
+        """
+        hidden_coordinates = self._hidden_coordinates(hidden_name).to(device)
+        x_hidden_latent = latlons_to_sincos(hidden_coordinates)
+        x_hidden_latent = einops.repeat(x_hidden_latent, "n f -> (repeat n) f", repeat=batch_size)
+
+        hidden_trainable_parameters = self.node_attributes(hidden_name, batch_size=batch_size)
+        if hidden_trainable_parameters is not None:
+            x_hidden_latent = torch.cat([x_hidden_latent, hidden_trainable_parameters], dim=-1)
+
+        shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group)
+        x_hidden_latent = shard_tensor(x_hidden_latent, 0, shard_sizes_hidden, model_comm_group)
+        return hidden_coordinates, x_hidden_latent, shard_sizes_hidden
+
+    @staticmethod
+    def _hidden_edges(
+        graph_provider: BaseGraphProvider,
+        src_coordinates: Tensor,
+        dst_coordinates: Tensor,
+        x_latent: Tensor,
+        *,
+        batch_size: int,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> tuple[Tensor, Tensor, ShardSizes]:
+        """Edges between two hidden meshes (or within one), on the device and in the dtype of ``x_latent``."""
+        edge_attr, edge_index, edge_shard_sizes = graph_provider.get_edges(
+            src_coords=src_coordinates,
+            dst_coords=dst_coordinates,
+            batch_size=batch_size,
+            model_comm_group=model_comm_group,
+        )
+        return (
+            edge_attr.to(device=x_latent.device, dtype=x_latent.dtype),
+            edge_index.to(x_latent.device),
+            edge_shard_sizes,
+        )
+
+    def _run_processor(
+        self,
+        processor: torch.nn.Module,
+        graph_provider: BaseGraphProvider,
+        x_latent: Tensor,
+        *,
+        hidden_coordinates: Tensor,
+        shard_sizes_hidden: ShardSizes,
+        batch_size: int,
+        model_comm_group: ProcessGroup | None = None,
+        **processor_kwargs,
+    ) -> Tensor:
+        """Run ``processor`` on the latent of one hidden mesh, over the edges of ``graph_provider``."""
+        edge_attr, edge_index, edge_shard_sizes = self._hidden_edges(
+            graph_provider,
+            hidden_coordinates,
+            hidden_coordinates,
+            x_latent,
+            batch_size=batch_size,
+            model_comm_group=model_comm_group,
+        )
+        return processor(
+            x=x_latent,
+            batch_size=batch_size,
+            shard_info=GraphShardInfo(nodes=shard_sizes_hidden, edges=edge_shard_sizes),
+            edge_attr=edge_attr,
+            edge_index=edge_index,
+            model_comm_group=model_comm_group,
+            **processor_kwargs,
+        )
+
+    def _process(
+        self,
+        x_latent: Tensor,
+        *,
+        hidden_name: str,
+        hidden_coordinates: Tensor,
+        shard_sizes_hidden: ShardSizes,
+        batch_size: int,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> Tensor:
+        """Turn the aggregated latent on ``hidden_name`` into the latent the decoders read.
+
+        Runs the processor on that mesh, with the latent skip connection when it is enabled.
+        """
+        x_latent_proc = self._run_processor(
+            self.processor,
+            self.processor_graph_provider[hidden_name],
+            x_latent,
+            hidden_coordinates=hidden_coordinates,
+            shard_sizes_hidden=shard_sizes_hidden,
+            batch_size=batch_size,
+            model_comm_group=model_comm_group,
+        )
+
+        if self.latent_skip:
+            x_latent_proc = x_latent_proc + x_latent
+        return x_latent_proc
+
     def _encode_sources(
         self,
         encoder_name: str,
@@ -794,8 +1036,18 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         one of the encoder's source datasets, which is encoded unprojected. ``mapper_kwargs`` holds
         extra mapper arguments per dataset (e.g. the noise conditioning of a transport model).
         """
-        if self.encoder_fusing_strategy[encoder_name] == "none" and len(sources) > 1:
+        if self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.NONE and len(sources) > 1:
             raise ValueError(_several_sources_message(encoder_name, [source.dataset_name for source in sources]))
+        if self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.CONCAT_CHANNELS:
+            return self._encode_concat_channels(
+                encoder_name,
+                sources,
+                x_hidden_latent=x_hidden_latent,
+                x_data_latent_dict=x_data_latent_dict,
+                batch_size=batch_size,
+                model_comm_group=model_comm_group,
+                mapper_kwargs=mapper_kwargs,
+            )
 
         projects = self._encoder_projects_sources(encoder_name)
         latents: dict[str, Tensor] = {}
@@ -824,6 +1076,54 @@ class AnemoiModelEncProcDec(BaseGraphModel):
             latents[source.dataset_name] = x_latent
 
         return latents
+
+    def _encode_concat_channels(
+        self,
+        encoder_name: str,
+        sources: list[EncoderSource],
+        *,
+        x_hidden_latent: Tensor,
+        x_data_latent_dict: dict[str, Tensor],
+        batch_size: int,
+        model_comm_group: ProcessGroup | None = None,
+        mapper_kwargs: dict[str, dict] | None = None,
+    ) -> dict[str, Tensor]:
+        """Encode all source datasets of a 'concat_channels' encoder in one pass.
+
+        Their assembled inputs are concatenated along the channels, node by node, in the order listed
+        under ``source_datasets``, and encoded with the edges (and the extra mapper arguments) of
+        the first source dataset. The sources sit on the same nodes (``_check_concat_channels_sources``), so only
+        the rows of the first source dataset carry the node coordinates (see ``_with_coordinates``).
+        The one latent is named after the first source dataset. Every
+        source dataset gets the concatenated encoder input as its encoded data, so its decoder sees the
+        other datasets at its nodes too.
+        """
+        expected = self.encoder2datasets[encoder_name]
+        present = [source.dataset_name for source in sources]
+        if present != expected:
+            raise ValueError(
+                f"Encoder '{encoder_name}' has dataset_fusing_strategy 'concat_channels', which needs all its "
+                f"source datasets {expected} in every batch; got {present}."
+            )
+        lead = sources[0]
+        rows = {source.dataset_name: (source.x_data_latent.shape[0], source.shard_info.src_nodes) for source in sources}
+        if any(value != rows[lead.dataset_name] for value in rows.values()):
+            raise ValueError(_mismatched_concat_channels_rows_message(encoder_name, rows))
+
+        x_src = torch.cat([source.x_data_latent for source in sources], dim=-1)
+        x_data_latent, x_latent = self.encoder[encoder_name](
+            (x_src, x_hidden_latent),
+            batch_size=batch_size,
+            shard_info=lead.shard_info,
+            edge_attr=lead.edge_attr,
+            edge_index=lead.edge_index,
+            model_comm_group=model_comm_group,
+            keep_x_dst_sharded=True,  # always keep x_latent sharded for the processor
+            **(mapper_kwargs or {}).get(lead.dataset_name, {}),
+        )
+        for source in sources:
+            x_data_latent_dict[source.dataset_name] = x_data_latent
+        return {lead.dataset_name: x_latent}
 
     def forward(
         self,
@@ -882,18 +1182,11 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         x_data_latent_dict = {}
 
         # Prepare hidden latent
-        hidden_coordinates = self._hidden_coordinates(hidden_name).to(batch.device)
+        hidden_coordinates, x_hidden_latent, shard_sizes_hidden = self._initial_hidden_latent(
+            hidden_name, batch_size=batch_size, device=batch.device, model_comm_group=model_comm_group
+        )
         hidden_coordinates_batched = einops.repeat(hidden_coordinates, "n f -> (repeat n) f", repeat=batch_size)
         hidden_batch_sizes = (hidden_coordinates.shape[0],) * batch_size
-        x_hidden_latent = latlons_to_sincos(hidden_coordinates)
-        x_hidden_latent = einops.repeat(x_hidden_latent, "n f -> (repeat n) f", repeat=batch_size)
-
-        hidden_trainable_parameters = self.node_attributes(hidden_name, batch_size=batch_size)
-        if hidden_trainable_parameters is not None:
-            x_hidden_latent = torch.cat([x_hidden_latent, hidden_trainable_parameters], dim=-1)
-
-        shard_sizes_hidden = get_shard_sizes(x_hidden_latent, 0, model_comm_group)
-        x_hidden_latent = shard_tensor(x_hidden_latent, 0, shard_sizes_hidden, model_comm_group)
 
         # Encoders are iterated in config order, and their source datasets in the order listed
         # under `source_datasets`, so the fusing order is the one the user wrote down.
@@ -934,29 +1227,14 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         x_latent = self.latent_aggregator(x_hidden_latent, dataset_latents)
 
         # Processor
-        processor_edge_attr, processor_edge_index, proc_edge_shard_sizes = self.processor_graph_provider[
-            hidden_name
-        ].get_edges(
-            src_coords=hidden_coordinates,
-            dst_coords=hidden_coordinates,
+        x_latent_proc = self._process(
+            x_latent,
+            hidden_name=hidden_name,
+            hidden_coordinates=hidden_coordinates,
+            shard_sizes_hidden=shard_sizes_hidden,
             batch_size=batch_size,
             model_comm_group=model_comm_group,
         )
-        processor_edge_attr = processor_edge_attr.to(device=x_latent.device, dtype=x_latent.dtype)
-        processor_edge_index = processor_edge_index.to(x_latent.device)
-
-        x_latent_proc = self.processor(
-            x=x_latent,
-            batch_size=batch_size,
-            shard_info=GraphShardInfo(nodes=shard_sizes_hidden, edges=proc_edge_shard_sizes),
-            edge_attr=processor_edge_attr,
-            edge_index=processor_edge_index,
-            model_comm_group=model_comm_group,
-        )
-
-        # Latent skip connection
-        if self.latent_skip:
-            x_latent_proc = x_latent_proc + x_latent
 
         # Decoder
         x_out_dict = {}

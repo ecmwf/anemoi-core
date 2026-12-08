@@ -8,6 +8,9 @@
 # nor does it submit to any jurisdiction.
 
 import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -17,6 +20,7 @@ from pydantic import ValidationError
 from anemoi.models.data.sample import GriddedSample
 from anemoi.training.data.readers import GriddedDataReader
 from anemoi.training.data.readers import create_reader
+from anemoi.training.data.tendency_statistics import TENDENCY_STATISTICS_KEYS
 from anemoi.training.schemas.dataloader import NativeDatasetSchema
 from anemoi.utils.testing import GetTestArchive
 from anemoi.utils.testing import skip_if_offline
@@ -460,3 +464,21 @@ def test_create_reader_without_trajectory_gives_gridded_reader(dataset_path: str
     dataset = create_reader(dataset_reader_cfg)
 
     assert type(dataset) is GriddedDataReader
+
+
+def test_reader_serves_the_tendency_statistics_file_for_every_lead_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``tendency_statistics_file`` the reader ignores the dataset's own tendency statistics."""
+    data = SimpleNamespace(name_to_index={"b": 0, "f": 1, "a": 2}, statistics_tendencies=Mock())
+    monkeypatch.setattr("anemoi.training.data.readers.base.open_dataset", lambda _options: data)
+    path = tmp_path / "tendency_statistics.npz"
+    np.savez(path, **{key: np.array({"a": 1.0, "b": 2.0}, dtype=object) for key in TENDENCY_STATISTICS_KEYS})
+
+    reader = create_reader({"dataset_config": "hres.zarr", "tendency_statistics_file": str(path)})
+
+    assert reader.tendency_statistics_file == str(path)
+    assert reader.statistics_tendencies("6h") is reader.statistics_tendencies("12h")
+    np.testing.assert_array_equal(reader.statistics_tendencies("6h")["mean"], [2.0, np.nan, 1.0])
+    data.statistics_tendencies.assert_not_called()

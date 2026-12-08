@@ -55,6 +55,7 @@ def _transport_model_stub() -> AnemoiTransportModelEncProcDec:
     # Single hidden mesh: every dataset routes to "hidden".
     model.hidden_names = ["hidden"]
     model.dataset2hidden = defaultdict(lambda: "hidden")
+    model.dataset2encoder = {}  # no concat_channels encoder: every dataset carries its coordinates
     return model
 
 
@@ -371,6 +372,8 @@ def test_transport_encodes_a_sparse_dataset_without_points_in_the_batch() -> Non
     model = _transport_model_stub()
     model.node_attributes = _EmptyNodeAttributes()
     model.encoder_graph_provider = {"obs": _EmptyGraphProvider()}
+    model.dataset2encoder = {"obs": "obs"}
+    model.encoder_fusing_strategy = {"obs": "none"}
     x = _obs_source([0], n_variables=2, value=1.0, coordinate_offset=-1.0)
     noisy_target = _obs_source([0], n_variables=1, value=5.0, coordinate_offset=1.0)
 
@@ -438,6 +441,7 @@ def test_second_blocks_recovers_the_rows_joined_second() -> None:
 
 def test_tendency_transport_assemble_input_uses_dense_source_views_with_residual_conditioning() -> None:
     model = AnemoiTransportTendModelEncProcDec.__new__(AnemoiTransportTendModelEncProcDec)
+    model.dataset2encoder = {}
     model.hidden_names = ["hidden"]
     model.dataset2hidden = defaultdict(lambda: "hidden")
     model.node_attributes = _EmptyNodeAttributes()

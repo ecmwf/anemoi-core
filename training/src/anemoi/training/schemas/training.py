@@ -299,6 +299,8 @@ class BaseLossSchema(BaseModel):
     "Scalers to include in loss calculation"
     ignore_nans: bool = False
     "Allow nans in the loss and apply methods ignoring nans for measuring the loss."
+    gradient_checkpointing: bool = False
+    "Recompute this loss in the backward pass instead of keeping its intermediate results."
     predicted_variables: list[str] | None = None
     target_variables: list[str] | None = None
     check_variables_compatibility: CheckVariablesCompatibilitySchema = Field(
@@ -345,6 +347,8 @@ class EnsembleScoreLossSchema(BaseModel):
 
     scalers: list[str] = Field(default_factory=list, example=["variable"])
     ignore_nans: bool = False
+    gradient_checkpointing: bool = False
+    "Recompute this loss in the backward pass instead of keeping its intermediate results."
     predicted_variables: list[str] | None = None
     target_variables: list[str] | None = None
     check_variables_compatibility: CheckVariablesCompatibilitySchema = Field(
@@ -456,6 +460,8 @@ class TimeAggregateLossWrapperSchema(BaseModel):
     "Scalers to apply to the wrapped loss (delegated to inner loss_fn)."
     ignore_nans: bool = False
     "Allow nans in the loss. Or-ed with ``loss_fn.ignore_nans``; ``true`` requires it on ``loss_fn`` too."
+    gradient_checkpointing: bool = False
+    "Recompute this loss in the backward pass instead of keeping its intermediate results."
 
     @field_validator("loss_fn", mode="before")
     @classmethod
@@ -498,6 +504,8 @@ class MultiScaleLossSchema(BaseModel):
     sparse_projector_num_chunks: PositiveInt = 1
     ignore_nans: bool = False
     "Allow nans in the loss. Or-ed with ``per_scale_loss.ignore_nans``; ``true`` requires it there too."
+    gradient_checkpointing: bool = False
+    "Recompute this loss in the backward pass instead of keeping its intermediate results."
     # Deprecated: pass inside multiscale_config instead.
     loss_matrices_path: str | None = None
     loss_matrices: list[str | None] | None = None
@@ -820,6 +828,15 @@ class CheckpointPipelineSchema(BaseModel):
     "Ordered model-modifier stages applied after loading (e.g. FreezingModifierStage)."
 
 
+class LossGradientScalingSchema(BaseModel):
+    enabled: bool = False
+    "Rescale the loss gradient so that every active output variable gets the same gradient norm."
+    power: NonNegativeFloat = 1.0
+    "Exponent of the inverse per-variable gradient norm: 1 equalises the norms, 0 leaves the gradient unchanged."
+    max_gain: float | None = Field(default=None, ge=1.0)
+    "Upper bound on the weight of the weakest variable relative to the strongest one. Null for no bound."
+
+
 class BaseTrainingSchema(BaseModel):
     """Training configuration."""
 
@@ -862,10 +879,13 @@ class BaseTrainingSchema(BaseModel):
     "Strategy to use."
     training_loss: DatasetDict[LossSchemas]
     "Training loss configuration."
+    loss_gradient_checkpointing: bool = True
+    "Recompute the whole loss and metric computation in the backward pass instead of keeping its intermediate"
+    " results. Single losses can be recomputed on their own with ``gradient_checkpointing: true`` in their config."
     weight_averaging: WeightAveragingSchema | None = Field(default=None)
     "Config for weight averaging (SWA or EMA). Set to null to disable."
-    loss_gradient_scaling: bool = False
-    "Dynamic rescaling of the loss gradient. Temporarily unavailable: must be false."
+    loss_gradient_scaling: LossGradientScalingSchema = Field(default_factory=LossGradientScalingSchema)
+    "Dynamic rescaling of the loss gradient per output variable. A bare bool sets `enabled`."
     scalers: DatasetDict[dict[str, ScalerSchema]]
     "Scalers to use in the computation of the loss and validation scores."
     validation_metrics: DatasetDict[dict[str, LossSchemas] | None]
@@ -890,6 +910,12 @@ class BaseTrainingSchema(BaseModel):
             error_msg = "training.strategy.static_graph must be false when training.accum_grad_batches > 1."
             raise ValueError(error_msg)
         return self
+
+    @field_validator("loss_gradient_scaling", mode="before")
+    @classmethod
+    def coerce_loss_gradient_scaling(cls, v: Any) -> Any:
+        """Accept the legacy bool form of `loss_gradient_scaling`."""
+        return {"enabled": v} if isinstance(v, bool) else v
 
 
 class SingleTrainingMethodSchema(BaseModel):
