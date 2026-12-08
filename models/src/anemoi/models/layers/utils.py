@@ -113,15 +113,22 @@ def run_in_precision(module: nn.Module, x: Tensor, precision: ComputePrecision) 
         The module output, in the chosen dtype unless ``precision`` is ``"autocast"``.
     """
     if precision == "autocast":
+        # Follow the surrounding autocast settings.
         return module(x)
 
     dtype = getattr(torch, precision)
+
+    # Cast floating-point parameters and buffers for this call. Reuse tensors
+    # already in the chosen dtype and leave non-floating buffers untouched.
     tensors = {
         name: tensor.to(dtype)
         for name, tensor in chain(module.named_parameters(), module.named_buffers())
         if tensor.is_floating_point()
     }
+
+    # Disable autocast so it doesn't override the chosen dtype.
     with torch.autocast(device_type=x.device.type, enabled=False):
+        # The stored parameters stay unchanged and receive gradients in their own dtype.
         return functional_call(module, tensors, (x.to(dtype),))
 
 
