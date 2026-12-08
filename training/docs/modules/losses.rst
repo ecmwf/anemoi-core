@@ -94,6 +94,11 @@ result is the scaler-weighted mean over the valid points), whatever
 ``ignore_nans`` is; with ``ignore_nans: true`` points where the
 prediction is NaN are excluded too.
 
+With an ensemble, each member is scored on its own and the members' losses
+are averaged, so as for ``CrossEntropyLoss`` (see
+:ref:`categorical-loss-functions`), the loss does not reward spread between
+members.
+
 .. warning::
 
    Only the plain loss (``focal_gamma: 0``, no ``alpha``, ``pos_weight:
@@ -261,12 +266,15 @@ example from a sigmoid bounding, see ``BinaryCrossEntropyLoss`` above.
 
 For a single prediction the loss is the usual cross-entropy,
 ``-sum_c q(c) log p(c)``, where ``q`` is the target distribution and ``p``
-the predicted probabilities. For an ensemble of M members, each member is scored on its
-own and the losses are averaged: ``-(1/M) sum_m sum_c q(c) log p_m(c)``.
-Every member is then trained to predict calibrated class probabilities, and
-the forecast probability is the mean of the members' probabilities, over any
-number of members (for example two members in training and 50 at
-inference).
+the predicted probabilities. For an ensemble of M members, each member is
+scored on its own and the losses are averaged:
+``-(1/M) sum_m sum_c q(c) log p_m(c)``.
+A member's loss does not depend on the other members, so the loss does not
+reward the members for having spread: every member is trained towards the
+same calibrated class probabilities. The members' probabilities can still
+differ where their predicted weather differs, but the loss itself creates
+ no spread. Each member's output is a usable probability on its own, and
+ the forecast probability is the mean of the members' probabilities.
 
 With ``ignore_nans: true`` a grid point where any class of the target, or of
 the prediction (of any member), is NaN does not contribute to the loss.

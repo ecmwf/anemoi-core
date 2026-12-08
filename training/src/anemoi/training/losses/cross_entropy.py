@@ -33,7 +33,9 @@ class CrossEntropyLoss(BaseLoss):
     The variables passed to the loss are the classes of one categorical variable: the predictions
     are class probabilities, for example from a ``SoftmaxBounding`` on the class variables, and the
     target is a one-hot or soft class distribution. With an ensemble, each member is scored on its
-    own and the members' losses are averaged.
+    own and the members' losses are averaged. A member's loss does not depend on the other members,
+    so the loss does not reward the members for having spread: each member is trained towards the same
+    calibrated probabilities, and each member's output is a probability on its own.
 
     The loss is returned per class, ``-q(c) log p(c)``, so that scalers and the reduction work as for
     any other loss. With the default ``squash_mode="avg"`` the variable dimension is averaged, so the
