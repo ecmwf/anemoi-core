@@ -75,7 +75,7 @@ def test_local_edge_direction_through_the_graph():
 
     expected = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [0.0, 0.0]])
     assert edge_dirs.shape[1] == builder.ndim
-    torch.testing.assert_close(edge_dirs, expected, atol=1e-6, rtol=0)
+    torch.testing.assert_close(edge_dirs.cpu(), expected, atol=1e-6, rtol=0)  # the builder computes on CUDA if present
 
 
 @pytest.mark.parametrize(

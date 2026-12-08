@@ -244,8 +244,9 @@ class MutualKNNEdges(BaseDistanceEdgeConnectionBuilder):
         The name of the target mask attribute to filter edge connections.
     backend : {"auto", "sklearn"}
         Nearest-neighbour search: "auto" (default; pyg-lib if installed, else scikit-learn) or "sklearn". The
-        lookup backend is not supported: mutual edges are meant for dynamic node sets, for which a cached table
-        does not pay off.
+        lookup backend is not supported, and mutual edges are not really meant for dynamic node sets: they search
+        in both directions, and a cached table only makes the search of a fixed node set cheap, so with a node set
+        that changes, one of the two searches would still be a brute-force search of it.
 
     Methods
     -------
@@ -309,7 +310,6 @@ class MutualKNNEdges(BaseDistanceEdgeConnectionBuilder):
         skip_flip: bool = False,
         **_kwargs,
     ) -> torch.Tensor:
-        # skip_flip is passed by the base class for the reversed builders; mutual edges are already (source, target)
         # Forward: for each target node, its nearest source nodes.
         # knn(x=source, y=target) -> rows (target_idx, source_idx); flip -> (source, target).
         forward = torch.flip(knn(source_coords, target_coords, k=num_nearest_neighbours), [0])

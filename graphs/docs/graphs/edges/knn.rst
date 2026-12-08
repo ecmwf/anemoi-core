@@ -107,8 +107,7 @@ By default (``backend: auto``) the nearest neighbours are found with a
 brute-force search: pyg-lib if installed, scikit-learn otherwise
 (``backend: sklearn`` forces scikit-learn). ``KNNEdges`` and
 ``ReversedKNNEdges`` accept ``backend: lookup`` to search through a
-lookup table instead (``MutualKNNEdges`` does not: mutual edges are not
-meant for dynamic node sets):
+lookup table instead:
 
 .. code:: yaml
 
@@ -119,6 +118,12 @@ meant for dynamic node sets):
         - _target_: anemoi.graphs.edges.KNNEdges
           num_nearest_neighbours: 3
           backend: lookup
+
+``MutualKNNEdges`` does not accept it, and mutual edges are not really
+meant for dynamic node sets: they search in both directions, and a
+cached table only makes the search of a fixed node set cheap, so with a
+node set that changes, one of the two searches would still be a
+brute-force search of it.
 
 The searched nodes are indexed once on a latitude/longitude grid of
 cells. Each cell stores every node within
@@ -141,18 +146,30 @@ grids, ...); for regional node sets it raises an error, and the
 ``auto`` or ``sklearn`` backend should be used instead.
 
 Tables are cached by the name of the searched node set (and its mask,
-if one is applied) together with ``num_nearest_neighbours``, so that
+if one is applied), ``num_nearest_neighbours`` and the device, so that
 builders searching the same node set for the same number of neighbours
 share one table. Each number of neighbours gets its own table: a cell
 stores the candidates needed for the k it was built for, and every query
 scans all of them, so serving a 3-neighbour search from a 24-neighbour
-table would make it several times slower. If the node set under a cached
-name changes, the table is rebuilt with a
-warning. The backend is for node sets that stay fixed, such as a hidden
-mesh searched by a graph that is rebuilt every batch; it checks the size
-of the node set on every use, and its coordinates once per table, so a
-name given to a node set that keeps changing is reported on its first
-reuse rather than on every one.
+table would make it several times slower.
+
+The backend is for node sets that stay fixed, such as a hidden mesh
+searched by a graph that is rebuilt every batch. Every use checks that
+the searched nodes are the ones the table was built from:
+
+- a node set of a different size is rebuilt, with a warning;
+- on the CPU the coordinates are compared exactly on every use, and a
+  change is rebuilt, with a warning;
+- on CUDA they are compared exactly on the first reuse of a table (a
+  change is rebuilt, with a warning), then through a checksum that is
+  read without waiting for the GPU, usually on the next use. A change
+  found that way raises ``LookupKNNStaleTable``, since the uses in
+  between have already returned edges from the old table; the next use
+  rebuilds it.
+
+Queries with non-finite coordinates have no nearest nodes and raise a
+``ValueError``: at once on the CPU, and on CUDA, checked the same way
+as the checksum, from a later use.
 
 Building the table is itself a brute-force search from every cell
 centre, with a few cells per searched node, so its cost grows with the

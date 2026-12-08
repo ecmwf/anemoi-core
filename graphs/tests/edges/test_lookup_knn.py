@@ -78,6 +78,9 @@ def test_mean_spacing():
     assert abs(mean_spacing_deg(41253) - 1.0) < 1e-3
 
 
+STRETCHED_KEPT_MIN = 0.1  # kept / returned radius pairs: 0.026 with one radius per chunk, 0.21 per bound bucket
+
+
 def test_stretched_point_set():
     """Dense region plus coarse global points: exact, and not refused (the set covers the globe)."""
     lat, lon = torch.meshgrid(torch.linspace(40, 60, 120), torch.linspace(0, 30, 150), indexing="ij")
@@ -85,8 +88,13 @@ def test_stretched_point_set():
     x = torch.cat([dense, _sphere(6000, seed=12)])
     y = torch.cat([_sphere(3000, seed=13), dense[::7] + 1e-3]).float()
     y = y / y.norm(dim=1, keepdim=True)
-    idx, _ = LookupKNN(x, k=3).query(y, 3)
+    table = LookupKNN(x, k=3)
+    idx, _ = table.query(y, 3)
     _assert_exact(x, y, idx, 3)
+    if table._use_pyg:
+        # Regression: one radius per chunk of latitude rows, sized for the coarse cells, returned ~40 times the points
+        # the table keeps (spacing ratio ~13 here). Each bound bucket now has its own radius.
+        assert table.cand.numel() / table._radius_pairs > STRETCHED_KEPT_MIN
 
 
 def test_regional_point_set_is_refused():
@@ -105,12 +113,12 @@ def test_cache_by_name_and_k():
     lk.clear_lookup_cache()
     x, y = _sphere(2000, seed=14), _sphere(500, seed=15)
     lk.lookup_knn(x, y, 10, name="hidden")
-    table = lk._CACHE[("hidden", 10)].table
+    table = lk._CACHE[("hidden", 10, "cpu")].table
     lk.lookup_knn(x, y, 10, name="hidden")
-    assert lk._CACHE[("hidden", 10)].table is table and table.k == 10
+    assert lk._CACHE[("hidden", 10, "cpu")].table is table and table.k == 10
     _assert_exact(x, y, lk.lookup_knn(x, y, 24, name="hidden")[1].view(-1, 24), 24)
     lk.lookup_knn(x, y, 10, name="hidden[mask]")
-    assert set(lk._CACHE) == {("hidden", 10), ("hidden", 24), ("hidden[mask]", 10)}
+    assert set(lk._CACHE) == {("hidden", 10, "cpu"), ("hidden", 24, "cpu"), ("hidden[mask]", 10, "cpu")}
 
 
 def test_cache_name_collision_rebuilds(caplog):
@@ -316,3 +324,51 @@ def test_knn_edge_builders_lookup_backend(builder_cls, device):
         return torch.sort((xc[ei[0]] - yc[ei[1]]).norm(dim=1)[order].view(-1, 3), dim=1).values
 
     assert torch.allclose(dists(e_lookup), dists(e_brute), atol=1e-6, rtol=0)
+
+
+def test_non_finite_searched_points_raise():
+    x = _sphere(2000, seed=50)
+    x[7, 1] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        LookupKNN(x, k=3)
+
+
+def test_non_finite_queries_raise_on_cpu():
+    lk.clear_lookup_cache()
+    x, y = _sphere(2000, seed=51), _sphere(100, seed=52)
+    y[3, 0] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        lk.lookup_knn(x, y, 3, name="mesh")
+    _assert_exact(x, y[4:], lk.lookup_knn(x, y[4:], 3, name="mesh")[1].view(-1, 3), 3)  # the table is still usable
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the deferred check is CUDA only")
+def test_non_finite_queries_raise_later_on_cuda():
+    """On CUDA non-finite queries are found without synchronising: the next call raises, and the table is kept."""
+    lk.clear_lookup_cache()
+    x, y = _sphere(2000, seed=53).cuda(), _sphere(500, seed=54).cuda()
+    bad = y.clone()
+    bad[3, 2] = float("inf")
+    lk.lookup_knn(x, bad, 3, name="mesh")  # the building call: answered, flagged on the device
+    torch.cuda.synchronize()
+    table = lk._CACHE[("mesh", 3, str(x.device))].table
+    with pytest.raises(ValueError, match="non-finite"):
+        lk.lookup_knn(x, y, 3, name="mesh")
+    for _ in range(3):  # reported once; finite queries then work, from the same table
+        e = lk.lookup_knn(x, y, 3, name="mesh")
+        torch.cuda.synchronize()
+    assert lk._CACHE[("mesh", 3, str(x.device))].table is table
+    _assert_exact(x.cpu(), y.cpu(), e[1].view(-1, 3).cpu(), 3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CPU and a CUDA device")
+def test_cache_per_device(caplog):
+    """A node set searched on the CPU and on CUDA under one name: a table on each, no rebuild and no warning."""
+    lk.clear_lookup_cache()
+    x, y = _sphere(2000, seed=55), _sphere(500, seed=56)
+    with caplog.at_level("WARNING"):
+        for device in ("cpu", "cuda", "cpu", "cuda"):
+            e = lk.lookup_knn(x.to(device), y.to(device), 3, name="mesh")
+            _assert_exact(x, y, e[1].view(-1, 3).cpu(), 3)
+    assert "differ from its cached table" not in caplog.text
+    assert {key[2] for key in lk._CACHE} == {"cpu", str(x.cuda().device)}

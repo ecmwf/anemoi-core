@@ -54,6 +54,12 @@ LOGGER = logging.getLogger(__name__)
 # Upper bound on the error of a float32 chord distance between unit vectors, relative to float64. pyg-lib computes
 # squared differences directly, so the error is a few float32 ulps of the coordinates (~1e-7); 1e-6 leaves headroom.
 FP32_SLACK = 1e-6
+# The pyg-lib build searches cells in groups whose bounds are within this factor (see LookupKNN._chunk_pyg), so it
+# returns less than RADIUS_BUCKET^2 times the points it needs, whatever the spacing ratio of a stretched grid. On an
+# A100 (k=3; 57k-97k points, spacing ratio 4-20; uniform sets of the same size), 3 builds uniform sets as fast as one
+# radius per chunk and stretched ones within 25% of it, with a peak memory of 0.6 GB instead of 5.3 GB at ratio 20;
+# 1.25 used the least memory but built uniform sets 1.5x slower: each group is a launch and a few synchronisations.
+RADIUS_BUCKET = 3.0
 
 
 class LookupKNNNotSupported(ValueError):
@@ -109,6 +115,8 @@ class LookupKNN:
         n = points.shape[0]
         if n < k:
             raise LookupKNNNotSupported(f"{n} points, fewer than k={k}; use the auto or sklearn backend")
+        if not bool(torch.isfinite(self.points).all()):  # the build synchronises anyway
+            raise ValueError("LookupKNN: the searched points have non-finite coordinates")
         self.spacing_deg = mean_spacing_deg(n)
         if cell_deg is None:
             # Half the mean spacing. The cell size only trades build time against query time, never the result:
@@ -128,15 +136,20 @@ class LookupKNN:
         self._cell_deg = cell_deg
         self.margin = margin_deg
         self.max_dk_deg = max_dk_spacing * math.sqrt(k) * self.spacing_deg
+        self._radius_caps: dict[int, int] = {}  # pyg-lib build: max_num_neighbors per bound bucket
+        self._radius_pairs = 0  # pyg-lib build: (cell, point) pairs the radius searches returned
 
         counts, cand = self._build_grid(points.double())
         self.cand = cand.to(torch.int32)
         self.start = torch.zeros_like(counts)
         self.start[1:] = torch.cumsum(counts, 0)[:-1]
         self.len = counts.to(torch.int32)
+        searched = (
+            f", {self.cand.numel() / self._radius_pairs:.0%} of the radius search kept" if self._radius_pairs else ""
+        )
         LOGGER.info(
             "LookupKNN: %d points (spacing %.3f deg), k=%d, %dx%d cells of %.3f deg, "
-            "candidates per cell mean %.1f max %d, %.1f MB",
+            "candidates per cell mean %.1f max %d, %.1f MB%s",
             n,
             self.spacing_deg,
             k,
@@ -146,6 +159,7 @@ class LookupKNN:
             float(counts.float().mean()),
             int(counts.max()),
             (self.cand.numel() * 4 + self.start.numel() * 8 + self.len.numel() * 4) / 1e6,
+            searched,
         )
 
     def _build_grid(self, pts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -240,11 +254,16 @@ class LookupKNN:
     def _chunk_pyg(
         self, centre: torch.Tensor, pts: torch.Tensor, pts32: torch.Tensor, r: torch.Tensor, max_dk_chord: float
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Candidates of a chunk of cells with pyg-lib: knn for d_k, then a radius search, checked in float64.
+        """Candidates of a chunk of cells with pyg-lib: knn for d_k, then radius searches, checked in float64.
 
         The k points pyg-lib returns are real points, so their largest float64 distance is an upper bound on d_k.
-        The radius search uses the chunk's largest bound plus the float32 slack, so it returns every point within
-        any cell's bound; the float64 distances then keep, per cell, exactly the points within its own bound.
+        A chunk is a band of whole latitude rows, which on a stretched grid holds both fine and coarse cells, whose
+        bounds differ by the ratio of the spacings. One radius for the whole chunk (its largest bound) would return
+        (coarse / fine spacing)^2 times too many points for every fine cell, and its max_num_neighbors cap would grow
+        to match. So the cells are grouped by bound into buckets a factor RADIUS_BUCKET apart, each searched with its
+        own largest bound plus the float32 slack and its own cap: every point within any of its cells' bounds is
+        returned, and less than RADIUS_BUCKET^2 times as many as needed. The float64 distances then keep, per cell,
+        exactly the points within its own bound.
         """
         from torch_geometric.nn import knn
         from torch_geometric.nn import radius
@@ -255,16 +274,24 @@ class LookupKNN:
         dk = (pts[ei[1]] - centre[ei[0]]).norm(dim=1).view(n, self.k).max(dim=1).values
         self._check_dk(dk, max_dk_chord)
         bound = dk + 2 * r + 1e-9
-        r_max = float(bound.max()) + 2 * FP32_SLACK
-        cap = getattr(self, "_radius_cap", 64)
-        while True:
-            ei = radius(pts32, c32, r=r_max, max_num_neighbors=cap)
-            if ei.shape[1] == 0 or int(torch.bincount(ei[0], minlength=n).max()) < cap:
-                break
-            cap *= 2  # some centre hit the cap: its list may be truncated, widen and redo
-        self._radius_cap = cap
-        keep = (pts[ei[1]] - centre[ei[0]]).norm(dim=1) <= bound[ei[0]]
-        rows, cols = ei[0][keep], ei[1][keep]
+        bucket = torch.floor(torch.log(bound) / math.log(RADIUS_BUCKET)).long()
+        rows, cols = [], []
+        for b in torch.unique(bucket).tolist():
+            sel = (bucket == b).nonzero().view(-1)
+            r_max = float(bound[sel].max()) + 2 * FP32_SLACK
+            cap = self._radius_caps.get(b, 64)
+            while True:
+                ei = radius(pts32, c32[sel], r=r_max, max_num_neighbors=cap)
+                if ei.shape[1] == 0 or int(torch.bincount(ei[0], minlength=sel.numel()).max()) < cap:
+                    break
+                cap *= 2  # some centre hit the cap: its list may be truncated, widen and redo
+            self._radius_caps[b] = cap
+            self._radius_pairs += ei.shape[1]
+            rows.append(sel[ei[0]])
+            cols.append(ei[1])
+        rows, cols = torch.cat(rows), torch.cat(cols)
+        keep = (pts[cols] - centre[rows]).norm(dim=1) <= bound[rows]
+        rows, cols = rows[keep], cols[keep]
         order = torch.argsort(rows, stable=True)
         return torch.bincount(rows, minlength=n), cols[order]
 
@@ -320,13 +347,15 @@ class LookupKNN:
 
 
 MAX_CACHED_NODE_SETS = 64  # far more tables than any graph has; more means the cache is being misused
-_CACHE: "dict[tuple[str, int], _CacheEntry]" = {}  # (name of the searched node set, k) -> its table
+# (name of the searched node set, k, device) -> its table: a node set searched on the CPU and on CUDA has a table on
+# each, rather than one rebuilt at every change of device
+_CACHE: "dict[tuple[str, int, str], _CacheEntry]" = {}
 _WARNED_REBUILD: set[str] = set()
 
 
 def _meta(x: torch.Tensor) -> tuple:
-    """Shape, device and dtype of a coordinate tensor: compared on the host, so without synchronisation."""
-    return (tuple(x.shape), str(x.device), x.dtype)
+    """Shape and dtype of a coordinate tensor: compared on the host, so without synchronisation."""
+    return (tuple(x.shape), x.dtype)
 
 
 class LookupKNNStaleTable(RuntimeError):
@@ -353,22 +382,30 @@ def _fingerprint(x: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
 
 
 class _CacheEntry:
-    """A cached table and what is needed to tell that it was built from the node set it is being used for.
+    """A cached table, and the checks that it is used for the node set it was built from, with finite queries.
 
-    Every call compares the metadata (shape, device, dtype) on the host, which never synchronises: a node set of a
-    different size, as a set of observations rebuilt per batch is, is recognised there and rebuilt. The coordinate
-    values are compared
+    Every call compares the metadata (shape, dtype) on the host, which never synchronises: a node set of a different
+    size, as a set of observations rebuilt per batch is, is recognised there and rebuilt. The coordinate values are
+    compared
 
     - on CPU tensors, exactly, on every call (it costs no synchronisation); a mismatch rebuilds the table;
     - on the first reuse of a CUDA table, exactly, on the host (the one synchronisation per table); a mismatch
       rebuilds the table;
-    - on later reuses of a CUDA table, through a fingerprint (``_fingerprint``) and without synchronising: each call
-      ORs its mismatch into a flag on the device, which is copied to pinned host memory behind an event and read once
-      the copy has completed, usually on the next call. Comparing on the host on every call would synchronise with
-      the device inside the training loop. A mismatch found this way raises LookupKNNStaleTable, because the calls
-      since the change have already returned edges from the stale table; the entry is dropped, so that a further
-      call rebuilds it.
+    - on later reuses of a CUDA table, through a fingerprint (``_fingerprint``) and without synchronising.
+
+    Queries with a non-finite coordinate have no nearest neighbours: the CUDA kernel returns index -1 for them, which
+    as an edge index would address the last node. CPU queries are checked on every call and raise ValueError. On CUDA
+    checking them on the host would synchronise with the device inside the training loop, so, like the fingerprint,
+    the check ORs its result into flags on the device. Every call copies the flags to a slot of pinned host memory
+    behind an event, and the slots whose copy has completed are read at the start of a later call, usually the next
+    one. The flags only accumulate, so a call that finds every slot still in flight loses nothing: a later copy
+    carries its result. A changed node set found this way raises LookupKNNStaleTable, because the calls since the
+    change have already returned edges from the stale table; the entry is dropped, so that a further call rebuilds
+    it. Non-finite queries found this way raise ValueError once and keep the entry. A problem met by the last call
+    before the process ends is not reported.
     """
+
+    READ_SLOTS = 4  # host copies of the flags in flight at once
 
     def __init__(self, x: torch.Tensor, k: int) -> None:
         self.meta = _meta(x)
@@ -376,9 +413,36 @@ class _CacheEntry:
         self.verified = False  # the coordinates have been compared exactly once
         self.weights: torch.Tensor | None = None  # CUDA: fingerprint weights, and the fingerprint of the table's set
         self.fingerprint: torch.Tensor | None = None
-        self._stale: torch.Tensor | None = None  # CUDA: mismatch flag accumulated on the device
-        self._stale_host: torch.Tensor | None = None  # CUDA: pinned host copy of it
-        self._read_event: "torch.cuda.Event | None" = None  # recorded after the copy to _stale_host
+        # CUDA: [the node set changed, a query was not finite], accumulated on the device; pinned host copies of it,
+        # one per slot; and per slot the event recorded after its copy (None: the slot is free)
+        self._flags: torch.Tensor | None = None
+        self._flags_host: torch.Tensor | None = None
+        self._events: "list[torch.cuda.Event | None]" = [None] * self.READ_SLOTS
+        if x.is_cuda:
+            self._flags = torch.zeros(2, dtype=torch.bool, device=x.device)
+            self._flags_host = torch.zeros((self.READ_SLOTS, 2), dtype=torch.bool).pin_memory()
+
+    def raise_flagged(self) -> None:
+        """CUDA: raise what the deferred checks of earlier calls found, from the copies that have completed."""
+        done = [i for i, event in enumerate(self._events) if event is not None and event.query()]
+        if not done:
+            return
+        for i in done:
+            self._events[i] = None
+        stale, non_finite = self._flags_host[done].any(dim=0).tolist()
+        if stale:
+            raise LookupKNNStaleTable(
+                "LookupKNN: the coordinates of a cached node set changed after its table was verified, so the "
+                "edges of the calls since the change were computed from a stale table. The lookup backend is "
+                "meant for node sets that stay fixed under a name."
+            )
+        if non_finite:
+            self._flags[1] = False
+            # copies still in flight were taken before the reset, and would report the same calls again
+            self._events = [None] * self.READ_SLOTS
+            raise ValueError(
+                "LookupKNN: an earlier call had queries with non-finite coordinates; their edges point at node -1."
+            )
 
     def matches(self, x: torch.Tensor) -> bool:
         """Whether ``x`` is the node set the table was built from; False means rebuild. See the class docstring."""
@@ -387,29 +451,24 @@ class _CacheEntry:
         if not self.verified or not x.is_cuda:
             self.verified = True
             return bool(torch.equal(self.table.points, x.float()))
-        self._check_async(x)
-        return True
-
-    def _check_async(self, x: torch.Tensor) -> None:
-        """Raise if an earlier call's deferred comparison found a change; queue this call's comparison."""
-        if self._read_event is not None and self._read_event.query():
-            if bool(self._stale_host):
-                raise LookupKNNStaleTable(
-                    "LookupKNN: the coordinates of a cached node set changed after its table was verified, so the "
-                    "edges of the calls since the change were computed from a stale table. The lookup backend is "
-                    "meant for node sets that stay fixed under a name."
-                )
-            self._read_event = None
         if self.fingerprint is None:
             self.weights = _fingerprint_weights(x.shape[0], x.device)
             self.fingerprint = _fingerprint(self.table.points, self.weights)
-            self._stale = torch.zeros((), dtype=torch.bool, device=x.device)
-            self._stale_host = torch.zeros((), dtype=torch.bool).pin_memory()
-        self._stale |= _fingerprint(x, self.weights) != self.fingerprint
-        if self._read_event is None:
-            self._stale_host.copy_(self._stale, non_blocking=True)
-            self._read_event = torch.cuda.Event()
-            self._read_event.record()
+        self._flags[0].logical_or_(_fingerprint(x, self.weights) != self.fingerprint)
+        return True
+
+    def check_queries(self, y: torch.Tensor) -> None:
+        """Check that the queries are finite: at once on the CPU, deferred on CUDA (see the class docstring)."""
+        if self._flags is None or y.device != self._flags.device:  # CPU, or queries not on the table's device
+            if not bool(torch.isfinite(y).all()):
+                raise ValueError("LookupKNN: queries with non-finite coordinates have no nearest neighbours")
+            return
+        self._flags[1].logical_or_(~torch.isfinite(y).all())
+        free = next((i for i, event in enumerate(self._events) if event is None), None)
+        if free is not None:  # copies on one stream run in order, so a slot dropped while in flight is safe to reuse
+            self._flags_host[free].copy_(self._flags, non_blocking=True)
+            self._events[free] = torch.cuda.Event()
+            self._events[free].record()
 
 
 def clear_lookup_cache() -> None:
@@ -422,20 +481,23 @@ def lookup_knn(x: torch.Tensor, y: torch.Tensor, k: int, name: str) -> torch.Ten
     """Drop-in for ``torch_geometric.nn.knn(x, y, k)`` with a fixed ``x``: edge index with rows (y index, x index).
 
     The table for ``x`` is built on first use and cached under ``name``, the name of the searched node set (with its
-    mask, if any), together with k. Each k gets its own table: a cell's candidates are the points within d_k + 2r of
-    its centre, so a table built for a larger k holds longer lists and every query scans all of them. On a 167k-point
-    mesh, k=3 queries cost 1.05 ms on their own table and 3.69 ms on one built for k=24.
+    mask, if any), together with k and the device. Each k gets its own table: a cell's candidates are the points
+    within d_k + 2r of its centre, so a table built for a larger k holds longer lists and every query scans all of
+    them. On a 167k-point mesh, k=3 queries cost 1.05 ms on their own table and 3.69 ms on one built for k=24.
 
-    Each use checks ``x`` against the cached node set (see ``_CacheEntry``): if they differ (two different node sets
-    under the same name, or a node set whose coordinates change between calls, as in a graph rebuilt per batch), the
-    table is rebuilt with a warning, or, for a change on CUDA that is only found after the call that met it, raises
-    LookupKNNStaleTable. Raises LookupKNNNotSupported for point sets the table does not support.
+    Each use checks ``x`` against the cached node set and ``y`` for non-finite coordinates (see ``_CacheEntry``): if
+    the node sets differ (two different node sets under the same name, or a node set whose coordinates change between
+    calls, as in a graph rebuilt per batch), the table is rebuilt with a warning, or, for a change on CUDA that is
+    only found after the call that met it, raises LookupKNNStaleTable. Non-finite queries raise ValueError, on CUDA
+    from a later call. Raises LookupKNNNotSupported for point sets the table does not support.
     """
     if x.shape[0] == 0 or y.shape[0] == 0:
         return torch.empty((2, 0), dtype=torch.long, device=y.device)
-    key = (name, k)
+    key = (name, k, str(x.device))
     entry = _CACHE.get(key)
     try:
+        if entry is not None:
+            entry.raise_flagged()
         matches = entry is None or entry.matches(x)
     except LookupKNNStaleTable as e:
         del _CACHE[key]
@@ -455,9 +517,10 @@ def lookup_knn(x: torch.Tensor, y: torch.Tensor, k: int, name: str) -> torch.Ten
         if key not in _CACHE and len(_CACHE) >= MAX_CACHED_NODE_SETS:
             raise RuntimeError(
                 f"LookupKNN: more than {MAX_CACHED_NODE_SETS} tables cached; the cache is keyed by the name of the "
-                "searched node set and k, and is not meant for changing ones (see clear_lookup_cache)."
+                "searched node set, k and the device, and is not meant for changing ones (see clear_lookup_cache)."
             )
-        _CACHE[key] = _CacheEntry(x, k=k)
-    idx, _ = _CACHE[key].table.query(y, k)
+        entry = _CACHE[key] = _CacheEntry(x, k=k)
+    entry.check_queries(y)
+    idx, _ = entry.table.query(y, k)
     rows = torch.arange(y.shape[0], device=y.device).repeat_interleave(k)
     return torch.stack([rows, idx.reshape(-1).to(y.device)], dim=0)
