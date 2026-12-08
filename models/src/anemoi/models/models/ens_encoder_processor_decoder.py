@@ -28,6 +28,7 @@ from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
 from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
+from anemoi.models.utils.config import get_multiple_datasets_config
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -49,6 +50,8 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
     ) -> None:
         # Read before super().__init__, which calls _calculate_input_dim.
         self.condition_on_residual = DotDict(model_config).condition_on_residual
+        residual_configs = get_multiple_datasets_config(DotDict(model_config).residual)
+        self._datasets_with_residual = {name for name, config in residual_configs.items() if config is not None}
         super().__init__(
             model_config=model_config,
             static_graph_data=static_graph_data,
@@ -77,15 +80,27 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
     def _calculate_input_dim(self, dataset_name: str) -> int:
         base_input_dim = super()._calculate_input_dim(dataset_name)
         base_input_dim += 1  # for forecast step (fcstep)
-        if self.condition_on_residual and dataset_name in self.dataset2decoder:
+        if self._conditions_on_residual(dataset_name):
             base_input_dim += self.num_input_channels_prognostic[dataset_name]
         return base_input_dim
+
+    def _conditions_on_residual(self, dataset_name: str) -> bool:
+        """Whether the encoder input of ``dataset_name`` carries the prognostic channels of its residual.
+
+        With ``condition_on_residual``, each encoded dataset that is also decoded and has a residual
+        connection is conditioned on it.
+        """
+        return (
+            self.condition_on_residual
+            and dataset_name in self.dataset2decoder
+            and dataset_name in self._datasets_with_residual
+        )
 
     def _condition_source(self, source: EncoderSource, fcstep: int) -> EncoderSource:
         """Append the ensemble conditioning channels to an assembled encoder source.
 
-        We concat first the forecast step, then the residual's prognostic channels if
-        `condition_on_residual` is set and the dataset is decoded.
+        We concat first the forecast step, then the residual's prognostic channels if the dataset is
+        conditioned on its residual (see :meth:`_conditions_on_residual`).
         """
         x_data_latent = source.x_data_latent
 
@@ -98,17 +113,13 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             )
         ]
 
-        if self.condition_on_residual and source.dataset_name in self.dataset2decoder:
+        if self._conditions_on_residual(source.dataset_name):
             extra.append(self._residual_conditioning(source.x_skip, source.dataset_name, x_data_latent))
 
         return replace(source, x_data_latent=torch.cat([x_data_latent, *extra], dim=-1))
 
-    def _residual_conditioning(self, x_skip: Tensor | None, dataset_name: str, x_data_latent: Tensor) -> Tensor:
+    def _residual_conditioning(self, x_skip: Tensor, dataset_name: str, x_data_latent: Tensor) -> Tensor:
         """The residual's prognostic channels, one row per node, for input conditioning."""
-        assert x_skip is not None, (
-            f"condition_on_residual is set but dataset {dataset_name!r} has no residual; "
-            "add one under model.residual.datasets, or turn the conditioning off."
-        )
         assert x_skip.ndim == 5, (
             f"Residual conditioning needs a (batch, time, ensemble, grid, variables) residual "
             f"for dataset {dataset_name!r}, got shape {tuple(x_skip.shape)}."

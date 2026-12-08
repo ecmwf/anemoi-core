@@ -209,7 +209,7 @@ def _data_indices() -> dict[str, IndexCollection]:
     }
 
 
-def _build_model(kind: str) -> AnemoiTransportModelEncProcDec:
+def _build_model(kind: str, condition_on_residual: bool = True) -> AnemoiTransportModelEncProcDec:
     latitudes, longitudes = _points_on_sphere(NUM_GRID_POINTS, torch.Generator().manual_seed(0))
     torch.manual_seed(1)
     static_graph_data, dynamic_graph_config = build_graph(
@@ -217,8 +217,10 @@ def _build_model(kind: str) -> AnemoiTransportModelEncProcDec:
         is_dataset_static={"grid": True, "obs": False},
         hidden_nodes_name="hidden",
     )
+    model_config = _model_config()
+    model_config.condition_on_residual = condition_on_residual
     model = MODEL_CLASSES[kind](
-        model_config=_model_config(),
+        model_config=model_config,
         static_graph_data=static_graph_data,
         dynamic_graph_config=dynamic_graph_config,
         data_indices=_data_indices(),
@@ -330,6 +332,30 @@ def test_input_only_observations_shape_the_grid_prediction(kind: str) -> None:
     obs_gradients = [parameter.grad for parameter in model.encoder["obs"].parameters()]
     assert all(gradient is not None for gradient in obs_gradients)
     assert sum(gradient.abs().sum() for gradient in obs_gradients) > 0
+
+
+@pytest.mark.parametrize(
+    ("kind", "condition_on_residual", "calls"),
+    [("state", False, 1), ("tendency", True, 1), ("tendency", False, 0)],
+)
+def test_forward_runs_the_residual_only_where_it_is_used(kind: str, condition_on_residual: bool, calls: int) -> None:
+    """The state model adds the residual to its output, and the tendency model can condition its encoder on it.
+
+    Otherwise the tendency model needs the residual only for its reference state, built in ``reference_state``.
+    """
+    model = _build_model(kind, condition_on_residual=condition_on_residual)
+    batches = _synthetic_batches(model)
+    seen = []
+    model.residual["grid"].register_forward_hook(lambda *args: seen.append(True))
+
+    model(
+        batches["x"],
+        batches["noisy_target"],
+        {"grid": torch.full((1, 1, 1, 1, 1), 0.7)},
+        target_forcings=batches["target_forcing"],
+    )
+
+    assert len(seen) == calls
 
 
 def test_tendency_model_samples_grid_states_with_input_only_observations() -> None:

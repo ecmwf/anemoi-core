@@ -242,9 +242,8 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             inputs.append(flag)
         x_data_latent = torch.cat(inputs, dim=-1)
 
-        # A residual connection, when the dataset configures one, is added to the prognostic outputs.
         x_skip = None
-        if dataset_name in self.residual:
+        if self._residual_with_input(dataset_name):
             x_skip = self.residual[dataset_name](
                 x.values,
                 grid_shard_sizes=grid_shard_sizes,
@@ -304,6 +303,13 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             timedeltas=_join_blocks(x_flat.timedeltas, history_sizes, noisy_target_flat.timedeltas, target_sizes),
         )
         return nodes, values, flag
+
+    def _residual_with_input(self, dataset_name: str) -> bool:
+        """Whether the residual connection of ``dataset_name`` is computed with its encoder input.
+
+        It is, when the dataset has one: it is added to the dataset's prognostic outputs.
+        """
+        return dataset_name in self.residual
 
     def _assemble_output(self, x_out: torch.Tensor, x_skip, target: "Source", dtype: torch.dtype, dataset_name: str):
         # The transport network predicts the noisy target itself, so the output takes its shape and variables.
@@ -946,12 +952,20 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
     def _uses_residual(self, dataset_name: str) -> bool:
         """Whether the model uses the residual connection of ``dataset_name``.
 
-        The residual connection of a dataset builds the tendency reference of the predicted datasets that
-        take it from this dataset, by default each predicted dataset itself (``model.tendency_reference``).
-        It is computed from the dataset's input, so the dataset must be encoded.
+        The residual connection of a dataset builds, from the dataset's input, the tendency reference of
+        the predicted datasets that take it from this dataset: by default each predicted dataset itself
+        (``model.tendency_reference``). A reference dataset needs no encoder, since the reference is built
+        from the batch.
         """
-        references = {self._configured_references.get(target, target) for target in self.target_datasets}
-        return dataset_name in self.input_datasets and dataset_name in references
+        return dataset_name in {self._configured_references.get(target, target) for target in self.target_datasets}
+
+    def _residual_with_input(self, dataset_name: str) -> bool:
+        """Whether the residual connection of ``dataset_name`` is computed with its encoder input.
+
+        Only with ``condition_on_residual``, to condition the encoder on it. The tendency reference is built
+        separately, in :meth:`reference_state`.
+        """
+        return self.condition_on_residual and dataset_name in self.residual
 
     def _check_predicted_datasets(self, option: str, configured: Mapping) -> None:
         """Check that the keys of the per-dataset ``option`` are datasets the model predicts."""
@@ -1003,11 +1017,6 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
                 raise ValueError(
                     f"Dataset '{target}' takes its tendency reference from '{reference}', which is not a dataset "
                     f"of the model ({list(self.data_indices)})."
-                )
-            if reference not in self.input_datasets:
-                raise ValueError(
-                    f"Dataset '{target}' takes its tendency reference from '{reference}', which the model does not "
-                    "encode, so it has no input to build the reference from."
                 )
             if reference not in self.residual:
                 raise ValueError(

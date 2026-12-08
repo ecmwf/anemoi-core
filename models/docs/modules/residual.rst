@@ -95,8 +95,8 @@ models compute it from the dataset's input and add it to the dataset's
 output, so the dataset must be both encoded and decoded. An entry for
 any other dataset is not built, and a warning is logged. An entry for a
 name that is not one of the model's datasets raises an error. With
-``condition_on_residual``, the ensemble model needs a residual
-connection for every dataset it decodes.
+``condition_on_residual``, the ensemble model conditions its encoder
+on the residual connection of each dataset that has one.
 
 The tendency model does not add the residual connection to its output.
 It predicts the change from a reference state, which the residual
@@ -105,8 +105,8 @@ connection of the reference dataset builds from that dataset's input:
 smoothed one. Each predicted dataset is its own reference by default,
 and ``model.tendency_reference`` can name another dataset, such as the
 low-resolution input of a downscaler. So the tendency model builds the
-residual connection of every reference dataset, which it must encode,
-and raises an error when one is missing.
+residual connection of every reference dataset, encoded or not, and
+raises an error when one is missing.
 
 ``TruncatedConnection`` supports two modes, both via the
 ``truncation_config`` key:

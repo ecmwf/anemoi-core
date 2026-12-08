@@ -467,16 +467,32 @@ def test_residual_is_built_only_for_reference_datasets(caplog: pytest.LogCapture
     assert "dataset 'hres', which the model does not use" in caplog.text
 
 
-def test_reference_dataset_the_model_does_not_encode_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    # hres has no inputs and is only decoded, so it cannot be its own reference.
-    monkeypatch.setitem(HRES_ROLES, "forcing", [])
-    monkeypatch.setitem(HRES_ROLES, "diagnostic", ["a", "b", "s", "f"])
-    config = _model_config()
-    encoders = {"lres": config.encoders.lres}
-    decoders = {"hres": {**config.decoders.hres, "target_node_features": ["coordinates"]}}
+def test_reference_dataset_needs_no_encoder() -> None:
+    model = _build_model(encoders={"hres": _model_config().encoders.hres})
+    batches = _synthetic_batches(model)
+    pre_processors, post_processors = _processors()
+    seen = []
+    add_tendency_to_state = model.add_tendency_to_state
 
-    with pytest.raises(ValueError, match="from 'hres', which the model does not encode"):
-        _build_model(encoders=encoders, decoders=decoders, tendency_reference={}, state_variables={})
+    def spy(dataset_name, reference, tendency, *args, **kwargs):
+        seen.append(reference.values.clone())
+        return add_tendency_to_state(dataset_name, reference, tendency, *args, **kwargs)
+
+    model.add_tendency_to_state = spy
+
+    out = model.predict_step(
+        batches["x"],
+        target_template={"hres": batches["state"]["hres"].template()},
+        pre_processors=pre_processors,
+        post_processors=post_processors,
+        target_forcing=batches["target_forcing"],
+        statistics_tendencies=TENDENCY_STATISTICS,
+    )
+
+    assert model.input_datasets == ["hres"]
+    assert list(model.residual) == ["lres"]
+    assert torch.isfinite(out["hres"].values).all()
+    torch.testing.assert_close(seen[0], batches["x"]["lres"].values[:, -1:, ..., :2])
 
 
 def test_flow_matching_with_a_reference_from_another_dataset_is_rejected() -> None:
