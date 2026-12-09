@@ -10,8 +10,7 @@
 import logging
 from typing import TYPE_CHECKING
 
-from torch import Tensor
-from torch import nn
+from torch import Tensor, nn
 
 from anemoi.models.distributed.graph import shard_tensor
 from anemoi.models.distributed.shapes import ShardSizes

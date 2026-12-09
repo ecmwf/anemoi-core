@@ -8,13 +8,9 @@
 #
 
 
-from typing import Annotated
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
-from pydantic import PositiveFloat
-from pydantic import PositiveInt
-from pydantic import model_validator
+from pydantic import Field, PositiveFloat, PositiveInt, model_validator
 
 from anemoi.utils.schemas import BaseModel
 
@@ -30,6 +26,8 @@ class KNNEdgeSchema(BaseModel):
     "Mask to apply to source nodes of the edges. Default to None."
     target_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to target nodes of the edges. Default to None."
+    backend: Literal["auto", "sklearn", "lookup"] = Field(default="auto")
+    "Search backend: auto (pyg-lib if installed, else sklearn), sklearn or lookup (exact lookup table). Default: auto."
 
 
 class MutualKNNEdgeSchema(BaseModel):
@@ -43,6 +41,8 @@ class MutualKNNEdgeSchema(BaseModel):
     "Mask to apply to source nodes of the edges. Default to None."
     target_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to target nodes of the edges. Default to None."
+    backend: Literal["auto", "sklearn"] = Field(default="auto")
+    "Search backend: auto (pyg-lib if installed, else sklearn) or sklearn. Default: auto."
 
 
 class CutoffEdgeSchema(BaseModel):
@@ -119,6 +119,15 @@ class ICONTopologicalEdgeSchema(BaseModel):
     "Mask to apply to target nodes of the edges. Default to None."
 
 
+class DelaunayEdgeSchema(BaseModel):
+    target_: Literal["anemoi.graphs.edges.SphericalDelaunayEdges"] = Field(..., alias="_target_")
+    "Delaunay triangulation based edges implementation from anemoi.graphs.edges."
+    source_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
+    "Mask to apply to source nodes of the edges. Default to None."
+    target_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
+    "Mask to apply to target nodes of the edges. Default to None."
+
+
 class EdgeAttributeSchema(BaseModel):
     target_: Literal["anemoi.graphs.edges.attributes.EdgeLength", "anemoi.graphs.edges.attributes.EdgeDirection"] = (
         Field("anemoi.graphs.edges.attributes.EdgeLength", alias="_target_")
@@ -134,6 +143,7 @@ EdgeBuilderSchemas = Annotated[
     | CutoffEdgeSchema
     | MultiScaleEdgeSchema
     | HEALPixMultiScaleEdgesSchema
-    | ICONTopologicalEdgeSchema,
+    | ICONTopologicalEdgeSchema
+    | DelaunayEdgeSchema,
     Field(discriminator="target_"),
 ]

@@ -12,23 +12,20 @@ import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
 from omegaconf import DictConfig
-from pydantic import TypeAdapter
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from anemoi.models.data import Source
-from anemoi.models.data import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data import Source, TensorLayout
+from anemoi.models.data.sources import GriddedSource, TabularSource
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.training.losses import BinaryCrossEntropyLoss
-from anemoi.training.losses import CombinedLoss
-from anemoi.training.losses import MSELoss
-from anemoi.training.losses import TimeAggregateLossWrapper
-from anemoi.training.losses import get_loss_function
+from anemoi.training.losses import (
+    BinaryCrossEntropyLoss,
+    CombinedLoss,
+    MSELoss,
+    TimeAggregateLossWrapper,
+    get_loss_function,
+)
 from anemoi.training.losses.base import FunctionalLoss
-from anemoi.training.schemas.training import BinaryCrossEntropyLossSchema
-from anemoi.training.schemas.training import CombinedLossSchema
-from anemoi.training.schemas.training import LossSchemas
+from anemoi.training.schemas.training import BinaryCrossEntropyLossSchema, CombinedLossSchema, LossSchemas
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.index_space import IndexSpace
 

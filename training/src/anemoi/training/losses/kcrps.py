@@ -9,21 +9,19 @@
 
 
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import einops
 import torch
 from torch.distributed.distributed_c10d import ProcessGroup
 
-from anemoi.training.losses.base import BaseLoss
-from anemoi.training.losses.base import Squash_mode
+from anemoi.training.losses.base import BaseLoss, Squash_mode
 from anemoi.training.utils.enums import TensorDim
 
 if TYPE_CHECKING:
-    from anemoi.models.data import Source
-    from anemoi.models.data import TensorLayout
+    from anemoi.models.data import Source, TensorLayout
 
 LOGGER = logging.getLogger(__name__)
 
@@ -127,13 +125,36 @@ class CRPS(BaseLoss):
         ens_size = preds.shape[-1]
         assert ens_size > 1, "Ensemble size must be greater than 1."
 
-        if backend == "naive":
-            return self._kernel_crps_naive(preds, targets, alpha)
-        if backend == "stable":
-            return self._kernel_crps_stable(preds, targets, alpha)
+        if backend not in ("naive", "stable"):
+            msg = f"Unknown CRPS backend {backend!r}. Expected one of: 'naive', 'stable'."
+            raise ValueError(msg)
+        kernel = self._kernel_crps_naive if backend == "naive" else self._kernel_crps_stable
 
-        msg = f"Unknown CRPS backend {backend!r}. Expected one of: 'naive', 'stable'."
-        raise ValueError(msg)
+        if not torch.is_grad_enabled():
+            return self._kernel_crps_in_chunks(kernel, preds, targets, alpha)
+        return kernel(preds, targets, alpha)
+
+    # Max elements of a pairwise tensor built at once when no gradients are needed (2**28 = 1 GiB in float32).
+    MAX_PAIRWISE_ELEMENTS = 2**28
+
+    def _kernel_crps_in_chunks(
+        self,
+        kernel: Callable,
+        preds: torch.Tensor,
+        targets: torch.Tensor,
+        alpha: float,
+    ) -> torch.Tensor:
+        """Run the kernel on chunks of its largest axis to bound memory; the kernel is pointwise there."""
+        axis = max(range(preds.ndim - 1), key=lambda i: preds.shape[i])
+        n = preds.shape[axis]
+        chunk = max(1, self.MAX_PAIRWISE_ELEMENTS // (preds.numel() // n * preds.shape[-1]))
+        if chunk >= n:
+            return kernel(preds, targets, alpha)
+        parts = [(i, min(chunk, n - i)) for i in range(0, n, chunk)]
+        return torch.cat(
+            [kernel(preds.narrow(axis, i, size), targets.narrow(axis, i, size), alpha) for i, size in parts],
+            dim=axis,
+        )
 
     @staticmethod
     def _kernel_crps_naive(preds: torch.Tensor, targets: torch.Tensor, alpha: float) -> torch.Tensor:

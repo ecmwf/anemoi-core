@@ -13,28 +13,30 @@ import pytest
 import torch
 
 from anemoi.models.layers.conv import GraphTransformerConv
-from anemoi.models.triton.utils import edge_index_to_csc
-from anemoi.models.triton.utils import is_triton_available
+from anemoi.models.triton.utils import edge_index_to_csc, is_triton_available
 
 if is_triton_available():
-    from anemoi.models.triton.gt import graph_transformer_attention
-    from anemoi.models.triton.gt import graph_transformer_attention_conv
+    from anemoi.models.triton.gt import graph_transformer_attention, graph_transformer_attention_conv
 
 
 @pytest.fixture(autouse=True)
 def setup_torch():
-    """Skip when CUDA/Triton are unavailable and set up torch defaults for all tests."""
+    """Skip when CUDA/Triton are unavailable and set up torch defaults for each test.
+
+    The default device and dtype apply only while the test runs, so tests collected after this file
+    in the same process still start from torch's defaults.
+    """
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
     if not is_triton_available():
         pytest.skip("Triton not available")
-    previous_device = torch.get_default_device()
-    previous_dtype = torch.get_default_dtype()
-    torch.set_default_device("cuda")
+    dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.float32)
-    yield
-    torch.set_default_device(previous_device)
-    torch.set_default_dtype(previous_dtype)
+    try:
+        with torch.device("cuda"):
+            yield
+    finally:
+        torch.set_default_dtype(dtype)
 
 
 def build_bipartite_graph(n_src: int, n_dst: int) -> Tuple[torch.Tensor, int]:
@@ -218,3 +220,76 @@ def test_graph_transformer_attention_opcheck(n_src: int, n_dst: int, h: int, d: 
         graph_transformer_attention,
         (query, key, value, edge_attr_csc, row, colptr, rowptr, edge_ids, edge_dst),
     )
+
+
+def _reference_for_destination(q, k, v, e, row, colptr, d_out, dst):
+    """Float64 output and gradients of one destination node and its incoming edges."""
+    start, end = int(colptr[dst]), int(colptr[dst + 1])
+    srcs = row[start:end]
+    qd, kd, vd, ed = (t.detach().double().requires_grad_() for t in (q[dst], k[srcs], v[srcs], e[start:end]))
+    weights = torch.softmax(((kd + ed) * qd).sum(-1) / q.shape[-1] ** 0.5, dim=0)
+    out = (weights[..., None] * (vd + ed)).sum(0)
+    out.backward(d_out[dst].double())
+    return out.detach(), qd.grad, kd.grad, vd.grad, ed.grad, srcs, start
+
+
+def _run_large(n_src, n_dst, row, col):
+    """Triton GT in bfloat16 with 4 heads of 64 channels, with all gradients."""
+    (row, colptr), _, reverse = edge_index_to_csc(
+        torch.stack([row, col]), num_nodes=(n_src, n_dst), reverse=True, edges_are_dst_sorted=True
+    )
+    shapes = ((n_dst, 4, 64), (n_src, 4, 64), (n_src, 4, 64), (row.numel(), 4, 64))
+    q, k, v, e = (torch.randn(shape, dtype=torch.bfloat16, requires_grad=True) for shape in shapes)
+    d_out = torch.randn(n_dst, 4, 64, dtype=torch.bfloat16)
+    out = graph_transformer_attention_conv(q, k, v, e, (row, colptr), reverse)
+    out.backward(d_out)
+    return (q, k, v, e, row, colptr, d_out), out.detach()
+
+
+def _assert_close(result, reference, name):
+    error = (result.double() - reference).abs().max() / reference.abs().max().clamp_min(1e-12)
+    assert error < 3e-2, f"{name}: largest error {float(error):.2e} relative to the largest value"
+
+
+needs_40_gb = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_properties(0).total_memory < 38 * 2**30,
+    reason="needs a GPU with 40 GB",
+)
+
+
+@pytest.mark.slow
+@needs_40_gb
+def test_graph_transformer_destination_offsets_beyond_32_bits():
+    """Destination nodes whose values lie more than 2**31 elements from the first node's."""
+    n_src, n_dst = 1024, 8_400_000  # 8,400,000 * 4 * 64 > 2**31
+    # Only the checked nodes get an edge; the others are written as zeros at the same large offsets.
+    checked = torch.cat([torch.arange(64), torch.arange(n_dst - 64, n_dst)])
+    (q, k, v, e, row, colptr, d_out), out = _run_large(n_src, n_dst, checked % n_src, checked)
+    for dst in checked.tolist():
+        ref_out, ref_dq, _, _, ref_de, _, start = _reference_for_destination(q, k, v, e, row, colptr, d_out, dst)
+        _assert_close(out[dst], ref_out, f"out of node {dst}")
+        _assert_close(q.grad[dst], ref_dq, f"dq of node {dst}")
+        _assert_close(e.grad[start], ref_de[0], f"de of node {dst}")
+    edgeless = slice(n_dst - 4096, n_dst - 64)
+    assert not out[edgeless].any() and not q.grad[edgeless].any()
+
+
+@pytest.mark.slow
+@needs_40_gb
+def test_graph_transformer_source_offsets_beyond_32_bits():
+    """Source nodes whose values lie more than 2**31 elements from the first node's."""
+    n_dst, per_dst = 1024, 8203
+    n_src = n_dst * per_dst  # 8,399,872 * 4 * 64 > 2**31
+    row = torch.arange(n_src).view(per_dst, n_dst).t().reshape(-1)
+    col = torch.arange(n_dst).repeat_interleave(per_dst)
+    (q, k, v, e, row, colptr, d_out), out = _run_large(n_src, n_dst, row, col)
+    for src in list(range(64)) + list(range(n_src - 64, n_src)):
+        dst = src % n_dst
+        ref_out, _, ref_dk, ref_dv, ref_de, srcs, start = _reference_for_destination(
+            q, k, v, e, row, colptr, d_out, dst
+        )
+        i = int((srcs == src).nonzero())
+        _assert_close(out[dst], ref_out, f"out of node {dst}")
+        _assert_close(k.grad[src], ref_dk[i], f"dk of node {src}")
+        _assert_close(v.grad[src], ref_dv[i], f"dv of node {src}")
+        _assert_close(e.grad[start + i], ref_de[i], f"de of node {src}")

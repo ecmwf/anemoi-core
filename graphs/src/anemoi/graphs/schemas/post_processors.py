@@ -9,11 +9,9 @@
 
 
 import logging
-from typing import Annotated
-from typing import Iterable
-from typing import Literal
+from typing import Annotated, Iterable, Literal
 
-from pydantic import Field
+from pydantic import Field, PositiveInt
 
 from anemoi.utils.schemas import BaseModel
 
@@ -50,7 +48,7 @@ class RestrictEdgeLengthSchema(BaseModel):
     target_name: str
     "Target nodes of edges to be post-processed."
     max_length_km: float
-    "Treshold length (in km), edges longer than this length will be removed"
+    "Threshold length (in km), edges longer than this length will be removed"
     source_mask_attr_name: str | None = Field(default=None, example=None)
     "Boolean mask attribute on sources nodes. Only edges whose source is True under this mask will be post-processed. Default to None"
     target_mask_attr_name: str | None = Field(default=None, example=None)
@@ -64,6 +62,28 @@ class RemoveSelfEdgesSchema(BaseModel):
     "Source nodes of edges to be post-processed."
     target_name: str
     "Target nodes of edges to be post-processed."
+
+
+class RemoveEdgesByAreaSchema(BaseModel):
+    target_: Literal[
+        "anemoi.graphs.processors.RemoveEdgesCrossingArea",
+        "anemoi.graphs.processors.RemoveEdgesOutsideArea",
+    ] = Field(..., alias="_target_")
+    "Post processor to remove the edges crossing, or leaving, an area of interest."
+    source_name: str
+    "Source nodes of edges to be post-processed."
+    target_name: str
+    "Target nodes of edges to be post-processed."
+    reference_nodes_name: str
+    "Name of the nodes holding the attribute that defines the area."
+    reference_attribute_name: str
+    "Boolean attribute of the reference nodes. True marks the nodes inside the area."
+    num_middle_points: PositiveInt = Field(default=1, example=1)
+    "Number of points sampled along each edge to test it. Default to 1, the midpoint test."
+    source_mask_attr_name: str | None = Field(default=None, example=None)
+    "Boolean mask attribute on source nodes. Only edges whose source is True under this mask will be post-processed. Default to None"
+    target_mask_attr_name: str | None = Field(default=None, example=None)
+    "Boolean mask attribute on target nodes. Only edges whose target is True under this mask will be post-processed. Default to None"
 
 
 class SortEdgeIndexSchema(BaseModel):
@@ -81,6 +101,7 @@ ProcessorSchemas = Annotated[
     | SubsetNodesInAreaSchema
     | RestrictEdgeLengthSchema
     | RemoveSelfEdgesSchema
+    | RemoveEdgesByAreaSchema
     | SortEdgeIndexSchema,
     Field(discriminator="target_"),
 ]

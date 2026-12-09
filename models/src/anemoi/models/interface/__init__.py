@@ -11,8 +11,7 @@ import uuid
 from typing import Optional
 
 import torch
-from hydra.utils import get_class
-from hydra.utils import instantiate
+from hydra.utils import get_class, instantiate
 from omegaconf import DictConfig
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch_geometric.data import HeteroData
@@ -20,8 +19,7 @@ from torch_geometric.data import HeteroData
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.layout import TensorLayout
 from anemoi.models.data.sample import create_batched_struct
-from anemoi.models.data.sources import BaseTemplate
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import BaseTemplate, TabularSource
 from anemoi.models.preprocessing import Processors
 from anemoi.models.preprocessing.spatial import SpatialPreprocessor
 from anemoi.models.utils.config import get_multiple_datasets_config

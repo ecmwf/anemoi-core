@@ -34,14 +34,15 @@ from omegaconf import OmegaConf
 
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.sample import create_batched_struct
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import GriddedSource, TabularSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.interface import AnemoiModelInterface
-from anemoi.models.layers.mapper import GNNBackwardMapper
-from anemoi.models.layers.mapper import GNNForwardMapper
-from anemoi.models.layers.mapper import GraphTransformerBackwardMapper
-from anemoi.models.layers.mapper import GraphTransformerForwardMapper
+from anemoi.models.layers.mapper import (
+    GNNBackwardMapper,
+    GNNForwardMapper,
+    GraphTransformerBackwardMapper,
+    GraphTransformerForwardMapper,
+)
 from anemoi.models.layers.processor import GNNProcessor
 from anemoi.models.models import AnemoiModelEncProcDecHierarchical
 from anemoi.models.utils.config import COORDS_DIM
@@ -186,19 +187,42 @@ def _model_config(
     level_processing: bool,
     input_only: tuple[str, ...] = (),
     output_only: tuple[str, ...] = (),
+    concat_channels: tuple[str, ...] = (),
+    model_target: str = "anemoi.models.models.AnemoiModelEncProcDecHierarchical",
 ) -> dict:
-    """Model config; every dataset is encoded and decoded unless named in ``input_only``/``output_only``."""
+    """Model config; every dataset is encoded and decoded unless named in ``input_only``/``output_only``.
+
+    The datasets in ``concat_channels`` share one encoder with ``dataset_fusing_strategy: concat_channels``, in
+    that order.
+    ``model_target`` other than the hierarchical model runs on the first level only.
+    """
     # A DynamicGraphProvider cannot carry trainable edge parameters, so tabular datasets ask for none.
     trainable = {name: 2 if is_static else 0 for name, is_static in datasets.items()}
     tabular_decoder = {**_graph_transformer_mapper("GraphTransformerBackwardMapper", trainable_size=0)}
     tabular_decoder["num_channels"] = CHANNELS
+    encoders = {
+        name: {
+            "source_datasets": [name],
+            "dataset_fusing_strategy": "none",
+            "mapper": _gnn_mapper("GNNForwardMapper", trainable_size=trainable[name]),
+        }
+        for name in datasets
+        if name not in (*output_only, *concat_channels)
+    }
+    if concat_channels:
+        encoders["concat_channels"] = {
+            "source_datasets": list(concat_channels),
+            "dataset_fusing_strategy": "concat_channels",
+            "mapper": _gnn_mapper("GNNForwardMapper", trainable_size=trainable[concat_channels[0]]),
+        }
+    hierarchical = model_target.endswith("Hierarchical")
     return {
         "num_channels": CHANNELS,
         "cpu_offload": False,
         "keep_batch_sharded": False,
         "model": {
-            "_target_": "anemoi.models.models.AnemoiModelEncProcDecHierarchical",
-            "hidden_nodes_name": list(levels),
+            "_target_": model_target,
+            "hidden_nodes_name": list(levels) if hierarchical else levels[0],
             "latent_skip": True,
         },
         "layer_kernels": dict(LAYER_KERNELS),
@@ -220,15 +244,7 @@ def _model_config(
         },
         "upscale_mapper": _graph_transformer_mapper("GraphTransformerForwardMapper", trainable_size=2),
         "downscale_mapper": _graph_transformer_mapper("GraphTransformerBackwardMapper", trainable_size=2),
-        "encoders": {
-            name: {
-                "source_datasets": [name],
-                "dataset_fusing_strategy": "none",
-                "mapper": _gnn_mapper("GNNForwardMapper", trainable_size=trainable[name]),
-            }
-            for name in datasets
-            if name not in output_only
-        },
+        "encoders": encoders,
         "latent_aggregator": {"_target_": "anemoi.models.layers.aggregator.SumAggregator"},
         "decoders": {
             name: (
@@ -470,7 +486,7 @@ def test_build_networks_creates_one_mapper_pair_and_two_processors_per_level(thr
     """
     model = three_level_interface.model
     assert isinstance(model, AnemoiModelEncProcDecHierarchical)
-    assert model.num_hidden == 3
+    assert len(model.hidden_names) == 3
     assert model.level_process is True
 
     lower_levels = THREE_LEVELS[:-1]
@@ -546,7 +562,8 @@ def test_build_networks_wires_each_provider_to_its_own_edges(three_level_interfa
         assert_built_from(model.downscale_graph_providers[src], dst, src)
         assert_built_from(model.down_level_processor_graph_providers[src], src, src)
         assert_built_from(model.up_level_processor_graph_providers[src], src, src)
-    assert_built_from(model.processor_graph_provider, "hidden_3", "hidden_3")
+    assert list(model.processor_graph_provider) == ["hidden_3"]
+    assert_built_from(model.processor_graph_provider["hidden_3"], "hidden_3", "hidden_3")
     assert_built_from(model.encoder_graph_provider[GRIDDED], GRIDDED, "hidden_1")
     assert_built_from(model.decoder_graph_provider[GRIDDED], "hidden_1", GRIDDED)
 
@@ -556,7 +573,7 @@ def test_build_networks_without_level_processing_has_no_level_processors(two_lev
     for the per-level ones.
     """
     model = two_level_interface.model
-    assert model.num_hidden == 2
+    assert len(model.hidden_names) == 2
     assert model.level_process is False
     for name in (
         "down_level_processor",
@@ -653,6 +670,27 @@ def test_forward_skips_a_dataset_absent_from_the_batch(three_level_interface) ->
 
     assert set(out.keys()) == {GRIDDED}
     assert torch.all(torch.isfinite(out[GRIDDED].values))
+
+
+def test_concat_channels_encoder_joins_datasets_on_the_same_grid() -> None:
+    """Two gridded datasets on the same nodes share one 'concat_channels' encoder: one pass on the edges of the
+    first, which alone adds the node coordinates, and both are decoded from the joined input.
+    """
+    datasets = {GRIDDED: True, "aux": True}
+    model_interface = build_interface(TWO_LEVELS, datasets, level_processing=False, concat_channels=(GRIDDED, "aux"))
+    model = model_interface.model
+    assert list(model.encoder_graph_provider) == [GRIDDED]
+    assert model.input_dim["aux"] == model.input_dim[GRIDDED] - COORDS_DIM
+    assert model.encoder["concat_channels"].in_channels_src == model.input_dim[GRIDDED] + model.input_dim["aux"]
+
+    batch, forcings, templates = forward_inputs(model_interface, datasets, batch_size=2)
+    with torch.no_grad():
+        out = model(batch, forcings, templates)
+
+    assert set(out.keys()) == set(datasets)
+    for name in datasets:
+        assert out[name].values.shape == (2, N_STEP_OUTPUT, 1, N_LAT * N_LON, len(out[name].variables))
+        assert torch.all(torch.isfinite(out[name].values))
 
 
 def test_input_only_and_output_only_datasets() -> None:

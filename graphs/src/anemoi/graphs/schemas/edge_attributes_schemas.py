@@ -19,8 +19,6 @@ from anemoi.utils.schemas import BaseModel
 
 class ImplementedEdgeAttributeSchema(str, Enum):
     edge_length = "anemoi.graphs.edges.attributes.EdgeLength"
-    edge_dirs = "anemoi.graphs.edges.attributes.EdgeDirection"
-    directional_harmonics = "anemoi.graphs.edges.attributes.DirectionalHarmonics"
     azimuth = "anemoi.graphs.edges.attributes.Azimuth"
     gaussian_weights = "anemoi.graphs.edges.attributes.GaussianDistanceWeights"
     radial_basis_features = "anemoi.graphs.edges.attributes.RadialBasisFeatures"
@@ -43,10 +41,27 @@ class EdgeAttributeFromNodeSchema(BaseModel):
     "Normalisation method applied to the edge attribute."
 
 
+class EdgeDirectionSchema(BaseModel):
+    target_: Literal["anemoi.graphs.edges.attributes.EdgeDirection"] = Field(..., alias="_target_")
+    "Edge direction as a 2D unit vector at the target node"
+    legacy: bool = Field(
+        default=True,
+        description="True uses the old behaviour, where the vector turns with target longitude. "
+        "False uses the new behaviour, with east and north at the target.",
+    )
+    norm: ImplementedNormalisationSchema = Field(example="unit-std")
+    "Normalisation method applied to the edge attribute."
+
+
 class DirectionalHarmonicsSchema(BaseModel):
     target_: Literal["anemoi.graphs.edges.attributes.DirectionalHarmonics"] = Field(..., alias="_target_")
     "Directional harmonics from edge directions"
     order: int = Field(default=3, description="Maximum order of harmonics to compute")
+    legacy: bool = Field(
+        default=True,
+        description="True uses the old behaviour, based on the old edge direction. "
+        "False uses the new behaviour, with the compass bearing as the angle.",
+    )
     norm: ImplementedNormalisationSchema | None = Field(default=None, description="Normalization method")
     dtype: str = Field(default="float32", description="Data type for computations")
 
@@ -75,6 +90,7 @@ class TimedeltasSchema(BaseModel):
 EdgeAttributeSchema = (
     BaseEdgeAttributeSchema
     | EdgeAttributeFromNodeSchema
+    | EdgeDirectionSchema
     | DirectionalHarmonicsSchema
     | RadialBasisFeaturesSchema
     | TimedeltasSchema

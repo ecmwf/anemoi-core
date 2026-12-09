@@ -31,7 +31,7 @@ For detailed instructions on creating models, see the
 
 The processor is the part of the model that performs the computation on
 the latent space. The processor can be chosen to be a GNN,
-GraphTransformer, Transformer with Flash attention or Point-wise MLP.
+GraphTransformer, Transformer or Point-wise MLP.
 
 GNN
 ===
@@ -71,11 +71,9 @@ coarser than the resolution of the base data.
 Transformer
 ===========
 
-The Transformer uses a multi-head self attention on the processor. Note
-that this requires an optimised attention implementation to be installed.
-Anemoi offers a triton attention implementation, which is supported on GPUs.
-Another option is to install the `flash-attention
-<https://github.com/Dao-AILab/flash-attention>`__ library.
+The Transformer uses a multi-head self attention on the processor. On
+GPUs it runs Anemoi's Triton attention implementation; PyTorch's scaled
+dot product attention runs it anywhere, including on CPUs.
 
 The attention windows are chosen in such a way that a complete grid
 neighbourhood is always included (see Figure below). Like with the
@@ -91,6 +89,155 @@ coarser than the resolution of the base data.
 .. note::
 
    The Transformer does not require a subgraph.
+
+.. _neighbourhood-attention:
+
+Neighbourhood attention
+-----------------------
+
+Each query attends only to nearby points on the sphere. The grid
+defines the neighbourhood, which covers roughly the same area near the
+poles as at the equator.
+
+The Triton kernels visit only the keys in each neighbourhood, so time
+and memory grow with the number of keys per query.
+
+.. list-table:: Processor keys (coloured) for the query marked by the black ring.
+   :widths: 50 50
+
+   -  -  .. figure:: ../images/neighbourhood-attention/processor-graph-transformer.png
+            :width: 280
+
+            GraphTransformer with edges from a multi-scale graph
+
+      -  .. figure:: ../images/neighbourhood-attention/processor-sliding-window.png
+            :width: 280
+
+            Transformer, sliding window
+
+   -  -  .. figure:: ../images/neighbourhood-attention/processor-octahedral.png
+            :width: 280
+
+            Neighbourhood attention, octahedral grid
+
+      -  .. figure:: ../images/neighbourhood-attention/processor-icosahedral.png
+            :width: 280
+
+            Neighbourhood attention, refined icosahedron
+
+Choose the grid family that matches your nodes.
+
+-  ``octahedral``: octahedral reduced Gaussian grids such as O96 and O48.
+   A query attends to ``kernel_size[0]`` latitude rows centred on its own
+   row and, in each of them, to the ``kernel_size[1]`` points nearest in
+   longitude. Both values must be odd. Near the poles, a row that is no
+   longer than ``kernel_size[1]``, or that is reached over the pole, is
+   taken whole.
+
+-  ``healpix``: HEALPix grids use the same neighbourhood as
+   ``octahedral``. Set ``nest_ordering: False`` in ``HEALPixNodes`` for
+   ring ordering. With nested ordering, each layer reorders the points.
+
+-  ``icosahedral``: the processor can use a refined icosahedron. Each node
+   attends to the nodes within ``radius`` hops. Away from the twelve
+   corners of the icosahedron that is 37, 91 and 169 nodes for a radius
+   of 3, 5 and 7. Build the hidden nodes with ``TriNodes`` and
+   ``ordering: diamonds``. The encoder and decoder cannot use this
+   neighbourhood, so use other mappers there, for example
+   GraphTransformers.
+
+This processor uses a 7 by 13 neighbourhood on an octahedral grid.
+
+.. code:: yaml
+
+   model:
+     processor:
+       attention_implementation: neighbourhood
+       window_size: null
+       neighbourhood:
+         grid: octahedral
+         kernel_size: [7, 13]
+         backend: triton
+
+``backend: triton`` runs the attention kernels on GPUs. The number of
+channels per head must be a power of two and at least 16.
+``backend: sdpa`` uses PyTorch attention with a mask and is only suitable
+for small grids, for example tests on CPUs. Without a neighbourhood,
+``attention_implementation: scaled_dot_product_attention`` with
+``window_size: null`` attends to the whole grid.
+
+On large ``octahedral`` and ``healpix`` grids, use ``num_bands`` to split
+the query rows into bands. Processing one band at a time saves memory
+and gives the same result.
+
+On a refined icosahedron, specify the neighbourhood with ``radius`` in
+place of ``kernel_size``.
+
+.. code:: yaml
+
+   neighbourhood:
+     grid: icosahedral
+     radius: 5
+     backend: triton
+
+The Transformer encoder and decoder can use neighbourhood attention
+between two octahedral grids or two HEALPix grids. Each query attends
+to nearby rows on the other grid. For O96 data and O48 hidden nodes,
+use the ``encoder_decoder_only`` graph and build the hidden nodes with
+``ReducedGaussianGridNodes`` and ``grid: o48``.
+
+.. list-table:: Encoder keys (coloured) for the query marked by the black ring.
+   :widths: 50 50
+
+   -  -  .. figure:: ../images/neighbourhood-attention/mapper-graph-transformer.png
+            :width: 200
+
+            GraphTransformer, graph edges
+
+      -  .. figure:: ../images/neighbourhood-attention/mapper-octahedral.png
+            :width: 200
+
+            Neighbourhood attention, octahedral grids
+
+See ``transformer_neighbourhood.yaml`` for a complete model configuration
+that uses neighbourhood attention in the encoder, processor and decoder.
+
+When the model is built, it checks that the node coordinates form a
+grid of the selected family. Hidden meshes and gridded datasets supply these
+coordinates. In tabular datasets such as observations, positions vary
+between samples. Components that use those nodes cannot use neighbourhood
+attention.
+
+Rotary embeddings
+-----------------
+
+The attention kernels compare queries and keys by content alone. Rotary
+embeddings rotate the queries and keys through angles determined by
+their positions on the sphere. The score then depends on the position
+of the key relative to the query. Edge features serve the same purpose
+in the GraphTransformer.
+
+All attention implementations in the Transformer processor, encoder and
+decoder support rotary embeddings. The following example configures
+them for the processor.
+
+.. code:: yaml
+
+   model:
+     processor:
+       rotary_embeddings:
+         max_frequency: 10000
+         backend: triton
+
+``max_frequency`` is the highest frequency, in radians per Earth radius.
+Its wavelength is 40,000 km / ``max_frequency``, so with 10000 the
+shortest wavelength is about 4 km. The frequencies do not depend on the
+grid, so the embeddings carry over to other resolutions.
+
+Use ``backend: triton`` for the Triton rotation kernel on GPUs or
+``backend: torch`` for PyTorch on any device. Both require node coordinates when
+the model is built. Set ``rotary_embeddings: null`` to turn off rotary
+embeddings.
 
 Point-wise MLP
 ==============

@@ -12,16 +12,13 @@ import logging
 
 import pytest
 import torch
-from hypothesis import given
-from hypothesis import settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 from torch import nn
 
 from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.layers.attention import MultiHeadSelfAttention
-from anemoi.models.layers.block import MLP
-from anemoi.models.layers.block import GraphConvProcessorBlock
-from anemoi.models.layers.block import TransformerProcessorBlock
+from anemoi.models.layers.block import MLP, GraphConvProcessorBlock, TransformerProcessorBlock
 from anemoi.models.layers.conv import GraphConv
 from anemoi.models.layers.utils import load_layer_kernels
 
@@ -113,7 +110,6 @@ class TestTransformerProcessorBlock:
             layer_kernels=layer_kernels,
             attention_implementation="scaled_dot_product_attention",
             mlp_implementation=mlp_implementation,
-            softcap=None,
             qk_norm=qk_norm,
         )
 
@@ -137,7 +133,6 @@ class TestTransformerProcessorBlock:
             dropout_p=0.0,
             layer_kernels=load_layer_kernels(),
             attention_implementation="scaled_dot_product_attention",
-            softcap=None,
             qk_norm=False,
         )
 
@@ -160,7 +155,6 @@ class TestTransformerProcessorBlock:
             dropout_p=0.0,
             layer_kernels=_conditional_layer_kernels(condition_shape),
             attention_implementation="scaled_dot_product_attention",
-            softcap=None,
             qk_norm=False,
         )
 
@@ -181,7 +175,6 @@ class TestTransformerProcessorBlock:
                 dropout_p=0.0,
                 layer_kernels=load_layer_kernels(),
                 attention_implementation="scaled_dot_product_attention",
-                softcap=None,
                 qk_norm=False,
             )
 

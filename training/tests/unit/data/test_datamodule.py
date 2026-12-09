@@ -17,16 +17,13 @@ import pytorch_lightning as pl
 import torch
 from omegaconf import DictConfig
 from pytest_mock import MockFixture
-from torch.utils.data import Dataset
-from torch.utils.data import default_collate
+from torch.utils.data import Dataset, default_collate
 
 from anemoi.training.data.datamodule import AnemoiDatasetsDataModule
-from anemoi.training.tasks import Forecaster
-from anemoi.training.tasks import TemporalDownscaler
+from anemoi.training.tasks import Forecaster, TemporalDownscaler
 from anemoi.training.tasks.base import BaseTask
 from anemoi.training.utils import seeding
-from anemoi.training.utils.seeding import SeedContext
-from anemoi.training.utils.seeding import derive_seed
+from anemoi.training.utils.seeding import SeedContext, derive_seed
 
 
 class SampleIndexDataset(Dataset):
@@ -82,6 +79,8 @@ def _make_datamodule(
                 "persistent_workers": persistent_workers,
                 "loading_policy": {"_target_": "anemoi.training.data.loading.SynchronizedLoadingPolicy"},
             },
+            "data": {"datasets": {"data": {}}},
+            "model": {},
         },
     )
     return datamodule
@@ -96,7 +95,7 @@ def _attach_statistics_reader(
     datamodule: AnemoiDatasetsDataModule,
     mocker: MockFixture,
 ) -> Mock:
-    reader = mocker.Mock()
+    reader = mocker.Mock(tendency_statistics_file=None)
     reader.statistics_tendencies.side_effect = lambda delta: {"delta": delta}
     datamodule.__dict__["ds_train"] = SimpleNamespace(data_readers={"data": reader})
     return reader
@@ -137,6 +136,19 @@ def test_temporal_downscaler_uses_cumulative_tendency_statistics_per_lead_time(m
         },
     }
     assert [call.args[0] for call in reader.statistics_tendencies.call_args_list] == ["2h", "4h"]
+
+
+def test_tendency_statistics_record_their_file(mocker: MockFixture) -> None:
+    """The training module checks the file from here, not from the config."""
+    datamodule = _make_datamodule(Forecaster(multistep_input=1, multistep_output=2, timestep="6h"))
+    reader = _attach_statistics_reader(datamodule, mocker)
+    reader.tendency_statistics_file = "hres_minus_lres.npz"
+
+    statistics = datamodule.statistics_tendencies["data"]
+
+    assert statistics["file"] == "hres_minus_lres.npz"
+    assert statistics["lead_times"] == ["6h", "12h"]
+    assert statistics["6h"] == {"delta": "6h"}
 
 
 @pytest.mark.parametrize(
@@ -198,6 +210,7 @@ def test_get_dataset_loads_time_steps_of_current_rollout(mocker: MockFixture) ->
     """Datasets load the time steps that the task needs when they are constructed."""
     datamodule = AnemoiDatasetsDataModule.__new__(AnemoiDatasetsDataModule)
     datamodule.task = mocker.Mock()
+    datamodule.config = DictConfig({"data": {"datasets": {"data": {}}}})
     datamodule.__dict__["loading_policy"] = mocker.MagicMock()
 
     data_reader = object()
