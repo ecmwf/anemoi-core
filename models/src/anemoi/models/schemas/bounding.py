@@ -37,6 +37,13 @@ class SigmoidBoundingSchema(ReluBoundingSchema):
     "The upper limit of the output range of the sigmoid."
 
 
+class SoftmaxBoundingSchema(BaseModel):
+    target_: Literal["anemoi.models.layers.bounding.SoftmaxBounding"] = Field(..., alias="_target_")
+    "Softmax bounding object defined in anemoi.models.layers.bounding. Turns the class variables into probabilities."
+    variables: list[str] = Field(..., min_length=2)
+    "The class variables of one categorical variable, at least two."
+
+
 class FractionBoundingSchema(BaseModel):
     target_: Literal["anemoi.models.layers.bounding.FractionBounding"] = Field(..., alias="_target_")
     "Fraction bounding object defined in anemoi.models.layers.bounding."
@@ -96,17 +103,35 @@ class NormalizedLeakyReluBoundingSchema(NormalizedReluBoundingSchema):
     "Leaky normalized Relu bounding object defined in anemoi.models.layers.bounding."
 
 
+class ForcingMaskBoundingSchema(BaseModel):
+    target_: Literal["anemoi.models.layers.bounding.ForcingMaskBounding"] = Field(..., alias="_target_")
+    variables: list[str]
+    normalizer: list[str]
+    "Normalisation method of each variable, to normalise the fill value."
+    mask: dict
+    "Config (with a _target_) of a callable returning a boolean mask from the target forcings."
+    fill_value: float = 0.0
+    "Fill value in physical units."
+
+    @model_validator(mode="after")
+    def check_normalizers_match_variables(self) -> ForcingMaskBoundingSchema:
+        assert len(self.normalizer) == len(self.variables), f"{self.__class__} needs one normalizer per variable."
+        return self
+
+
 BoundingSchema = Annotated[
     Union[
         ReluBoundingSchema,
         LeakyReluBoundingSchema,
         SigmoidBoundingSchema,
+        SoftmaxBoundingSchema,
         FractionBoundingSchema,
         LeakyFractionBoundingSchema,
         HardtanhBoundingSchema,
         LeakyHardtanhBoundingSchema,
         NormalizedReluBoundingSchema,
         NormalizedLeakyReluBoundingSchema,
+        ForcingMaskBoundingSchema,
     ],
     Field(discriminator="target_"),
 ]

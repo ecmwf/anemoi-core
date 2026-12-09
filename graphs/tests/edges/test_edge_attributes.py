@@ -358,3 +358,12 @@ def test_direction_schemas_accept_legacy(config):
     validated = TypeAdapter(EdgeAttributeSchema).validate_python(config)
 
     assert validated.legacy is config.get("legacy", True)
+
+
+@pytest.mark.parametrize("config", [{"sigma": 0.5}, {"norm": "l2"}, {"sigma": 0.1, "norm": "l1"}])
+def test_gaussian_distance_weights_schema_accepts_sigma(config):
+    """The Gaussian weights schema accepts sigma, and both sigma and norm are optional."""
+    target = "anemoi.graphs.edges.attributes.GaussianDistanceWeights"
+    validated = TypeAdapter(EdgeAttributeSchema).validate_python({"_target_": target, **config})
+
+    assert validated.sigma == config.get("sigma", 1.0)
