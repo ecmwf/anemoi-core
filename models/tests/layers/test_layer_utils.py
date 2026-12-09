@@ -17,10 +17,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from omegaconf import OmegaConf
 
-from anemoi.models.layers.utils import CheckpointWrapper
-from anemoi.models.layers.utils import compute_mlp_hidden_dim
-from anemoi.models.layers.utils import load_layer_kernels
-from anemoi.models.layers.utils import run_in_precision
+from anemoi.models.layers.utils import CheckpointWrapper, compute_mlp_hidden_dim, load_layer_kernels, run_in_precision
 
 
 class TestLayerUtils:

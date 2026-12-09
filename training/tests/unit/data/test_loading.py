@@ -9,13 +9,14 @@
 
 import pytest
 import torch
-from torch.utils.data import ConcatDataset
-from torch.utils.data import TensorDataset
+from torch.utils.data import ConcatDataset, TensorDataset
 
-from anemoi.training.data.loading import DataLoadingPolicy
-from anemoi.training.data.loading import MultiDomainBatchSampler
-from anemoi.training.data.loading import MultiDomainLoadingPolicy
-from anemoi.training.data.loading import SynchronizedLoadingPolicy
+from anemoi.training.data.loading import (
+    DataLoadingPolicy,
+    MultiDomainBatchSampler,
+    MultiDomainLoadingPolicy,
+    SynchronizedLoadingPolicy,
+)
 
 
 def make_sampler(

@@ -16,8 +16,7 @@ from typing import Optional
 import torch
 from hydra.errors import InstantiationException
 from hydra.utils import instantiate
-from torch import Tensor
-from torch import nn
+from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch.func import functional_call
 from torch.utils.checkpoint import checkpoint

@@ -11,25 +11,29 @@ import numpy as np
 import pytest
 import torch
 from hydra.utils import instantiate
-from pydantic import TypeAdapter
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
-from anemoi.models.layers.bounding import FractionBounding
-from anemoi.models.layers.bounding import HardtanhBounding
-from anemoi.models.layers.bounding import LeakyFractionBounding
-from anemoi.models.layers.bounding import LeakyHardtanhBounding
-from anemoi.models.layers.bounding import LeakyReluBounding
-from anemoi.models.layers.bounding import NormalizedLeakyReluBounding
-from anemoi.models.layers.bounding import NormalizedReluBounding
-from anemoi.models.layers.bounding import ReluBounding
-from anemoi.models.layers.bounding import SigmoidBounding
+from anemoi.models.data.sources import GriddedSource, TabularSource
+from anemoi.models.layers.bounding import (
+    FractionBounding,
+    HardtanhBounding,
+    LeakyFractionBounding,
+    LeakyHardtanhBounding,
+    LeakyReluBounding,
+    NormalizedLeakyReluBounding,
+    NormalizedReluBounding,
+    ReluBounding,
+    SigmoidBounding,
+    SoftmaxBounding,
+)
 from anemoi.models.preprocessing.normalization import NORMALIZATION_STATISTICS
 from anemoi.models.preprocessing.normalizer import InputNormalizer
-from anemoi.models.schemas.bounding import BoundingSchema
-from anemoi.models.schemas.bounding import SigmoidBoundingSchema
+from anemoi.models.schemas.bounding import (
+    BoundingSchema,
+    SigmoidBoundingSchema,
+    SoftmaxBoundingSchema,
+)
 from anemoi.utils.config import DotDict
 
 
@@ -162,6 +166,40 @@ def test_sigmoid_bounding_schema():
         )
 
 
+def test_softmax_bounding(config, source, input_tensor):
+    bounding = SoftmaxBounding(variables=config.variables)
+    output = _to_2d(bounding(source))
+    expected_output = input_tensor.clone()
+    expected_output[..., :2] = torch.softmax(input_tensor[..., :2], dim=-1)
+    torch.testing.assert_close(output, expected_output)
+    # the classes are probabilities summing to one at every point, the other variable is untouched
+    torch.testing.assert_close(output[..., :2].sum(dim=-1), torch.ones(output.shape[0]))
+    assert torch.equal(output[..., 2], input_tensor[..., 2])
+
+
+def test_softmax_bounding_missing_classes(config, source):
+    # all classes missing: nothing to bound, as for the other boundings
+    output = _to_2d(SoftmaxBounding(variables=["missing_a", "missing_b"])(source))
+    assert torch.equal(output, _to_2d(source))
+    # some classes missing: a softmax over part of the classes would be wrong
+    with pytest.raises(KeyError, match="missing_var"):
+        SoftmaxBounding(variables=[*config.variables, "missing_var"])(source)
+    # a single class is not a categorical variable
+    with pytest.raises(ValueError, match="at least two"):
+        SoftmaxBounding(variables=["var1"])
+
+
+def test_softmax_bounding_schema():
+    adapter = TypeAdapter(BoundingSchema)
+    schema = adapter.validate_python(
+        {"_target_": "anemoi.models.layers.bounding.SoftmaxBounding", "variables": ["var1", "var2"]}
+    )
+    assert isinstance(schema, SoftmaxBoundingSchema)
+    assert schema.variables == ["var1", "var2"]
+    with pytest.raises(ValidationError):
+        adapter.validate_python({"_target_": "anemoi.models.layers.bounding.SoftmaxBounding", "variables": ["var1"]})
+
+
 def test_normalized_relu_bounding(config, source):
     min_val = [2.0, 2.0]
     normalizer = ["mean-std", "min-max"]
@@ -227,6 +265,10 @@ def test_hydra_instantiate_bounding(config, source):
         },
         {
             "_target_": "anemoi.models.layers.bounding.SigmoidBounding",
+            "variables": config.variables,
+        },
+        {
+            "_target_": "anemoi.models.layers.bounding.SoftmaxBounding",
             "variables": config.variables,
         },
         {

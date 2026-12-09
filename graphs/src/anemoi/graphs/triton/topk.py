@@ -14,8 +14,7 @@ columns hold -inf so that they are never the worst. ``worst``/``wpos`` (the larg
 carried along and recomputed only after a candidate was accepted, which once the k best have filled up is rare.
 """
 
-from anemoi.graphs.triton._compat import tl
-from anemoi.graphs.triton._compat import triton
+from anemoi.graphs.triton._compat import tl, triton
 
 
 @triton.jit

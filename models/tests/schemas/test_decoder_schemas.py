@@ -10,10 +10,12 @@
 import pytest
 from pydantic import ValidationError
 
-from anemoi.models.schemas.decoder import GNNDecoderSchema
-from anemoi.models.schemas.decoder import GraphTransformerDecoderSchema
-from anemoi.models.schemas.decoder import PointWiseBackwardMapperSchema
-from anemoi.models.schemas.decoder import TransformerDecoderSchema
+from anemoi.models.schemas.decoder import (
+    GNNDecoderSchema,
+    GraphTransformerDecoderSchema,
+    PointWiseBackwardMapperSchema,
+    TransformerDecoderSchema,
+)
 
 
 @pytest.mark.parametrize(

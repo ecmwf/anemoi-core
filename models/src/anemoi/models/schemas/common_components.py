@@ -7,19 +7,10 @@
 # nor does it submit to any jurisdiction.
 #
 
-from typing import Annotated
-from typing import Any
-from typing import Literal
-from typing import Union
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel as PydanticBaseModel
-from pydantic import Discriminator
-from pydantic import Field
-from pydantic import NonNegativeInt
-from pydantic import PositiveFloat
-from pydantic import PositiveInt
-from pydantic import Tag
-from pydantic import field_validator
+from pydantic import Discriminator, Field, NonNegativeInt, PositiveFloat, PositiveInt, Tag, field_validator
 
 from anemoi.utils.schemas import BaseModel
 

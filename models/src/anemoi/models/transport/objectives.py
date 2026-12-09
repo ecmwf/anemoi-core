@@ -11,11 +11,8 @@ from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Callable
-from collections.abc import Mapping
-from typing import Any
-from typing import ClassVar
-from typing import Optional
+from collections.abc import Callable, Mapping
+from typing import Any, ClassVar, Optional
 
 import torch
 from torch.distributed.distributed_c10d import ProcessGroup
@@ -23,8 +20,7 @@ from torch.distributed.distributed_c10d import ProcessGroup
 from anemoi.models.data import Batch
 from anemoi.models.samplers import transport_samplers
 from anemoi.models.transport.registry import build_registered
-from anemoi.models.transport.schedules import SIGMA_SCHEDULES
-from anemoi.models.transport.schedules import TIME_SCHEDULES
+from anemoi.models.transport.schedules import SIGMA_SCHEDULES, TIME_SCHEDULES
 from anemoi.models.transport.settings import EdmSettings
 
 LOGGER = logging.getLogger(__name__)
