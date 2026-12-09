@@ -10,6 +10,7 @@
 """Unit tests for anemoi.training.utils.dataset_cache."""
 
 import errno
+import itertools
 import os
 import socket
 from pathlib import Path
@@ -20,13 +21,14 @@ import pytest
 
 from anemoi.training.utils import cache_format
 from anemoi.training.utils.cache_format import FULL_GRID
-from anemoi.training.utils.cache_transport import CacheServer
-from anemoi.training.utils.cache_transport import RemoteCacheError
-from anemoi.training.utils.dataset_cache import CacheFullError
-from anemoi.training.utils.dataset_cache import CachedWindows
-from anemoi.training.utils.dataset_cache import DatasetCache
-from anemoi.training.utils.dataset_cache import DatasetCacheNamespace
-from anemoi.training.utils.dataset_cache import _dataset_id
+from anemoi.training.utils.cache_transport import CacheServer, RemoteCacheError
+from anemoi.training.utils.dataset_cache import (
+    CachedWindows,
+    CacheFullError,
+    DatasetCache,
+    DatasetCacheNamespace,
+    _dataset_id,
+)
 
 DATASET_ID = "analysis:fingerprint"
 
@@ -435,8 +437,7 @@ def test_full_cache_stays_full(
 
 def test_remote_read_from_a_forked_dataloader_worker(tmp_path: Path, sample_data: np.ndarray) -> None:
     """Node 0 reads the records of node 1 from its server, in a persistent forked worker."""
-    from torch.utils.data import DataLoader
-    from torch.utils.data import IterableDataset
+    from torch.utils.data import DataLoader, IterableDataset
 
     node_1 = make_cache(tmp_path / "node-1", sample_data, node_id=1, num_nodes=2)
     node_1.store_records(DATASET_ID, 0, [7, 8], sample_data[[7, 8]])
@@ -569,7 +570,7 @@ class FakeWindows:
             latitudes=rows[:, 0],
             longitudes=rows[:, 1],
             timedeltas=rows[:, 2],
-            boundaries=[slice(int(start), int(stop)) for start, stop in zip(offsets[:-1], offsets[1:])],
+            boundaries=[slice(int(start), int(stop)) for start, stop in itertools.pairwise(offsets)],
         )
 
 

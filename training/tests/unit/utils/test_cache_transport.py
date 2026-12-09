@@ -21,11 +21,8 @@ import numpy as np
 import pytest
 import zmq
 
-from anemoi.training.utils import cache_format
-from anemoi.training.utils import cache_transport
-from anemoi.training.utils.cache_transport import CacheClient
-from anemoi.training.utils.cache_transport import CacheServer
-from anemoi.training.utils.cache_transport import RemoteCacheError
+from anemoi.training.utils import cache_format, cache_transport
+from anemoi.training.utils.cache_transport import CacheClient, CacheServer, RemoteCacheError
 
 DATASETS = ("dataset", "other-dataset")
 

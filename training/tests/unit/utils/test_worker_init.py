@@ -18,11 +18,9 @@ import numpy as np
 import pytest
 import torch
 from numcodecs import Blosc
-from torch.utils.data import DataLoader
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 
-from anemoi.training.utils.worker_init import set_blosc_threads
-from anemoi.training.utils.worker_init import worker_init_func
+from anemoi.training.utils.worker_init import set_blosc_threads, worker_init_func
 
 
 @pytest.fixture

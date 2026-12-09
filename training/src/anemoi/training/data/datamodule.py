@@ -11,8 +11,7 @@
 import logging
 import multiprocessing
 from collections.abc import Callable
-from functools import cached_property
-from functools import partial
+from functools import cached_property, partial
 from typing import Any
 
 import pytorch_lightning as pl

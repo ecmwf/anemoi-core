@@ -9,8 +9,7 @@
 
 import logging
 from collections.abc import Callable
-from functools import cached_property
-from functools import wraps
+from functools import cached_property, wraps
 
 import numpy as np
 import torch

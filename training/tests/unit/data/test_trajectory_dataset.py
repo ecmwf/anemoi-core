@@ -194,14 +194,29 @@ class TestTrajectoryDataReaderGetSample:
         data = reader.data._data
 
         class FakeCache:
-            def check_cache(self, dataset_id, sequence, positions, grid_indices=None):
+            def check_cache(
+                self,
+                dataset_id: str,
+                sequence: int,
+                positions: list[int],
+                grid_indices: slice | None = None,
+            ) -> tuple[list[np.ndarray | None], list[int]]:
                 assert dataset_id == "forecast"
                 assert grid_indices == slice(0, 5)
                 result = np.transpose(data[sequence][:, :, positions, :], (2, 0, 1, 3))[..., grid_indices]
                 return list(result), []
 
-            def store_records(self, dataset_id, sequence, positions, values, grid_indices=None):
-                raise AssertionError("cache hit should not be stored")
+            def store_records(
+                self,
+                dataset_id: str,
+                sequence: int,
+                positions: list[int],
+                values: np.ndarray,
+                grid_indices: slice | None = None,
+            ) -> None:
+                del dataset_id, sequence, positions, values, grid_indices
+                msg = "cache hit should not be stored"
+                raise AssertionError(msg)
 
         reader.set_cache(FakeCache(), "forecast")
         values = reader.get_data(2, [1, 3])
@@ -217,11 +232,26 @@ class TestTrajectoryDataReaderGetSample:
         stored = {}
 
         class FakeCache:
-            def check_cache(self, dataset_id, sequence, positions, grid_indices=None):
+            def check_cache(
+                self,
+                dataset_id: str,
+                sequence: int,
+                positions: list[int],
+                grid_indices: slice | None = None,
+            ) -> tuple[list[np.ndarray | None], list[int]]:
+                del dataset_id
                 cached = np.transpose(data[sequence][:, :, [positions[0]], :], (2, 0, 1, 3))[0, ..., grid_indices]
                 return [cached, None], [1]
 
-            def store_records(self, dataset_id, sequence, positions, values, grid_indices=None):
+            def store_records(
+                self,
+                dataset_id: str,
+                sequence: int,
+                positions: list[int],
+                values: np.ndarray,
+                grid_indices: slice | None = None,
+            ) -> None:
+                del dataset_id, sequence
                 stored["positions"] = positions
                 stored["values"] = values
                 stored["grid_indices"] = grid_indices

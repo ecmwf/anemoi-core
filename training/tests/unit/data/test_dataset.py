@@ -177,11 +177,26 @@ def test_gridded_data_reader_reads_and_stores_only_cache_misses() -> None:
     stored = {}
 
     class FakeCache:
-        def check_cache(self, dataset_id, sequence, positions, grid_indices=None):
+        def check_cache(
+            self,
+            dataset_id: str,
+            sequence: int,
+            positions: list[int],
+            grid_indices: slice | None = None,
+        ) -> tuple[list[np.ndarray | None], list[int]]:
+            del sequence
             assert dataset_id == "analysis"
             return [data[positions[0], ..., grid_indices], None], [1]
 
-        def store_records(self, dataset_id, sequence, positions, values, grid_indices=None):
+        def store_records(
+            self,
+            dataset_id: str,
+            sequence: int,
+            positions: list[int],
+            values: np.ndarray,
+            grid_indices: slice | None = None,
+        ) -> None:
+            del dataset_id, sequence
             stored["positions"] = positions
             stored["values"] = values
             stored["grid_indices"] = grid_indices

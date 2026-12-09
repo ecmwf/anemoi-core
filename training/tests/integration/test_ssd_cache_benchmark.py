@@ -32,7 +32,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class _EpochTimer(pl.Callback):
-    def __init__(self):
+    def __init__(self) -> None:
         self.durations = []
         self.cache_stats = []
         self.dataloader_wait_seconds = 0.0
@@ -40,47 +40,51 @@ class _EpochTimer(pl.Callback):
         self._cache_before = None
 
     @staticmethod
-    def _sync():
+    def _sync() -> None:
         torch.cuda.synchronize()
         if dist.is_initialized():
             dist.barrier()
 
     @staticmethod
-    def _cache_counts(trainer):
+    def _cache_counts(trainer: pl.Trainer) -> tuple[int, int] | None:
         cache = trainer.datamodule.cache
         if cache is None:
             return None
         return tuple(counter.value for counter in (cache.cache_hits_local, cache.cache_misses))
 
-    def on_train_epoch_start(self, trainer, pl_module):
+    def on_train_epoch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        del pl_module
         self._sync()
         self._cache_before = self._cache_counts(trainer)
         self._started_at = time.perf_counter()
 
-    def on_train_epoch_end(self, trainer, pl_module):
+    def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        del pl_module
         self._sync()
         self.durations.append(time.perf_counter() - self._started_at)
         counts = self._cache_counts(trainer)
         if counts is not None:
-            self.cache_stats.append(tuple(after - before for after, before in zip(counts, self._cache_before)))
+            self.cache_stats.append(
+                tuple(after - before for after, before in zip(counts, self._cache_before, strict=True)),
+            )
 
 
 class _BenchmarkTrainer(AnemoiTrainer):
-    def __init__(self, config, timer, profiler):
+    def __init__(self, config: DictConfig, timer: _EpochTimer, profiler: SimpleProfiler) -> None:
         self._timer = timer
         self._profiler = profiler
         super().__init__(config)
 
     @cached_property
-    def profiler(self):
+    def profiler(self) -> SimpleProfiler:
         return self._profiler
 
     @cached_property
-    def callbacks(self):
+    def callbacks(self) -> list[pl.Callback]:
         return [*super().callbacks, self._timer]
 
 
-def _run_training(config, cache_root=None):
+def _run_training(config: DictConfig, cache_root: Path | None = None) -> _EpochTimer:
     config = deepcopy(config)
     config.training.max_epochs = 3
     config.dataloader.limit_batches.validation = 0
