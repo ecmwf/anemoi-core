@@ -15,14 +15,16 @@ import torch
 from pydantic import TypeAdapter
 from torch_geometric.data import HeteroData
 
-from anemoi.graphs.edges.attributes import AttributeFromSourceNode
-from anemoi.graphs.edges.attributes import AttributeFromTargetNode
-from anemoi.graphs.edges.attributes import Azimuth
-from anemoi.graphs.edges.attributes import DirectionalHarmonics
-from anemoi.graphs.edges.attributes import EdgeDirection
-from anemoi.graphs.edges.attributes import EdgeLength
-from anemoi.graphs.edges.attributes import GaussianDistanceWeights
-from anemoi.graphs.edges.attributes import RadialBasisFeatures
+from anemoi.graphs.edges.attributes import (
+    AttributeFromSourceNode,
+    AttributeFromTargetNode,
+    Azimuth,
+    DirectionalHarmonics,
+    EdgeDirection,
+    EdgeLength,
+    GaussianDistanceWeights,
+    RadialBasisFeatures,
+)
 from anemoi.graphs.schemas.edge_attributes_schemas import EdgeAttributeSchema
 
 TEST_EDGES = ("test_nodes", "to", "test_nodes")
@@ -75,7 +77,7 @@ def test_local_edge_direction_through_the_graph():
 
     expected = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [0.0, 0.0]])
     assert edge_dirs.shape[1] == builder.ndim
-    torch.testing.assert_close(edge_dirs, expected, atol=1e-6, rtol=0)
+    torch.testing.assert_close(edge_dirs.cpu(), expected, atol=1e-6, rtol=0)  # the builder computes on CUDA if present
 
 
 @pytest.mark.parametrize(
@@ -356,3 +358,12 @@ def test_direction_schemas_accept_legacy(config):
     validated = TypeAdapter(EdgeAttributeSchema).validate_python(config)
 
     assert validated.legacy is config.get("legacy", True)
+
+
+@pytest.mark.parametrize("config", [{"sigma": 0.5}, {"norm": "l2"}, {"sigma": 0.1, "norm": "l1"}])
+def test_gaussian_distance_weights_schema_accepts_sigma(config):
+    """The Gaussian weights schema accepts sigma, and both sigma and norm are optional."""
+    target = "anemoi.graphs.edges.attributes.GaussianDistanceWeights"
+    validated = TypeAdapter(EdgeAttributeSchema).validate_python({"_target_": target, **config})
+
+    assert validated.sigma == config.get("sigma", 1.0)

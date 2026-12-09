@@ -10,12 +10,10 @@
 import pytest
 import torch
 from hydra.errors import InstantiationException
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from torch_geometric.data import HeteroData
 
-from anemoi.models.data import Batch
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Batch, TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.reduced_grid import ReducedGrid

@@ -9,21 +9,20 @@
 
 from enum import StrEnum
 from functools import partial
-from typing import Annotated
-from typing import Any
-from typing import Literal
-from typing import Self
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import AfterValidator
-from pydantic import ConfigDict
-from pydantic import Discriminator
-from pydantic import Field
-from pydantic import NonNegativeFloat
-from pydantic import NonNegativeInt
-from pydantic import PositiveInt
-from pydantic import Tag
-from pydantic import field_validator
-from pydantic import model_validator
+from pydantic import (
+    AfterValidator,
+    ConfigDict,
+    Discriminator,
+    Field,
+    NonNegativeFloat,
+    NonNegativeInt,
+    PositiveInt,
+    Tag,
+    field_validator,
+    model_validator,
+)
 
 from anemoi.models.schemas.schema_utils import DatasetDict
 from anemoi.training.utils.enums import EnergyScoreDimension
@@ -272,6 +271,7 @@ class ImplementedLossesUsingBaseLossSchema(StrEnum):
     logcosh = "anemoi.training.losses.LogCoshLoss"
     huber = "anemoi.training.losses.HuberLoss"
     bce = "anemoi.training.losses.BinaryCrossEntropyLoss"
+    cross_entropy = "anemoi.training.losses.CrossEntropyLoss"
     fcl = "anemoi.training.losses.FourierCorrelationLoss"
     lsd = "anemoi.training.losses.LogSpectralDistance"
     logfft2d = "anemoi.training.losses.LogFFT2Distance"
@@ -570,6 +570,15 @@ class BinaryCrossEntropyLossSchema(BaseLossSchema):
     "Extra factor on the positive term."
     eps: float = Field(default=1e-6, gt=0.0, lt=0.5)
     "Predictions are clamped to [eps, 1 - eps]."
+    ensemble_mean: bool = False
+    "Score the mean of the ensemble members' probabilities instead of each member on its own."
+
+
+class CrossEntropyLossSchema(BaseLossSchema):
+    eps: float = Field(default=1e-6, gt=0.0, lt=1.0)
+    "Predicted probabilities are clamped to at least eps."
+    ensemble_mean: bool = False
+    "Score the mean of the ensemble members' probabilities instead of each member on its own."
 
 
 class SpectralProjectionConfigSchema(BaseModel):
@@ -675,6 +684,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
     "anemoi.training.losses.HuberLoss": "huber",
     "anemoi.training.losses.BinaryCrossEntropyLoss": "bce",
+    "anemoi.training.losses.CrossEntropyLoss": "cross_entropy",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
 }
 
@@ -702,6 +712,7 @@ class CombinedLossSchema(BaseLossSchema):
             Annotated[BaseLossSchema, Tag("base")]
             | Annotated[HuberLossSchema, Tag("huber")]
             | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
+            | Annotated[CrossEntropyLossSchema, Tag("cross_entropy")]
             | Annotated[CRPSSchema, Tag("crps")]
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
             | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
@@ -762,6 +773,7 @@ LossSchemas = Annotated[
     Annotated[BaseLossSchema, Tag("base")]
     | Annotated[HuberLossSchema, Tag("huber")]
     | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
+    | Annotated[CrossEntropyLossSchema, Tag("cross_entropy")]
     | Annotated[CombinedLossSchema, Tag("combined")]
     | Annotated[CRPSSchema, Tag("crps")]
     | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
@@ -837,6 +849,15 @@ class CheckpointPipelineSchema(BaseModel):
     "Ordered model-modifier stages applied after loading (e.g. FreezingModifierStage)."
 
 
+class LossGradientScalingSchema(BaseModel):
+    enabled: bool = False
+    "Rescale the loss gradient so that every active output variable gets the same gradient norm."
+    power: NonNegativeFloat = 1.0
+    "Exponent of the inverse per-variable gradient norm: 1 equalises the norms, 0 leaves the gradient unchanged."
+    max_gain: float | None = Field(default=None, ge=1.0)
+    "Upper bound on the weight of the weakest variable relative to the strongest one. Null for no bound."
+
+
 class BaseTrainingSchema(BaseModel):
     """Training configuration."""
 
@@ -884,8 +905,8 @@ class BaseTrainingSchema(BaseModel):
     " results. Single losses can be recomputed on their own with ``gradient_checkpointing: true`` in their config."
     weight_averaging: WeightAveragingSchema | None = Field(default=None)
     "Config for weight averaging (SWA or EMA). Set to null to disable."
-    loss_gradient_scaling: bool = False
-    "Dynamic rescaling of the loss gradient. Temporarily unavailable: must be false."
+    loss_gradient_scaling: LossGradientScalingSchema = Field(default_factory=LossGradientScalingSchema)
+    "Dynamic rescaling of the loss gradient per output variable. A bare bool sets `enabled`."
     scalers: DatasetDict[dict[str, ScalerSchema]]
     "Scalers to use in the computation of the loss and validation scores."
     validation_metrics: DatasetDict[dict[str, LossSchemas] | None]
@@ -910,6 +931,12 @@ class BaseTrainingSchema(BaseModel):
             error_msg = "training.strategy.static_graph must be false when training.accum_grad_batches > 1."
             raise ValueError(error_msg)
         return self
+
+    @field_validator("loss_gradient_scaling", mode="before")
+    @classmethod
+    def coerce_loss_gradient_scaling(cls, v: Any) -> Any:
+        """Accept the legacy bool form of `loss_gradient_scaling`."""
+        return {"enabled": v} if isinstance(v, bool) else v
 
 
 class SingleTrainingMethodSchema(BaseModel):

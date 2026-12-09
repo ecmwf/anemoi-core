@@ -11,11 +11,9 @@
 from __future__ import annotations
 
 import logging
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import TYPE_CHECKING
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytorch_lightning as pl
 import torch
@@ -29,48 +27,44 @@ from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.balanced_partition import get_partition_range
 from anemoi.models.interface import AnemoiModelInterface
 from anemoi.models.utils.config import get_multiple_datasets_config
-from anemoi.training.checkpoint.loading.base import apply_checkpoint_corrections
-from anemoi.training.checkpoint.loading.base import extract_checkpoint_variables_metadata
-from anemoi.training.checkpoint.loading.base import preserve_anemoi_metadata
+from anemoi.training.checkpoint.loading.base import (
+    apply_checkpoint_corrections,
+    extract_checkpoint_variables_metadata,
+    preserve_anemoi_metadata,
+)
 from anemoi.training.losses import get_loss_function
 from anemoi.training.losses.base import BaseLoss
+from anemoi.training.losses.gradient_scaling import LossGradientScaler
 from anemoi.training.losses.loss import get_metric_ranges
 from anemoi.training.losses.scalers import create_scalers
-from anemoi.training.losses.utils import check_loss_tree_variable_units
-from anemoi.training.losses.utils import print_variable_scaling
+from anemoi.training.losses.utils import check_loss_tree_variable_units, print_variable_scaling
 from anemoi.training.train.step_output import TrainingStepOutput
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.index_space import IndexSpace
-from anemoi.training.utils.masks import BaseMask
-from anemoi.training.utils.masks import create_output_masks
-from anemoi.training.utils.resolve_config import is_container
-from anemoi.training.utils.resolve_config import is_mapping
-from anemoi.training.utils.resolve_config import is_sequence
-from anemoi.training.utils.seeding import SeedContext
-from anemoi.training.utils.seeding import choose_base_seed
-from anemoi.training.utils.seeding import derive_seed
-from anemoi.training.utils.seeding import get_base_seed
-from anemoi.training.utils.seeding import seed_random_generators
-from anemoi.training.utils.seeding import set_base_seed
+from anemoi.training.utils.masks import BaseMask, create_output_masks
+from anemoi.training.utils.resolve_config import is_container, is_mapping, is_sequence
+from anemoi.training.utils.seeding import (
+    SeedContext,
+    choose_base_seed,
+    derive_seed,
+    get_base_seed,
+    seed_random_generators,
+    set_base_seed,
+)
 from anemoi.training.utils.variables_metadata import ExtractVariableGroupAndLevel
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
-    from pytorch_lightning.utilities.types import LRSchedulerTypeUnion
-    from pytorch_lightning.utilities.types import OptimizerLRScheduler
+    from pytorch_lightning.utilities.types import LRSchedulerTypeUnion, OptimizerLRScheduler
     from torch.distributed.distributed_c10d import ProcessGroup
     from torch_geometric.data import HeteroData
 
     from anemoi.models.data.sources.base import Source
     from anemoi.models.data_indices.collection import IndexCollection
-    from anemoi.models.distributed.shapes import DatasetShardSizes
-    from anemoi.models.distributed.shapes import ShardSizes
+    from anemoi.models.distributed.shapes import DatasetShardSizes, ShardSizes
     from anemoi.training.losses.scaler_tensor import TENSOR_SPEC
-    from anemoi.training.losses.scalers.base_scaler import AvailableCallbacks
-    from anemoi.training.losses.scalers.base_scaler import BaseScaler
-    from anemoi.training.losses.scalers.base_scaler import BaseUpdatingScaler
+    from anemoi.training.losses.scalers.base_scaler import AvailableCallbacks, BaseScaler, BaseUpdatingScaler
     from anemoi.training.schemas.base_schema import BaseSchema
     from anemoi.training.tasks.base import BaseTask
 
@@ -420,11 +414,9 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 data_indices[dataset_name],
             )
 
-        # Loss gradient scaling (arXiv:2306.06079, section 4.3.2) has been removed for now, to be revisited.
-        # The config key stays so existing configs validate; asking for it fails loudly.
-        if config.training.loss_gradient_scaling:
-            msg = "training.loss_gradient_scaling is temporarily unavailable; set it to false."
-            raise NotImplementedError(msg)
+        # Loss gradient scaling (arXiv:2306.06079, section 4.3.2): None when disabled.
+        self.loss_gradient_scaler = LossGradientScaler.from_config(config.training.loss_gradient_scaling)
+        LOGGER.info("Loss gradient scaling: %s", self.loss_gradient_scaler or "disabled")
 
         self.is_first_step = True
 
@@ -995,7 +987,25 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 grid_shard_sizes=self._grid_shard_sizes(y),
             )
 
+        if self.loss_gradient_scaler is not None and torch.is_grad_enabled() and self._requires_grad(y_pred):
+            # The norms only need reducing over the model group while the prediction is still sharded.
+            group = self.model_comm_group if self._is_sharded(y_pred) else None
+            y_pred = self.loss_gradient_scaler(y_pred, group=group)
+
         return self._evaluate_loss(loss, y_pred, y, **loss_kwargs)
+
+    @staticmethod
+    def _requires_grad(source: Source) -> bool:
+        """Whether any payload tensor of ``source`` requires grad."""
+        values = source.values
+        return any(t.requires_grad for t in (values if isinstance(values, list) else [values]))
+
+    @staticmethod
+    def _is_sharded(source: Source) -> bool:
+        """Whether ``source`` is still sharded across the model group (gridded or per time window)."""
+        if source.is_tabular:
+            return source.is_sharded
+        return getattr(source, "shard_sizes", None) is not None
 
     def _compute_metrics(
         self,

@@ -10,8 +10,7 @@
 import pytest
 import torch
 
-from anemoi.models.data import Source
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Source, TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.training.losses.aggregate import TimeAggregateLossWrapper
 from anemoi.training.losses.base import BaseLoss

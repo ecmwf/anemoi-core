@@ -16,8 +16,7 @@ import torch
 from pytest_mock import MockFixture
 
 from anemoi.training.data.multidataset import MultiDataset
-from anemoi.training.data.usable_indices import ReaderAnchors
-from anemoi.training.data.usable_indices import get_usable_indices
+from anemoi.training.data.usable_indices import ReaderAnchors, get_usable_indices
 
 
 class TestMultiDataset:

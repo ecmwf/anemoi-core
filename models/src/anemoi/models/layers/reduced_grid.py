@@ -13,8 +13,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import dataclass, field
 from functools import cached_property
 
 import numpy as np

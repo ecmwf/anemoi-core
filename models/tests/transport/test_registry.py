@@ -11,9 +11,11 @@ import pytest
 
 from anemoi.models.samplers.transport_samplers import DIFFUSION_SAMPLERS
 from anemoi.models.transport.registry import build_registered
-from anemoi.models.transport.schedules import SIGMA_SCHEDULES
-from anemoi.models.transport.schedules import SIGMA_TRAINING_DISTRIBUTIONS
-from anemoi.models.transport.schedules import LinearSigmaTrainingDistribution
+from anemoi.models.transport.schedules import (
+    SIGMA_SCHEDULES,
+    SIGMA_TRAINING_DISTRIBUTIONS,
+    LinearSigmaTrainingDistribution,
+)
 
 NOISE_RANGE = {"sigma_max": 80.0, "sigma_min": 0.02}
 
