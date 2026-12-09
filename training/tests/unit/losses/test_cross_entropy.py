@@ -15,14 +15,10 @@ import torch.nn.functional as F  # noqa: N812
 from omegaconf import DictConfig
 
 from anemoi.models.data import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import GriddedSource, TabularSource
 from anemoi.models.layers.bounding import SoftmaxBounding
-from anemoi.training.losses import CombinedLoss
-from anemoi.training.losses import CrossEntropyLoss
-from anemoi.training.losses import get_loss_function
-from anemoi.training.schemas.training import CombinedLossSchema
-from anemoi.training.schemas.training import CrossEntropyLossSchema
+from anemoi.training.losses import CombinedLoss, CrossEntropyLoss, get_loss_function
+from anemoi.training.schemas.training import CombinedLossSchema, CrossEntropyLossSchema
 from anemoi.training.utils.enums import TensorDim
 
 GRID = 7

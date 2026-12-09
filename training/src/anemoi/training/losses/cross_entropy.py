@@ -14,12 +14,10 @@ from typing import TYPE_CHECKING
 import torch
 from torch.distributed.distributed_c10d import ProcessGroup
 
-from anemoi.training.losses.base import BaseLoss
-from anemoi.training.losses.base import Squash_mode
+from anemoi.training.losses.base import BaseLoss, Squash_mode
 
 if TYPE_CHECKING:
-    from anemoi.models.data import Source
-    from anemoi.models.data import TensorLayout
+    from anemoi.models.data import Source, TensorLayout
 
 LOG = logging.getLogger(__name__)
 
