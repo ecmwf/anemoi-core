@@ -7,23 +7,19 @@
 # nor does it submit to any jurisdiction.
 #
 
-from typing import Any
-from typing import Literal
-from typing import Optional
-from typing import Union
+from typing import Any, Literal, Optional, Union
 
 from pydantic import BaseModel as PydanticBaseModel
-from pydantic import Field
-from pydantic import NonNegativeFloat
-from pydantic import NonNegativeInt
-from pydantic import model_validator
+from pydantic import Field, NonNegativeFloat, NonNegativeInt, model_validator
 
-from .common_components import GNNModelComponent
-from .common_components import PointWiseModelComponent
-from .common_components import ProcessorNeighbourhoodSchema
-from .common_components import RotaryEmbeddingsSchema
-from .common_components import TransformerModelComponent
-from .common_components import check_neighbourhood_attention
+from .common_components import (
+    GNNModelComponent,
+    PointWiseModelComponent,
+    ProcessorNeighbourhoodSchema,
+    RotaryEmbeddingsSchema,
+    TransformerModelComponent,
+    check_neighbourhood_attention,
+)
 
 
 class NoOpProcessorSchema(PydanticBaseModel):

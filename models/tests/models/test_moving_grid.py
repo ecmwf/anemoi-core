@@ -165,6 +165,45 @@ def test_sparse_ensemble_keeps_sample_and_member_nodes_separate(model_type):
     assert all(torch.isfinite(sample.grad).all() and sample.grad.abs().sum() > 0 for sample in samples)
 
 
+class _RecordingBounding(nn.Module):
+    """A forcing-aware bounding that records the target forcings the model hands to it."""
+
+    uses_target_forcings = True
+
+    def __init__(self):
+        super().__init__()
+        self.received = []
+
+    def forward(self, x, target_forcings=None):
+        self.received.append(target_forcings)
+        return x
+
+
+@pytest.mark.parametrize("model_type", [AnemoiModelEncProcDec, AnemoiEnsModelEncProcDec])
+def test_forward_hands_the_target_forcings_to_forcing_aware_boundings(model_type):
+    """``forward`` passes the dataset's target forcings through ``_assemble_output`` to such a bounding."""
+    model = _model(model_type)
+    recorder = _RecordingBounding()
+    model.boundings = {"grid": nn.Sequential(recorder)}
+    samples = [torch.ones(2, 2, 1), torch.ones(2, 3, 1)]
+    coords = [torch.zeros(2, 2), torch.zeros(3, 2)]
+    inputs = build_batch(
+        values={"grid": samples},
+        coordinates={"grid": coords},
+        timedeltas={"grid": [torch.zeros(len(c)) for c in coords]},
+        boundaries={"grid": [(slice(0, len(c)),) for c in coords]},
+        variables={"grid": ["a"]},
+        layouts={"grid": TensorLayout(ensemble=0, grid=1, variables=2)},
+        statistics={"grid": {}},
+    )
+    target_forcings = inputs.select(variables=[])
+
+    model(inputs, target_forcings=target_forcings, target_template=inputs.template())
+
+    assert len(recorder.received) == 1
+    assert recorder.received[0] is target_forcings["grid"]
+
+
 @pytest.mark.parametrize("members", [1, 2])
 def test_sparse_transport_noise_embeddings_follow_member_node_order(members):
 

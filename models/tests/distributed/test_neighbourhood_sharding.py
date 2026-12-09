@@ -23,10 +23,8 @@ import torch
 import torch.distributed as dist
 
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.layers.mapper import TransformerBackwardMapper
-from anemoi.models.layers.mapper import TransformerForwardMapper
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo
+from anemoi.models.layers.mapper import TransformerBackwardMapper, TransformerForwardMapper
 from anemoi.models.layers.processor import TransformerProcessor
 from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.layers.utils import load_layer_kernels

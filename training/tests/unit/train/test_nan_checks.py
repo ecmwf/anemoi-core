@@ -17,9 +17,7 @@ from omegaconf import DictConfig
 
 from anemoi.models.data.layout import TensorLayout
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.training.losses import CombinedLoss
-from anemoi.training.losses import MAELoss
-from anemoi.training.losses import MSELoss
+from anemoi.training.losses import CombinedLoss, MAELoss, MSELoss
 from anemoi.training.losses.aggregate import TimeAggregateLossWrapper
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.methods.transport import TransportTraining

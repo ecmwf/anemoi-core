@@ -10,15 +10,12 @@
 
 import logging
 
-from hydra.utils import get_class
-from hydra.utils import instantiate
-from torch import Tensor
-from torch import nn
+from hydra.utils import get_class, instantiate
+from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 
 from anemoi.graphs.create import HeteroData
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import ShardSizes
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, ShardSizes
 from anemoi.models.layers.graph_provider import BaseGraphProvider
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.models.utils.config import COORDS_DIM

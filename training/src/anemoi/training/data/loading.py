@@ -8,31 +8,26 @@
 # nor does it submit to any jurisdiction.
 
 import itertools
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Iterator
-from collections.abc import Mapping
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 import numpy as np
 from omegaconf import ListConfig
 from rich.console import Console
 from rich.tree import Tree
-from torch.utils.data import ConcatDataset
-from torch.utils.data import Dataset
-from torch.utils.data import Sampler
-from torchdata.stateful_dataloader.sampler import BatchSampler
-from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
+from torch.utils.data import ConcatDataset, Dataset, Sampler
+from torchdata.stateful_dataloader.sampler import BatchSampler, StatefulDistributedSampler
 
 from anemoi.models.models.base import DatasetFusingStrategy
 from anemoi.training.data.multidataset import MultiDataset
 from anemoi.training.data.readers import DataReader
-from anemoi.training.utils.seeding import SeedContext
-from anemoi.training.utils.seeding import derive_seed
+from anemoi.training.utils.seeding import SeedContext, derive_seed
 from anemoi.training.utils.time_indices import TimeIndices
-from anemoi.training.utils.variables_metadata import check_datasets_variables_compatibility
-from anemoi.training.utils.variables_metadata import check_datasets_variables_order
+from anemoi.training.utils.variables_metadata import (
+    check_datasets_variables_compatibility,
+    check_datasets_variables_order,
+)
 
 
 class DataLoadingPolicy(ABC):

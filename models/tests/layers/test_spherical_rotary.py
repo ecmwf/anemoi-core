@@ -13,18 +13,18 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.layers.attention import MultiHeadCrossAttention
-from anemoi.models.layers.attention import MultiHeadSelfAttention
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo
+from anemoi.models.layers.attention import MultiHeadCrossAttention, MultiHeadSelfAttention
 from anemoi.models.layers.mapper import TransformerForwardMapper
 from anemoi.models.layers.processor import TransformerProcessor
 from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
-from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
-from anemoi.models.layers.spherical_rotary import apply_rotary
-from anemoi.models.layers.spherical_rotary import build_spherical_rotary
-from anemoi.models.layers.spherical_rotary import rotary_angles
+from anemoi.models.layers.spherical_rotary import (
+    SphericalRotaryEmbedding,
+    apply_rotary,
+    build_spherical_rotary,
+    rotary_angles,
+)
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.models.schemas.decoder import TransformerDecoderSchema
 from anemoi.models.schemas.encoder import TransformerEncoderSchema

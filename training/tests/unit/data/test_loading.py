@@ -13,8 +13,6 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 from pytest_mock import MockFixture
-from torch.utils.data import ConcatDataset
-from torch.utils.data import TensorDataset
 
 from anemoi.training.data.loading import DataLoadingPolicy
 from anemoi.training.data.loading import GroupedDatasetLoadingPolicy
@@ -23,6 +21,14 @@ from anemoi.training.data.loading import MultiDomainLoadingPolicy
 from anemoi.training.data.loading import SynchronizedLoadingPolicy
 from anemoi.training.data.usable_indices import ReaderAnchors
 from anemoi.training.schemas.dataloader import DataLoadingPolicySchema
+from torch.utils.data import ConcatDataset, TensorDataset
+
+from anemoi.training.data.loading import (
+    DataLoadingPolicy,
+    MultiDomainBatchSampler,
+    MultiDomainLoadingPolicy,
+    SynchronizedLoadingPolicy,
+)
 
 
 def make_sampler(
