@@ -8,8 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 from anemoi.models.schemas.models import TransportConfig
-from anemoi.models.transport.settings import EdmSettings
-from anemoi.models.transport.settings import NoiseConditioningSettings
+from anemoi.models.transport.settings import EdmSettings, NoiseConditioningSettings
 
 
 def test_schema_defaults_match_transport_settings() -> None:

@@ -19,9 +19,11 @@ import math
 import pytest
 import torch
 
-from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.layers.reduced_grid import ReducedGridCrossNeighbourhoodMask
-from anemoi.models.layers.reduced_grid import ReducedGridNeighbourhoodMask
+from anemoi.models.layers.reduced_grid import (
+    ReducedGrid,
+    ReducedGridCrossNeighbourhoodMask,
+    ReducedGridNeighbourhoodMask,
+)
 from anemoi.models.triton.utils import is_triton_available
 
 if is_triton_available():

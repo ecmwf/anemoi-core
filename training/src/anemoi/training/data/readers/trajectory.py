@@ -16,10 +16,8 @@ from einops import rearrange
 from rich.tree import Tree
 
 from anemoi.training.data.readers.gridded import GriddedDataReader
-from anemoi.training.data.usable_indices import ReaderAnchors
-from anemoi.training.data.usable_indices import get_usable_indices
-from anemoi.training.utils.time_indices import TimeIndices
-from anemoi.training.utils.time_indices import normalize_time_indices
+from anemoi.training.data.usable_indices import ReaderAnchors, get_usable_indices
+from anemoi.training.utils.time_indices import TimeIndices, normalize_time_indices
 
 LOGGER = logging.getLogger(__name__)
 

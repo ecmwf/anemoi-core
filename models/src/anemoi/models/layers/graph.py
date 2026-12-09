@@ -16,8 +16,7 @@ import einops
 import torch
 from rich.console import Console
 from rich.tree import Tree
-from torch import Tensor
-from torch import nn
+from torch import Tensor, nn
 from torch_geometric.data import HeteroData
 
 LOGGER = logging.getLogger(__name__)

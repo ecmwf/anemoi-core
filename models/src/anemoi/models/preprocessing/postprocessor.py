@@ -16,13 +16,14 @@ import torch
 
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.activations import CustomRelu
-from anemoi.models.preprocessing import BasePreprocessor
-from anemoi.models.preprocessing import resolve_variable_indices
-from anemoi.models.preprocessing.normalization import NORMALIZATION_STATISTICS
-from anemoi.models.preprocessing.normalization import check_normalization_method
-from anemoi.models.preprocessing.normalization import missing_statistics
-from anemoi.models.preprocessing.normalization import normalize_value
-from anemoi.models.preprocessing.normalization import remapped_statistics
+from anemoi.models.preprocessing import BasePreprocessor, resolve_variable_indices
+from anemoi.models.preprocessing.normalization import (
+    NORMALIZATION_STATISTICS,
+    check_normalization_method,
+    missing_statistics,
+    normalize_value,
+    remapped_statistics,
+)
 
 LOGGER = logging.getLogger(__name__)
 
