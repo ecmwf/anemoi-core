@@ -47,7 +47,8 @@ without an entry is simply not bounded.
 *************************
 
 All boundings take ``variables``, the list of variables they apply to.
-Except for ``SigmoidBounding`` and ``ForcingMaskBounding``, each has a
+Except for ``SigmoidBounding``, ``SoftmaxBounding`` and
+``ForcingMaskBounding``, each has a
 *leaky* counterpart which replaces the hard cut by a small slope (0.01)
 outside the allowed range, so that gradients still flow there during
 training.
@@ -69,6 +70,14 @@ training.
       -  ``min_val + (max_val - min_val) * sigmoid(x)``, mapping to the
          open interval ``(min_val, max_val)`` in normalised space. Useful
          for probabilities, e.g. with a binary cross-entropy loss.
+
+   -  -  ``SoftmaxBounding``
+      -  none
+      -  Softmax over the listed variables, the classes of one
+         categorical variable (e.g. ``ptype_rain``, ``ptype_snow`` and
+         ``ptype_sleet`` for precipitation type), so that they are positive
+         and sum to one. For use with ``CrossEntropyLoss``. Each categorical
+         variable needs its own entry.
 
    -  -  ``NormalizedReluBounding``
       -  ``min_val``, ``normalizer``
