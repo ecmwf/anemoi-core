@@ -14,8 +14,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 
 def check_inference_support(tendency_reference: Mapping[str, str], inputs: Mapping[str, Sequence[str]]) -> None:

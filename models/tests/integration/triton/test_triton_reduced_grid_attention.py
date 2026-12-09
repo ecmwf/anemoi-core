@@ -10,10 +10,8 @@
 import pytest
 import torch
 
-from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.layers.reduced_grid import matching_position
-from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridAttentionWrapper
-from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
+from anemoi.models.layers.reduced_grid import ReducedGrid, matching_position
+from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridAttentionWrapper, ReducedGridNeighbourhood
 from anemoi.models.triton.utils import is_hip
 
 pytestmark = [

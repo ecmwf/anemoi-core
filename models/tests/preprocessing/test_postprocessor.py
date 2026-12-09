@@ -22,10 +22,12 @@ from anemoi.models.layers.activations import CustomRelu
 from anemoi.models.preprocessing import BasePreprocessor
 from anemoi.models.preprocessing.normalization import NORMALIZATION_STATISTICS
 from anemoi.models.preprocessing.normalizer import InputNormalizer
-from anemoi.models.preprocessing.postprocessor import ConditionalNaNPostprocessor
-from anemoi.models.preprocessing.postprocessor import ConditionalZeroPostprocessor
-from anemoi.models.preprocessing.postprocessor import NormalizedReluPostprocessor
-from anemoi.models.preprocessing.postprocessor import Postprocessor
+from anemoi.models.preprocessing.postprocessor import (
+    ConditionalNaNPostprocessor,
+    ConditionalZeroPostprocessor,
+    NormalizedReluPostprocessor,
+    Postprocessor,
+)
 
 
 @pytest.fixture()
