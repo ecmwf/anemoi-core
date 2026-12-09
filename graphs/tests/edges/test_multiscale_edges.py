@@ -16,9 +16,7 @@ from torch_geometric.data import HeteroData
 from anemoi.graphs.edges import MultiScaleEdges
 from anemoi.graphs.generate import tri_icosahedron
 from anemoi.graphs.generate.masks import AreaMaskBuilder
-from anemoi.graphs.nodes import HexNodes
-from anemoi.graphs.nodes import StretchedTriNodes
-from anemoi.graphs.nodes import TriNodes
+from anemoi.graphs.nodes import HexNodes, StretchedTriNodes, TriNodes
 
 
 class TestMultiScaleEdgesInit:
@@ -116,6 +114,18 @@ class TestMultiScaleEdgesTransform:
         assert ("test_tri_nodes", "to", "test_tri_nodes") in tri_ico_graph.edge_types
         assert len(tri_ico_graph[("test_tri_nodes", "to", "test_tri_nodes")].edge_index) > 0
         assert tri_ico_graph[("test_tri_nodes", "to", "test_tri_nodes")].edge_index.dim() == 2
+
+    def test_diamond_ordering_gives_the_same_edges(self):
+        """The edges join the same pairs of points whether the nodes are in latlon or diamond order."""
+        pairs = []
+        for ordering in ("latlon", "diamonds"):
+            graph = HeteroData()
+            TriNodes(2, "nodes", ordering=ordering).update_graph(graph)
+            MultiScaleEdges("nodes", "nodes", 1, None).update_graph(graph)
+            coords = graph["nodes"].x
+            edge_index = graph[("nodes", "to", "nodes")].edge_index
+            pairs.append({(tuple(coords[a].tolist()), tuple(coords[b].tolist())) for a, b in edge_index.T.tolist()})
+        assert pairs[0] == pairs[1]
 
     def test_transform_fail_nodes(self, tri_ico_graph: HeteroData):
         """Test MultiScaleEdges update method with wrong node type."""

@@ -10,13 +10,9 @@
 
 import logging
 from pathlib import Path  # noqa: TC003
-from typing import Annotated
-from typing import Literal
-from typing import Optional
+from typing import Annotated, Literal, Optional
 
-from pydantic import Field
-from pydantic import PositiveFloat
-from pydantic import PositiveInt
+from pydantic import Field, PositiveFloat, PositiveInt
 
 from anemoi.utils.schemas import BaseModel
 
@@ -103,13 +99,19 @@ class LimitedAreaNPZFileNodesSchema(BaseModel):
 
 
 class IcosahedralandHealPixNodeSchema(BaseModel):
-    target_: Literal[
-        "anemoi.graphs.nodes.TriNodes",
-        "anemoi.graphs.nodes.HexNodes",
-    ] = Field(..., alias="_target_")
+    target_: Literal["anemoi.graphs.nodes.HexNodes"] = Field(..., alias="_target_")
     "Icosahedral nodes class implementations from anemoi.graphs.nodes."
     resolution: PositiveInt
     "Refinement level of the mesh."
+
+
+class TriNodeSchema(BaseModel):
+    target_: Literal["anemoi.graphs.nodes.TriNodes"] = Field(..., alias="_target_")
+    "Nodes of a refined icosahedron class implementation from anemoi.graphs.nodes."
+    resolution: PositiveInt
+    "Refinement level of the mesh."
+    ordering: Literal["latlon", "diamonds"] = "latlon"
+    "Order of the nodes: by latitude and longitude, or diamond by diamond as the icosahedral neighbourhood attention needs. Defaults to latlon."
 
 
 class HealPixNodeSchema(IcosahedralandHealPixNodeSchema):
@@ -174,6 +176,7 @@ NodeBuilderSchemas = Annotated[
     | LimitedAreaNPZFileNodesSchema
     | ReducedGaussianGridNodeSchema
     | IcosahedralandHealPixNodeSchema
+    | TriNodeSchema
     | HealPixNodeSchema
     | LimitedAreaIcosahedralandHealPixNodeSchema
     | StretchedIcosahdralNodeSchema

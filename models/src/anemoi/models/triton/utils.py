@@ -8,16 +8,14 @@
 # nor does it submit to any jurisdiction.
 
 import os
-from typing import Optional
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 from torch_geometric.typing import Adj
 from torch_geometric.utils import index_sort
 from torch_geometric.utils.sparse import index2ptr
 
-from anemoi.models.distributed.khop_edges import is_edge_index_dst_sorted
-from anemoi.models.distributed.khop_edges import sort_edge_index_by_dst
+from anemoi.models.distributed.khop_edges import is_edge_index_dst_sorted, sort_edge_index_by_dst
 
 ANEMOI_DEBUG_SHARDING = os.environ.get("ANEMOI_DEBUG_SHARDING", "") != ""
 
@@ -97,6 +95,20 @@ def is_cuda():
     import triton
 
     return torch.cuda.is_available() and triton.runtime.driver.active.get_current_target().backend == "cuda"
+
+
+def _dot_input_precision() -> str:
+    """Precision of the kernels' matrix products for float32 inputs, following PyTorch's float32 matmul setting.
+
+    "ieee" (full float32) unless PyTorch allows TF32 for matmuls, then "tf32". Inputs in 16 bits are
+    not affected. AMD GPUs run TF32 products only on some models, so there the products always run in
+    full float32.
+    """
+    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
+        allow_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
+    else:
+        allow_tf32 = torch.get_float32_matmul_precision() != "highest"
+    return "tf32" if allow_tf32 and not is_hip() else "ieee"
 
 
 def supports_host_descriptor():

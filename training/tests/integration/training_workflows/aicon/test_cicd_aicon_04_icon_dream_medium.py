@@ -13,31 +13,36 @@
 # used for CI/CD!
 from functools import reduce
 from operator import getitem
+from pathlib import Path
 
 import matplotlib as mpl
 import pytest
 import torch
-from hydra import compose
-from hydra import initialize
+from hydra import compose, initialize
 from omegaconf import DictConfig
 from typeguard import typechecked
 
 from anemoi.training.schemas.base_schema import BaseSchema
 from anemoi.training.testing import GetTmpPath
 from anemoi.training.train.train import AnemoiTrainer
-from anemoi.utils.testing import GetTestArchive
-from anemoi.utils.testing import GetTestData
-from anemoi.utils.testing import skip_if_offline
+from anemoi.utils.testing import GetTestArchive, GetTestData, skip_if_offline
 
 mpl.use("agg")
 
 
 @pytest.fixture
 @typechecked
-def aicon_config_with_tmp_dir(get_tmp_path: GetTmpPath, get_test_archive: GetTestArchive) -> DictConfig:
+def aicon_config_with_tmp_dir(
+    tmp_path: Path,
+    get_tmp_path: GetTmpPath,
+    get_test_archive: GetTestArchive,
+) -> DictConfig:
     """Get AICON config with temporary output paths."""
     with initialize(version_base=None, config_path="./"):
         config = compose(config_name="test_cicd_aicon_04_icon-dream_medium")
+
+    # The config's output root is relative: without this the run writes into the directory pytest runs from.
+    config.system.output.root = str(tmp_path / "output")
 
     tmp_dir_dataset, url_dataset = get_tmp_path(config.system.input.dataset)
     tmp_dir_forcing_dataset, url_forcing_dataset = get_tmp_path(config.system.input.forcing_dataset)

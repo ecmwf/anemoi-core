@@ -24,13 +24,15 @@ from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data.sources.base import Source
 from anemoi.models.distributed.shapes import get_shard_sizes
-from anemoi.training.losses import CRPS
-from anemoi.training.losses import GraphEdgeCRPSLoss
-from anemoi.training.losses import GraphEdgeEnergyScoreLoss
-from anemoi.training.losses import GraphEnergyScoreLoss
-from anemoi.training.losses import GraphVariogramScoreLoss
-from anemoi.training.losses import MultiscaleLossWrapper
-from anemoi.training.losses.base import BaseLoss
+from anemoi.training.losses import (
+    CRPS,
+    GraphEdgeCRPSLoss,
+    GraphEdgeEnergyScoreLoss,
+    GraphEnergyScoreLoss,
+    GraphVariogramScoreLoss,
+    MultiscaleLossWrapper,
+)
+from anemoi.training.losses.base import BaseLoss, CheckpointedLoss
 from anemoi.training.utils.enums import TensorDim
 
 # 13 grid points do not split evenly over 2 or 3 ranks.
@@ -82,6 +84,16 @@ def _loss_builders(graph: HeteroData) -> dict[str, Callable[[bool], BaseLoss]]:
             multiscale_config=SMOOTHING,
             graph_data=graph,
             ignore_nans=ignore_nans,
+        ),
+        # Recomputing in the backward pass repeats the exchanges between ranks, nested here.
+        "checkpointed multiscale of checkpointed CRPS": lambda ignore_nans: CheckpointedLoss(
+            MultiscaleLossWrapper(
+                per_scale_loss=CheckpointedLoss(CRPS(ignore_nans=ignore_nans)),
+                weights=[1.0, 0.5, 0.25],
+                multiscale_config=SMOOTHING,
+                graph_data=graph,
+                ignore_nans=ignore_nans,
+            ),
         ),
         "graph energy": lambda ignore_nans: GraphEnergyScoreLoss(
             loss_graph=LOSS_GRAPH,

@@ -9,8 +9,7 @@
 
 import pytest
 import torch
-from pydantic import TypeAdapter
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.nodes.attributes import Timedeltas

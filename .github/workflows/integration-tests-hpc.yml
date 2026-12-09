@@ -233,3 +233,24 @@ jobs:
             #SBATCH --qos=nf
             #SBATCH --mem=8G
           troika_user: citester
+
+  notify-team:
+    needs: [build-env, test_benchmark, test_training_cycle, test_accuracy]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Add failure comment
+        uses: peter-evans/create-or-update-comment@v3
+        with:
+          issue-number: 294
+          body: |
+            ## Nightly Job Failed
+
+            **Repository:** ${{ github.repository }}
+            **Workflow:** ${{ github.workflow }}
+            **Run URL:** [View logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+            **Time:** ${{ github.event.schedule }}
+
+            cc: @ecmwf/anemoisecurity

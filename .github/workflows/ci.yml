@@ -32,9 +32,6 @@ env:
 jobs:
   ci-approval:
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
-      contents: read
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: ecmwf/ci-infrastructure/actions/require-ci-approval@main

@@ -13,28 +13,30 @@ import pytest
 import torch
 
 from anemoi.models.layers.conv import GraphTransformerConv
-from anemoi.models.triton.utils import edge_index_to_csc
-from anemoi.models.triton.utils import is_triton_available
+from anemoi.models.triton.utils import edge_index_to_csc, is_triton_available
 
 if is_triton_available():
-    from anemoi.models.triton.gt import graph_transformer_attention
-    from anemoi.models.triton.gt import graph_transformer_attention_conv
+    from anemoi.models.triton.gt import graph_transformer_attention, graph_transformer_attention_conv
 
 
 @pytest.fixture(autouse=True)
 def setup_torch():
-    """Skip when CUDA/Triton are unavailable and set up torch defaults for all tests."""
+    """Skip when CUDA/Triton are unavailable and set up torch defaults for each test.
+
+    The default device and dtype apply only while the test runs, so tests collected after this file
+    in the same process still start from torch's defaults.
+    """
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
     if not is_triton_available():
         pytest.skip("Triton not available")
-    previous_device = torch.get_default_device()
-    previous_dtype = torch.get_default_dtype()
-    torch.set_default_device("cuda")
+    dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.float32)
-    yield
-    torch.set_default_device(previous_device)
-    torch.set_default_dtype(previous_dtype)
+    try:
+        with torch.device("cuda"):
+            yield
+    finally:
+        torch.set_default_dtype(dtype)
 
 
 def build_bipartite_graph(n_src: int, n_dst: int) -> Tuple[torch.Tensor, int]:
