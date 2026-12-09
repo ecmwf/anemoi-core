@@ -11,7 +11,7 @@
 import logging
 import multiprocessing
 from collections.abc import Callable
-from functools import cached_property, partial
+from functools import cached_property
 from typing import Any
 
 import pytorch_lightning as pl
@@ -29,7 +29,6 @@ from anemoi.training.data.relative_time_indices import compute_relative_date_ind
 from anemoi.training.schemas.base_schema import BaseSchema
 from anemoi.training.tasks.base import BaseTask
 from anemoi.training.utils.seeding import SeedContext, derive_seed, get_base_seed
-from anemoi.training.utils.worker_init import worker_init_func
 from anemoi.utils.dates import frequency_to_string
 
 LOGGER = logging.getLogger(__name__)
@@ -308,7 +307,6 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
             batch_sampler=batch_sampler,
             num_workers=num_workers,
             pin_memory=self.config.dataloader.pin_memory,
-            worker_init_fn=partial(worker_init_func, blosc_threads=self.config.dataloader.get("blosc_threads")),
             prefetch_factor=self.config.dataloader.prefetch_factor,
             persistent_workers=self.config.dataloader.get("persistent_workers", False),
             collate_fn=self._make_collate_fn(ds),

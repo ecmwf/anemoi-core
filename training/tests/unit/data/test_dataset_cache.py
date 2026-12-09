@@ -11,6 +11,7 @@
 
 import errno
 import itertools
+import multiprocessing
 import os
 import socket
 from pathlib import Path
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from anemoi.training.utils import cache_format
 from anemoi.training.utils.cache_format import FULL_GRID
@@ -213,13 +215,15 @@ def make_zarr(path: Path, first_date: str = "2023-01-01T00:00:00", dates: int = 
 
     variables, grid = ["a", "b"], 4
     root = zarr.open_group(str(path), mode="w", zarr_format=2) if zarr.__version__ >= "3" else zarr.open(str(path), "w")
+    # zarr 3.4 and later do not have create_dataset. zarr 2 does not have create_array.
+    create = root.create_array if hasattr(root, "create_array") else root.create_dataset
     data = np.arange(dates * len(variables) * grid, dtype="f4").reshape(dates, len(variables), 1, grid)
-    root.create_dataset("data", data=data, chunks=(1, len(variables), 1, grid))
-    root.create_dataset("dates", data=np.datetime64(first_date) + np.arange(dates) * np.timedelta64(6, "h"))
-    root.create_dataset("latitudes", data=np.linspace(-80, 80, grid))
-    root.create_dataset("longitudes", data=np.linspace(0, 350, grid))
+    create("data", data=data, chunks=(1, len(variables), 1, grid))
+    create("dates", data=np.datetime64(first_date) + np.arange(dates) * np.timedelta64(6, "h"))
+    create("latitudes", data=np.linspace(-80, 80, grid))
+    create("longitudes", data=np.linspace(0, 350, grid))
     for name in ("mean", "stdev", "maximum", "minimum", "sums", "squares", "count", "has_nans"):
-        root.create_dataset(name, data=np.ones(len(variables)))
+        create(name, data=np.ones(len(variables)))
     end_date = np.datetime64(first_date) + (dates - 1) * np.timedelta64(6, "h")
     root.attrs.update(
         {
@@ -601,6 +605,60 @@ def test_record_of_named_arrays_round_trip() -> None:
         assert decoded[name].dtype == value.dtype
         np.testing.assert_array_equal(decoded[name], value)
     assert isinstance(cache_format.decode(cache_format.encode(record["data"])), np.ndarray)
+
+
+@pytest.fixture
+def small_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use frames of 64 bytes and 3 threads, so that small arrays have many frames."""
+    monkeypatch.setattr(cache_format, "_FRAME_BYTES", 64)
+    monkeypatch.setattr(cache_format, "_THREADS", 3)
+    monkeypatch.setattr(cache_format, "_pool", None)
+
+
+@pytest.mark.usefixtures("small_frames")
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.arange(1000, dtype=np.float32).reshape(10, 100),
+        np.arange(1001, dtype=np.float64),
+        np.arange(999, dtype=np.int8),
+        np.asfortranarray(np.arange(600, dtype=np.float32).reshape(20, 30)),
+        np.zeros((0, 5), dtype=np.float32),
+        np.array(3.5),
+    ],
+    ids=["frames", "last-frame-shorter", "itemsize-1", "fortran-order", "empty", "scalar"],
+)
+def test_array_round_trip_in_frames(value: np.ndarray) -> None:
+    decoded = cache_format.decode(cache_format.encode(value))
+    assert decoded.dtype == value.dtype
+    np.testing.assert_array_equal(decoded, value)
+
+
+class EncodedInWorker(torch.utils.data.Dataset):
+    """Each item encodes and decodes an array, and returns the threads of the pool of the worker."""
+
+    def __len__(self) -> int:
+        return 4
+
+    def __getitem__(self, index: int) -> int:
+        value = np.arange(10_000, dtype=np.float32) + index
+        np.testing.assert_array_equal(cache_format.decode(cache_format.encode(value)), value)
+        assert cache_format._pool is not None
+        return cache_format._pool._max_workers
+
+
+@pytest.mark.usefixtures("small_frames")
+def test_forked_workers_use_their_own_threads() -> None:
+    # the parent process starts its threads before the fork
+    value = np.arange(1000, dtype=np.float32)
+    np.testing.assert_array_equal(cache_format.decode(cache_format.encode(value)), value)
+    loader = torch.utils.data.DataLoader(
+        EncodedInWorker(),
+        batch_size=None,
+        num_workers=2,
+        multiprocessing_context=multiprocessing.get_context("fork"),
+    )
+    assert list(loader) == [3, 3, 3, 3]
 
 
 @pytest.mark.parametrize("positions", [slice(2, 5), [1, 3, 4], 6])

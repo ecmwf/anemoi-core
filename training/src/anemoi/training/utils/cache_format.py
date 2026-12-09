@@ -16,6 +16,9 @@ Thus, the server process starts quickly.
 import hashlib
 import io
 import json
+import os
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +27,35 @@ from numcodecs import Blosc
 # Records are read and written inside dataloader workers. lz4 decodes ~2x and encodes ~3-8x faster
 # than zstd there, for a similar compression ratio.
 _BLOSC = Blosc(cname="lz4", clevel=5, shuffle=Blosc.BITSHUFFLE)
+
+# An array is compressed in frames of this size. In a forked dataloader worker, numcodecs uses one
+# blosc thread for each call, but it releases the GIL. Thus, threads that compress or decompress
+# different frames run in parallel.
+_FRAME_BYTES = 4 * 2**20
+
+# Number of threads in each process that compress and decompress the frames of a record.
+_THREADS = 4
+_pool: ThreadPoolExecutor | None = None
+
+
+def _forget_pool() -> None:
+    # the threads of the parent process are not in the fork
+    global _pool
+    _pool = None
+
+
+os.register_at_fork(after_in_child=_forget_pool)
+
+
+def _map(func: Callable, *iterables: Iterable) -> list:
+    """Return ``list(map(func, *iterables))``, with the calls in parallel if there are threads."""
+    global _pool
+    if _THREADS == 1:
+        return list(map(func, *iterables))
+    if _pool is None:
+        _pool = ThreadPoolExecutor(_THREADS, thread_name_prefix="cache-blosc")
+    return list(_pool.map(func, *iterables))
+
 
 FULL_GRID = "all"
 
@@ -44,11 +76,28 @@ _FIELDS_MAGIC = b"\x93FIELDS\x01"
 
 
 def _encode_array(value: np.ndarray) -> bytes:
-    """Return an uncompressed .npy header followed by the blosc-compressed array data."""
+    """Return the bytes of one array.
+
+    The bytes are an uncompressed .npy header, the number of elements in each
+    frame (uint64), the number of frames (uint32), the size of each compressed frame (uint64), and
+    the compressed frames.
+    """
     value = np.ascontiguousarray(value)
     header = io.BytesIO()
     np.lib.format.write_array_header_1_0(header, np.lib.format.header_data_from_array_1_0(value))
-    return header.getvalue() + _BLOSC.encode(value)
+    flat = value.reshape(-1)
+    frame_items = max(1, _FRAME_BYTES // max(1, value.itemsize))
+    frames = _map(_BLOSC.encode, [flat[start : start + frame_items] for start in range(0, flat.size, frame_items)])
+    sizes = np.array([len(frame) for frame in frames], dtype="<u8")
+    return b"".join(
+        [
+            header.getvalue(),
+            frame_items.to_bytes(8, "little"),
+            len(frames).to_bytes(4, "little"),
+            sizes.tobytes(),
+            *frames,
+        ],
+    )
 
 
 def _decode_array(view: memoryview) -> np.ndarray:
@@ -57,9 +106,20 @@ def _decode_array(view: memoryview) -> np.ndarray:
     header_end = 10 + int.from_bytes(view[8:10], "little")
     source = io.BytesIO(view[:header_end])
     np.lib.format.read_magic(source)
-    shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(source)
-    value = np.empty(shape, dtype=dtype, order="F" if fortran_order else "C")
-    _BLOSC.decode(view[header_end:], out=value)
+    shape, _, dtype = np.lib.format.read_array_header_1_0(source)  # _encode_array writes C order
+    value = np.empty(shape, dtype=dtype)
+    flat = value.reshape(-1)
+    frame_items = int.from_bytes(view[header_end : header_end + 8], "little")
+    count = int.from_bytes(view[header_end + 8 : header_end + 12], "little")
+    sizes_end = header_end + 12 + 8 * count
+    sizes = np.frombuffer(view[header_end + 12 : sizes_end], dtype="<u8")
+    offsets = [sizes_end, *(sizes_end + np.cumsum(sizes, dtype=np.int64)).tolist()]
+
+    def decode_frame(index: int) -> None:
+        frame = view[offsets[index] : offsets[index + 1]]
+        _BLOSC.decode(frame, out=flat[index * frame_items : (index + 1) * frame_items])
+
+    _map(decode_frame, range(count))
     return value
 
 
