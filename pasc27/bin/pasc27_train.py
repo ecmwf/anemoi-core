@@ -67,5 +67,21 @@ if probe:
 
 from anemoi.training.__main__ import main  # noqa: E402
 
+# After the last step the profiler builds an example input at the full size of the grid on every rank, with a new set
+# of data-loader processes, even when the model summary that would use it is switched off. At 4 km this can exhaust
+# the host memory of a node; the ranks are then killed and the job step never ends. Skip it when it is not used.
+from anemoi.training.train.profiler import AnemoiProfiler  # noqa: E402
+
+_example_input = AnemoiProfiler.get_example_input_array
+
+
+def _example_input_if_used(self: AnemoiProfiler) -> dict:
+    if self.config.diagnostics.benchmark_profiler.model_summary.enabled:
+        return _example_input(self)
+    return {}
+
+
+AnemoiProfiler.get_example_input_array = _example_input_if_used
+
 sys.argv[0] = "anemoi-training"
 main()
