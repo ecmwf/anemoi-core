@@ -64,6 +64,9 @@ if it exits with 0, every rank has timed every step and no loss is non-finite; o
 why. The step times of this test mean nothing. For the benchmark, `unset PASC27_SMOKE` (or open a new shell) and
 `source env.sh` again.
 
+On JUPITER the two runs took five minutes together (3 minutes for the first, which compiles the kernels), with
+about 0.67 s per step and a peak of 2.4 GB of GPU memory per GPU.
+
 The group size must be a multiple of `PASC27_GPUS_PER_NODE`. On nodes with more than 4 GPUs, either use 4 of them
 (`export PASC27_GPUS_PER_NODE=4` for this job, with `--ntasks-per-node=4 --gres=gpu:4`), or test with a whole node of
 N GPUs: `./build_all.sh N` and `run_scaling.sh N "eq bands" 40` with `--ntasks-per-node=N --gres=gpu:N`. If your
