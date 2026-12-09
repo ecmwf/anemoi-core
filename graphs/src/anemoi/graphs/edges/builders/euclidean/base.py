@@ -11,7 +11,6 @@
 import logging
 from abc import ABC
 from abc import abstractmethod
-from typing import Literal
 
 import numpy as np
 import torch
@@ -33,11 +32,13 @@ class BaseDistanceEdgeConnectionBuilder(BaseEdgeConnectionBuilder, NodeMaskingMi
     ----------
     reversed_search : bool, optional
         Whether the neighbour search runs from the source nodes rather than from the target nodes. Default is False.
-    backend : Literal["auto", "sklearn"]
-        The backend to use for computing edges. "auto" will choose pyg-lib if available, otherwise sklearn.
+    backend : str
+        The backend to use for computing edges, one of ``BACKENDS``. "auto" will choose pyg-lib if available,
+        otherwise sklearn. Subclasses that implement :meth:`_compute_edge_index_lookup` also accept "lookup".
     """
 
     reversed_search: bool = False
+    BACKENDS: tuple[str, ...] = ("auto", "sklearn")
 
     def __init__(
         self,
@@ -45,9 +46,9 @@ class BaseDistanceEdgeConnectionBuilder(BaseEdgeConnectionBuilder, NodeMaskingMi
         target_name: str,
         source_mask_attr_name: str | None = None,
         target_mask_attr_name: str | None = None,
-        backend: Literal["auto", "sklearn"] = "auto",
+        backend: str = "auto",
     ):
-        assert backend in ("auto", "sklearn"), "Backend must be 'auto' or 'sklearn'."
+        assert backend in self.BACKENDS, f"Backend must be one of {self.BACKENDS}, got {backend!r}."
         self.backend = backend
         super().__init__(
             source_name=source_name,
@@ -69,6 +70,12 @@ class BaseDistanceEdgeConnectionBuilder(BaseEdgeConnectionBuilder, NodeMaskingMi
         self, source_coords: torch.Tensor, target_coords: torch.Tensor, skip_flip: bool = False, **kwargs
     ) -> torch.Tensor: ...
 
+    def _compute_edge_index_lookup(
+        self, source_coords: torch.Tensor, target_coords: torch.Tensor, skip_flip: bool = False, **kwargs
+    ) -> torch.Tensor:
+        """Edge index from the lookup-table search (``backend="lookup"``), for the builders that support it."""
+        raise NotImplementedError(f"{self.__class__.__name__} has no lookup backend.")
+
     @abstractmethod
     def _compute_adj_matrix_sklearn(
         self, source_coords: torch.Tensor, target_coords: torch.Tensor, **kwargs
@@ -77,7 +84,7 @@ class BaseDistanceEdgeConnectionBuilder(BaseEdgeConnectionBuilder, NodeMaskingMi
     def compute_edge_index_from_coords(
         self, source_coords: torch.Tensor, target_coords: torch.Tensor, **kwargs
     ) -> torch.Tensor:
-        """Compute edge index using pyg-lib (if available) or sklearn.
+        """Compute edge index with the selected backend: lookup, pyg-lib (if available) or sklearn.
 
         This is the entry point for both :meth:`compute_edge_index` at graph-build time and
         ``anemoi.models.layers.graph_provider.DynamicGraphProvider`` at runtime, which passes the
@@ -109,6 +116,11 @@ class BaseDistanceEdgeConnectionBuilder(BaseEdgeConnectionBuilder, NodeMaskingMi
         skip_flip = self.reversed_search
         if skip_flip:
             source_coords, target_coords = target_coords, source_coords
+
+        if self.backend == "lookup":
+            # the lookup query is a Triton kernel on CUDA, which, like pyg-lib, needs the device guard
+            with cuda_device_of(source_coords.device):
+                return self._compute_edge_index_lookup(source_coords, target_coords, skip_flip=skip_flip, **kwargs)
 
         if self._use_pyg_lib():
             # pyg-lib's kernels install no device guard of their own; see cuda_device_of.
