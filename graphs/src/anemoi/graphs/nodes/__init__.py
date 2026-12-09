@@ -9,7 +9,8 @@
 
 from .builders.from_file import AnemoiDatasetNodes, LimitedAreaNPZFileNodes, NPZFileNodes, TextNodes, XArrayNodes
 from .builders.from_healpix import HEALPixNodes, LimitedAreaHEALPixNodes
-from .builders.from_icon import ICONCellGridNodes, ICONMultiMeshNodes
+from .builders.from_icon import BaseICONNodeBuilder, ICONCellGridNodes, ICONMultiMeshNodes
+from .builders.from_kmeans_clusters import KMeansClusteredNodes
 from .builders.from_reduced_gaussian import ReducedGaussianGridNodes
 from .builders.from_refined_icosahedron import (
     HexNodes,
@@ -22,19 +23,21 @@ from .builders.from_vectors import LatLonNodes
 
 __all__ = [
     "AnemoiDatasetNodes",
-    "NPZFileNodes",
-    "TriNodes",
     "HexNodes",
     "HEALPixNodes",
+    "ICONMultiMeshNodes",
+    "BaseICONNodeBuilder",
+    "ICONCellGridNodes",
+    "KMeansClusteredNodes",
     "LatLonNodes",
     "LimitedAreaHEALPixNodes",
+    "LimitedAreaHexNodes",
     "LimitedAreaNPZFileNodes",
     "LimitedAreaTriNodes",
-    "LimitedAreaHexNodes",
+    "NPZFileNodes",
+    "TextNodes",
+    "TriNodes",
     "ReducedGaussianGridNodes",
     "StretchedTriNodes",
-    "ICONMultiMeshNodes",
-    "ICONCellGridNodes",
-    "TextNodes",
     "XArrayNodes",
 ]

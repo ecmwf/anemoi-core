@@ -9,6 +9,7 @@
 
 
 import logging
+from collections.abc import Callable
 from functools import cached_property
 from typing import Any
 
@@ -17,11 +18,12 @@ from hydra.utils import instantiate
 from torchdata.stateful_dataloader import StatefulDataLoader
 from torchdata.stateful_dataloader.sampler import BatchSampler
 
+from anemoi.models.data import Batch
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.utils.config import get_multiple_datasets_config
-from anemoi.training.data.data_reader import create_dataset
 from anemoi.training.data.loading import DataLoadingPolicy
 from anemoi.training.data.multidataset import MultiDataset
+from anemoi.training.data.readers import create_reader
 from anemoi.training.data.relative_time_indices import compute_relative_date_indices
 from anemoi.training.schemas.base_schema import BaseSchema
 from anemoi.training.tasks.base import BaseTask
@@ -74,20 +76,28 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
 
     @cached_property
     def statistics_tendencies(self) -> dict[str, dict | None] | None:
-        """Return tendency statistics from all training datasets."""
+        """Return tendency statistics from all training datasets.
+
+        Each reader gives them per lead time, from the dataset itself or from its
+        ``tendency_statistics_file``, which is recorded under ``"file"`` so that the training module can
+        check that a dataset with a tendency reference from another dataset uses one.
+        """
         lead_times = [frequency_to_string(step) for step in self.task.get_output_offsets()]
 
         stats_by_dataset: dict[str, dict | None] = {}
-        for dataset_name, dataset in self.ds_train.data_readers.items():
-            stats_by_lead = {lead_time: dataset.statistics_tendencies(lead_time) for lead_time in lead_times}
+        for dataset_name, reader in self.ds_train.data_readers.items():
+            stats_by_lead = {lead_time: reader.statistics_tendencies(lead_time) for lead_time in lead_times}
             if all(stats is None for stats in stats_by_lead.values()):
                 stats_by_dataset[dataset_name] = None
                 continue
+            if reader.tendency_statistics_file is not None:
+                stats_by_lead["file"] = reader.tendency_statistics_file
             stats_by_lead["lead_times"] = lead_times
             stats_by_dataset[dataset_name] = stats_by_lead
 
         if not any(stats is not None for stats in stats_by_dataset.values()):
             return None
+
         return stats_by_dataset
 
     @cached_property
@@ -136,18 +146,25 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
         config: dict[str, dict],
         label: str = "generic",
     ) -> MultiDataset:
-        data_readers = {name: create_dataset(data_reader, task=self.task) for name, data_reader in config.items()}
+        data_readers = {name: create_reader(data_reader) for name, data_reader in config.items()}
         relative_date_indices = compute_relative_date_indices(self.task, data_readers, mode=label)
         dataset_options = {}
         dataloader_config = getattr(getattr(self, "config", None), "dataloader", {})
         if dataloader_config.get("fake_dataloading", False):
             dataset_options["fake_dataloading"] = True
 
-        return self.loading_policy.build_dataset(
+        dataset = self.loading_policy.build_dataset(
             data_readers,
             relative_date_indices,
             **dataset_options,
         )
+        LOGGER.info(
+            "%s dataset has %d valid samples after applying relative date indices %s.",
+            label.capitalize(),
+            len(dataset),
+            relative_date_indices,
+        )
+        return dataset
 
     def set_epoch(self, epoch: int) -> None:
         """Set the datamodule epoch and synchronize datasets settings."""
@@ -215,11 +232,26 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
         batch_sampler.sampler.set_epoch(self.epoch)
         return batch_sampler
 
+    def _make_collate_fn(self, ds: MultiDataset) -> Callable[[list[dict]], Batch]:
+        del ds  # each BaseSample carries everything collation needs
+        return Batch.collate
+
     def _get_dataloader(self, ds: MultiDataset, stage: str) -> StatefulDataLoader:
         """Create DataLoader for multi-dataset."""
         assert stage in {"training", "validation", "test"}
 
         extra = {}
+        batch_sampler = self._get_batch_sampler(ds, stage)
+        num_workers = self.config.dataloader.num_workers[stage]
+
+        LOGGER.info(
+            "Creating %s dataloader from %d valid samples: %d batches of %d samples for this rank (num_workers=%d).",
+            stage,
+            len(ds),
+            len(batch_sampler),
+            batch_sampler.batch_size,
+            num_workers,
+        )
 
         if self.config.dataloader.get("multiprocessing_context", None) is not None:
             import multiprocessing
@@ -231,11 +263,12 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
 
         return StatefulDataLoader(
             ds,
-            batch_sampler=self._get_batch_sampler(ds, stage),
-            num_workers=self.config.dataloader.num_workers[stage],
+            batch_sampler=batch_sampler,
+            num_workers=num_workers,
             pin_memory=self.config.dataloader.pin_memory,
             prefetch_factor=self.config.dataloader.prefetch_factor,
             persistent_workers=self.config.dataloader.get("persistent_workers", False),
+            collate_fn=self._make_collate_fn(ds),
             **extra,
         )
 
@@ -262,6 +295,9 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
 
         for dataset_name in self.dataset_names:
             metadata["metadata_inference"][dataset_name] = {}
+            reader = self.ds_train.data_readers[dataset_name]
+            metadata["metadata_inference"][dataset_name]["data_type"] = reader.data_type
+            metadata["metadata_inference"][dataset_name]["grid_size"] = reader.grid_size
 
             name_to_index = {
                 "input": data_indices[dataset_name].model.input.name_to_index,

@@ -18,6 +18,7 @@ from .area_weights import (
 )
 from .boolean_op import BooleanAndMask, BooleanNot, BooleanOrMask
 from .masks import CutOutMask, GridsMask, LimitedAreaMask, NonmissingAnemoiDatasetVariable, NonzeroAnemoiDatasetVariable
+from .timedeltas import Timedeltas
 
 __all__ = [
     "GridsMask",
@@ -35,4 +36,5 @@ __all__ = [
     "CosineLatWeightedAttribute",
     "IsolatitudeAreaWeights",
     "AnemoiDatasetVariableWeights",
+    "Timedeltas",
 ]

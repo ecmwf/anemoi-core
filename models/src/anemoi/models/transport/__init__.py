@@ -4,7 +4,7 @@
 
 from .objectives import (
     EDMDiffusionModelObjective,
-    StochasticInterpolantModelObjective,
+    FlowMatchingModelObjective,
     TransportModelObjective,
     get_transport_model_objective,
 )
@@ -18,14 +18,7 @@ from .schedules import (
     UniformTimeTrainingDistribution,
     UnitTimeSchedule,
 )
-from .settings import EdmSettings, NoiseConditioningSettings, StochasticInterpolantSettings, TransportSourceSettings
-from .sources import (
-    TransportSourceBuilder,
-    TransportSourceRequest,
-    TransportSourceSpec,
-    reference_state_sampling_source,
-    sampling_source_specs,
-)
+from .settings import EdmSettings, NoiseConditioningSettings
 
 __all__ = [
     "EDMDiffusionModelObjective",
@@ -35,18 +28,11 @@ __all__ = [
     "NoiseConditioningSettings",
     "SIGMA_SCHEDULES",
     "SIGMA_TRAINING_DISTRIBUTIONS",
-    "StochasticInterpolantModelObjective",
+    "FlowMatchingModelObjective",
     "TIME_SCHEDULES",
     "TIME_TRAINING_DISTRIBUTIONS",
-    "TransportSourceBuilder",
-    "TransportSourceRequest",
     "TransportModelObjective",
-    "TransportSourceSpec",
-    "TransportSourceSettings",
     "UnitTimeSchedule",
     "UniformTimeTrainingDistribution",
     "get_transport_model_objective",
-    "reference_state_sampling_source",
-    "sampling_source_specs",
-    "StochasticInterpolantSettings",
 ]

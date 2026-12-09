@@ -8,6 +8,8 @@
 # nor does it submit to any jurisdiction.
 
 from .post_process import (
+    RemoveEdgesCrossingArea,
+    RemoveEdgesOutsideArea,
     RemoveSelfEdges,
     RemoveUnconnectedNodes,
     RestrictEdgeLength,
@@ -16,6 +18,8 @@ from .post_process import (
 )
 
 __all__ = [
+    "RemoveEdgesCrossingArea",
+    "RemoveEdgesOutsideArea",
     "RemoveSelfEdges",
     "RemoveUnconnectedNodes",
     "RestrictEdgeLength",

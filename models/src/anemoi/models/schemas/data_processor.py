@@ -7,17 +7,20 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from collections.abc import Iterable
+import inspect
+from collections.abc import Iterable, Sequence
 from enum import Enum
 from typing import Any, Union
 
-from pydantic import Field, RootModel, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import ConfigDict, Field, RootModel, TypeAdapter, ValidationError, field_validator, model_validator
 
+from anemoi.models.preprocessing.normalization import NORMALIZATION_STATISTICS
+from anemoi.models.preprocessing.remapper import Remapper
 from anemoi.utils.schemas import BaseModel
 
 
 class NormalizerSchema(BaseModel):
-    default: Union[str, None] = Field(literals=["mean-std", "std", "min-max", "max", "none"])
+    default: Union[str, None] = Field(literals=list(NORMALIZATION_STATISTICS))
     """Normalizer default method to apply"""
     remap: Union[dict[str, str], None] = Field(default_factory=dict)
     """Dictionary for remapping variables"""
@@ -133,8 +136,8 @@ class NormalizedReluPostprocessorSchema(RootModel[dict[Any, Any]]):
                 if not isinstance(v, str):  #
                     msg = f'"normalizer" must map to a string, got {v}'
                     raise TypeError(msg)
-                if v not in ["none", "mean-std", "std", "min-max", "max"]:
-                    msg = f'"normalizer" must be one of "none", "mean-std", "std", "min-max", "max", got {v}'
+                if v not in NORMALIZATION_STATISTICS:
+                    msg = f'"normalizer" must be one of {list(NORMALIZATION_STATISTICS)}, got {v}'
                     raise ValueError(msg)
 
             # Accept numeric keys as int or float
@@ -219,10 +222,39 @@ class ConditionalNaNPostprocessorSchema(BaseModel):
 
 
 class RemapperSchema(BaseModel):
-    default: str = Field(literals=["none", "log1p", "sqrt", "boxcox"])
-    "Remapper default method to apply."
-    none: Union[list[str], None] = Field(default_factory=list)
-    "Variables not to be remapped."
+    model_config = ConfigDict(extra="allow")
+
+    default: str = "none"
+    "Method for variables not listed under any method."
+    method_kwargs: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    "Keyword arguments per method, e.g. {power: {lambd: 0.1}}."
+
+    @model_validator(mode="after")
+    def check_methods(self) -> "RemapperSchema":
+        supported = set(Remapper.supported_methods)
+        unknown = {self.default, *self.model_extra, *self.method_kwargs} - supported
+        if unknown:
+            msg = f"Unknown remapper method(s) {sorted(unknown)}. Supported: {sorted(supported)}."
+            raise ValueError(msg)
+        for method, kwargs in self.method_kwargs.items():
+            allowed = set(inspect.signature(Remapper.supported_methods[method][0]).parameters) - {"x"}
+            if set(kwargs) - allowed:
+                msg = f"Unknown argument(s) {sorted(set(kwargs) - allowed)} for {method!r}. Allowed: {sorted(allowed)}."
+                raise ValueError(msg)
+        for method, variables in self.model_extra.items():
+            # Any sequence of names (list, tuple, OmegaConf ListConfig), but not a single string.
+            is_names = isinstance(variables, Sequence) and not isinstance(variables, str)
+            if variables is not None and not (is_names and all(isinstance(v, str) for v in variables)):
+                msg = f"Remapper method {method!r} must map to a list of variable names, got {variables!r}."
+                raise ValueError(msg)
+        seen: dict[str, str] = {}
+        for method, variables in self.model_extra.items():
+            for variable in variables or []:
+                if variable in seen:
+                    msg = f"Variable {variable!r} is listed under several remapper methods: {seen[variable]!r} and {method!r}."
+                    raise ValueError(msg)
+                seen[variable] = method
+        return self
 
 
 class PreprocessorTarget(str, Enum):

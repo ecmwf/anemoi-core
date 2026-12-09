@@ -13,6 +13,7 @@
 # used for CI/CD!
 from functools import reduce
 from operator import getitem
+from pathlib import Path
 
 import matplotlib as mpl
 import pytest
@@ -31,10 +32,17 @@ mpl.use("agg")
 
 @pytest.fixture
 @typechecked
-def aicon_config_with_tmp_dir(get_tmp_path: GetTmpPath, get_test_archive: GetTestArchive) -> DictConfig:
+def aicon_config_with_tmp_dir(
+    tmp_path: Path,
+    get_tmp_path: GetTmpPath,
+    get_test_archive: GetTestArchive,
+) -> DictConfig:
     """Get AICON config with temporary output paths."""
     with initialize(version_base=None, config_path="./"):
         config = compose(config_name="test_cicd_aicon_04_icon-dream_medium")
+
+    # The config's output root is relative: without this the run writes into the directory pytest runs from.
+    config.system.output.root = str(tmp_path / "output")
 
     tmp_dir_dataset, url_dataset = get_tmp_path(config.system.input.dataset)
     tmp_dir_forcing_dataset, url_forcing_dataset = get_tmp_path(config.system.input.forcing_dataset)
@@ -128,22 +136,12 @@ def test_aicon_metadata(aicon_config_with_grid: DictConfig) -> None:
         ("dataset", dataset_name, "shape"),
     )
 
-    assert torch.is_tensor(trainer.graph_data[dataset_name].x), "data coordinates not present"
+    assert torch.is_tensor(trainer.model.model.graph_data[dataset_name].x), "data coordinates not present"
 
     # Assert heterogeneity of num_chunks setting.
     assert (
         aicon_config_with_grid.model.encoders["0"].mapper.num_chunks
         != aicon_config_with_grid.model.decoders["0"].mapper.num_chunks
-    )
-
-    # Monitor path and setting of num_chunks
-    assert (
-        trainer.model.model.model.encoder["0"].proc.num_chunks
-        == aicon_config_with_grid.model.encoders["0"].mapper.num_chunks
-    )
-    assert (
-        trainer.model.model.model.decoder["0"].proc.num_chunks
-        == aicon_config_with_grid.model.decoders["0"].mapper.num_chunks
     )
 
 

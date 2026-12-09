@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 from anemoi.models.schemas.aggregator import (
     AggregatorSchema,
     ConcatAggregatorSchema,
+    GatedFusionAggregatorSchema,
     MeanAggregatorSchema,
     PointwiseCrossAttentionAggregatorSchema,
     SumAggregatorSchema,
@@ -32,6 +33,19 @@ from anemoi.models.schemas.aggregator import (
                 "num_heads": 4,
             },
             PointwiseCrossAttentionAggregatorSchema,
+        ),
+        ({"_target_": "anemoi.models.layers.aggregator.GatedFusionAggregator"}, GatedFusionAggregatorSchema),
+        (
+            {
+                "_target_": "anemoi.models.layers.aggregator.GatedFusionAggregator",
+                "principal_source": "era5",
+                "value_init_scale": 0.0,
+            },
+            GatedFusionAggregatorSchema,
+        ),
+        (
+            {"_target_": "anemoi.models.layers.aggregator.GatedFusionAggregator", "value_init_scale": 1e-3},
+            GatedFusionAggregatorSchema,
         ),
     ],
 )

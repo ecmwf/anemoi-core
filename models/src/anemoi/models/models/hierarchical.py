@@ -9,95 +9,45 @@
 
 
 import logging
-from typing import Optional
 
-import torch
-from hydra.utils import instantiate
-from omegaconf import ListConfig
-from torch import nn
+from hydra.utils import get_class, instantiate
+from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 
-from anemoi.models.distributed.graph import shard_tensor
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, DatasetShardSizes, GraphShardInfo, get_shard_sizes
-from anemoi.models.layers.graph_provider import create_graph_provider
+from anemoi.graphs.create import HeteroData
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, ShardSizes
+from anemoi.models.layers.graph_provider import BaseGraphProvider
 from anemoi.models.models import AnemoiModelEncProcDec
+from anemoi.models.utils.config import COORDS_DIM
+from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
 
 
 class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
-    """Message passing hierarchical graph neural network."""
+    """Message passing hierarchical graph neural network.
 
-    def _build_hidden_node_routing(self, hidden_nodes_name: list[str] | ListConfig) -> None:
-        """Read the hidden mesh of each level; every dataset is encoded into the first level.
+    The encoders map the datasets onto the first hidden level (``hidden_nodes_name[0]``). The
+    latent then goes up the hidden levels through the upscale mappers, is processed at the last
+    level, and comes back down through the downscale mappers, with a skip connection at every
+    level, before the decoders map it onto the datasets. The latent width doubles at each level up.
+    With ``enable_hierarchical_level_processing``, every level but the last also has a processor
+    on the way up and on the way down.
+    """
 
-        ``hidden_levels`` lists the hidden meshes from the level the data is encoded into
-        down to the deepest level, where the main processor runs.
-        """
-        if not isinstance(hidden_nodes_name, (list, ListConfig)):
-            raise TypeError(
-                f"Hierarchical models need a list of hidden node names, one per level, got {type(hidden_nodes_name)}",
-            )
-        self.hidden_levels = list(hidden_nodes_name)
-        self.dataset2hidden = dict.fromkeys(self.dataset_names, self.hidden_levels[0])
-        self.hidden_names = list(self.hidden_levels)
-
-    def _assert_model_routing(self) -> None:
-        """Asserts that the model routing is valid."""
-        super()._assert_model_routing()
-        for kind, module2datasets in (("encoder", self.encoder2datasets), ("decoder", self.decoder2datasets)):
-            for module_name, datasets in module2datasets.items():
-                assert len(datasets) == 1, (
-                    f"Hierarchical models need exactly one dataset per {kind}, "
-                    f"but {kind} '{module_name}' has {datasets}."
-                )
-
-    def _build_networks(self, model_config):
+    def _build_networks(self, model_config: DotDict, static_graph: HeteroData, dynamic_graph_config: DotDict) -> None:
         """Builds the model components."""
-        # Encoder data -> hidden
-        self.encoder_graph_provider = torch.nn.ModuleDict()
-        for dataset_name in self.dataset_names:
-            if dataset_name not in self.input_datasets:
-                LOGGER.info(
-                    f"Dataset {dataset_name} is not part of the input as it doesn't have a corresponding encoder."
-                )
-                continue
+        hidden_names = self.hidden_names
 
-            encoder_config = model_config.encoders[self.dataset2encoder[dataset_name]]
+        # Encoders: data -> first hidden level
+        self._build_encoding_graphproviders(model_config.encoders, static_graph, dynamic_graph_config)
+        self._build_encoding_networks(model_config.encoders)
 
-            # Create graph providers
-            self.encoder_graph_provider[dataset_name] = create_graph_provider(
-                graph=self._graph_data[(dataset_name, "to", self.hidden_levels[0])],
-                edge_attributes=encoder_config.mapper.get("sub_graph_edge_attributes"),
-                src_size=self.node_attributes.num_nodes[dataset_name],
-                dst_size=self.node_attributes.num_nodes[self.hidden_levels[0]],
-                trainable_size=encoder_config.mapper.get("trainable_size", 0),
-            )
-
-        self.encoder = torch.nn.ModuleDict()
-        for encoder_name, encoder_config in model_config.encoders.items():
-            encoder_in_channels_src = [self.input_dim[d] for d in self.encoder2datasets[encoder_name]]
-            assert all(ch == encoder_in_channels_src[0] for ch in encoder_in_channels_src), (
-                f"All datasets for encoder {encoder_name} must have the same input dimension, "
-                f"but got {encoder_in_channels_src}."
-            )
-
-            self.encoder[encoder_name] = instantiate(
-                encoder_config.mapper,
-                _recursive_=False,  # Avoids instantiation of layer_kernels here
-                in_channels_src=encoder_in_channels_src[0],
-                in_channels_dst=self.input_dim_latent,
-                edge_dim=self.encoder_graph_provider[encoder_config.source_datasets[0]].edge_dim,
-            )
-
-        # Latent aggregator: combines encoder outputs before the processor
+        # Latent aggregator: combines encoder outputs at the first hidden level
         self._build_latent_aggregator(model_config.latent_aggregator)
 
-        # self.hidden_dims is the dimentionality of features at each depth
-        self.hidden_dims = {
-            hidden: self.latent_aggregator.hidden_dim * (2**i) for i, hidden in enumerate(self.hidden_levels)
-        }
-        self.num_hidden = len(self.hidden_levels)
+        # Width of the latent at each level, doubling from one level to the next
+        self.hidden_dims = {hidden: self.latent_aggregator.hidden_dim * (2**i) for i, hidden in enumerate(hidden_names)}
 
         # Level processors
         self.level_process = model_config.enable_hierarchical_level_processing
@@ -106,431 +56,233 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
             self.down_level_processor_graph_providers = nn.ModuleDict()
             self.up_level_processor = nn.ModuleDict()
             self.up_level_processor_graph_providers = nn.ModuleDict()
-            for i in range(0, self.num_hidden - 1):
-                nodes_names = self.hidden_levels[i]
-
-                # Create graph providers for down level processor
-                self.down_level_processor_graph_providers[nodes_names] = create_graph_provider(
-                    graph=self._graph_data[(nodes_names, "to", nodes_names)],
-                    edge_attributes=model_config.processor.get("sub_graph_edge_attributes"),
-                    src_size=self.node_attributes.num_nodes[nodes_names],
-                    dst_size=self.node_attributes.num_nodes[nodes_names],
-                    trainable_size=model_config.processor.get("trainable_size", 0),
+            for nodes_name in hidden_names[:-1]:
+                self.down_level_processor_graph_providers[nodes_name] = self._create_graph_provider(
+                    nodes_name, nodes_name, model_config.processor, static_graph, dynamic_graph_config
                 )
-
-                self.down_level_processor[nodes_names] = instantiate(
+                self.down_level_processor[nodes_name] = instantiate(
                     model_config.processor,
                     _recursive_=False,  # Avoids instantiation of layer_kernels here
-                    num_channels=self.hidden_dims[nodes_names],
-                    edge_dim=self.down_level_processor_graph_providers[nodes_names].edge_dim,
+                    num_channels=self.hidden_dims[nodes_name],
+                    edge_dim=self.down_level_processor_graph_providers[nodes_name].edge_dim,
                     num_layers=model_config.level_process_num_layers,
+                    **self._processor_node_coords(
+                        f"down level processor '{nodes_name}'", model_config.processor, nodes=[nodes_name]
+                    ),
                 )
 
-                # Create graph providers for up level processor
-                self.up_level_processor_graph_providers[nodes_names] = create_graph_provider(
-                    graph=self._graph_data[(nodes_names, "to", nodes_names)],
-                    edge_attributes=model_config.processor.get("sub_graph_edge_attributes"),
-                    src_size=self.node_attributes.num_nodes[nodes_names],
-                    dst_size=self.node_attributes.num_nodes[nodes_names],
-                    trainable_size=model_config.processor.get("trainable_size", 0),
+                self.up_level_processor_graph_providers[nodes_name] = self._create_graph_provider(
+                    nodes_name, nodes_name, model_config.processor, static_graph, dynamic_graph_config
                 )
-
-                self.up_level_processor[nodes_names] = instantiate(
+                self.up_level_processor[nodes_name] = instantiate(
                     model_config.processor,
                     _recursive_=False,  # Avoids instantiation of layer_kernels here
-                    num_channels=self.hidden_dims[nodes_names],
-                    edge_dim=self.up_level_processor_graph_providers[nodes_names].edge_dim,
+                    num_channels=self.hidden_dims[nodes_name],
+                    edge_dim=self.up_level_processor_graph_providers[nodes_name].edge_dim,
                     num_layers=model_config.level_process_num_layers,
+                    **self._processor_node_coords(
+                        f"up level processor '{nodes_name}'", model_config.processor, nodes=[nodes_name]
+                    ),
                 )
 
-        # Main processor at deepest level
-        self.processor_graph_provider = create_graph_provider(
-            graph=self._graph_data[
-                (self.hidden_levels[self.num_hidden - 1], "to", self.hidden_levels[self.num_hidden - 1])
-            ],
-            edge_attributes=model_config.processor.get("sub_graph_edge_attributes"),
-            src_size=self.node_attributes.num_nodes[self.hidden_levels[self.num_hidden - 1]],
-            dst_size=self.node_attributes.num_nodes[self.hidden_levels[self.num_hidden - 1]],
-            trainable_size=model_config.processor.get("trainable_size", 0),
+        # Main processor at the last hidden level, the only mesh in processor_graph_provider
+        last_level = hidden_names[-1]
+        self.processor_graph_provider = nn.ModuleDict(
+            {
+                last_level: self._create_graph_provider(
+                    last_level, last_level, model_config.processor, static_graph, dynamic_graph_config
+                )
+            }
         )
-
         self.processor = instantiate(
             model_config.processor,
             _recursive_=False,  # Avoids instantiation of layer_kernels here
-            num_channels=self.hidden_dims[self.hidden_levels[self.num_hidden - 1]],
-            edge_dim=self.processor_graph_provider.edge_dim,
+            num_channels=self.hidden_dims[last_level],
+            edge_dim=self.processor_graph_provider[last_level].edge_dim,
+            **self._processor_node_coords("processor", model_config.processor, nodes=[last_level]),
         )
 
-        # Upscale
+        # Upscale: hidden level i -> i + 1, keyed by the source level
         self.upscale = nn.ModuleDict()
         self.upscale_graph_providers = nn.ModuleDict()
-        for i in range(0, self.num_hidden - 1):
-            src_nodes_name = self.hidden_levels[i]
-            dst_nodes_name = self.hidden_levels[i + 1]
-
-            self.upscale_graph_providers[src_nodes_name] = create_graph_provider(
-                graph=self._graph_data[(src_nodes_name, "to", dst_nodes_name)],
-                edge_attributes=model_config.upscale_mapper.get("sub_graph_edge_attributes"),
-                src_size=self.node_attributes.num_nodes[src_nodes_name],
-                dst_size=self.node_attributes.num_nodes[dst_nodes_name],
-                trainable_size=model_config.upscale_mapper.get("trainable_size", 0),
+        for src_nodes_name, dst_nodes_name in zip(hidden_names[:-1], hidden_names[1:]):
+            self.upscale_graph_providers[src_nodes_name] = self._create_graph_provider(
+                src_nodes_name, dst_nodes_name, model_config.upscale_mapper, static_graph, dynamic_graph_config
             )
-
             self.upscale[src_nodes_name] = instantiate(
                 model_config.upscale_mapper,
                 _recursive_=False,  # Avoids instantiation of layer_kernels here
                 in_channels_src=self.hidden_dims[src_nodes_name],
-                in_channels_dst=self.node_attributes.attr_ndims[dst_nodes_name],
+                in_channels_dst=COORDS_DIM + self.node_attributes.num_trainable_parameters.get(dst_nodes_name, 0),
                 num_channels=self.hidden_dims[dst_nodes_name],
                 edge_dim=self.upscale_graph_providers[src_nodes_name].edge_dim,
+                **self._mapper_node_coords(
+                    f"upscale mapper '{src_nodes_name}' -> '{dst_nodes_name}'",
+                    model_config.upscale_mapper,
+                    src_nodes=[src_nodes_name],
+                    dst_nodes=[dst_nodes_name],
+                ),
             )
 
-        # Downscale
+        # Downscale: hidden level i + 1 -> i, keyed by the destination level. Its destination input is what
+        # upscale[i] returned for level i: the level latent itself, or, for a mapper that updates its source
+        # nodes (returns_src_latent), that updated latent at level i + 1's width.
+        upscale_returns_src_latent = getattr(
+            get_class(model_config.upscale_mapper._target_), "returns_src_latent", False
+        )
         self.downscale = nn.ModuleDict()
         self.downscale_graph_providers = nn.ModuleDict()
-        for i in range(1, self.num_hidden):
-            src_nodes_name = self.hidden_levels[i]
-            dst_nodes_name = self.hidden_levels[i - 1]
-
-            self.downscale_graph_providers[dst_nodes_name] = create_graph_provider(
-                graph=self._graph_data[(src_nodes_name, "to", dst_nodes_name)],
-                edge_attributes=model_config.downscale_mapper.get("sub_graph_edge_attributes"),
-                src_size=self.node_attributes.num_nodes[src_nodes_name],
-                dst_size=self.node_attributes.num_nodes[dst_nodes_name],
-                trainable_size=model_config.downscale_mapper.get("trainable_size", 0),
+        for dst_nodes_name, src_nodes_name in zip(hidden_names[:-1], hidden_names[1:]):
+            self.downscale_graph_providers[dst_nodes_name] = self._create_graph_provider(
+                src_nodes_name, dst_nodes_name, model_config.downscale_mapper, static_graph, dynamic_graph_config
             )
-
             self.downscale[dst_nodes_name] = instantiate(
                 model_config.downscale_mapper,
                 _recursive_=False,  # Avoids instantiation of layer_kernels here
                 in_channels_src=self.hidden_dims[src_nodes_name],
-                in_channels_dst=self.hidden_dims[dst_nodes_name],
+                in_channels_dst=self.hidden_dims[src_nodes_name if upscale_returns_src_latent else dst_nodes_name],
                 num_channels=self.hidden_dims[src_nodes_name],
                 out_channels_dst=self.hidden_dims[dst_nodes_name],
                 edge_dim=self.downscale_graph_providers[dst_nodes_name].edge_dim,
+                **self._mapper_node_coords(
+                    f"downscale mapper '{src_nodes_name}' -> '{dst_nodes_name}'",
+                    model_config.downscale_mapper,
+                    src_nodes=[src_nodes_name],
+                    dst_nodes=[dst_nodes_name],
+                ),
             )
 
-        # Decoder hidden -> data
-        self.decoder_graph_provider = torch.nn.ModuleDict()
-        for dataset_name in self.dataset_names:
-            if dataset_name not in self.target_datasets:
-                LOGGER.info(
-                    f"Dataset {dataset_name} is not part of the output as it doesn't have a corresponding decoder."
-                )
-                continue
+        # Decoders: first hidden level -> data
+        self._build_decoding_graphproviders(model_config.decoders, static_graph, dynamic_graph_config)
+        self._build_decoding_networks(model_config.decoders)
 
-            decoder_config = model_config.decoders[self.dataset2decoder[dataset_name]]
-            self.decoder_graph_provider[dataset_name] = create_graph_provider(
-                graph=self._graph_data[(self.hidden_levels[0], "to", dataset_name)],
-                edge_attributes=decoder_config.mapper.get("sub_graph_edge_attributes"),
-                src_size=self.node_attributes.num_nodes[self.hidden_levels[0]],
-                dst_size=self.node_attributes.num_nodes[dataset_name],
-                trainable_size=decoder_config.mapper.get("trainable_size", 0),
-            )
-
-        self.decoder = torch.nn.ModuleDict()
-        for decoder_name, decoder_config in model_config.decoders.items():
-            decoder_in_channels_dst = [self.target_dim[d] for d in self.decoder2datasets[decoder_name]]
-            assert all(ch == decoder_in_channels_dst[0] for ch in decoder_in_channels_dst), (
-                f"All datasets for decoder {decoder_name} must have the same target dimension, "
-                f"but got {decoder_in_channels_dst}."
-            )
-            decoder_output_channels_dst = [self.output_dim[d] for d in self.decoder2datasets[decoder_name]]
-            assert all(ch == decoder_output_channels_dst[0] for ch in decoder_output_channels_dst), (
-                f"All datasets for decoder {decoder_name} must have the same output dimension, "
-                f"but got {decoder_output_channels_dst}."
-            )
-
-            self.decoder[decoder_name] = instantiate(
-                decoder_config.mapper,
-                _recursive_=False,  # Avoids instantiation of layer_kernels here
-                in_channels_src=self.hidden_dims[self.hidden_levels[0]],
-                in_channels_dst=decoder_in_channels_dst[0],
-                out_channels_dst=decoder_output_channels_dst[0],
-                edge_dim=self.decoder_graph_provider[decoder_config.target_datasets[0]].edge_dim,
-            )
-
-    def forward(
+    def _map_level(
         self,
-        x: dict[str, torch.Tensor],
-        model_comm_group: Optional[ProcessGroup] = None,
-        grid_shard_sizes: DatasetShardSizes | None = None,
-        **kwargs,
-    ) -> dict[str, torch.Tensor]:
-        """Forward pass of the model.
-
-        Parameters
-        ----------
-        x : dict[str, Tensor]
-            Input data.
-        model_comm_group : Optional[ProcessGroup], optional
-            Model communication group, by default None.
-        grid_shard_sizes : DatasetShardSizes, optional
-            Per-dataset shard sizes for the grid dimension. ``None`` means the
-            corresponding dataset is replicated, not sharded.
-        **kwargs
-            Additional model arguments.
-
-        Returns
-        -------
-        dict[str, Tensor]
-            Output of the model, with the same shape as the input (sharded if input is sharded).
-        """
-        dataset_names = list(x.keys())
-
-        # Extract and validate batch & ensemble sizes across datasets
-        batch_size = self._get_consistent_dim(x, 0)
-        ensemble_size = self._get_consistent_dim(x, 2)
-
-        in_out_sharded = self._resolve_in_out_sharded(
-            dataset_names=dataset_names,
-            grid_shard_sizes=grid_shard_sizes,
-        )
-        for dataset_name in dataset_names:
-            self._assert_valid_sharding(batch_size, ensemble_size, in_out_sharded[dataset_name], model_comm_group)
-
-        # Get all trainable parameters for the hidden layers -> initialisation of each hidden, which becomes trainable bias
-        x_hidden_latents = {}
-        for hidden in self.hidden_levels:
-            x_hidden_latents[hidden] = self.node_attributes(hidden, batch_size=batch_size)
-
-        # Get data and hidden shapes for sharding, and pre-shard hidden latents
-        shard_sizes_hidden_dict = {}
-        for hidden, x_latent in x_hidden_latents.items():
-            shard_sizes_hidden_dict[hidden] = get_shard_sizes(x_latent, 0, model_comm_group=model_comm_group)
-            x_hidden_latents[hidden] = shard_tensor(x_latent, 0, shard_sizes_hidden_dict[hidden], model_comm_group)
-
-        # Process each dataset through its corresponding encoder
-        x_skip_dict = {}
-        x_data_latent_dict = {}
-        dataset_latents = {}
-        shard_sizes_data_dict = {}
-        x_encoded_latents_dict = {}
-        for dataset_name in dataset_names:
-            x_data_latent, x_skip, shard_sizes_data = self._assemble_input(
-                x[dataset_name],
-                batch_size=batch_size,
-                grid_shard_sizes=grid_shard_sizes,
-                model_comm_group=model_comm_group,
-                dataset_name=dataset_name,
-            )
-            x_skip_dict[dataset_name] = x_skip
-            shard_sizes_data_dict[dataset_name] = shard_sizes_data
-
-            # Compute encoder edges at model level
-            (
-                encoder_edge_attr,
-                encoder_edge_index,
-                enc_edge_shard_sizes,
-            ) = self.encoder_graph_provider[dataset_name].get_edges(
-                batch_size=batch_size,
-                model_comm_group=model_comm_group,
-            )
-
-            enc_shard_info = BipartiteGraphShardInfo(
-                src_nodes=shard_sizes_data_dict[dataset_name],  # None if not sharded
-                dst_nodes=shard_sizes_hidden_dict[self.hidden_levels[0]],
-                edges=enc_edge_shard_sizes,
-            )
-
-            # Encoder for this dataset
-            encoder_name = self.dataset2encoder[dataset_name]
-            x_data_latent, x_latent = self.encoder[encoder_name](
-                (x_data_latent, x_hidden_latents[self.hidden_levels[0]]),
-                batch_size=batch_size,
-                shard_info=enc_shard_info,
-                edge_attr=encoder_edge_attr,
-                edge_index=encoder_edge_index,
-                model_comm_group=model_comm_group,
-                keep_x_dst_sharded=True,  # always keep x_latent sharded for the processor
-            )
-            x_data_latent_dict[dataset_name] = x_data_latent
-            dataset_latents[dataset_name] = x_latent
-
-        # Combine all dataset latents in the innermost layer
-        x_latent = self.latent_aggregator(x_hidden_latents[self.hidden_levels[0]], dataset_latents)
-
-        ## Upscale
-        x_encoded_latents_dict = {}
-        for i in range(0, self.num_hidden - 1):
-            src_hidden_name = self.hidden_levels[i]
-            dst_hidden_name = self.hidden_levels[i + 1]
-
-            ## Processing at same level
-            if self.level_process:
-                # Compute edges for down level processor
-                (
-                    down_level_edge_attr,
-                    down_level_edge_index,
-                    down_edge_shard_sizes,
-                ) = self.down_level_processor_graph_providers[src_hidden_name].get_edges(
-                    batch_size=batch_size,
-                    model_comm_group=model_comm_group,
-                )
-
-                x_latent = self.down_level_processor[src_hidden_name](
-                    x_latent,
-                    batch_size=batch_size,
-                    shard_info=GraphShardInfo(
-                        nodes=shard_sizes_hidden_dict[src_hidden_name],
-                        edges=down_edge_shard_sizes,
-                    ),
-                    edge_attr=down_level_edge_attr,
-                    edge_index=down_level_edge_index,
-                    model_comm_group=model_comm_group,
-                )
-
-            # store latents for skip connections
-            x_skip_dict[src_hidden_name] = x_latent
-
-            # Compute edges for upscale mapper
-            (
-                upscale_edge_attr,
-                upscale_edge_index,
-                us_edge_shard_sizes,
-            ) = self.upscale_graph_providers[src_hidden_name].get_edges(
-                batch_size=batch_size,
-                model_comm_group=model_comm_group,
-            )
-
-            us_shard_info = BipartiteGraphShardInfo(
-                src_nodes=shard_sizes_hidden_dict[src_hidden_name],
-                dst_nodes=shard_sizes_hidden_dict[dst_hidden_name],
-                edges=us_edge_shard_sizes,
-            )
-
-            # Encode to next hidden level
-            x_encoded_latents_dict[src_hidden_name], x_latent = self.upscale[src_hidden_name](
-                (x_latent, x_hidden_latents[dst_hidden_name]),
-                batch_size=batch_size,
-                shard_info=us_shard_info,
-                edge_attr=upscale_edge_attr,
-                edge_index=upscale_edge_index,
-                model_comm_group=model_comm_group,
-                keep_x_dst_sharded=True,  # always keep x_latent sharded for the processor
-            )
-
-        # Processing hidden-most level
-        # Compute edges for main processor
-        (
-            processor_edge_attr,
-            processor_edge_index,
-            proc_edge_shard_sizes,
-        ) = self.processor_graph_provider.get_edges(
+        mapper: nn.Module,
+        graph_provider: BaseGraphProvider,
+        x_src: Tensor,
+        x_dst: Tensor,
+        *,
+        src_name: str,
+        dst_name: str,
+        hidden_coordinates: dict[str, Tensor],
+        shard_sizes_hidden: dict[str, ShardSizes],
+        batch_size: int,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        """Map the latent of hidden level ``src_name`` onto hidden level ``dst_name``, keeping it sharded."""
+        edge_attr, edge_index, edge_shard_sizes = self._hidden_edges(
+            graph_provider,
+            hidden_coordinates[src_name],
+            hidden_coordinates[dst_name],
+            x_src,
             batch_size=batch_size,
             model_comm_group=model_comm_group,
         )
-
-        x_latent_proc = self.processor(
-            x_latent,
+        return mapper(
+            (x_src, x_dst),
             batch_size=batch_size,
-            shard_info=GraphShardInfo(
-                nodes=shard_sizes_hidden_dict[self.hidden_levels[self.num_hidden - 1]],
-                edges=proc_edge_shard_sizes,
+            shard_info=BipartiteGraphShardInfo(
+                src_nodes=shard_sizes_hidden[src_name],
+                dst_nodes=shard_sizes_hidden[dst_name],
+                edges=edge_shard_sizes,
             ),
-            edge_attr=processor_edge_attr,
-            edge_index=processor_edge_index,
+            edge_attr=edge_attr,
+            edge_index=edge_index,
+            model_comm_group=model_comm_group,
+            keep_x_dst_sharded=True,
+        )
+
+    def _process(
+        self,
+        x_latent: Tensor,
+        *,
+        hidden_name: str,
+        hidden_coordinates: Tensor,
+        shard_sizes_hidden: ShardSizes,
+        batch_size: int,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> Tensor:
+        """Take the latent of the first hidden level up the levels, process it at the last, and bring it back down."""
+        hidden_names = self.hidden_names
+
+        # Coordinates, starting latent and shard sizes of every level; the first is the one the encoders wrote to.
+        coordinates = {hidden_name: hidden_coordinates}
+        x_hidden_latents = {}
+        shard_sizes = {hidden_name: shard_sizes_hidden}
+        for level in hidden_names[1:]:
+            coordinates[level], x_hidden_latents[level], shard_sizes[level] = self._initial_hidden_latent(
+                level, batch_size=batch_size, device=x_latent.device, model_comm_group=model_comm_group
+            )
+        level_kwargs = {
+            "hidden_coordinates": coordinates,
+            "shard_sizes_hidden": shard_sizes,
+            "batch_size": batch_size,
+            "model_comm_group": model_comm_group,
+        }
+
+        # Up the hidden levels
+        x_level_skip = {}
+        x_encoded_latents = {}
+        for src_name, dst_name in zip(hidden_names[:-1], hidden_names[1:]):
+            if self.level_process:
+                x_latent = self._run_processor(
+                    self.down_level_processor[src_name],
+                    self.down_level_processor_graph_providers[src_name],
+                    x_latent,
+                    hidden_coordinates=coordinates[src_name],
+                    shard_sizes_hidden=shard_sizes[src_name],
+                    batch_size=batch_size,
+                    model_comm_group=model_comm_group,
+                )
+
+            x_level_skip[src_name] = x_latent
+
+            # The source output is the level latent, or the mapper's updated source latent at the next level's
+            # width (returns_src_latent); it is the destination input of downscale[src_name].
+            x_encoded_latents[src_name], x_latent = self._map_level(
+                self.upscale[src_name],
+                self.upscale_graph_providers[src_name],
+                x_latent,
+                x_hidden_latents[dst_name],
+                src_name=src_name,
+                dst_name=dst_name,
+                **level_kwargs,
+            )
+
+        # Processor at the last hidden level, with the latent skip connection
+        last_name = hidden_names[-1]
+        x_latent = super()._process(
+            x_latent,
+            hidden_name=last_name,
+            hidden_coordinates=coordinates[last_name],
+            shard_sizes_hidden=shard_sizes[last_name],
+            batch_size=batch_size,
             model_comm_group=model_comm_group,
         )
 
-        if self.latent_skip:
-            x_latent_proc = x_latent_proc + x_latent
-        x_latent = x_latent_proc
-
-        ## Downscale
-        for i in reversed(range(1, self.num_hidden)):
-            src_hidden_name = self.hidden_levels[i]
-            dst_hidden_name = self.hidden_levels[i - 1]
-
-            # Compute edges for upscale mapper
-            (
-                downscale_edge_attr,
-                downscale_edge_index,
-                ds_edge_shard_sizes,
-            ) = self.downscale_graph_providers[dst_hidden_name].get_edges(
-                batch_size=batch_size,
-                model_comm_group=model_comm_group,
+        # Down the hidden levels, adding each level's skip connection
+        for dst_name, src_name in reversed(list(zip(hidden_names[:-1], hidden_names[1:]))):
+            x_latent = self._map_level(
+                self.downscale[dst_name],
+                self.downscale_graph_providers[dst_name],
+                x_latent,
+                x_encoded_latents[dst_name],
+                src_name=src_name,
+                dst_name=dst_name,
+                **level_kwargs,
             )
+            x_latent = x_latent + x_level_skip[dst_name]
 
-            ds_shard_info = BipartiteGraphShardInfo(
-                src_nodes=shard_sizes_hidden_dict[src_hidden_name],
-                dst_nodes=shard_sizes_hidden_dict[dst_hidden_name],
-                edges=ds_edge_shard_sizes,
-            )
-
-            # Decode to next level
-            x_latent = self.downscale[dst_hidden_name](
-                (x_latent, x_encoded_latents_dict[dst_hidden_name]),
-                batch_size=batch_size,
-                shard_info=ds_shard_info,
-                edge_attr=downscale_edge_attr,
-                edge_index=downscale_edge_index,
-                model_comm_group=model_comm_group,
-                keep_x_dst_sharded=True,
-            )
-
-            # Add skip connections
-            x_latent = x_latent + x_skip_dict[dst_hidden_name]
-
-            # Processing at same level
             if self.level_process:
-                # Compute edges for up level processor
-                (
-                    up_level_edge_attr,
-                    up_level_edge_index,
-                    up_edge_shard_sizes,
-                ) = self.up_level_processor_graph_providers[dst_hidden_name].get_edges(
-                    batch_size=batch_size,
-                    model_comm_group=model_comm_group,
-                )
-
-                x_latent = self.up_level_processor[dst_hidden_name](
+                x_latent = self._run_processor(
+                    self.up_level_processor[dst_name],
+                    self.up_level_processor_graph_providers[dst_name],
                     x_latent,
-                    edge_attr=up_level_edge_attr,
-                    edge_index=up_level_edge_index,
+                    hidden_coordinates=coordinates[dst_name],
+                    shard_sizes_hidden=shard_sizes[dst_name],
                     batch_size=batch_size,
-                    shard_info=GraphShardInfo(
-                        nodes=shard_sizes_hidden_dict[dst_hidden_name],
-                        edges=up_edge_shard_sizes,
-                    ),
                     model_comm_group=model_comm_group,
                 )
 
-        x_out_dict = {}
-        for dataset_name in dataset_names:
-            # Compute decoder edges
-            (
-                decoder_edge_attr,
-                decoder_edge_index,
-                dec_edge_shard_sizes,
-            ) = self.decoder_graph_provider[dataset_name].get_edges(
-                batch_size=batch_size, model_comm_group=model_comm_group
-            )
-
-            dec_shard_info = BipartiteGraphShardInfo(
-                src_nodes=shard_sizes_hidden_dict[self.hidden_levels[0]],
-                dst_nodes=shard_sizes_data_dict[dataset_name],  # None if not sharded
-                edges=dec_edge_shard_sizes,
-            )
-
-            decoder_name = self.dataset2decoder[dataset_name]
-            x_out = self.decoder[decoder_name](
-                (x_latent, x_data_latent_dict[dataset_name]),
-                batch_size=batch_size,
-                shard_info=dec_shard_info,
-                edge_attr=decoder_edge_attr,
-                edge_index=decoder_edge_index,
-                model_comm_group=model_comm_group,
-                keep_x_dst_sharded=in_out_sharded[dataset_name],  # keep x_out sharded iff in_out_sharded
-            )
-
-            x_out_dict[dataset_name] = self._assemble_output(
-                x_out,
-                x_skip_dict[dataset_name],
-                batch_size,
-                ensemble_size,
-                x[dataset_name].dtype,
-                dataset_name,
-            )
-
-        return x_out_dict
+        return x_latent

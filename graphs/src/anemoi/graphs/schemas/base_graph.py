@@ -38,7 +38,7 @@ class EdgeSchema(BaseModel):
     target_name: str = Field(examples=["data", "hidden"])
     "Target of the edges."
     edge_builders: list[EdgeBuilderSchemas]
-    "Edge builder schema."
+    "Edge connection builder schemas, whose edge connections are combined."
     attributes: dict[str, EdgeAttributeSchema]
     "Dictionary of attributes with names as keys and anemoi.graphs.edges.attributes objects as values."
 
