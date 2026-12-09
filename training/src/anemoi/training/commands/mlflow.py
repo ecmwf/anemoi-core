@@ -50,7 +50,10 @@ def prepare_mlflow_run_id(
     from anemoi.utils.mlflow.client import AnemoiMlflowClient
 
     # Create MLflow client and get experiment
-    client = AnemoiMlflowClient(config.diagnostics.log.mlflow.tracking_uri, authentication=True)
+    client = AnemoiMlflowClient(
+        config.diagnostics.log.mlflow.tracking_uri,
+        authentication=config.diagnostics.log.mlflow.authentication,
+    )
     experiment = client.get_experiment_by_name(config.diagnostics.log.mlflow.experiment_name)
     experiment_id = (
         experiment.experiment_id
