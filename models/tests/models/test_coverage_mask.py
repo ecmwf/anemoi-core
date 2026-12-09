@@ -358,3 +358,15 @@ def test_regional_encoder_learns_from_covered_nodes_only(graph, parent):
     assert lam_grad[covered].abs().sum(dim=-1).gt(0).all()
     assert not lam_grad[~covered].any()
     assert all(parameter.grad is not None for parameter in model.encoder["lam"].parameters())
+
+
+def test_concat_channels_encoder_records_the_coverage_of_its_latent(graph):
+    config = _model_config(regional=True)
+    config.encoders.lam.dataset_fusing_strategy = "concat_channels"
+    model = _build(graph, config)
+
+    with torch.no_grad(), _AggregatorCalls(model) as recorded:
+        _step(model, _inputs(graph), fcstep=0)
+    ((_, coverage, _),) = recorded.calls
+    assert torch.equal(coverage["lam"], _covered_rows(graph))
+    assert coverage["data"].all()
