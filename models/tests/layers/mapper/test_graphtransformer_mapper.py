@@ -350,6 +350,23 @@ class TestGraphTransformerBackwardMapper(TestGraphTransformerBaseMapper):
                 f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
             )
 
+    def test_head_gain(self, mapper_init, graph_provider):
+        config = asdict(mapper_init)
+        config["edge_dim"] = graph_provider.edge_dim
+        plain = GraphTransformerBackwardMapper(**config, out_channels_dst=self.OUT_CHANNELS_DST)
+        gained = GraphTransformerBackwardMapper(**config, out_channels_dst=self.OUT_CHANNELS_DST, head_gain=True)
+        gained.load_state_dict(plain.state_dict(), strict=False)
+        x_dst = torch.randn(self.NUM_DST_NODES, mapper_init.num_channels)
+
+        # Zero-initialised: the head is unchanged, and the gain still gets a gradient.
+        assert torch.equal(gained.post_process(x_dst), plain.post_process(x_dst))
+        gained.post_process(x_dst).pow(2).sum().backward()
+        assert gained.node_data_gain.weight.grad.abs().sum() > 0
+
+        with torch.no_grad():
+            gained.node_data_gain.weight.normal_()
+        assert not torch.equal(gained.post_process(x_dst), plain.post_process(x_dst))
+
     def test_chunking(self, mapper_init, mapper, pair_tensor, graph_provider):
         shard_info = BipartiteGraphShardInfo(
             src_nodes=[self.NUM_SRC_NODES], dst_nodes=[self.NUM_DST_NODES], edges=[self.NUM_EDGES]

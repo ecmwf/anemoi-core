@@ -54,6 +54,7 @@ class GraphTransformerDecoderSchema(TransformerModelComponent):
             "graph_attention_backend": str,
             "edge_pre_mlp": bool,
             "gradient_checkpointing": bool,
+            "head_gain": bool,
         }
         extras = getattr(self, "__pydantic_extra__", {}) or {}
         for extra_field, value in extras.items():

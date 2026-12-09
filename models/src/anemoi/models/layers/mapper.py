@@ -635,6 +635,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         shard_strategy: str = "edges",
         graph_attention_backend: str = "triton",
         edge_pre_mlp: bool = False,
+        head_gain: bool = False,
         **kwargs,
     ) -> None:
         """Initialize GraphTransformerBackwardMapper.
@@ -679,6 +680,9 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
             Backend to use for graph transformer conv, options are "triton" and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
+        head_gain: bool, by default False
+            Multiply the head output by exp(clamp(V z, -2, 2)), with z the output of the head LayerNorm and V
+            zero-initialised, to lift the bound that the LayerNorm puts on the output values.
         """
         super().__init__(
             in_channels_src=in_channels_src,
@@ -718,6 +722,11 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
                     if module.bias is not None:
                         nn.init.constant_(module.bias, 0.0)
 
+        self.node_data_gain = None
+        if head_gain:
+            self.node_data_gain = nn.Linear(self.hidden_dim, self.out_channels_dst, bias=False)
+            nn.init.zeros_(self.node_data_gain.weight)
+
     def pre_process(self, x):
         x_src, x_dst = x
         x_src = self.emb_nodes_src(x_src)
@@ -725,7 +734,11 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         return x_src, x_dst
 
     def post_process(self, x_dst):
-        return self.node_data_extractor(x_dst)
+        if self.node_data_gain is None:
+            return self.node_data_extractor(x_dst)
+        z = self.node_data_extractor[0](x_dst)
+        out = self.node_data_extractor[1](z)
+        return out * torch.exp(torch.clamp(self.node_data_gain(z), -2.0, 2.0)).to(out.dtype)  # exp runs in fp32
 
 
 class GNNBaseMapper(BaseMapper, ABC):
