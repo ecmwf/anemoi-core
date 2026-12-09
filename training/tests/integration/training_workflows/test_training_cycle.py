@@ -349,6 +349,7 @@ def test_training_cycle_offset_forecaster_tendency_transport(
     assert trainer.metadata["metadata_inference"]["data"]["timesteps"]["output_offsets"] == ["6h", "12h"]
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
 
+
 class _CacheRecorder(pl.Callback):
     """Record the cache counters of each training epoch.
 
