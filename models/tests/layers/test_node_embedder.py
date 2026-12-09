@@ -12,9 +12,7 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
-from anemoi.models.layers.node_embedder import LinearNodeEmbedder
-from anemoi.models.layers.node_embedder import NoOpNodeEmbedder
-from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
+from anemoi.models.layers.node_embedder import LinearNodeEmbedder, NoOpNodeEmbedder, is_noop_node_embedder_config
 
 
 def test_linear_node_embedder_projects_each_dataset_to_num_channels() -> None:

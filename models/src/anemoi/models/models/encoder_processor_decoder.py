@@ -10,8 +10,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import einops
 import torch
@@ -22,21 +21,18 @@ from torch_geometric.data.storage import EdgeStorage
 
 from anemoi.graphs.create import HeteroData
 from anemoi.models.data.batch import Batch
-from anemoi.models.distributed.graph import ensure_sharded
-from anemoi.models.distributed.graph import gather_tensor
-from anemoi.models.distributed.graph import shard_tensor
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import DatasetShardSizes
-from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.distributed.shapes import ShardSizes
-from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.distributed.graph import ensure_sharded, gather_tensor, shard_tensor
+from anemoi.models.distributed.shapes import (
+    BipartiteGraphShardInfo,
+    DatasetShardSizes,
+    GraphShardInfo,
+    ShardSizes,
+    get_shard_sizes,
+)
 from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.bounding import apply_boundings
-from anemoi.models.layers.graph_provider import BaseGraphProvider
-from anemoi.models.layers.graph_provider import create_graph_provider
-from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET
-from anemoi.models.layers.node_embedder import NoOpNodeEmbedder
-from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
+from anemoi.models.layers.graph_provider import BaseGraphProvider, create_graph_provider
+from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET, NoOpNodeEmbedder, is_noop_node_embedder_config
 from anemoi.models.layers.processor import NoOpProcessor
 from anemoi.models.models import BaseGraphModel
 from anemoi.models.models.base import DatasetFusingStrategy
@@ -44,8 +40,7 @@ from anemoi.utils.config import DotDict
 
 if TYPE_CHECKING:
     from anemoi.models.data.flat import FlatSource
-    from anemoi.models.data.sources.base import BaseTemplate
-    from anemoi.models.data.sources.base import Source
+    from anemoi.models.data.sources.base import BaseTemplate, Source
 
 LOGGER = logging.getLogger(__name__)
 

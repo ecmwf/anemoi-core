@@ -8,8 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 import pytest
-from pydantic import TypeAdapter
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from anemoi.graphs.schemas.node_schemas import NodeBuilderSchemas
 

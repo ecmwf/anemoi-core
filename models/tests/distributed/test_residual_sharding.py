@@ -29,8 +29,7 @@ import torch
 import torch.distributed as dist
 from torch_geometric.data import HeteroData
 
-from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
-from anemoi.models.distributed.balanced_partition import get_partition_range
+from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes, get_partition_range
 from anemoi.models.layers.residual import SpectralOrnsteinConnection
 
 from ._distributed_runner import _run_distributed_test

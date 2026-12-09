@@ -27,16 +27,18 @@ import triton
 import triton.language as tl
 
 from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.triton.neighbourhood_common import _MASKED
-from anemoi.models.triton.neighbourhood_common import _RCP_LN2
-from anemoi.models.triton.neighbourhood_common import _base
-from anemoi.models.triton.neighbourhood_common import _check_dtype
-from anemoi.models.triton.neighbourhood_common import _dot_precision
-from anemoi.models.triton.neighbourhood_common import _needs_wide
-from anemoi.models.triton.neighbourhood_common import _point_major
-from anemoi.models.triton.neighbourhood_common import _rows
-from anemoi.models.triton.neighbourhood_common import _rows_readable
-from anemoi.models.triton.neighbourhood_common import _strides
+from anemoi.models.triton.neighbourhood_common import (
+    _MASKED,
+    _RCP_LN2,
+    _base,
+    _check_dtype,
+    _dot_precision,
+    _needs_wide,
+    _point_major,
+    _rows,
+    _rows_readable,
+    _strides,
+)
 
 # Larger than any position in any row, for taking minima and maxima over rows.
 _FAR = tl.constexpr(1 << 30)

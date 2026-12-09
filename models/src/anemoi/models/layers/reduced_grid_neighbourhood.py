@@ -23,30 +23,34 @@ from __future__ import annotations
 
 import itertools
 import logging
-from dataclasses import dataclass
-from dataclasses import replace
-from typing import Callable
-from typing import Optional
+from dataclasses import dataclass, replace
+from typing import Callable, Optional
 
 import torch
 from torch import Tensor
 from torch.distributed.distributed_c10d import ProcessGroup
 
-from anemoi.models.distributed.point_ranges import PointRangeExchange
-from anemoi.models.distributed.point_ranges import PointRun
-from anemoi.models.distributed.point_ranges import build_point_range_exchange
-from anemoi.models.distributed.point_ranges import fetch_point_range
-from anemoi.models.layers.neighbourhood_attention import GpuWork
-from anemoi.models.layers.neighbourhood_attention import LayerSplit
-from anemoi.models.layers.neighbourhood_attention import Neighbourhood
-from anemoi.models.layers.neighbourhood_attention import NeighbourhoodAttention
-from anemoi.models.layers.neighbourhood_attention import NeighbourhoodBand
-from anemoi.models.layers.neighbourhood_attention import check_settings
-from anemoi.models.layers.neighbourhood_attention import grid_family
-from anemoi.models.layers.neighbourhood_attention import load
-from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.layers.reduced_grid import ReducedGridCrossNeighbourhoodMask
-from anemoi.models.layers.reduced_grid import ReducedGridNeighbourhoodMask
+from anemoi.models.distributed.point_ranges import (
+    PointRangeExchange,
+    PointRun,
+    build_point_range_exchange,
+    fetch_point_range,
+)
+from anemoi.models.layers.neighbourhood_attention import (
+    GpuWork,
+    LayerSplit,
+    Neighbourhood,
+    NeighbourhoodAttention,
+    NeighbourhoodBand,
+    check_settings,
+    grid_family,
+    load,
+)
+from anemoi.models.layers.reduced_grid import (
+    ReducedGrid,
+    ReducedGridCrossNeighbourhoodMask,
+    ReducedGridNeighbourhoodMask,
+)
 
 LOGGER = logging.getLogger(__name__)
 
