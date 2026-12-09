@@ -169,7 +169,7 @@ def _test_too_few_variables_rank(
     start, end = get_partition_range(grid_shard_sizes, rank)
     x = torch.zeros(1, 2, 1, end - start, 1, dtype=torch.float64, device=device)
 
-    with pytest.raises(AssertionError, match="truncated variables"):
+    with pytest.raises(ValueError, match="truncated variables"):
         connection(x, grid_shard_sizes=grid_shard_sizes, model_comm_group=group)
 
 
