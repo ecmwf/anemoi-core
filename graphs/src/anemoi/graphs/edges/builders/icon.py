@@ -14,14 +14,14 @@ import torch
 from torch_geometric.data import HeteroData
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
+from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
 from anemoi.graphs.generate.icon_mesh import ICONCellDataGrid
 from anemoi.graphs.generate.icon_mesh import ICONMultiMesh
 
 LOGGER = logging.getLogger(__name__)
 
 
-class ICONTopologicalProcessorEdges(BaseEdgeBuilder):
+class ICONTopologicalProcessorEdges(BaseEdgeConnectionBuilder):
     """ICON Topological Processor Edges
 
     Computes edges based on ICON grid topology: processor grid built
@@ -58,8 +58,8 @@ class ICONTopologicalProcessorEdges(BaseEdgeBuilder):
         return torch.from_numpy(edge_index.T)
 
 
-class BaseICONEdgeBuilder(BaseEdgeBuilder):
-    """Base ICON Edge Builder."""
+class BaseICONEdgeBuilder(BaseEdgeConnectionBuilder):
+    """Base ICON edge connection builder."""
 
     def prepare_node_data(self, graph: HeteroData) -> tuple[ICONCellDataGrid, ICONMultiMesh]:
         nodes_names = self.source_name, self.target_name

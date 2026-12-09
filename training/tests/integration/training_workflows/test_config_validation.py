@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from omegaconf import DictConfig
 from omegaconf import OmegaConf
+from pydantic import ValidationError
 
 from anemoi.training.schemas.base_schema import BaseSchema
 from anemoi.training.schemas.base_schema import UnvalidatedBaseSchema
@@ -144,9 +145,39 @@ def test_config_validation_edm_transport(edm_transport_config: tuple[DictConfig,
     BaseSchema(**cfg)
 
 
-def test_config_validation_stochastic_interpolant(stochastic_interpolant_config: tuple[DictConfig, str]) -> None:
-    cfg, _ = stochastic_interpolant_config
+def test_config_validation_flow_matching(flow_matching_config: tuple[DictConfig, str]) -> None:
+    cfg, _ = flow_matching_config
     BaseSchema(**cfg)
+
+
+def test_config_validation_rejects_a_training_condition_of_the_other_objective(
+    flow_matching_config: tuple[DictConfig, str],
+) -> None:
+    cfg, _ = flow_matching_config
+    cfg.training.transport.training_condition = {"distribution": "karras", "sigma_max": 1.0, "sigma_min": 0.1}
+
+    with pytest.raises(ValidationError, match="'karras', which is not one of its distributions"):
+        BaseSchema(**cfg)
+
+
+def test_config_validation_multidatasets_transport(
+    multidatasets_transport_config: tuple[DictConfig, list[str]],
+) -> None:
+    cfg, _ = multidatasets_transport_config
+    BaseSchema(**cfg)
+
+
+def test_config_validation_spatial_downscaler(
+    spatial_downscaler_config: tuple[DictConfig, list[str], list[str]],
+) -> None:
+    cfg, _, _ = spatial_downscaler_config
+    BaseSchema(**cfg)
+
+    # tp is predicted as a state and bounded at 0, as in the forecaster.
+    assert list(cfg.model.state_variables.hres) == ["tp"]
+    hres_processors = cfg.data.datasets.hres.processors
+    assert list(hres_processors.postprocessor.config.relu) == ["tp"]
+    assert "tp" in hres_processors.normalizer.config.std
 
 
 def test_config_validation_temporal_downscaler_ensemble(

@@ -30,6 +30,8 @@ class KNNEdgeSchema(BaseModel):
     "Mask to apply to source nodes of the edges. Default to None."
     target_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to target nodes of the edges. Default to None."
+    backend: Literal["auto", "sklearn", "lookup"] = Field(default="auto")
+    "Search backend: auto (pyg-lib if installed, else sklearn), sklearn or lookup (exact lookup table). Default: auto."
 
 
 class MutualKNNEdgeSchema(BaseModel):
@@ -43,6 +45,8 @@ class MutualKNNEdgeSchema(BaseModel):
     "Mask to apply to source nodes of the edges. Default to None."
     target_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to target nodes of the edges. Default to None."
+    backend: Literal["auto", "sklearn"] = Field(default="auto")
+    "Search backend: auto (pyg-lib if installed, else sklearn) or sklearn. Default: auto."
 
 
 class CutoffEdgeSchema(BaseModel):
@@ -60,6 +64,11 @@ class CutoffEdgeSchema(BaseModel):
     "Mask to apply to target nodes of the edges. Default to None."
     max_num_neighbours: PositiveInt = Field(default=64, example=64)
     "Maximum number of nearest neighbours to consider when building edges. Default to 64."
+    backend: Literal["auto", "sklearn"] = Field(default="auto")
+    (
+        "Neighbour search backend. 'auto' uses pyg-lib when installed, else sklearn. 'sklearn' keeps the nearest "
+        "max_num_neighbours within the cut-off; pyg-lib keeps an arbitrary subset of them. Default to 'auto'."
+    )
 
     @model_validator(mode="after")
     def validate_cutoff_params(self):
@@ -114,6 +123,15 @@ class ICONTopologicalEdgeSchema(BaseModel):
     "Mask to apply to target nodes of the edges. Default to None."
 
 
+class DelaunayEdgeSchema(BaseModel):
+    target_: Literal["anemoi.graphs.edges.SphericalDelaunayEdges"] = Field(..., alias="_target_")
+    "Delaunay triangulation based edges implementation from anemoi.graphs.edges."
+    source_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
+    "Mask to apply to source nodes of the edges. Default to None."
+    target_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
+    "Mask to apply to target nodes of the edges. Default to None."
+
+
 class EdgeAttributeSchema(BaseModel):
     target_: Literal["anemoi.graphs.edges.attributes.EdgeLength", "anemoi.graphs.edges.attributes.EdgeDirection"] = (
         Field("anemoi.graphs.edges.attributes.EdgeLength", alias="_target_")
@@ -129,6 +147,7 @@ EdgeBuilderSchemas = Annotated[
     | CutoffEdgeSchema
     | MultiScaleEdgeSchema
     | HEALPixMultiScaleEdgesSchema
-    | ICONTopologicalEdgeSchema,
+    | ICONTopologicalEdgeSchema
+    | DelaunayEdgeSchema,
     Field(discriminator="target_"),
 ]

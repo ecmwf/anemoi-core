@@ -21,13 +21,13 @@ from omegaconf import DictConfig
 from omegaconf import OmegaConf
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import Field
-from pydantic import NonNegativeFloat
 from pydantic import NonNegativeInt
 from pydantic import PositiveFloat
 from pydantic import PositiveInt
 from pydantic import model_validator
 
-from anemoi.models.layers.target_features import VALID_TARGET_FEATURES
+from anemoi.models.models.base import DatasetFusingStrategy
+from anemoi.models.models.target_features import VALID_TARGET_FEATURES
 from anemoi.models.schemas.schema_utils import DatasetDict
 from anemoi.utils.schemas import BaseModel
 
@@ -86,58 +86,25 @@ class SparseProjectorSchema(BaseModel):
     "Number of chunks to use for sparse projection matmuls."
 
 
-class TransportSourceConfig(BaseModel):
-    """Configuration of the starting/source field for transport objectives.
-
-    The defaults map 1:1 to :class:`TransportSourceSettings` in
-    ``anemoi.models.transport.settings`` and are restated here so that importing
-    the schemas does not pull in the model code.
-    """
-
-    kind: Literal["default", "zero", "gaussian", "reference_state"] = "default"
-    "Starting field used before the transport objective moves toward the target."
-    scale: NonNegativeFloat = Field(default=1.0, examples=[1.0])
-    "Multiplier applied to the starting/source field."
-    noise_scale: NonNegativeFloat = Field(default=0.0, examples=[0.1])
-    "Additional additive Gaussian noise applied to the starting/source field."
-
-
 class TransportConfig(BaseModel):
-    """Configuration of the transport objective, path, conditioning and inference.
+    """Configuration of the transport objective, conditioning and inference.
 
-    The defaults map 1:1 to :class:`EdmSettings`, :class:`NoiseConditioningSettings`
-    and :class:`StochasticInterpolantSettings` in ``anemoi.models.transport.settings``
-    and are restated here so that importing the schemas does not pull in the model code.
+    The defaults of ``sigma_data`` and of the noise conditioning map 1:1 to :class:`EdmSettings`
+    and :class:`NoiseConditioningSettings` in ``anemoi.models.transport.settings`` and are restated
+    here so that importing the schemas does not pull in the model code. The distribution of the noise
+    level or time drawn during training is a training setting, ``training.transport.training_condition``.
     """
 
-    objective: Literal["edm_diffusion", "stochastic_interpolant"] = "edm_diffusion"
+    objective: Literal["edm_diffusion", "flow_matching"] = "edm_diffusion"
     "Training and sampling objective used by the transport model."
     sigma_data: PositiveFloat = Field(default=1.0, examples=[1.0])
     "Typical data scale used by EDM diffusion."
     noise_channels: PositiveInt = Field(default=32, examples=[32])
-    "Number of channels in the noise or bridge-time embedding."
+    "Number of channels in the noise-level or time embedding."
     noise_cond_dim: PositiveInt = Field(default=16, examples=[16])
     "Size of the conditioning vector passed to conditional layers."
-    sigma_max: PositiveFloat = Field(default=100.0, examples=[100.0])
-    "Maximum EDM diffusion noise level used during training."
-    sigma_min: PositiveFloat = Field(default=0.02, examples=[0.02])
-    "Minimum EDM diffusion noise level used during training."
-    rho: PositiveFloat = Field(default=7.0, examples=[7.0])
-    "Shape parameter for the Karras EDM noise schedule."
-    si_alpha_schedule: Literal["linear"] = "linear"
-    "Schedule for how strongly the SI bridge keeps the source field."
-    si_beta_schedule: Literal["linear", "quadratic"] = "linear"
-    "Schedule for how strongly the SI bridge moves toward the target field."
-    si_sigma_schedule: Literal["brownian_bridge", "quadratic_bridge"] = "brownian_bridge"
-    "Schedule for the SI bridge-noise amplitude."
-    source: TransportSourceConfig = Field(default_factory=TransportSourceConfig)
-    "Configuration for the starting/source field."
-    si_noise_scale: NonNegativeFloat = Field(default=1.0, examples=[1.0])
-    "Overall scale of the stochastic-interpolant bridge noise."
-    training_condition: dict = Field(default_factory=dict)
-    "Distribution used to sample one training noise level or bridge time per sample."
     noise_embedder: dict = Field(default_factory=dict)
-    "Hydra configuration for embedding the current noise level or bridge time."
+    "Hydra configuration for embedding the current noise level or time."
     inference_defaults: dict = Field(default_factory=dict)
     "Default sampler parameters used during inference."
 
@@ -159,13 +126,55 @@ class Boolean1DSchema(BaseModel):
 OutputMaskSchemas = Union[NoOutputMaskSchema, Boolean1DSchema]
 
 
+class NoOpNodeEmbedderSchema(BaseModel):
+    """Pass-through node embedder: the encoder mapper takes each source dataset's input as is."""
+
+    target_: Literal["anemoi.models.layers.node_embedder.NoOpNodeEmbedder"] = Field(..., alias="_target_")
+
+
+class LinearNodeEmbedderSchema(BaseModel):
+    """Linear node embedder: one linear projection per source dataset onto ``num_channels``."""
+
+    target_: Literal["anemoi.models.layers.node_embedder.LinearNodeEmbedder"] = Field(..., alias="_target_")
+    num_channels: PositiveInt = Field(example=512)
+    "Number of channels the source datasets are projected to; the input channels of the encoder mapper."
+    layer_kernels: Union[dict[str, dict], None] = Field(default=None)
+    "Layer implementations for the projections. Defaults to the encoder mapper's layer_kernels."
+
+
+NodeEmbedderSchemas = Annotated[Union[NoOpNodeEmbedderSchema, LinearNodeEmbedderSchema], Field(discriminator="target_")]
+
+
 class EncodersSchema(BaseModel):
     """Encoder schema"""
 
     source_datasets: list[str] = Field(..., example=["dataset1", "dataset2"])
     "List of datasets for which the encoder is applicable."
-    dataset_fusing_strategy: Literal["not_supported"] = Field(default="not_supported")
-    "Dataset fusing strategy. Default to 'not_supported'."
+    dataset_fusing_strategy: DatasetFusingStrategy = Field(default=DatasetFusingStrategy.NONE)
+    """How the source datasets of this encoder are combined.
+
+    - 'none' (default): no fusion; the node embedder is a ``NoOpNodeEmbedder``, so the mapper takes the
+      assembled input of one source dataset directly. Normally ``source_datasets`` lists one dataset; several are
+      allowed only if they have the same number of input channels and at most one of them is present in
+      any batch (e.g. multi-domain training with one domain per batch).
+    - 'sequential': each source dataset is projected by a projecting ``node_embedder`` (e.g.
+      ``LinearNodeEmbedder``) onto
+      ``node_embedder.num_channels`` and encoded in its own pass with the shared mapper weights, in
+      the order listed in ``source_datasets``. The latents are combined by the latent
+      aggregator. Source datasets may differ in their number of input channels.
+    - 'concat_channels': all source datasets sit on the same grid nodes (e.g. a dataset projected onto another's
+      grid by its spatial processor). Their assembled inputs are concatenated along the channels, node by node,
+      and encoded in one pass with the encoder edges of the first source dataset, which gives one latent. Every
+      source dataset must be in every batch. Only the first source dataset needs encoder edges in the graph.
+    """
+    node_embedder: Optional[NodeEmbedderSchemas] = Field(
+        default_factory=lambda: NoOpNodeEmbedderSchema(_target_="anemoi.models.layers.node_embedder.NoOpNodeEmbedder")
+    )
+    """Per-dataset embedding onto the mapper input channels.
+
+    'none' and 'concat_channels' use ``NoOpNodeEmbedder`` (the default; ``null`` is read as it too, and any other
+    node embedder is ignored). 'sequential' needs a projecting one such as ``LinearNodeEmbedder``. A node embedder embeds node
+    features only: the encoder edges of all source datasets must still carry the same number of edge features."""
     mapper: Union[
         GNNEncoderSchema,
         GraphTransformerEncoderSchema,
@@ -175,6 +184,29 @@ class EncodersSchema(BaseModel):
         ...,
         discriminator="target_",
     )
+
+    @model_validator(mode="after")
+    def check_fusing_strategy(self) -> EncodersSchema:
+        """Reject a 'sequential' encoder without a projecting node embedder."""
+        pass_through = self.node_embedder is None or isinstance(self.node_embedder, NoOpNodeEmbedderSchema)
+        if self.dataset_fusing_strategy == DatasetFusingStrategy.SEQUENTIAL and pass_through:
+            msg = (
+                "dataset_fusing_strategy 'sequential' needs a projecting node embedder (not NoOpNodeEmbedder), e.g. "
+                "node_embedder: {_target_: anemoi.models.layers.node_embedder.LinearNodeEmbedder, num_channels: 512}."
+            )
+            raise ValueError(msg)
+        if (
+            self.dataset_fusing_strategy in (DatasetFusingStrategy.NONE, DatasetFusingStrategy.CONCAT_CHANNELS)
+            and not pass_through
+        ):
+            LOGGER.warning(
+                "Encoder with source_datasets %s has dataset_fusing_strategy '%s'; its node embedder %s is ignored "
+                "and NoOpNodeEmbedder is used instead.",
+                self.source_datasets,
+                self.dataset_fusing_strategy,
+                self.node_embedder.target_,
+            )
+        return self
 
 
 class DecodersSchema(BaseModel):
@@ -358,7 +390,19 @@ class TransportModelSchema(BaseModelSchema):
 
 class TransportTendModelSchema(TransportModelSchema):
     condition_on_residual: bool = Field(default=False)
-    "Whether to condition the noise injection on the residual connection."
+    "Whether the encoder also reads the residual connection's reference state next to the noisy tendency."
+    tendency_reference: dict[str, str] = Field(default_factory=dict)
+    (
+        "Reference dataset of each predicted dataset, {predicted: reference}; by default a dataset is its own "
+        "reference. Outputs that the reference dataset has as inputs under the same name are learned as "
+        "tendencies against its latest input, built by the reference dataset's residual connection."
+    )
+    state_variables: dict[str, list[str]] = Field(default_factory=dict)
+    (
+        "Outputs of each predicted dataset learned as states instead of tendencies, {predicted: [variables]}. "
+        "A dataset that is its own reference may list only prognostic variables. Every output of a dataset with a "
+        "reference from another dataset must be an input of the reference dataset or listed here."
+    )
 
 
 class HierarchicalModelSchema(BaseModelSchema):
