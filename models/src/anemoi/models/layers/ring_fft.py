@@ -12,8 +12,7 @@
 import gc
 import logging
 from collections import defaultdict
-from functools import lru_cache
-from functools import partial
+from functools import lru_cache, partial
 from typing import Literal
 
 import numpy as np

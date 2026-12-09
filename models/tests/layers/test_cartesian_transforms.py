@@ -12,8 +12,7 @@
 import pytest
 import torch
 
-from anemoi.models.layers.spectral_transforms import DCT2D
-from anemoi.models.layers.spectral_transforms import FFT2D
+from anemoi.models.layers.spectral_transforms import DCT2D, FFT2D
 
 DEVICES = [
     "cpu",

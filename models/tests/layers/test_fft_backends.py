@@ -14,15 +14,9 @@ import torch
 
 from anemoi.models.layers import ring_fft
 from anemoi.models.layers.padded_fft import PaddedFFT
-from anemoi.models.layers.ring_fft import GraphedRingFFT
-from anemoi.models.layers.ring_fft import NativeRingFFT
-from anemoi.models.layers.ring_fft import shared_ring_fft
-from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform
-from anemoi.models.layers.spectral_helpers import SphericalHarmonicTransform
-from anemoi.models.layers.spectral_transforms import InverseOctahedralSHT
-from anemoi.models.layers.spectral_transforms import InverseReducedSHT
-from anemoi.models.layers.spectral_transforms import OctahedralSHT
-from anemoi.models.layers.spectral_transforms import ReducedSHT
+from anemoi.models.layers.ring_fft import GraphedRingFFT, NativeRingFFT, shared_ring_fft
+from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform, SphericalHarmonicTransform
+from anemoi.models.layers.spectral_transforms import InverseOctahedralSHT, InverseReducedSHT, OctahedralSHT, ReducedSHT
 
 DEVICES = [
     "cpu",

@@ -12,15 +12,13 @@
 import pytest
 import torch
 from omegaconf import DictConfig
-from pydantic import TypeAdapter
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.layers.ring_fft import shared_ring_fft
 from anemoi.models.layers.spectral_transforms import OctahedralSHT
-from anemoi.training.losses import SpectralCRPSLoss
-from anemoi.training.losses import get_loss_function
+from anemoi.training.losses import SpectralCRPSLoss, get_loss_function
 from anemoi.training.schemas.training import LossSchemas
 
 _LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
