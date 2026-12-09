@@ -9,8 +9,7 @@
 
 from omegaconf import ListConfig
 
-from anemoi.models.migrations import CkptType
-from anemoi.models.migrations import MigrationMetadata
+from anemoi.models.migrations import CkptType, MigrationMetadata
 
 # DO NOT CHANGE -->
 metadata = MigrationMetadata(

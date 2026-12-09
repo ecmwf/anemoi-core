@@ -26,18 +26,19 @@ import torch
 import triton
 import triton.language as tl
 
-from anemoi.models.layers.icosahedral_grid import IcosahedralShard
-from anemoi.models.layers.icosahedral_grid import hexagon_offsets
-from anemoi.models.triton.neighbourhood_common import _MASKED
-from anemoi.models.triton.neighbourhood_common import _RCP_LN2
-from anemoi.models.triton.neighbourhood_common import _base
-from anemoi.models.triton.neighbourhood_common import _check_dtype
-from anemoi.models.triton.neighbourhood_common import _dot_precision
-from anemoi.models.triton.neighbourhood_common import _needs_wide
-from anemoi.models.triton.neighbourhood_common import _point_major
-from anemoi.models.triton.neighbourhood_common import _rows
-from anemoi.models.triton.neighbourhood_common import _rows_readable
-from anemoi.models.triton.neighbourhood_common import _strides
+from anemoi.models.layers.icosahedral_grid import IcosahedralShard, hexagon_offsets
+from anemoi.models.triton.neighbourhood_common import (
+    _MASKED,
+    _RCP_LN2,
+    _base,
+    _check_dtype,
+    _dot_precision,
+    _needs_wide,
+    _point_major,
+    _rows,
+    _rows_readable,
+    _strides,
+)
 
 # (TILE_I, TILE_J) shapes the autotuner chooses from; the kernels read their part of the packed tables.
 _TILE_SHAPES = ((4, 4), (2, 8), (4, 8), (8, 4), (8, 8))

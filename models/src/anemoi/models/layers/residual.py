@@ -8,10 +8,8 @@
 # nor does it submit to any jurisdiction.
 
 
-from abc import ABC
-from abc import abstractmethod
-from typing import Literal
-from typing import Optional
+from abc import ABC, abstractmethod
+from typing import Literal, Optional
 
 import einops
 import numpy as np
@@ -29,10 +27,8 @@ from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
 from anemoi.models.layers.sparse_projector import SparseProjector
-from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform
-from anemoi.models.layers.spectral_helpers import SphericalHarmonicTransform
-from anemoi.models.layers.spectral_transforms import InverseOctahedralSHT
-from anemoi.models.layers.spectral_transforms import InverseRegularSHT
+from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform, SphericalHarmonicTransform
+from anemoi.models.layers.spectral_transforms import InverseOctahedralSHT, InverseRegularSHT
 
 
 class BaseResidualConnection(nn.Module, ABC):

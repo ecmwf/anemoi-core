@@ -9,8 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from anemoi.models.data import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import GriddedSource, TabularSource
 from anemoi.training.losses import MSELoss
 
 if TYPE_CHECKING:
