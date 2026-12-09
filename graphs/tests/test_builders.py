@@ -74,6 +74,28 @@ def test_neighbour_table_is_the_same_in_blocks(block_size: int) -> None:
     torch.testing.assert_close(table, build_neighbour_table(graph, "data", 5), rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU as the builder's device")
+def test_neighbour_table_is_searched_on_the_cpu_and_kept_on_the_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    from anemoi.graphs.edges import KNNEdges
+
+    search = KNNEdges.compute_edge_index_from_coords
+    devices = set()
+
+    def record_devices(self, source_coords, target_coords, **kwargs):
+        devices.update({source_coords.device.type, target_coords.device.type})
+        return search(self, source_coords, target_coords, **kwargs)
+
+    monkeypatch.setattr(KNNEdges, "compute_edge_index_from_coords", record_devices)
+    graph = _random_graph(200)
+
+    table = build_neighbour_table(graph, "data", 5, block_size=64)
+
+    assert devices == {"cpu"}
+    assert table.is_cuda
+    monkeypatch.undo()
+    torch.testing.assert_close(table.cpu().long(), _knn_graph_table(graph, 5).long(), rtol=0, atol=0)
+
+
 def test_neighbour_table_has_the_neighbours_of_the_knn_edges_in_their_order() -> None:
     graph = _random_graph(300)
 

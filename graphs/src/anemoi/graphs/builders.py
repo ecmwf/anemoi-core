@@ -91,6 +91,10 @@ def build_neighbour_table(
     builder = KNNEdges(data_node_name, data_node_name, num_nearest_neighbours)
     nodes = graph_data[data_node_name]
     coords, _ = builder.get_cartesian_node_coordinates(nodes, nodes)
+    # The search runs on the CPU, where pyg-lib uses a tree and checks only nearby nodes; on a GPU it
+    # compares every pair of nodes, which takes over half an hour on an O1280 grid. The table itself
+    # goes to the builder's device.
+    coords = coords.cpu()
 
     num_nodes = coords.shape[0]
     table = torch.empty(num_nodes, num_nearest_neighbours, dtype=torch.int32, device=builder.device)
