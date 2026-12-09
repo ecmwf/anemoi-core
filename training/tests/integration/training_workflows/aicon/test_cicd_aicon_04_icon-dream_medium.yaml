@@ -15,7 +15,7 @@
 
 system:
   input:
-    graph: null
+    graph: null  # build the graph in memory
     # reduced for CI/CD test.
     dataset: dwd/2024-12-11_00/dataset_20220101_20230101_6H.zarr
     forcing_dataset: dwd/2024-12-11_00/forcings_20220101_20230101_6H.zarr
