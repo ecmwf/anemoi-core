@@ -103,13 +103,19 @@ class LimitedAreaNPZFileNodesSchema(BaseModel):
 
 
 class IcosahedralandHealPixNodeSchema(BaseModel):
-    target_: Literal[
-        "anemoi.graphs.nodes.TriNodes",
-        "anemoi.graphs.nodes.HexNodes",
-    ] = Field(..., alias="_target_")
+    target_: Literal["anemoi.graphs.nodes.HexNodes"] = Field(..., alias="_target_")
     "Icosahedral nodes class implementations from anemoi.graphs.nodes."
     resolution: PositiveInt
     "Refinement level of the mesh."
+
+
+class TriNodeSchema(BaseModel):
+    target_: Literal["anemoi.graphs.nodes.TriNodes"] = Field(..., alias="_target_")
+    "Nodes of a refined icosahedron class implementation from anemoi.graphs.nodes."
+    resolution: PositiveInt
+    "Refinement level of the mesh."
+    ordering: Literal["latlon", "diamonds"] = "latlon"
+    "Order of the nodes: by latitude and longitude, or diamond by diamond as the icosahedral neighbourhood attention needs. Defaults to latlon."
 
 
 class HealPixNodeSchema(IcosahedralandHealPixNodeSchema):
@@ -151,6 +157,21 @@ class StretchedIcosahdralNodeSchema(BaseModel):
     "Maximum distance to the reference nodes to consider a node as valid, in kilometers. Defaults to 100 km."
 
 
+class KMeansClusteredNodeSchema(BaseModel):
+    target_: Literal["anemoi.graphs.nodes.KMeansClusteredNodes"] = Field(..., alias="_target_")
+    "Class implementation for nodes at the centroids of a K-means clustering from anemoi.graphs.nodes."
+    reference_node_name: str
+    "Name of the nodes in the graph to cluster."
+    ratio: float = Field(gt=1, example=20.0)
+    "Number of reference nodes per cluster, num_nodes = round(num_reference_nodes / ratio). Must be > 1."
+    mask_attr_name: Optional[str] = Field(default=None, example=None)
+    "Boolean attribute of the reference nodes defining the area of interest. Defaults to consider all reference nodes."
+    node_weight_attribute_name: Optional[str] = Field(default=None, example=None)
+    "Attribute of the reference nodes to use as clustering weights. Defaults to uniform weighting."
+    kmeans_kwargs: Optional[dict] = Field(default=None, examples=[{"max_iter": 200}])
+    "Additional arguments passed to sklearn.cluster.MiniBatchKMeans. Defaults to None."
+
+
 NodeBuilderSchemas = Annotated[
     AnemoiDatasetNodeSchema
     | NPZnodeSchema
@@ -159,8 +180,10 @@ NodeBuilderSchemas = Annotated[
     | LimitedAreaNPZFileNodesSchema
     | ReducedGaussianGridNodeSchema
     | IcosahedralandHealPixNodeSchema
+    | TriNodeSchema
     | HealPixNodeSchema
     | LimitedAreaIcosahedralandHealPixNodeSchema
-    | StretchedIcosahdralNodeSchema,
+    | StretchedIcosahdralNodeSchema
+    | KMeansClusteredNodeSchema,
     Field(discriminator="target_"),
 ]

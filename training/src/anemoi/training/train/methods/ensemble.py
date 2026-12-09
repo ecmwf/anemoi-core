@@ -13,10 +13,10 @@ import logging
 from typing import TYPE_CHECKING
 
 import torch
-from torch.utils.checkpoint import checkpoint
 
 from anemoi.models.data import Batch
 from anemoi.models.distributed.graph import gather_tensor
+from anemoi.models.layers.utils import maybe_checkpoint
 from anemoi.training.diagnostics.callbacks.plot_adapter import EnsemblePlotAdapterWrapper
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.utils.enums import TensorDim
@@ -325,15 +325,15 @@ class EnsembleTraining(BaseTrainingModule):
                 **task_step_kwargs,
             )
 
-            loss_next, metrics_next, y_preds_next = checkpoint(
+            loss_next, metrics_next, y_preds_next = maybe_checkpoint(
                 self.compute_loss_metrics,
+                self.loss_gradient_checkpointing,
                 y_pred,
                 y,
                 **task_step_kwargs,
                 validation_mode=validation_mode,
                 pred_layout=IndexSpace.MODEL_OUTPUT,
                 target_layout=IndexSpace.DATA_FULL,
-                use_reentrant=False,
             )
 
             # Advance input state for each dataset, except at the final step

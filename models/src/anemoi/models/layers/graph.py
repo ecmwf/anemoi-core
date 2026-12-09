@@ -177,3 +177,16 @@ class StaticGraphGeometry:
             msg = f"No coordinates kept for node set {name!r}; kept: {list(self._coordinates)}."
             raise KeyError(msg)
         return self._coordinates[name]
+
+    def shared_coordinates(self, names: Iterable[str]) -> Tensor:
+        """Return the coordinates of node sets that must all be the same nodes.
+
+        Datasets that share one encoder or decoder go through it one at a time, so a layer
+        built on node positions only fits them if they sit on the same nodes.
+        """
+        names = list(dict.fromkeys(names))
+        coords = self.coordinates(names[0])
+        for name in names[1:]:
+            if not torch.equal(self.coordinates(name), coords):
+                raise ValueError(f"Node sets {names} must be the same nodes, but {name!r} differs from {names[0]!r}.")
+        return coords

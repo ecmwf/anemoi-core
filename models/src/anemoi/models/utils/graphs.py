@@ -186,10 +186,10 @@ def build_graph(
         list(graph_config.nodes),
         [(cfg.source_name, "to", cfg.target_name) for cfg in graph_config.edges],
     )
-    graph_creator = GraphCreator(graph_config)
-    graph = graph_creator.update_graph(graph)
-    graph = graph_creator.clean(graph)
-    graph = graph_creator.post_process(graph)
+    graph_creator = GraphCreator.initialize_from_config(graph_config)
+    graph_creator.update_graph(graph)
+    graph_creator.clean(graph)
+    graph_creator.post_process(graph)
     # Each rank builds the graph, but only global rank 0 writes it, because writes
     # from many ranks to the same file can corrupt it.
     if graph_path is not None and _global_rank() == 0:

@@ -35,7 +35,7 @@ First, let's take the model configuration ``transformer.yaml``:
    encoders:
      0:                        # user-defined group name (appears in the state-dict)
        source_datasets: [ "data" ]           # datasets encoded by this group
-       dataset_fusing_strategy: "none"     # "none" or "sequential" ("joint" is planned)
+       dataset_fusing_strategy: "none"     # "none", "sequential" or "concat_channels"
        node_embedder:                      # pass-through for "none"; "sequential" needs e.g. LinearNodeEmbedder
          _target_: anemoi.models.layers.node_embedder.NoOpNodeEmbedder
        mapper:
@@ -169,7 +169,7 @@ part of :doc:`Anemoi Graphs <anemoi-graphs:index>`.
    from anemoi.models.graphs.create import GraphCreator
 
    graph_config = OmegaConf.load("graph.yaml")
-   graph_data = GraphCreator(config=graph_config).create()
+   graph_data = GraphCreator.initialize_from_config(config=graph_config).create_graph()
 
 ************************
  Initializing the Model
