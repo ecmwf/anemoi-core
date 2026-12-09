@@ -88,7 +88,8 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
         its normalisation: the scaled loss is divided by the fraction of scaler weight that belongs to valid
         points, so the result is the weighted mean over the valid points only.
         With ``ignore_nans=True``, points where the prediction is NaN are excluded as well, otherwise a NaN
-        prediction propagates to the loss.
+        prediction propagates to the loss. With ``ensemble_mean=True`` a point is excluded if the prediction of
+        any member is NaN.
 
         The targets must be in [0, 1] in normalised space, which the loss cannot guarantee as it does not see the
         normaliser. On its first forward call only (all its samples), the loss checks the valid targets and raises
@@ -293,7 +294,8 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
             # The mask must be taken before values are replaced: a zero-filled point is not neutral for BCE.
             valid = ~torch.isnan(target)
             if self.ignore_nans:
-                valid &= ~torch.isnan(pred)
+                # Not in place: with an ensemble the prediction has more members than the target.
+                valid = valid & ~torch.isnan(pred)
             if not self._target_range_checked:
                 self._accumulate_target_range(target, valid)
             if ensemble is not None and self.ensemble_mean:

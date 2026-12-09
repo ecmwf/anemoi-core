@@ -107,6 +107,24 @@ def test_ensemble_matches_torch(ensemble_mean: bool) -> None:
     torch.testing.assert_close(members.grad, reference.grad, rtol=1e-5, atol=1e-8)
 
 
+@pytest.mark.parametrize("ensemble_mean", [False, True])
+def test_ensemble_nan_prediction_with_ignore_nans(ensemble_mean: bool) -> None:
+    """A NaN in one member's prediction excludes that member's point, or with ensemble_mean the whole point."""
+    pred, target = _ensemble_data()
+    pred[0, 0, 1, 4, 0] = float("nan")
+    out = _loss(ignore_nans=True, ensemble_mean=ensemble_mean)(_src(pred), _src(target))
+
+    if ensemble_mean:
+        dropped = target.clone()
+        dropped[0, 0, 0, 4, 0] = float("nan")  # NaN targets are always excluded
+        expected = _loss(ensemble_mean=True)(_src(pred.nan_to_num(0.5)), _src(dropped))
+    else:
+        valid = ~torch.isnan(pred)
+        pointwise = F.binary_cross_entropy(pred.nan_to_num(0.5), target.expand_as(pred), reduction="none")
+        expected = pointwise[valid].mean()
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)
+
+
 def test_unsquashed_and_sum_modes() -> None:
     pred, target = _data(nvars=3)
     loss = _loss()
