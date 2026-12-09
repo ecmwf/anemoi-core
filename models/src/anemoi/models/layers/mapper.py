@@ -681,8 +681,11 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         head_gain: bool, by default False
-            Multiply the head output by exp(clamp(V z, -2, 2)), with z the output of the head LayerNorm and V
-            zero-initialised, to lift the bound that the LayerNorm puts on the output values.
+            If True, the output is (W z + b) * exp(clamp(V z, -2, 2)), with z the output of the final LayerNorm,
+            W and b the final linear layer, and V a second linear layer on z, shared by all nodes and initialised
+            to zero. The model starts unchanged and can learn to scale each output channel by a factor between
+            exp(-2) and exp(2), which depends on the node through z. This raises the maximum output value by up
+            to exp(2).
         """
         super().__init__(
             in_channels_src=in_channels_src,
