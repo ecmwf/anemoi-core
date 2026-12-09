@@ -124,6 +124,10 @@ class TritonConditionalLayerNorm(ConditionalLayerNorm):
         Tensor
             Output tensor.
         """
+        if not torch.cuda.is_available():
+            raise ValueError(
+                "The Triton conditional layer norm is only supported on GPU; use ConditionalLayerNorm on other devices."
+            )
         from anemoi.models.triton.conditional_layer_norm import conditional_layer_norm
 
         amp = torch.is_autocast_enabled(x.device.type)
