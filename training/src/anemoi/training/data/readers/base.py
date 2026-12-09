@@ -25,6 +25,7 @@ from anemoi.training.data.readers.utils import _merge_tendency_statistics
 from anemoi.training.data.readers.utils import _normalize_dataset_config
 from anemoi.training.data.readers.utils import _tendency_statistics
 from anemoi.training.data.readers.utils import _tendency_statistics_by_variable
+from anemoi.training.data.tendency_statistics import load_tendency_statistics
 from anemoi.training.data.usable_indices import ReaderAnchors
 from anemoi.training.data.usable_indices import get_usable_indices
 from anemoi.training.utils.time_indices import TimeIndices
@@ -81,6 +82,7 @@ class BaseAnemoiReader(ABC):
         dataset_config: str | dict,
         start: datetime.datetime | int | None = None,
         end: datetime.datetime | int | None = None,
+        tendency_statistics_file: str | None = None,
     ) -> None:
         """Open the dataset, restricted to ``[start, end]``.
 
@@ -98,6 +100,9 @@ class BaseAnemoiReader(ABC):
             First date to read, or a year. ``None`` keeps the dataset's first date.
         end : datetime.datetime or int, optional
             Last date to read, or a year. ``None`` keeps the dataset's last date.
+        tendency_statistics_file : str, optional
+            ``.npz`` file of tendency statistics (``tendency_statistics_file`` of the dataloader entry) that
+            replaces the dataset's own, the same for every lead time. ``None`` keeps the dataset's own.
 
         Raises
         ------
@@ -106,6 +111,7 @@ class BaseAnemoiReader(ABC):
         """
         source = _normalize_dataset_config(dataset_config)
         self.data = open_dataset(self._open_options(source, start, end))
+        self.tendency_statistics_file = tendency_statistics_file
 
         # lazy init reader group info (will be set by DDPGroupStrategy)
         self.reader_group_rank = 0
@@ -158,7 +164,12 @@ class BaseAnemoiReader(ABC):
         self,
         timestep: int | str | datetime.timedelta,
     ) -> dict | None:
-        """Return dataset tendency statistics at ``timestep``, or ``None`` if the dataset has none."""
+        """Return dataset tendency statistics at ``timestep``, or ``None`` if the dataset has none.
+
+        With a ``tendency_statistics_file`` they come from that file, the same for every ``timestep``.
+        """
+        if self.tendency_statistics_file is not None:
+            return self._file_tendency_statistics
         statistics = _tendency_statistics(self.data, timestep)
         if statistics is not None:
             return statistics
@@ -171,6 +182,12 @@ class BaseAnemoiReader(ABC):
             self.statistics,
             _tendency_statistics_by_variable(self.data, timestep),
         )
+
+    @cached_property
+    def _file_tendency_statistics(self) -> dict:
+        """The statistics of ``tendency_statistics_file``, ordered like the dataset's variables."""
+        variables = sorted(self.name_to_index, key=self.name_to_index.get)
+        return load_tendency_statistics(self.tendency_statistics_file, variables)
 
     @property
     @abstractmethod
