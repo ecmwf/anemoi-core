@@ -20,8 +20,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from anemoi.models.distributed.graph import gather_tensor
-from anemoi.models.distributed.graph import shard_tensor
+from anemoi.models.distributed.graph import gather_tensor, shard_tensor
 from anemoi.models.distributed.shapes import check_shard_sizes_match_group
 
 

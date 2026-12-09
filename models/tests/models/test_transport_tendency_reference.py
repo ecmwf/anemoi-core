@@ -19,11 +19,9 @@ output step is taken against the ``lres`` input at the same time.
 import numpy as np
 import pytest
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
-from anemoi.models.data import Batch
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Batch, TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec

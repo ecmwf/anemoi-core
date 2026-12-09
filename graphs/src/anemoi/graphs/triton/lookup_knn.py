@@ -20,12 +20,13 @@ formula in torch for the CPU path. ``test_lookup_knn.py`` asserts that the two a
 
 import torch
 
-from anemoi.graphs.triton._compat import HAS_TRITON  # noqa: F401 - re-exported, used by lookup_knn
-from anemoi.graphs.triton._compat import libdevice
-from anemoi.graphs.triton._compat import tl
-from anemoi.graphs.triton._compat import triton
-from anemoi.graphs.triton.topk import topk_init
-from anemoi.graphs.triton.topk import topk_insert
+from anemoi.graphs.triton._compat import (
+    HAS_TRITON,  # noqa: F401 - re-exported, used by lookup_knn
+    libdevice,
+    tl,
+    triton,
+)
+from anemoi.graphs.triton.topk import topk_init, topk_insert
 
 
 @triton.jit

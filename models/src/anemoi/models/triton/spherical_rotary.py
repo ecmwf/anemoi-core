@@ -20,8 +20,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from anemoi.models.triton.neighbourhood_common import _needs_wide
-from anemoi.models.triton.neighbourhood_common import _rows
+from anemoi.models.triton.neighbourhood_common import _needs_wide, _rows
 
 
 @triton.jit

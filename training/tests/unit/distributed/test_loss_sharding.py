@@ -24,14 +24,15 @@ from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data.sources.base import Source
 from anemoi.models.distributed.shapes import get_shard_sizes
-from anemoi.training.losses import CRPS
-from anemoi.training.losses import GraphEdgeCRPSLoss
-from anemoi.training.losses import GraphEdgeEnergyScoreLoss
-from anemoi.training.losses import GraphEnergyScoreLoss
-from anemoi.training.losses import GraphVariogramScoreLoss
-from anemoi.training.losses import MultiscaleLossWrapper
-from anemoi.training.losses.base import BaseLoss
-from anemoi.training.losses.base import CheckpointedLoss
+from anemoi.training.losses import (
+    CRPS,
+    GraphEdgeCRPSLoss,
+    GraphEdgeEnergyScoreLoss,
+    GraphEnergyScoreLoss,
+    GraphVariogramScoreLoss,
+    MultiscaleLossWrapper,
+)
+from anemoi.training.losses.base import BaseLoss, CheckpointedLoss
 from anemoi.training.utils.enums import TensorDim
 
 # 13 grid points do not split evenly over 2 or 3 ranks.

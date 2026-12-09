@@ -14,13 +14,17 @@ import numpy as np
 import pytest
 import torch
 
-from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.layers.reduced_grid import ReducedGridCrossNeighbourhoodMask
-from anemoi.models.layers.reduced_grid import ReducedGridNeighbourhoodMask
-from anemoi.models.layers.reduced_grid import matching_position
-from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridAttentionWrapper
-from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
-from anemoi.models.layers.reduced_grid_neighbourhood import check_every_key_attended
+from anemoi.models.layers.reduced_grid import (
+    ReducedGrid,
+    ReducedGridCrossNeighbourhoodMask,
+    ReducedGridNeighbourhoodMask,
+    matching_position,
+)
+from anemoi.models.layers.reduced_grid_neighbourhood import (
+    ReducedGridAttentionWrapper,
+    ReducedGridNeighbourhood,
+    check_every_key_attended,
+)
 
 KERNEL_SIZE = (5, 7)
 

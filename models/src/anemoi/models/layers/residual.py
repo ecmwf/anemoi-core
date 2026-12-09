@@ -8,29 +8,26 @@
 # nor does it submit to any jurisdiction.
 
 
-from abc import ABC
-from abc import abstractmethod
-from typing import Literal
-from typing import Optional
+from abc import ABC, abstractmethod
+from typing import Literal, Optional
 
 import einops
 import numpy as np
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.distributed.distributed_c10d import ProcessGroup
 from torch.nn import Parameter
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.projection_helpers import DEFAULT_EDGE_WEIGHT_ATTRIBUTE
 from anemoi.models.distributed.balanced_partition import get_partition_range
 from anemoi.models.distributed.graph import all_to_all_transpose
-from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.distributed.shapes import ShardSizes, get_shard_sizes
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
 from anemoi.models.layers.sparse_projector import SparseProjector
-from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform
-from anemoi.models.layers.spectral_helpers import SphericalHarmonicTransform
-from anemoi.models.layers.spectral_transforms import InverseOctahedralSHT
-from anemoi.models.layers.spectral_transforms import InverseRegularSHT
+from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform, SphericalHarmonicTransform
+from anemoi.models.layers.spectral_transforms import InverseOctahedralSHT, InverseRegularSHT
 
 
 class BaseResidualConnection(nn.Module, ABC):
@@ -606,17 +603,23 @@ class SpectralOrnsteinConnection(BaseResidualConnection):
         x_skip = x_skip * (1 - f.unsqueeze(-1))
         return walias * x + (1 - walias) * self.x_isht(x_skip)
 
-    def _apply_truncation(self, x_last: torch.Tensor, grid_shard_sizes=None, model_comm_group=None) -> torch.Tensor:
-        channel_shard_sizes = get_shard_sizes(x_last, -1, model_comm_group)
+    def _apply_truncation(
+        self,
+        x_last: torch.Tensor,
+        grid_shard_sizes: ShardSizes = None,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> torch.Tensor:
         local_vars = slice(None)  # every rank filters every variable unless the grid is split up
         if grid_shard_sizes is not None:
             # The forward transform needs every latitude ring, so hand each rank a few whole
             # variables on the full grid instead of every variable on a piece of the grid.
-            assert min(channel_shard_sizes) > 0, (
-                f"Cannot spread {x_last.shape[-1]} truncated variables over "
-                f"{len(channel_shard_sizes)} model-parallel ranks; each rank needs at least one. "
-                "Lower num_gpus_per_model or shorten skip_truncate_variables."
-            )
+            channel_shard_sizes = get_shard_sizes(x_last, -1, model_comm_group)
+            if min(channel_shard_sizes) == 0:
+                raise ValueError(
+                    f"Cannot spread {x_last.shape[-1]} truncated variables over "
+                    f"{len(channel_shard_sizes)} model-parallel ranks; each rank needs at least one. "
+                    "Lower num_gpus_per_model or shorten skip_truncate_variables."
+                )
             x_last = all_to_all_transpose(x_last, -1, channel_shard_sizes, -2, grid_shard_sizes, model_comm_group)
             local_vars = slice(*get_partition_range(channel_shard_sizes, dist.get_rank(group=model_comm_group)))
 
@@ -629,7 +632,12 @@ class SpectralOrnsteinConnection(BaseResidualConnection):
 
         return x_last
 
-    def _learnable(self, x_last: torch.Tensor, grid_shard_sizes=None, model_comm_group=None) -> torch.Tensor:
+    def _learnable(
+        self,
+        x_last: torch.Tensor,
+        grid_shard_sizes: ShardSizes = None,
+        model_comm_group: ProcessGroup | None = None,
+    ) -> torch.Tensor:
         if self.truncate:
             truncated = self._apply_truncation(
                 x_last[..., self._truncation_input_idx],

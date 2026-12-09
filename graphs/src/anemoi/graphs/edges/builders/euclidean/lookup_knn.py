@@ -265,8 +265,7 @@ class LookupKNN:
         returned, and less than RADIUS_BUCKET^2 times as many as needed. The float64 distances then keep, per cell,
         exactly the points within its own bound.
         """
-        from torch_geometric.nn import knn
-        from torch_geometric.nn import radius
+        from torch_geometric.nn import knn, radius
 
         n = centre.shape[0]
         c32 = centre.float().contiguous()
