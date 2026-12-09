@@ -9,9 +9,16 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Union
 
+import torch
 from torch import Size, Tensor, nn
+
+LOGGER = logging.getLogger(__name__)
+
+# Set to True after the first warning about the PyTorch fallback, so that the log shows it only once.
+_TRITON_FALLBACK_WARNED = False
 
 
 class AutocastLayerNorm(nn.LayerNorm):
@@ -90,3 +97,74 @@ class ConditionalLayerNorm(nn.Module):
         out = self.norm(x)
         out = out * (scale + 1.0) + bias
         return out.type_as(x) if self.autocast else out
+
+
+class TritonConditionalLayerNorm(ConditionalLayerNorm):
+    """Conditional Layer Normalization computed by fused Triton kernels on the GPU.
+
+    x_norm = (1 + a(u)) * (x - mean) / sqrt(var + eps) + b(u)
+
+    Same parameters, results and result types as :class:`ConditionalLayerNorm`, so trained weights
+    fit either class; this one needs GPU tensors and no ``torch.compile``. The kernels are in
+    :mod:`anemoi.models.triton.conditional_layer_norm`.
+
+    If Triton or a GPU is not available, or if the input is not on a GPU, the layer uses the
+    PyTorch code of :class:`ConditionalLayerNorm` and writes a warning to the log one time. Thus,
+    you can run inference with a model that was trained with this layer on a system without Triton.
+    """
+
+    def forward(self, x: Tensor, cond: Tensor) -> Tensor:
+        """Conditional Layer Normalization.
+
+        Under autocast, ``nn.Linear`` multiplies in the autocast type and layer norm returns float32,
+        and the result types follow from that as in :class:`ConditionalLayerNorm`; float64 tensors
+        are left as they are.
+
+        Parameters
+        ----------
+        x : Tensor
+            Input tensor to be normalized.
+        cond : Tensor
+            Conditioning tensor used to modulate the normalization.
+
+        Returns
+        -------
+        Tensor
+            Output tensor.
+        """
+        from anemoi.models.triton.utils import is_triton_available
+
+        if not (x.is_cuda and is_triton_available()):
+            global _TRITON_FALLBACK_WARNED
+            if not _TRITON_FALLBACK_WARNED:
+                LOGGER.warning(
+                    "TritonConditionalLayerNorm needs Triton and a GPU tensor, but Triton or a GPU is not "
+                    "available or the input is on device '%s'. The layer uses the PyTorch implementation of "
+                    "ConditionalLayerNorm instead. The results are the same to within rounding, but slower.",
+                    x.device,
+                )
+                _TRITON_FALLBACK_WARNED = True
+            return super().forward(x, cond)
+        from anemoi.models.triton.conditional_layer_norm import conditional_layer_norm
+
+        amp = torch.is_autocast_enabled(x.device.type)
+        weight_dtype = self.scale.weight.dtype
+        matmul_dtype = weight_dtype
+        if amp and weight_dtype != torch.float64:
+            matmul_dtype = torch.get_autocast_dtype(x.device.type)
+        if self.autocast:
+            out_dtype = x.dtype
+        else:
+            norm_dtype = torch.float32 if amp and x.dtype != torch.float64 else x.dtype
+            out_dtype = torch.promote_types(norm_dtype, matmul_dtype)
+        return conditional_layer_norm(
+            x,
+            cond,
+            self.scale.weight,
+            self.scale.bias,
+            self.bias.weight,
+            self.bias.bias,
+            self.norm.eps,
+            out_dtype,
+            matmul_dtype,
+        )
