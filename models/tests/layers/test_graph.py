@@ -16,9 +16,7 @@ import torch
 from torch import nn
 from torch_geometric.data import HeteroData
 
-from anemoi.models.layers.graph import NodeTrainableParameters
-from anemoi.models.layers.graph import StaticGraphGeometry
-from anemoi.models.layers.graph import TrainableTensor
+from anemoi.models.layers.graph import NodeTrainableParameters, StaticGraphGeometry, TrainableTensor
 
 
 class TestTrainableTensor:

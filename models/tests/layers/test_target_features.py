@@ -9,23 +9,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from dataclasses import field
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import Tensor
 
-from anemoi.models.data import FlatSource
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import FlatSource, TensorLayout
 from anemoi.models.data.sources.gridded import GriddedSource
-from anemoi.models.models.target_features import TARGET_FEATURE_REGISTRY
-from anemoi.models.models.target_features import CompositeTargetFeature
-from anemoi.models.models.target_features import DecodingTargetFeature
-from anemoi.models.models.target_features import create_decoding_target_features
-from anemoi.models.models.target_features import register_target_feature
+from anemoi.models.models.target_features import (
+    TARGET_FEATURE_REGISTRY,
+    CompositeTargetFeature,
+    DecodingTargetFeature,
+    create_decoding_target_features,
+    register_target_feature,
+)
 
 
 @dataclass

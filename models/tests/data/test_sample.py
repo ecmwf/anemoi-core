@@ -13,17 +13,10 @@ import numpy as np
 import pytest
 import torch
 
-from anemoi.models.data import Batch
-from anemoi.models.data import GriddedSample
-from anemoi.models.data import TabularSample
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Batch, GriddedSample, TabularSample, TensorLayout
 from anemoi.models.data.sample import sample_registry
-from anemoi.models.data.sources import GriddedTemplate
-from anemoi.models.data.sources import TabularTemplate
-from tests.sample_builders import gridded_sample
-from tests.sample_builders import latitudes
-from tests.sample_builders import longitudes
-from tests.sample_builders import tabular_sample
+from anemoi.models.data.sources import GriddedTemplate, TabularTemplate
+from tests.sample_builders import gridded_sample, latitudes, longitudes, tabular_sample
 
 # The validation tests below match messages that name these sizes ("3 coordinates",
 # "2 variables", "extend past the 3 points"), so the samples here pin them.
