@@ -78,7 +78,7 @@ training:
         losses:
         - _target_: anemoi.training.losses.MultiscaleLossWrapper
           ignore_nans: True
-          # 64 neighbours, as pyg-lib's KNN on the GPU allows at most 100
+          # smoothing over a neighbour list of 64 neighbours built from the graph
           multiscale_config: {num_nearest_neighbours: 64, sigmas: [0.0471, 0.0236, 0.0118]}  # null = single scale, no smoothing
           weights: [1.0, 1.0, 1.0, 4.0]
           per_scale_loss:

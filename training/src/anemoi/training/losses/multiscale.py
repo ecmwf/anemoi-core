@@ -142,8 +142,8 @@ class MultiscaleLossWrapper(BaseLossWrapper):
             set to 0 before smoothing, and the targets are set back to NaN in every scale
             afterwards, so the per-scale loss masks only the original NaN points.
         checkpoint_scales : bool
-            Recompute each scale in the backward pass instead of keeping it. The memory no longer
-            grows with the number of scales, at the cost of extra smoothing passes.
+            Recompute each scale in the backward pass instead of keeping it. This keeps the memory
+            independent of the number of scales, at the cost of extra smoothing passes.
         loss_matrices_path : Path | str | None
             Deprecated.  Pass inside *multiscale_config* instead.
         loss_matrices : list[Path | str] | None

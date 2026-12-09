@@ -405,8 +405,8 @@ than twice the widest ``sigma``.
 device, mainly for CPU tests).
 
 ``checkpoint_scales: True`` recomputes each scale in the backward pass instead
-of keeping it, so the memory no longer grows with the number of scales, at the
-cost of extra smoothing passes. This works in both modes. Whether it pays off
+of keeping it, which keeps the memory independent of the number of scales, at
+the cost of extra smoothing passes. This works in both modes. Whether it pays off
 depends on the grid, the ensemble size and the number of scales, so measure it
 for your setup. Turning it on together with ``gradient_checkpointing`` on
 ``per_scale_loss`` is not recommended: that checkpoint keeps the smoothed
