@@ -251,7 +251,10 @@ def test_offsets_beyond_32_bits():
     assert err < 2**-8, f"error {err:.2e}"
 
 
-def test_needs_gpu_tensors():
-    layer = TritonConditionalLayerNorm(8, 2)
-    with pytest.raises(ValueError, match="GPU"):
-        layer(torch.randn(3, 8), torch.randn(3, 2))
+def test_cpu_tensors_use_pytorch_fallback():
+    """For CPU tensors the layer uses the PyTorch code of ConditionalLayerNorm."""
+    layer = TritonConditionalLayerNorm(8, 2, zero_init=False)
+    reference = ConditionalLayerNorm(8, 2, zero_init=False)
+    reference.load_state_dict(layer.state_dict())
+    x, cond = torch.randn(3, 8), torch.randn(3, 2)
+    torch.testing.assert_close(layer(x, cond), reference(x, cond), rtol=0, atol=0)
