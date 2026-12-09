@@ -25,8 +25,7 @@ from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data.sources.base import Source
 from anemoi.training.losses import EnergyScoreLoss
-from anemoi.training.utils.enums import EnergyScoreDimension
-from anemoi.training.utils.enums import TensorDim
+from anemoi.training.utils.enums import EnergyScoreDimension, TensorDim
 
 GRID_SHARD_SIZES = [3, 2]
 RANK_STACK_DUMP_SECONDS = 60

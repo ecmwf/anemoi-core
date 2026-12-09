@@ -14,13 +14,11 @@ import math
 import pytest
 import torch
 
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import GraphShardInfo
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo
 from anemoi.models.layers.mapper import TransformerForwardMapper
 from anemoi.models.layers.processor import TransformerProcessor
 from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridAttentionWrapper
-from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
+from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridAttentionWrapper, ReducedGridNeighbourhood
 from anemoi.models.layers.utils import load_layer_kernels
 
 pytestmark = [

@@ -15,10 +15,8 @@ from torch.nn import functional as F
 
 from anemoi.models.layers import padded_fft as padded_fft_module
 from anemoi.models.layers.padded_fft import PaddedFFT
-from anemoi.models.layers.ring_fft import GraphedRingFFT
-from anemoi.models.layers.ring_fft import NativeRingFFT
-from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform
-from anemoi.models.layers.spectral_helpers import SphericalHarmonicTransform
+from anemoi.models.layers.ring_fft import GraphedRingFFT, NativeRingFFT
+from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform, SphericalHarmonicTransform
 
 
 @pytest.fixture(params=["cpu", "cuda"])

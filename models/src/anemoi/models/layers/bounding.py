@@ -9,10 +9,8 @@
 
 from __future__ import annotations
 
-from abc import ABC
-from abc import abstractmethod
-from typing import TYPE_CHECKING
-from typing import Any
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any
 
 import torch
 from hydra.utils import instantiate
@@ -20,10 +18,12 @@ from torch import nn
 
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.activations import leaky_hardtanh
-from anemoi.models.preprocessing.normalization import check_normalization_method
-from anemoi.models.preprocessing.normalization import missing_statistics
-from anemoi.models.preprocessing.normalization import normalize_value
-from anemoi.models.preprocessing.normalization import remapped_statistics
+from anemoi.models.preprocessing.normalization import (
+    check_normalization_method,
+    missing_statistics,
+    normalize_value,
+    remapped_statistics,
+)
 
 if TYPE_CHECKING:
     from anemoi.models.data import Source

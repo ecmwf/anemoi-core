@@ -18,9 +18,7 @@ from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.layers.attention import MultiHeadCrossAttention
 from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
-from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
-from anemoi.models.layers.spherical_rotary import apply_rotary
-from anemoi.models.layers.spherical_rotary import rotary_angles
+from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding, apply_rotary, rotary_angles
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.models.triton import spherical_rotary as rotary_kernel
 from anemoi.models.triton.spherical_rotary import spherical_rotary

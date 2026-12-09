@@ -14,9 +14,7 @@ import pytest
 import torch
 
 from anemoi.graphs.edges.builders.euclidean import lookup_knn as lk
-from anemoi.graphs.edges.builders.euclidean.lookup_knn import LookupKNN
-from anemoi.graphs.edges.builders.euclidean.lookup_knn import LookupKNNNotSupported
-from anemoi.graphs.edges.builders.euclidean.lookup_knn import mean_spacing_deg
+from anemoi.graphs.edges.builders.euclidean.lookup_knn import LookupKNN, LookupKNNNotSupported, mean_spacing_deg
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 

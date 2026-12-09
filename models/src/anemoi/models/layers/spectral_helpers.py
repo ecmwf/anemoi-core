@@ -16,11 +16,8 @@ import torch
 from torch import Tensor
 from torch.nn import Module
 
-from anemoi.models.layers.ring_fft import FFTBackend
-from anemoi.models.layers.ring_fft import shared_ring_fft
-from anemoi.models.layers.ring_fft import validate_fft_options
-from anemoi.models.layers.ring_fft_base import at_least_float32
-from anemoi.models.layers.ring_fft_base import empty_transform
+from anemoi.models.layers.ring_fft import FFTBackend, shared_ring_fft, validate_fft_options
+from anemoi.models.layers.ring_fft_base import at_least_float32, empty_transform
 
 LOGGER = logging.getLogger(__name__)
 

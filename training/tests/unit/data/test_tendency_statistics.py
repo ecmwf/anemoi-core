@@ -12,9 +12,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from anemoi.training.data.tendency_statistics import TENDENCY_STATISTICS_KEYS
-from anemoi.training.data.tendency_statistics import check_tendency_reference
-from anemoi.training.data.tendency_statistics import load_tendency_statistics
+from anemoi.training.data.tendency_statistics import (
+    TENDENCY_STATISTICS_KEYS,
+    check_tendency_reference,
+    load_tendency_statistics,
+)
 
 
 def _write(path: Path, values: dict[str, dict[str, float]]) -> str:
