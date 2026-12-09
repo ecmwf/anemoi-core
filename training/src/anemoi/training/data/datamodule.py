@@ -24,7 +24,7 @@ from anemoi.models.utils.config import get_multiple_datasets_config
 from anemoi.training.data.loading import DataLoadingPolicy
 from anemoi.training.data.multidataset import MultiDataset
 from anemoi.training.data.readers import create_reader
-from anemoi.training.data.relative_time_indices import compute_relative_date_indices
+from anemoi.training.data.relative_time_indices import compute_relative_date_indices, log_window_overlaps
 from anemoi.training.schemas.base_schema import BaseSchema
 from anemoi.training.tasks.base import BaseTask
 from anemoi.training.utils.seeding import SeedContext, derive_seed, get_base_seed
@@ -82,10 +82,9 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
         ``tendency_statistics_file``, which is recorded under ``"file"`` so that the training module can
         check that a dataset with a tendency reference from another dataset uses one.
         """
-        lead_times = [frequency_to_string(step) for step in self.task.get_output_offsets()]
-
         stats_by_dataset: dict[str, dict | None] = {}
         for dataset_name, reader in self.ds_train.data_readers.items():
+            lead_times = [frequency_to_string(step) for step in self.task.get_output_offsets(dataset_name=dataset_name)]
             stats_by_lead = {lead_time: reader.statistics_tendencies(lead_time) for lead_time in lead_times}
             if all(stats is None for stats in stats_by_lead.values()):
                 stats_by_dataset[dataset_name] = None
@@ -148,6 +147,8 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
     ) -> MultiDataset:
         data_readers = {name: create_reader(data_reader) for name, data_reader in config.items()}
         relative_date_indices = compute_relative_date_indices(self.task, data_readers, mode=label)
+        if label == "training":
+            log_window_overlaps(self.task, data_readers)
         dataset_options = {}
         dataloader_config = getattr(getattr(self, "config", None), "dataloader", {})
         if dataloader_config.get("fake_dataloading", False):

@@ -45,8 +45,9 @@ class SpatialDownscaler(BaseSingleStepTask):
         super().__init__(input_offsets=offsets, output_offsets=offsets)
         self._plot_adapter = SpatialDownscalerPlotAdapter(self)
 
-    def _get_timestep_for_metadata(self) -> str:
+    def _get_timestep_for_metadata(self, dataset_name: str | None = None) -> str:
         """Zero, as for any task whose outputs are valid at the times of its inputs; see :meth:`fill_metadata`."""
+        del dataset_name
         return "0H"
 
     def fill_metadata(self, md_dict: dict) -> None:

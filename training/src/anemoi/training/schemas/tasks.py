@@ -43,15 +43,24 @@ class ForecasterSchema(BaseModel):
     "The val loss is averaged over the training rollout only."
 
 
+class DatasetOffsetsSchema(BaseModel):
+    """Time offsets that differ per dataset."""
+
+    default: list[str] | None = Field(default=None, example=["-6H", "0H"])
+    "Offsets of the datasets not listed in ``datasets``, as duration strings."
+    datasets: dict[str, list[str]] = Field(default_factory=dict, example={"era6h": ["-6H", "0H"]})
+    "Offsets of each listed dataset, as duration strings."
+
+
 class OffsetForecasterSchema(BaseModel):
     """Configuration for the offset-based forecasting task."""
 
     target_: Literal["anemoi.training.tasks.OffsetForecaster"] = Field(..., alias="_target_")
     "Task class path for the offset-based forecasting task."
-    input_offsets: list[str] = Field(example=["-6H", "0H"], min_length=1)
-    "Input time offsets as duration strings."
-    output_offsets: list[str] = Field(example=["6H"], min_length=1)
-    "Output time offsets as duration strings."
+    input_offsets: Annotated[list[str], Field(min_length=1)] | DatasetOffsetsSchema = Field(example=["-6H", "0H"])
+    "Input time offsets as duration strings: one list for every dataset, or per dataset."
+    output_offsets: Annotated[list[str], Field(min_length=1)] | DatasetOffsetsSchema = Field(example=["6H"])
+    "Output time offsets as duration strings: one list for every dataset, or per dataset."
     rollout_shift: str = Field(default="default", example="6H")
     "Time shift applied to the offsets between rollout steps. 'default' infers the largest valid shift."
     rollout: RolloutSchema = Field(...)

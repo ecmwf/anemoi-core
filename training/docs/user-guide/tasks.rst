@@ -50,7 +50,8 @@ The five built-in tasks are:
    An experimental generalization of ``Forecaster`` where inputs and
    outputs are specified directly as time offsets relative to the start
    of the forecast, allowing irregular time intervals. The latest input
-   offset must be ``0H``.
+   offset must be ``0H``. The offsets can also differ per dataset, see
+   :ref:`multi-frequency-datasets`.
 
    .. code:: yaml
 
@@ -98,6 +99,148 @@ The five built-in tasks are:
         _target_: anemoi.training.tasks.Autoencoder
 
 For the full API reference, see :doc:`../modules/tasks`.
+
+.. _multi-frequency-datasets:
+
+**********************************
+ Datasets at different frequencies
+**********************************
+
+``OffsetForecaster`` can give each dataset its own input and output
+offsets, so datasets with different time steps train together without
+being resampled. Each dataset is read at its own frequency, set in the
+dataloader; its offsets must be multiples of that frequency.
+
+.. code:: yaml
+
+   dataloader:
+     training:
+       datasets:
+         era6h:
+           dataset_config: {dataset: ..., frequency: 6h}
+         sl1h:
+           dataset_config: {dataset: ..., frequency: 1h}
+
+   task:
+     _target_: anemoi.training.tasks.OffsetForecaster
+     input_offsets:
+       default: ["-6H", "0H"]       # optional: for the datasets not listed
+       datasets:
+         sl1h: ["-5H", "-4H", "-3H", "-2H", "-1H", "0H"]
+     output_offsets:
+       datasets:
+         era6h: ["6H"]
+         sl1h: ["1H", "2H", "3H", "4H", "5H", "6H"]
+     rollout_shift: default         # the largest shift valid for every dataset: 6H here
+
+The list form (``input_offsets: ["-6H", "0H"]``) still applies the same
+offsets to every dataset. With a mapping, a dataset that is listed
+nowhere takes the ``default`` lists; without a ``default``, it has no
+offsets there. The task refuses offsets for a dataset the dataloader
+does not read.
+
+All offsets are measured from the same reference time t0, the forecast
+initialisation time. Samples are drawn only at times when every dataset
+has data, so a fine dataset is sampled at the coarse dataset's times.
+
+Rules
+=====
+
+-  Some dataset has an input at ``0H``. A predicted dataset has no
+   inputs after ``0H``, and its outputs come after all of its inputs.
+-  ``rollout_shift`` is shared by all datasets. It must be valid for
+   each of them. For a predicted dataset, every input must land on an
+   input or an output of the same dataset after one shift, and the
+   outputs of consecutive rollout steps must not overlap. An input-only
+   dataset reads the inputs it lacks from the data, so they must all
+   come after its current inputs.
+
+Dataset roles
+=============
+
+**Predicted** (inputs and outputs)
+   The model encodes the inputs and predicts the outputs, which are
+   scored by the loss. During rollout the next inputs are taken from
+   the predictions.
+
+**Input-only, or forcing** (inputs, no outputs)
+   Leave the dataset out of ``output_offsets`` (or give it ``[]``). It
+   may have inputs after ``0H``, for example future forcing. During
+   rollout its next inputs are read from the data: windows the dataset
+   already holds are reused, the others are loaded. With rollout 1 no
+   extra data is loaded. The model must not decode it (training stops
+   with an error if a decoder lists it), and it gets no loss. For example,
+   an ocean model forced by the atmosphere:
+
+   .. code:: yaml
+
+      task:
+        _target_: anemoi.training.tasks.OffsetForecaster
+        input_offsets:
+          datasets:
+            atmo: ["0H", "+6H", "+12H"]
+            ocean: ["-12H", "0H"]
+        output_offsets:
+          datasets:
+            ocean: ["+12H"]
+
+   The shift is 12 h. After a step, ``atmo`` needs ``[12H, 18H, 24H]``:
+   ``12H`` is reused and ``18H`` and ``24H`` are read from the data.
+
+**Target-only** (outputs used only in the loss)
+   Every dataset the model decodes needs at least one input step, even
+   if the model never reads it. Give the dataset one input step and no
+   encoder:
+
+   -  Put the input step at ``max(outputs) - rollout_shift``, which must
+      not be after ``0H``. This keeps the shift valid. For hourly
+      precipitation at ``["1H", ..., "6H"]`` with a 6 h shift, use
+      ``["0H"]``.
+   -  Leave the dataset out of every encoder's ``source_datasets``.
+   -  Give its decoder target node features that do not read the input,
+      such as ``coordinates``, ``target_forcings`` or
+      ``trainable_parameters``. ``encoded_data`` is refused for a
+      dataset without an encoder. ``forcings`` and ``prognostics`` would
+      read the input step, so it would not be unused any more.
+   -  Do not configure a residual connection for it: there is no
+      encoded input to take the skip from, so it would not be applied
+      (training logs a warning).
+
+   The input step is loaded and carried through the rollout. The
+   inference metadata lists it as an input.
+
+   .. code:: yaml
+
+      task:
+        input_offsets:
+          datasets:
+            era6h: ["-6H", "0H"]
+            precip1h: ["0H"]           # unused by the model
+        output_offsets:
+          datasets:
+            era6h: ["6H"]
+            precip1h: ["1H", "2H", "3H", "4H", "5H", "6H"]
+      model:                           # excerpt
+        encoders:
+          global:
+            source_datasets: ["era6h"]
+        decoders:
+          global:
+            target_datasets: ["era6h"]
+          precip:
+            target_datasets: ["precip1h"]
+            target_node_features: ["coordinates", "target_forcings"]
+
+Observations (tabular datasets)
+===============================
+
+Tabular datasets take the same offsets. The dataloader's ``frequency``
+and ``window`` (for example ``1h`` and ``(-1h,0]``) set what one step
+holds: offset ``o`` reads the window ending at ``t0 + o``, and each
+observation keeps its time measured from t0. Windows may be longer than
+the frequency, so an input window may overlap an output window, for
+example ``window: (-6h,+3h]`` with input ``0H`` and output ``6H``. This
+is allowed, and logged at INFO with the size of the overlap.
 
 ************************
  Writing a custom task

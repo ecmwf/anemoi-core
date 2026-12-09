@@ -191,6 +191,67 @@ def multidatasets_config(
 
 
 @pytest.fixture
+def multidatasets_forcing_config(
+    multidatasets_config: tuple[DictConfig, list[str]],
+) -> tuple[DictConfig, list[str]]:
+    """Two datasets at different frequencies, one of them input-only forcing that reaches past t0.
+
+    Mirrors an ocean model forced by the atmosphere: 'era5', read 12-hourly, is predicted from
+    [-12h, 0h] to +12h; 'cerra', read 6-hourly, is forcing at [0h, +6h, +12h] and is not decoded.
+    """
+    cfg, urls = multidatasets_config
+    cfg.task = OmegaConf.create(
+        {
+            "_target_": "anemoi.training.tasks.OffsetForecaster",
+            "input_offsets": {"datasets": {"era5": ["-12H", "0H"], "cerra": ["0H", "+6H", "+12H"]}},
+            "output_offsets": {"datasets": {"era5": ["+12H"]}},
+            "rollout_shift": "default",
+            "rollout": {"start": 2, "epoch_increment": 0, "maximum": 2},
+            "validation_rollout": None,
+        },
+    )
+    for split in ("training", "validation", "test"):
+        cfg.dataloader[split].datasets.era5.dataset_config.frequency = "12h"
+        cfg.dataloader[split].datasets.cerra.dataset_config.frequency = "6h"
+    del cfg.model.decoders.regional
+    # The template is resolved already, so each plot callback holds its own copy of the list.
+    cfg.diagnostics.plot.datasets_to_plot = ["era5"]
+    for callback in cfg.diagnostics.plot.callbacks:
+        if "dataset_names" in callback:
+            callback.dataset_names = ["era5"]
+    return cfg, urls
+
+
+@pytest.fixture
+def multidatasets_target_only_config(
+    multidatasets_config: tuple[DictConfig, list[str]],
+) -> tuple[DictConfig, list[str]]:
+    """Two datasets at different frequencies, one of them a target-only head the model only decodes.
+
+    'era5', read 12-hourly, is predicted from [-12h, 0h] to +12h; 'cerra', read 6-hourly, is predicted
+    at [+6h, +12h] from one input step at 0h that no encoder reads (target-only).
+    """
+    cfg, urls = multidatasets_config
+    cfg.task = OmegaConf.create(
+        {
+            "_target_": "anemoi.training.tasks.OffsetForecaster",
+            "input_offsets": {"datasets": {"era5": ["-12H", "0H"], "cerra": ["0H"]}},
+            "output_offsets": {"datasets": {"era5": ["+12H"], "cerra": ["+6H", "+12H"]}},
+            "rollout_shift": "default",
+            "rollout": {"start": 2, "epoch_increment": 0, "maximum": 2},
+            "validation_rollout": None,
+        },
+    )
+    for split in ("training", "validation", "test"):
+        cfg.dataloader[split].datasets.era5.dataset_config.frequency = "12h"
+        cfg.dataloader[split].datasets.cerra.dataset_config.frequency = "6h"
+    del cfg.model.encoders.regional
+    cfg.model.decoders.regional.target_node_features = ["coordinates", "target_forcings"]
+    del cfg.model.residual.datasets.cerra
+    return cfg, urls
+
+
+@pytest.fixture
 def multidomain_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,

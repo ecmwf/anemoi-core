@@ -42,7 +42,7 @@ from anemoi.training.losses import CombinedLoss, LossGradientScaler, MAELoss, MS
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.multiscale import MultiscaleLossWrapper
 from anemoi.training.losses.scalers.base_scaler import BaseUpdatingScaler
-from anemoi.training.tasks import Autoencoder, Forecaster, TemporalDownscaler
+from anemoi.training.tasks import Autoencoder, Forecaster, OffsetForecaster, TemporalDownscaler
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.methods.edm_diffusion import EDMDiffusionTransportObjective
 from anemoi.training.train.methods.ensemble import EnsembleTraining
@@ -3468,3 +3468,38 @@ def test_transport_training_takes_the_objective_from_the_model(
     module.model = SimpleNamespace(model=SimpleNamespace(transport_model_objective=model_objective))
 
     assert module._get_transport_objective_cls() is objective_cls
+
+
+def _ocean_module(decoded: list[str]) -> SimpleNamespace:
+    """A module stub with an ocean dataset forced by an input-only atmosphere."""
+    task = OffsetForecaster(
+        input_offsets={"datasets": {"atmo": ["0H", "6H", "12H"], "ocean": ["-12H", "0H"]}},
+        output_offsets={"datasets": {"ocean": ["12H"]}},
+    )
+    model = SimpleNamespace(model=SimpleNamespace(target_datasets=decoded))
+    return SimpleNamespace(task=task, model=model, dataset_names=["atmo", "ocean"])
+
+
+def test_input_only_dataset_must_not_be_decoded() -> None:
+    """A dataset the task gives no outputs is forcing: the model must not decode it."""
+    BaseTrainingModule._check_input_only_datasets(_ocean_module(decoded=["ocean"]))
+
+    with pytest.raises(ValueError, match=r"\['atmo'\] are input-only"):
+        BaseTrainingModule._check_input_only_datasets(_ocean_module(decoded=["atmo", "ocean"]))
+
+
+@pytest.mark.parametrize(("encoded", "warned"), [(["era", "precip"], False), (["era"], True)])
+def test_residual_on_a_dataset_without_encoder_is_reported(
+    caplog: pytest.LogCaptureFixture,
+    encoded: list[str],
+    warned: bool,
+) -> None:
+    """A residual connection is built from the encoded input, so one without an encoder is never applied."""
+    model = SimpleNamespace(
+        model=SimpleNamespace(residual={"era": object(), "precip": object()}, dataset2encoder=dict.fromkeys(encoded)),
+    )
+
+    with caplog.at_level("WARNING", logger="anemoi.training.train.methods.base"):
+        BaseTrainingModule._warn_residuals_without_encoder(SimpleNamespace(model=model))
+
+    assert ("['precip'], which no encoder reads" in caplog.text) is warned

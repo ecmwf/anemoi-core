@@ -51,6 +51,7 @@ class TemporalDownscaler(BaseSingleStepTask):
         super().__init__(input_offsets=input_offsets, output_offsets=output_offsets)
         self._plot_adapter = TemporalDownscalerPlotAdapter(self)
 
-    def _get_timestep_for_metadata(self) -> str:
+    def _get_timestep_for_metadata(self, dataset_name: str | None = None) -> str:
         """Get the timestep string for metadata."""
+        del dataset_name
         return self.input_timestep

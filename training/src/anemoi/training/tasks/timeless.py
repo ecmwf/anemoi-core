@@ -24,8 +24,9 @@ class BaseTimelessTask(BaseSingleStepTask):
 
         self._plot_adapter = AutoencoderPlotAdapter(self)
 
-    def _get_timestep_for_metadata(self) -> str:
+    def _get_timestep_for_metadata(self, dataset_name: str | None = None) -> str:
         """Get the timestep string for metadata."""
+        del dataset_name
         return "0H"
 
 

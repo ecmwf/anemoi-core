@@ -56,20 +56,25 @@ class UniformTimeStepScaler(TimeStepScaler):
     def __init__(
         self,
         task: BaseTask = None,
+        nodes_name: str | None = None,
         **kwargs,
     ) -> None:
         """Initialise Scaler.
 
         Parameters
         ----------
-        multistep_output : int
-            Number of time steps to apply uniform weights to.
+        task : BaseTask
+            Task whose number of output steps of the dataset gets uniform weights.
+        nodes_name : str, optional
+            Name of the dataset the scaler belongs to.
+        **kwargs
+            Ignored.
         """
         assert task is not None, (
             "Task must be provided to TimeStepScaler to determine the number of output steps for scaling."
         )
         del kwargs
-        weights = [1.0] * task.num_output_timesteps
+        weights = [1.0] * task.get_num_output_timesteps(dataset_name=nodes_name)
         super().__init__(weights=weights, norm="unit-sum")
 
 

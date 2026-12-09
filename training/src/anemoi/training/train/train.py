@@ -113,8 +113,10 @@ class AnemoiTrainer(ABC):
 
     @cached_property
     def task(self) -> BaseTask:
-        """Task instance."""
-        return instantiate(self.config.task)
+        """Task instance, checked against the datasets the dataloader reads."""
+        task = instantiate(self.config.task)
+        task.check_datasets(self._dataset_names)
+        return task
 
     @cached_property
     def datamodule(self) -> Any:

@@ -9,8 +9,8 @@
 
 import datetime
 import logging
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -83,6 +83,8 @@ class BaseForecaster(BaseTask):
         rollout_shift: datetime.timedelta,
         rollout: dict | None = None,
         validation_rollout: int | None = None,
+        dataset_input_offsets: dict[str, list[datetime.timedelta]] | None = None,
+        dataset_output_offsets: dict[str, list[datetime.timedelta]] | None = None,
         **kwargs,
     ) -> None:
 
@@ -93,12 +95,22 @@ class BaseForecaster(BaseTask):
                 kwargs,
             )
 
-        super().__init__(input_offsets=input_offsets, output_offsets=output_offsets)
+        super().__init__(
+            input_offsets=input_offsets,
+            output_offsets=output_offsets,
+            dataset_input_offsets=dataset_input_offsets,
+            dataset_output_offsets=dataset_output_offsets,
+        )
 
         self._rollout_shift = rollout_shift
         self.rollout = RolloutConfig(**(rollout or {}))
         self.validation_rollout = validation_rollout
+        # The advance map of the datasets with the default offsets, and of each dataset with its own.
         self._advance_map = self._compute_advance_map()
+        self._dataset_advance_maps = {
+            name: self._compute_advance_map(dataset_name=name)
+            for name in sorted(set(self._dataset_input_offsets) | set(self._dataset_output_offsets))
+        }
         self._plot_adapter = ForecasterPlotAdapter(self)
 
     def steps(self, mode: str = "training") -> tuple[dict[str, int], ...]:
@@ -112,16 +124,38 @@ class BaseForecaster(BaseTask):
         """Get the metric name for the current step."""
         return f"_rstep{rollout_step}"
 
-    def _compute_rollout_offsets(self, rollout_step: int) -> list[datetime.timedelta]:
-        """Compute the full list of offsets needed for the current rollout configuration."""
-        all_offsets = set(self._input_offsets)
-        for step in range(rollout_step):
+    def _compute_rollout_offsets(
+        self,
+        rollout_step: int,
+        dataset_name: str | None = None,
+    ) -> list[datetime.timedelta]:
+        """Compute the offsets ``dataset_name`` needs for ``rollout_step`` rollout steps.
+
+        A predicted dataset needs its outputs at every step. An input-only dataset needs its
+        next inputs only for the steps after which the input advances, i.e. all but the last.
+        """
+        all_offsets = set(self._base_input_offsets(dataset_name))
+        num_steps = rollout_step if self._base_output_offsets(dataset_name) else rollout_step - 1
+        target_offsets = self._base_target_offsets(dataset_name)
+        for step in range(num_steps):
             shift = self._rollout_shift * step
-            for o in self._output_offsets:
+            for o in target_offsets:
                 all_offsets.add(o + shift)
         return sorted(all_offsets)
 
-    def get_offsets(self, mode: str | None = None) -> list[datetime.timedelta]:
+    def _base_target_offsets(self, dataset_name: str | None = None) -> list[datetime.timedelta]:
+        """The offsets ``get_targets`` selects for ``dataset_name`` at the first step, unchecked.
+
+        A predicted dataset's targets are its outputs. An input-only (forcing) dataset has no
+        outputs; its targets are the inputs of the next step that it does not hold yet, read
+        from the data so that the dataset advances to its true state.
+        """
+        outputs = self._base_output_offsets(dataset_name)
+        if outputs:
+            return outputs
+        return forcing_offsets(self._base_input_offsets(dataset_name), self._rollout_shift)
+
+    def get_offsets(self, mode: str | None = None, *, dataset_name: str | None = None) -> list[datetime.timedelta]:
         if mode in ("training", "validation"):
             rollout_step = len(self.steps(mode))
         else:
@@ -132,16 +166,36 @@ class BaseForecaster(BaseTask):
             )
             rollout_step = max(self.rollout.maximum, self.validation_rollout or 0)
 
-        return self._compute_rollout_offsets(rollout_step)
+        self._check_dataset_name(dataset_name)
+        return self._compute_rollout_offsets(rollout_step, dataset_name=dataset_name)
 
     def get_output_offsets(
         self,
         rollout_step: int = 0,
+        *,
+        dataset_name: str | None = None,
         **_kwargs,
     ) -> list[datetime.timedelta]:
-        """Return output offsets shifted by ``rollout_step``."""
+        """Return the output offsets of ``dataset_name`` shifted by ``rollout_step``."""
+        self._check_dataset_name(dataset_name)
         shift = self._rollout_shift * rollout_step
-        return sorted(o + shift for o in self._output_offsets)
+        return sorted(o + shift for o in self._base_output_offsets(dataset_name))
+
+    def get_target_offsets(
+        self,
+        rollout_step: int = 0,
+        *,
+        dataset_name: str | None = None,
+        **_kwargs,
+    ) -> list[datetime.timedelta]:
+        """Return the offsets ``get_targets`` selects for ``dataset_name`` at ``rollout_step``.
+
+        The output offsets of a predicted dataset; the next inputs of an input-only dataset
+        (see :meth:`_base_target_offsets`).
+        """
+        self._check_dataset_name(dataset_name)
+        shift = self._rollout_shift * rollout_step
+        return sorted(o + shift for o in self._base_target_offsets(dataset_name))
 
     def measure_targets_from_step(self, targets: "Batch", rollout_step: int = 0, **_kwargs) -> "Batch":
         """Measure the targets' times from the forecast time of ``rollout_step``.
@@ -159,6 +213,7 @@ class BaseForecaster(BaseTask):
         data_indices: IndexCollection | None = None,
         output_mask: object | None = None,
         grid_shard_slice: slice | None = None,
+        advance_map: dict[str, list[tuple[int, int]]] | None = None,
     ) -> torch.Tensor:
         """Advance a gridded dataset's input state for the next rollout step.
 
@@ -168,15 +223,16 @@ class BaseForecaster(BaseTask):
         a prediction (it has no decoder) takes its true state there, forcings included.
         Supports model outputs shaped like ``(B, T, E, G, V)``.
         """
+        advance_map = self._advance_map if advance_map is None else advance_map
         # Return a fresh tensor: gradient computations need the version of x at each rollout step
         previous = x
         x = x.clone()
 
         # Shift part of input to be reused.
-        for old_idx, new_idx in self._advance_map["inin"]:
+        for old_idx, new_idx in advance_map["inin"]:
             x[:, new_idx] = previous[:, old_idx]
 
-        for out_idx, new_idx in self._advance_map["outin"]:
+        for out_idx, new_idx in advance_map["outin"]:
             if y_pred is None:
                 # No prediction (the dataset has no decoder): its next input is its true state,
                 # forcings included.
@@ -212,29 +268,36 @@ class BaseForecaster(BaseTask):
             ]
         return x
 
-    def _compute_advance_map(self) -> dict[str, list[tuple[int, int]]]:
-        """Map each input window of the next rollout step to where it comes from.
+    def _compute_advance_map(self, dataset_name: str | None = None) -> dict[str, list[tuple[int, int]]]:
+        """Map each input window of ``dataset_name`` at the next rollout step to where it comes from.
 
         Returns ``{"inin": [(old_input_index, new_input_index), ...], "outin": [(output_index,
         new_input_index), ...]}``: after a step the input window at ``input_offsets[new]`` is
         either a current input window (shifted by ``rollout_shift``) or an output window.
         """
-        out_to_idx = {o: j for j, o in enumerate(self._output_offsets)}
-        in_to_idx = {i: j for j, i in enumerate(self._input_offsets)}
+        input_offsets = self._base_input_offsets(dataset_name)
+        out_to_idx = {o: j for j, o in enumerate(self._base_target_offsets(dataset_name))}
+        in_to_idx = {i: j for j, i in enumerate(input_offsets)}
         advance_map = {"inin": [], "outin": []}
-        for new_idx, in_offset in enumerate(self._input_offsets):
+        for new_idx, in_offset in enumerate(input_offsets):
             shifted_in = in_offset + self._rollout_shift
             if shifted_in in out_to_idx:
                 advance_map["outin"].append((out_to_idx[shifted_in], new_idx))
             elif shifted_in in in_to_idx:
                 advance_map["inin"].append((in_to_idx[shifted_in], new_idx))
             else:
+                dataset = "" if dataset_name is None else f"Dataset {dataset_name!r}: "
                 msg = (
-                    f"Cannot advance the input window at offset {in_offset} by the rollout shift "
+                    f"{dataset}Cannot advance the input window at offset {in_offset} by the rollout shift "
                     f"{self._rollout_shift}: {shifted_in} is neither an input nor an output offset."
                 )
                 raise ValueError(msg)
         return advance_map
+
+    def get_advance_map(self, *, dataset_name: str | None = None) -> dict[str, list[tuple[int, int]]]:
+        """Return the advance map of ``dataset_name`` (see :meth:`_compute_advance_map`)."""
+        self._check_dataset_name(dataset_name)
+        return self._dataset_advance_maps.get(dataset_name, self._advance_map)
 
     def advance_input(
         self,
@@ -253,6 +316,14 @@ class BaseForecaster(BaseTask):
         (see ``_advance_tabular_input``).
         """
         del rollout_step
+        missing = sorted(set(x.dataset_names) - set(output_values.dataset_names))
+        if missing:
+            msg = (
+                f"Cannot advance the inputs of {missing}: the targets hold no true state for them at this "
+                "rollout step. An input-only dataset's next inputs are read for every step but the last; "
+                "the dataloader's time window must cover the task's rollout."
+            )
+            raise ValueError(msg)
         return x.with_sources(
             {
                 dataset_name: self._advance_source(
@@ -309,6 +380,7 @@ class BaseForecaster(BaseTask):
             data_indices=data_indices,
             output_mask=output_mask,
             grid_shard_slice=grid_shard_slice,
+            advance_map=self.get_advance_map(dataset_name=x.name),
         )
         # The windows now hold the next step's times: same offsets from a reference one shift later.
         return x.clone(values=new_data).translate_time(self._rollout_shift)
@@ -328,9 +400,10 @@ class BaseForecaster(BaseTask):
                 f"output from {truth.time.reference}; both must share the forecast reference time."
             )
             raise ValueError(msg)
+        advance_map = self.get_advance_map(dataset_name=x.name)
         moved = {
-            "input": ((x.time.offsets[old], x.time.offsets[new]) for old, new in self._advance_map["inin"]),
-            "output": ((truth.time.offsets[out], x.time.offsets[new]) for out, new in self._advance_map["outin"]),
+            "input": ((x.time.offsets[old], x.time.offsets[new]) for old, new in advance_map["inin"]),
+            "output": ((truth.time.offsets[out], x.time.offsets[new]) for out, new in advance_map["outin"]),
         }
         for role, pairs in moved.items():
             for from_offset, to_offset in pairs:
@@ -378,7 +451,7 @@ class BaseForecaster(BaseTask):
             The input windows for the next rollout step.
         """
         windows: dict[int, TabularSource] = {}
-        advance_map = self._advance_map
+        advance_map = self.get_advance_map(dataset_name=x.name)
         for old_idx, new_idx in advance_map["inin"]:
             windows[new_idx] = x.select_time([old_idx])
         for out_idx, new_idx in advance_map["outin"]:
@@ -439,9 +512,14 @@ class BaseForecaster(BaseTask):
         if self.rollout.should_increase(current_epoch):
             self.rollout.increase(current_epoch)
 
-    def _get_timestep_for_metadata(self) -> str:
-        """Get the timestep string for metadata."""
-        offsets = self._offsets
+    def _get_timestep_for_metadata(self, dataset_name: str | None = None) -> str:
+        """Get the timestep string of ``dataset_name`` for metadata: the smallest gap between its offsets.
+
+        A dataset with a single offset (an input-only dataset with one input) steps by the rollout shift.
+        """
+        offsets = self._base_offsets(dataset_name)
+        if len(offsets) < 2:
+            return frequency_to_string(self._rollout_shift)
         timestep = min(offsets[i + 1] - offsets[i] for i in range(len(offsets) - 1))
         return frequency_to_string(timestep)
 
@@ -491,47 +569,63 @@ class OffsetForecaster(BaseForecaster):
     Forecaster directly configured from offsets as lists of strings.
     Offsets are validated for consistency with rollout.
     The default rollout shift is the maximum valid shift.
+
+    The offsets may differ per dataset. ``input_offsets`` and ``output_offsets`` each take either a
+    list, which applies to every dataset, or a mapping with an optional ``default`` list (for the
+    datasets not listed) and a ``datasets`` mapping from dataset name to its own list::
+
+        input_offsets:
+          datasets:
+            era6h: ["-6H", "0H"]
+            sl1h: ["-5H", "-4H", "-3H", "-2H", "-1H", "0H"]
+        output_offsets:
+          datasets:
+            era6h: ["6H"]
+            sl1h: ["1H", "2H", "3H", "4H", "5H", "6H"]
+
+    The rollout shift is shared by every dataset: the default is the largest shift valid for all
+    of them.
     """
 
     name: str = "offset-forecaster"
 
     def __init__(
         self,
-        input_offsets: list[str],
-        output_offsets: list[str],
+        input_offsets: "OffsetsConfig",
+        output_offsets: "OffsetsConfig",
         rollout_shift: str = "default",
         rollout: dict | None = None,
         validation_rollout: int | None = None,
         **kwargs,
     ) -> None:
 
-        input_offsets, output_offsets, rollout_shift = self._convert_and_validate(
-            input_offsets,
-            output_offsets,
-            rollout_shift,
+        default_inputs, default_outputs, dataset_inputs, dataset_outputs, rollout_shift = (
+            self._convert_and_validate_offsets(input_offsets, output_offsets, rollout_shift)
         )
 
         super().__init__(
-            input_offsets=input_offsets,
-            output_offsets=output_offsets,
+            input_offsets=default_inputs,
+            output_offsets=default_outputs,
             rollout_shift=rollout_shift,
             rollout=rollout,
             validation_rollout=validation_rollout,
+            dataset_input_offsets=dataset_inputs,
+            dataset_output_offsets=dataset_outputs,
             **kwargs,
         )
 
     def fill_metadata(self, md_dict: dict) -> None:
         """Fill the metadata dictionary with task-specific information."""
         super().fill_metadata(md_dict)
-        fc_timesteps = {
-            "input_offsets": [frequency_to_string(o) for o in self._input_offsets],
-            "output_offsets": [frequency_to_string(o) for o in self._output_offsets],
-            "rollout_shift": frequency_to_string(self._rollout_shift),
-            "advance_map": self._advance_map,
-        }
-        dataset_names = md_dict["metadata_inference"]["dataset_names"]
-        for dataset_name in dataset_names:
-            md_dict["metadata_inference"][dataset_name]["timesteps"].update(fc_timesteps)
+        for dataset_name in md_dict["metadata_inference"]["dataset_names"]:
+            md_dict["metadata_inference"][dataset_name]["timesteps"].update(
+                {
+                    "input_offsets": [frequency_to_string(o) for o in self._base_input_offsets(dataset_name)],
+                    "output_offsets": [frequency_to_string(o) for o in self._base_output_offsets(dataset_name)],
+                    "rollout_shift": frequency_to_string(self._rollout_shift),
+                    "advance_map": self.get_advance_map(dataset_name=dataset_name),
+                },
+            )
 
     @staticmethod
     def _convert_and_validate(
@@ -540,68 +634,241 @@ class OffsetForecaster(BaseForecaster):
         rollout_shift: str,
     ) -> tuple[list[datetime.timedelta], list[datetime.timedelta], datetime.timedelta]:
         """Convert string config to validated timedeltas."""
-        input_offsets = sorted(frequency_to_timedelta(v) for v in input_offsets)
-        output_offsets = sorted(frequency_to_timedelta(v) for v in output_offsets)
+        inputs, outputs, _, _, rollout_shift = OffsetForecaster._convert_and_validate_offsets(
+            list(input_offsets),
+            list(output_offsets),
+            rollout_shift,
+        )
+        return inputs, outputs, rollout_shift
 
-        # Check that input and output offsets are well-formed for a forecasting task.
-        if len(input_offsets) != len(set(input_offsets)):
-            msg = f"input_offsets contains duplicate values: {[frequency_to_string(v) for v in input_offsets]}"
+    @staticmethod
+    def _convert_and_validate_offsets(
+        input_offsets: "OffsetsConfig",
+        output_offsets: "OffsetsConfig",
+        rollout_shift: str,
+    ) -> tuple[
+        list[datetime.timedelta],
+        list[datetime.timedelta],
+        dict[str, list[datetime.timedelta]],
+        dict[str, list[datetime.timedelta]],
+        datetime.timedelta,
+    ]:
+        """Convert the offsets config, as lists or per dataset, to validated timedeltas.
+
+        Returns the default input and output offsets, each dataset's own input and output
+        offsets, and the rollout shift.
+        """
+        default_input_config, dataset_input_config = _split_offsets_config(input_offsets, "input_offsets")
+        default_output_config, dataset_output_config = _split_offsets_config(output_offsets, "output_offsets")
+
+        default_inputs = _parse_offsets(default_input_config or [], "input_offsets")
+        default_outputs = _parse_offsets(default_output_config or [], "output_offsets")
+        dataset_inputs = {
+            name: _parse_offsets(offsets, f"input_offsets of dataset {name!r}")
+            for name, offsets in dataset_input_config.items()
+        }
+        dataset_outputs = {
+            name: _parse_offsets(offsets, f"output_offsets of dataset {name!r}")
+            for name, offsets in dataset_output_config.items()
+        }
+
+        profiles = _offset_profiles(default_inputs, default_outputs, dataset_inputs, dataset_outputs)
+        _check_forecast_order(profiles)
+        rollout_shift = _resolve_rollout_shift(profiles, rollout_shift)
+        return default_inputs, default_outputs, dataset_inputs, dataset_outputs, rollout_shift
+
+
+OffsetsConfig = Sequence[str] | Mapping[str, Any]
+
+
+Profiles = dict[str | None, tuple[list[datetime.timedelta], list[datetime.timedelta]]]
+
+
+def _offset_profiles(
+    default_inputs: list[datetime.timedelta],
+    default_outputs: list[datetime.timedelta],
+    dataset_inputs: dict[str, list[datetime.timedelta]],
+    dataset_outputs: dict[str, list[datetime.timedelta]],
+) -> Profiles:
+    """Return the input and output offsets each dataset ends up with.
+
+    Keyed by dataset name; ``None`` stands for the datasets not listed, which take the defaults.
+    A dataset is predicted (inputs and outputs) or input-only (inputs, no outputs: forcing).
+    Leaving a dataset out of a dict without a default gives it no offsets there. Whether the
+    defaults fit the datasets that take them is checked against the dataset names later
+    (``check_datasets``).
+    """
+    # Default outputs without default inputs serve only the datasets listed with inputs of their own.
+    profiles: Profiles = {}
+    if default_inputs or not (dataset_inputs or dataset_outputs):
+        profiles[None] = (default_inputs, default_outputs)
+    for name in sorted(set(dataset_inputs) | set(dataset_outputs)):
+        profiles[name] = (dataset_inputs.get(name, default_inputs), dataset_outputs.get(name, default_outputs))
+    for name, (inputs, _outputs) in profiles.items():
+        if not inputs:
+            msg = f"{_describe(name)} has no input offsets: every dataset needs input offsets."
             raise ValueError(msg)
-        if len(output_offsets) != len(set(output_offsets)):
-            msg = f"output_offsets contains duplicate values: {[frequency_to_string(v) for v in output_offsets]}"
-            raise ValueError(msg)
-        if max(input_offsets) != datetime.timedelta(0):
+    if not any(outputs for _, outputs in profiles.values()):
+        msg = "No dataset has output offsets: at least one dataset must be predicted."
+        raise ValueError(msg)
+    return profiles
+
+
+def _check_forecast_order(profiles: Profiles) -> None:
+    """Check the offsets against the forecast initialisation time 0h.
+
+    Some dataset has an input at 0h; no predicted dataset has inputs after it (input-only
+    datasets may, e.g. future forcing); and each predicted dataset's outputs follow its inputs.
+    """
+    all_inputs = sorted({o for inputs, _ in profiles.values() for o in inputs})
+    if datetime.timedelta(0) not in all_inputs:
+        msg = (
+            "The latest input offset must be 0h (the forecast initialisation time): no dataset has an "
+            f"input at 0h. input_offsets={_format(all_inputs)}"
+        )
+        raise ValueError(msg)
+    for name, (inputs, outputs) in profiles.items():
+        if not outputs:
+            continue
+        if max(inputs) > datetime.timedelta(0):
             msg = (
-                "The latest input offset must be 0h (the forecast initialisation time). "
-                f"input_offsets={[frequency_to_string(v) for v in input_offsets]}"
+                "The latest input offset must be 0h (the forecast initialisation time), but "
+                f"{_describe(name)} is predicted and has inputs after it: input_offsets={_format(inputs)}. "
+                "Only input-only (forcing) datasets may have inputs after 0h."
             )
             raise ValueError(msg)
-        if max(input_offsets) >= min(output_offsets):
+        if max(inputs) >= min(outputs):
             msg = (
                 "All output offsets must be strictly greater than all input offsets "
-                "for a forecasting task. "
-                f"input_offsets={[frequency_to_string(v) for v in input_offsets]}, "
-                f"output_offsets={[frequency_to_string(v) for v in output_offsets]}"
+                f"for a forecasting task ({_describe(name)}). "
+                f"input_offsets={_format(inputs)}, output_offsets={_format(outputs)}"
             )
             raise ValueError(msg)
 
-        # Check if the rollout shift is valid or replace "default" by the maximum valid shift.
 
-        # A shift S is valid if the shifted input offsets are contained in the
-        # union of input and output offsets and every output of one rollout step
-        # precedes every output of the next step. The latter also prevents the same
-        # output time from being forecast more than once across rollout steps.
-        max_input = max(input_offsets)
-        candidates = [o - max_input for o in output_offsets]
-        known_offsets = set(input_offsets + output_offsets)
-        output_span = max(output_offsets) - min(output_offsets)
-        valid = [s for s in candidates if all(i + s in known_offsets for i in input_offsets[:-1]) and output_span < s]
+def _shift_is_valid(
+    inputs: list[datetime.timedelta],
+    outputs: list[datetime.timedelta],
+    shift: datetime.timedelta,
+) -> bool:
+    """Whether ``shift`` is a valid rollout shift for one dataset's offsets.
 
-        if rollout_shift == "default":
-            if not valid:
-                msg = (
-                    "No valid autoregressive rollout shift exists. "
-                    "This forecaster cannot be trained with rollout, "
-                    "nor can it predict autoregressively in inference.\n"
-                    f"input_offsets={[frequency_to_string(v) for v in input_offsets]}, "
-                    f"output_offsets={[frequency_to_string(v) for v in output_offsets]}"
-                )
-                raise ValueError(msg)
-            LOGGER.info("Inferred rollout_shift=%s (maximum valid shift).", frequency_to_string(valid[-1]))
-            rollout_shift = valid[-1]
+    An input-only dataset's next inputs come from its inputs or from the data (see
+    ``forcing_offsets``): those read from the data must all come after its inputs and span
+    less than the shift, so that each rollout step reads later data than the one before.
+    """
+    if shift <= datetime.timedelta(0):
+        return False
+    if not outputs:
+        outputs = forcing_offsets(inputs, shift)
+    return shift in _valid_rollout_shifts(inputs, outputs)
 
-        else:
-            rollout_shift = frequency_to_timedelta(rollout_shift)
-            if rollout_shift not in valid:
-                msg = (
-                    f"rollout_shift={frequency_to_string(rollout_shift)!r} is not a valid autoregressive "
-                    "rollout shift for the chosen input and output offsets.\n "
-                    f"(valid shifts are: {[frequency_to_string(v) for v in valid]}). "
-                    f"input_offsets={[frequency_to_string(v) for v in input_offsets]}, "
-                    f"output_offsets={[frequency_to_string(v) for v in output_offsets]}"
-                )
-                raise ValueError(msg)
-        return input_offsets, output_offsets, rollout_shift
+
+def _resolve_rollout_shift(profiles: Profiles, rollout_shift: str) -> datetime.timedelta:
+    """Check the rollout shift for every dataset, or replace "default" by the largest shift valid for all.
+
+    The predicted datasets propose the candidate shifts; input-only datasets only rule some out.
+    """
+    if rollout_shift == "default":
+        predicted = [(inputs, outputs) for inputs, outputs in profiles.values() if outputs]
+        candidates = set.intersection(*(set(_valid_rollout_shifts(i, o)) for i, o in predicted))
+        common = sorted(s for s in candidates if all(_shift_is_valid(i, o, s) for i, o in profiles.values()))
+        if not common:
+            msg = (
+                "No valid autoregressive rollout shift exists. "
+                "This forecaster cannot be trained with rollout, "
+                "nor can it predict autoregressively in inference.\n"
+                + "\n".join(_describe_shifts(name, inputs, outputs) for name, (inputs, outputs) in profiles.items())
+            )
+            raise ValueError(msg)
+        LOGGER.info("Inferred rollout_shift=%s (maximum valid shift).", frequency_to_string(common[-1]))
+        return common[-1]
+
+    shift = frequency_to_timedelta(rollout_shift)
+    for name, (inputs, outputs) in profiles.items():
+        if not _shift_is_valid(inputs, outputs, shift):
+            msg = (
+                f"rollout_shift={frequency_to_string(shift)!r} is not a valid autoregressive "
+                f"rollout shift for {_describe(name)}.\n {_describe_shifts(name, inputs, outputs)}"
+            )
+            raise ValueError(msg)
+    return shift
+
+
+def _describe_shifts(
+    name: str | None,
+    inputs: list[datetime.timedelta],
+    outputs: list[datetime.timedelta],
+) -> str:
+    """Describe the valid rollout shifts of one dataset's offsets, for messages."""
+    if not outputs:
+        return (
+            f"{_describe(name)} is input-only: input_offsets={_format(inputs)}; a valid shift moves every input "
+            "either onto another input or after all of them, and the inputs it reads from the data span less "
+            "than the shift."
+        )
+    return (
+        f"{_describe(name)}: (valid shifts are: {_format(_valid_rollout_shifts(inputs, outputs))}). "
+        f"input_offsets={_format(inputs)}, output_offsets={_format(outputs)}"
+    )
+
+
+def _split_offsets_config(config: OffsetsConfig, label: str) -> tuple[list[str] | None, dict[str, list[str]]]:
+    """Split an offsets config into its default list (``None`` if absent) and the per-dataset lists."""
+    if not isinstance(config, Mapping):
+        return list(config), {}
+    unknown = set(config) - {"default", "datasets"}
+    if unknown:
+        msg = f"{label} takes a list, or a mapping with the keys 'default' and 'datasets'; got {sorted(unknown)}."
+        raise ValueError(msg)
+    default = config.get("default")
+    datasets = config.get("datasets") or {}
+    return (None if default is None else list(default)), {name: list(offsets) for name, offsets in datasets.items()}
+
+
+def _parse_offsets(offsets: Sequence[str], label: str) -> list[datetime.timedelta]:
+    """Return the offsets as sorted timedeltas, refusing duplicates."""
+    parsed = sorted(frequency_to_timedelta(v) for v in offsets)
+    if len(parsed) != len(set(parsed)):
+        msg = f"{label} contains duplicate values: {_format(parsed)}"
+        raise ValueError(msg)
+    return parsed
+
+
+def _valid_rollout_shifts(
+    inputs: list[datetime.timedelta],
+    outputs: list[datetime.timedelta],
+) -> list[datetime.timedelta]:
+    """Return the valid autoregressive rollout shifts for one dataset's offsets, in ascending order.
+
+    A shift S is valid if the shifted input offsets are contained in the union of input and
+    output offsets and every output of one rollout step precedes every output of the next step.
+    The latter also prevents the same output time from being forecast more than once across
+    rollout steps.
+    """
+    max_input = max(inputs)
+    candidates = [o - max_input for o in outputs]
+    known_offsets = set(inputs + outputs)
+    output_span = max(outputs) - min(outputs)
+    return [s for s in candidates if all(i + s in known_offsets for i in inputs[:-1]) and output_span < s]
+
+
+def forcing_offsets(inputs: Sequence[datetime.timedelta], shift: datetime.timedelta) -> list[datetime.timedelta]:
+    """Return the inputs an input-only dataset needs from the data to advance by ``shift``.
+
+    The next step's inputs are the current ones shifted; those that are current inputs already
+    are reused, the others are read from the data.
+    """
+    return sorted({i + shift for i in inputs} - set(inputs))
+
+
+def _describe(dataset_name: str | None) -> str:
+    """Name the datasets a set of offsets belongs to, for messages."""
+    return "the chosen input and output offsets" if dataset_name is None else f"dataset {dataset_name!r}"
+
+
+def _format(offsets: Sequence[datetime.timedelta]) -> list[str]:
+    return [frequency_to_string(v) for v in offsets]
 
 
 def _match_ensemble_size(source: "TabularSource", ensemble_size: int) -> "TabularSource":

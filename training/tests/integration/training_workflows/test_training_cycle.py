@@ -77,6 +77,45 @@ def test_training_cycle_multidatasets(
 
 @skip_if_offline
 @pytest.mark.slow
+def test_training_cycle_multidatasets_input_only_forcing(
+    multidatasets_forcing_config: tuple[DictConfig, list[str]],
+    get_test_archive: GetTestArchive,
+    partial_metadata_schema: dict[str, Any],
+) -> None:
+    """A 12-hourly predicted dataset forced by a 6-hourly input-only dataset, over rollout 2."""
+    cfg, urls = multidatasets_forcing_config
+    for url in urls:
+        get_test_archive(url)
+    trainer = AnemoiTrainer(cfg)
+    trainer.train()
+    assert_keys_exist(trainer.metadata, partial_metadata_schema)
+    timesteps = {name: trainer.metadata["metadata_inference"][name]["timesteps"] for name in ("era5", "cerra")}
+    assert timesteps["era5"]["output_offsets"] == ["12h"]
+    assert timesteps["cerra"]["input_offsets"] == ["0h", "6h", "12h"]
+    assert timesteps["cerra"]["output_offsets"] == []
+
+
+@skip_if_offline
+@pytest.mark.slow
+def test_training_cycle_multidatasets_target_only(
+    multidatasets_target_only_config: tuple[DictConfig, list[str]],
+    get_test_archive: GetTestArchive,
+    partial_metadata_schema: dict[str, Any],
+) -> None:
+    """A 6-hourly target-only head, decoded but not encoded, beside a 12-hourly predicted dataset."""
+    cfg, urls = multidatasets_target_only_config
+    for url in urls:
+        get_test_archive(url)
+    trainer = AnemoiTrainer(cfg)
+    trainer.train()
+    assert_keys_exist(trainer.metadata, partial_metadata_schema)
+    cerra = trainer.metadata["metadata_inference"]["cerra"]["timesteps"]
+    assert cerra["input_offsets"] == ["0h"]
+    assert cerra["output_offsets"] == ["6h", "12h"]
+
+
+@skip_if_offline
+@pytest.mark.slow
 def test_training_cycle_multidomain(
     multidomain_config: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,

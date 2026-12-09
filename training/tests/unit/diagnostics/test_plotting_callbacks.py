@@ -1575,7 +1575,7 @@ def test_ensemble_plot_adapter_delegates_to_inner():
     output = np.zeros((3, 100, 10))
     reference = np.zeros((1, 100, 10))
     list(adapter.iter_plot_samples(data, output, input_data=reference))
-    inner.iter_plot_samples.assert_called_once_with(data, output, input_data=reference)
+    inner.iter_plot_samples.assert_called_once_with(data, output, input_data=reference, dataset_name=None)
 
     inner.plots_reference_input = True
     assert adapter.plots_reference_input

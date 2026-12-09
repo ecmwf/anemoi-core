@@ -12,12 +12,13 @@ import itertools
 
 import pytest
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from anemoi.models.data import Batch, TabularSource, TensorLayout
 from anemoi.models.data.time import TimeAxis
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.tasks import Forecaster, OffsetForecaster
+from anemoi.training.tasks.forecaster import BaseForecaster
 from anemoi.training.utils.masks import Boolean1DMask, NoOutputMask
 from tests.batch_builders import build_batch
 
@@ -1029,3 +1030,353 @@ def test_rollout_keeps_inputs_predictions_and_targets_in_step() -> None:
                 data_indices=data_indices,
                 output_mask={"forecast": NoOutputMask()},
             )
+
+
+# ── Per-dataset offsets ───────────────────────────────────────────────────────
+
+
+def _hours_range(start: int, stop: int) -> list[datetime.timedelta]:
+    return [h * _HOUR for h in range(start, stop + 1)]
+
+
+def test_list_offsets_apply_to_every_dataset() -> None:
+    """With one list of offsets, every dataset, named or not, gets exactly those offsets."""
+    task = OffsetForecaster(input_offsets=["-6H", "0H"], output_offsets=["6H"], rollout={"start": 2, "maximum": 2})
+
+    assert not task.has_dataset_offsets
+    for name in (None, "era", "obs"):
+        assert task.get_input_offsets(dataset_name=name) == [-6 * _HOUR, 0 * _HOUR]
+        assert task.get_output_offsets(rollout_step=1, dataset_name=name) == [12 * _HOUR]
+        assert task.get_offsets(mode="training", dataset_name=name) == [-6 * _HOUR, 0 * _HOUR, 6 * _HOUR, 12 * _HOUR]
+        assert task.get_batch_input_indices(dataset_name=name) == [0, 1]
+        assert task.get_batch_output_indices(rollout_step=1, dataset_name=name) == [3]
+        assert task.get_num_input_timesteps(dataset_name=name) == 2
+        assert task.get_num_output_timesteps(dataset_name=name) == 1
+        assert task.get_advance_map(dataset_name=name) == task._advance_map
+
+
+def _two_frequency_task() -> BaseForecaster:
+    """'era6h' takes the default offsets [-6H, 0H] -> [6H]; 'sl1h' its own [-5H..0H] -> [1H..6H]."""
+    return BaseForecaster(
+        input_offsets=[-6 * _HOUR, 0 * _HOUR],
+        output_offsets=[6 * _HOUR],
+        rollout_shift=6 * _HOUR,
+        rollout={"start": 2, "maximum": 2},
+        dataset_input_offsets={"sl1h": _hours_range(-5, 0)},
+        dataset_output_offsets={"sl1h": _hours_range(1, 6)},
+    )
+
+
+def test_dataset_offsets_are_looked_up_per_dataset() -> None:
+    """A dataset with its own offsets gets them; every other dataset gets the default ones."""
+    task = _two_frequency_task()
+
+    assert task.has_dataset_offsets
+    assert task.get_input_offsets(dataset_name="era6h") == [-6 * _HOUR, 0 * _HOUR]
+    assert task.get_input_offsets(dataset_name="sl1h") == _hours_range(-5, 0)
+    assert task.get_num_output_timesteps(dataset_name="sl1h") == 6
+    assert task.get_offsets(mode="training", dataset_name="sl1h") == _hours_range(-5, 12)
+    assert task.get_batch_output_indices(rollout_step=1, dataset_name="sl1h") == list(range(12, 18))
+    assert task.get_advance_map(dataset_name="era6h") == {"inin": [(1, 0)], "outin": [(0, 1)]}
+    assert task.get_advance_map(dataset_name="sl1h") == {"inin": [], "outin": [(j, j) for j in range(6)]}
+
+
+def test_dataset_offsets_need_a_dataset_name() -> None:
+    """Once offsets differ per dataset, asking for them without a dataset name is an error."""
+    task = _two_frequency_task()
+
+    with pytest.raises(ValueError, match="name the dataset"):
+        task.get_input_offsets()
+    with pytest.raises(ValueError, match="name the dataset"):
+        _ = task.num_output_timesteps
+    with pytest.raises(ValueError, match="name the dataset"):
+        task.get_advance_map()
+
+
+def _timed_batch(offsets: dict[str, list[datetime.timedelta]]) -> Batch:
+    """One sample, one point and one variable per dataset; the value at step ``t`` is ``t``."""
+    layout = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
+    batch = build_batch(
+        values={name: torch.arange(float(len(o))).view(1, len(o), 1, 1, 1) for name, o in offsets.items()},
+        coordinates={name: torch.zeros(1, 2) for name in offsets},
+        layouts=dict.fromkeys(offsets, layout),
+        variables={name: ["A"] for name in offsets},
+        statistics={name: {} for name in offsets},
+    )
+    return batch.with_sources(
+        {name: source.clone(time=TimeAxis(tuple(offsets[name]), (_REF,))) for name, source in batch.items()},
+    )
+
+
+def test_get_inputs_and_targets_select_each_dataset_at_its_own_offsets() -> None:
+    """Inputs and targets of each dataset are taken at that dataset's own offsets."""
+    task = _two_frequency_task()
+    names = ("era6h", "sl1h")
+    data_indices = {name: _make_minimal_index_collection({"A": 0}) for name in names}
+    batch = _timed_batch({name: task.get_offsets(mode="training", dataset_name=name) for name in names})
+
+    x = task.get_inputs(batch, data_indices)
+    targets, _, _ = task.get_targets(batch, data_indices, rollout_step=1)
+
+    torch.testing.assert_close(x["era6h"].values.flatten(), torch.tensor([0.0, 1.0]))
+    torch.testing.assert_close(x["sl1h"].values.flatten(), torch.arange(6.0))
+    assert x["sl1h"].time == TimeAxis(tuple(_hours_range(-5, 0)), (_REF,))
+    torch.testing.assert_close(targets["era6h"].values.flatten(), torch.tensor([3.0]))
+    torch.testing.assert_close(targets["sl1h"].values.flatten(), torch.arange(12.0, 18.0))
+    # Targets of rollout step 1 are measured from the forecast time one shift later.
+    assert targets["sl1h"].time == TimeAxis(tuple(_hours_range(1, 6)), (_REF + 6 * _HOUR,))
+
+
+def test_advance_input_uses_each_dataset_advance_map() -> None:
+    """Each dataset's next input is built with its own advance map."""
+    task = _two_frequency_task()
+    names = ("era6h", "sl1h")
+    data_indices = {name: _make_minimal_index_collection({"A": 0}) for name in names}
+    batch = _timed_batch({name: task.get_offsets(mode="training", dataset_name=name) for name in names})
+    x = task.get_inputs(batch, data_indices)
+    truth, _, _ = task.get_targets(batch, data_indices, rollout_step=0)
+    prediction = truth.with_data({name: truth[name].values + 100.0 for name in names})
+
+    advanced = task.advance_input(
+        x,
+        prediction,
+        truth,
+        data_indices=data_indices,
+        output_mask={name: NoOutputMask() for name in names},
+    )
+
+    torch.testing.assert_close(advanced["era6h"].values.flatten(), torch.tensor([1.0, 102.0]))
+    torch.testing.assert_close(advanced["sl1h"].values.flatten(), torch.arange(106.0, 112.0))
+    assert advanced["sl1h"].time == TimeAxis(tuple(_hours_range(-5, 0)), (_REF + 6 * _HOUR,))
+
+
+# ── OffsetForecaster: offsets per dataset ─────────────────────────────────────
+
+_WN3_INPUTS = {"datasets": {"era6h": ["-6H", "0H"], "sl1h": ["-5H", "-4H", "-3H", "-2H", "-1H", "0H"]}}
+_WN3_OUTPUTS = {"datasets": {"era6h": ["6H"], "sl1h": ["1H", "2H", "3H", "4H", "5H", "6H"]}}
+
+
+@pytest.mark.parametrize(
+    ("input_offsets", "output_offsets"),
+    [
+        (_WN3_INPUTS, _WN3_OUTPUTS),
+        # the same with defaults for 'era6h'
+        (
+            {"default": ["-6H", "0H"], "datasets": {"sl1h": _WN3_INPUTS["datasets"]["sl1h"]}},
+            {"default": ["6H"], "datasets": {"sl1h": _WN3_OUTPUTS["datasets"]["sl1h"]}},
+        ),
+        # as Hydra passes it
+        (OmegaConf.create(_WN3_INPUTS), OmegaConf.create(_WN3_OUTPUTS)),
+    ],
+)
+def test_offset_forecaster_takes_offsets_per_dataset(input_offsets: object, output_offsets: object) -> None:
+    """A 6-hourly and an hourly dataset each get their own offsets and advance map, with one 6 h shift."""
+    task = OffsetForecaster(input_offsets=input_offsets, output_offsets=output_offsets)
+    task.check_datasets(["era6h", "sl1h"])
+
+    assert task._rollout_shift == 6 * _HOUR
+    assert task.get_input_offsets(dataset_name="era6h") == [-6 * _HOUR, 0 * _HOUR]
+    assert task.get_input_offsets(dataset_name="sl1h") == _hours_range(-5, 0)
+    assert task.get_output_offsets(rollout_step=1, dataset_name="sl1h") == _hours_range(7, 12)
+    assert task.get_advance_map(dataset_name="era6h") == {"inin": [(1, 0)], "outin": [(0, 1)]}
+    assert task.get_advance_map(dataset_name="sl1h") == {"inin": [], "outin": [(j, j) for j in range(6)]}
+
+
+def test_offset_forecaster_default_shift_is_valid_for_every_dataset() -> None:
+    """The default shift is the largest one valid for all datasets, not for each one alone."""
+    task = OffsetForecaster(
+        input_offsets=["0h"],
+        output_offsets={"datasets": {"a": ["6h", "10h"], "b": ["3h", "6h"]}},
+    )
+    # 'a' alone allows 6h and 10h, 'b' only 6h.
+    assert task._rollout_shift == 6 * _HOUR
+
+
+def test_offset_forecaster_latest_input_is_zero_across_datasets() -> None:
+    """Only the latest input across all datasets must be at 0h; a dataset may end earlier."""
+    task = OffsetForecaster(
+        input_offsets={"datasets": {"a": ["-6h", "0h"], "b": ["-6h"]}},
+        output_offsets={"datasets": {"a": ["6h"], "b": ["0h"]}},
+    )
+    assert task.get_advance_map(dataset_name="b") == {"inin": [], "outin": [(0, 0)]}
+
+
+@pytest.mark.parametrize(
+    ("input_offsets", "output_offsets", "rollout_shift", "match"),
+    [
+        # a shift that one dataset rules out names that dataset
+        (["0h"], {"datasets": {"a": ["6h", "10h"], "b": ["3h", "6h"]}}, "10h", "dataset 'b'"),
+        # no shift is valid for every dataset
+        (["0h"], {"datasets": {"a": ["6h"], "b": ["4h"]}}, "default", "No valid autoregressive rollout shift"),
+        # no dataset has an input at 0h
+        ({"datasets": {"a": ["-12h", "-6h"], "b": ["-6h"]}}, ["6h"], "default", "latest input offset must be 0h"),
+        # each dataset's outputs come after its own inputs
+        (
+            {"datasets": {"a": ["0h"], "b": ["-6h", "0h"]}},
+            {"datasets": {"a": ["6h"], "b": ["-3h"]}},
+            "default",
+            "dataset 'b'",
+        ),
+        # duplicates are named by dataset
+        ({"datasets": {"a": ["0h", "0h"]}}, ["6h"], "default", "input_offsets of dataset 'a' contains duplicate"),
+        # every dataset needs inputs ('a' is input-only, 'b' has outputs only)
+        ({"datasets": {"a": ["0h"]}}, {"datasets": {"b": ["6h"]}}, "default", "dataset 'b' has no input offsets"),
+        # some dataset is predicted
+        ({"datasets": {"a": ["0h"]}}, {"datasets": {"a": []}}, "default", "No dataset has output offsets"),
+        # only input-only datasets may have inputs after 0h
+        (
+            {"datasets": {"a": ["0h", "6h"]}},
+            {"datasets": {"a": ["12h"]}},
+            "default",
+            "dataset 'a' is predicted and has inputs after it",
+        ),
+        # an input-only dataset rules out a shift that reads its data out of order
+        (
+            {"datasets": {"a": ["-3h", "0h"], "f": ["-5h", "0h"]}},
+            {"datasets": {"a": ["3h"]}},
+            "3h",
+            "dataset 'f' is input-only",
+        ),
+        # only 'default' and 'datasets' are accepted
+        ({"defaults": ["0h"]}, ["6h"], "default", "'default' and 'datasets'"),
+    ],
+)
+def test_offset_forecaster_rejects_invalid_offsets_per_dataset(
+    input_offsets: object,
+    output_offsets: object,
+    rollout_shift: str,
+    match: str,
+) -> None:
+    """Offsets per dataset are validated per dataset, and the shift against all of them."""
+    with pytest.raises(ValueError, match=match):
+        OffsetForecaster(input_offsets=input_offsets, output_offsets=output_offsets, rollout_shift=rollout_shift)
+
+
+def test_check_datasets_rejects_offsets_that_do_not_fit_the_datasets() -> None:
+    """Offsets for an unknown dataset, or a dataset left without outputs, are refused."""
+    task = OffsetForecaster(input_offsets=_WN3_INPUTS, output_offsets=_WN3_OUTPUTS)
+
+    with pytest.raises(ValueError, match="does not read"):
+        task.check_datasets(["era6h"])
+    with pytest.raises(ValueError, match="Dataset 'obs' has no input offsets"):
+        task.check_datasets(["era6h", "sl1h", "obs"])
+
+    defaults_for_inputs_only = OffsetForecaster(
+        input_offsets={"default": ["-6H", "0H"]},
+        output_offsets={"datasets": {"era6h": ["6H"]}},
+    )
+    defaults_for_inputs_only.check_datasets(["era6h"])
+    # 'obs' takes the default inputs and no outputs: it is input-only.
+    defaults_for_inputs_only.check_datasets(["era6h", "obs"])
+    forcing_only = OffsetForecaster(
+        input_offsets={"default": ["-6H", "0H"]},
+        output_offsets={"default": ["6H"], "datasets": {"obs": []}},
+    )
+    with pytest.raises(ValueError, match="No dataset the dataloader reads is predicted"):
+        forcing_only.check_datasets(["obs"])
+
+
+def test_offset_forecaster_fills_metadata_per_dataset() -> None:
+    """The inference metadata records each dataset's own offsets, indices and advance map."""
+    task = OffsetForecaster(input_offsets=_WN3_INPUTS, output_offsets=_WN3_OUTPUTS)
+    md_dict = {"metadata_inference": {"dataset_names": ["era6h", "sl1h"], "era6h": {}, "sl1h": {}}}
+
+    task.fill_metadata(md_dict)
+
+    era, sl = md_dict["metadata_inference"]["era6h"]["timesteps"], md_dict["metadata_inference"]["sl1h"]["timesteps"]
+    assert era["input_offsets"] == ["-6h", "0h"]
+    assert era["timestep"] == "6h"
+    assert sl["output_offsets"] == ["1h", "2h", "3h", "4h", "5h", "6h"]
+    assert sl["timestep"] == "1h"
+    assert sl["rollout_shift"] == era["rollout_shift"] == "6h"
+    assert sl["advance_map"] == {"inin": [], "outin": [(j, j) for j in range(6)]}
+
+
+# ── OffsetForecaster: input-only (forcing) datasets ───────────────────────────
+
+# An ocean model forced by the atmosphere, including the atmosphere's future steps.
+_OCEAN_INPUTS = {"datasets": {"atmo": ["0H", "+6H", "+12H"], "ocean": ["-12H", "0H"]}}
+_OCEAN_OUTPUTS = {"datasets": {"ocean": ["+12H"]}}
+
+
+def _ocean_task(rollout: int = 1) -> OffsetForecaster:
+    return OffsetForecaster(
+        input_offsets=_OCEAN_INPUTS,
+        output_offsets=_OCEAN_OUTPUTS,
+        rollout={"start": rollout, "maximum": rollout},
+    )
+
+
+def test_input_only_dataset_has_no_outputs_and_may_read_the_future() -> None:
+    """A dataset left out of the output offsets is forcing: its inputs may lie after 0h."""
+    task = _ocean_task()
+    task.check_datasets(["atmo", "ocean"])
+
+    assert task._rollout_shift == 12 * _HOUR
+    assert task.is_input_only("atmo")
+    assert not task.is_input_only("ocean")
+    assert task.get_input_offsets(dataset_name="atmo") == _hours(0, 6, 12)
+    assert task.get_output_offsets(dataset_name="atmo") == []
+    assert task.get_num_output_timesteps(dataset_name="atmo") == 0
+    # The next inputs are [12h, 18h, 24h]: 12h is an input already, 18h and 24h are read.
+    assert task.get_target_offsets(dataset_name="atmo") == _hours(18, 24)
+    assert task.get_advance_map(dataset_name="atmo") == {"inin": [(2, 0)], "outin": [(0, 1), (1, 2)]}
+
+
+def test_input_only_dataset_reads_its_next_inputs_for_all_but_the_last_step() -> None:
+    """Rollout 1 reads nothing beyond the inputs; each further step reads the next inputs."""
+    assert _ocean_task(rollout=1).get_offsets(mode="training", dataset_name="atmo") == _hours(0, 6, 12)
+    assert _ocean_task(rollout=3).get_offsets(mode="training", dataset_name="atmo") == _hours(0, 6, 12, 18, 24, 30, 36)
+    assert _ocean_task(rollout=3).get_offsets(mode="training", dataset_name="ocean") == _hours(-12, 0, 12, 24, 36)
+
+
+def test_rollout_advances_an_input_only_dataset_to_its_true_state() -> None:
+    """Over a rollout the forcing takes its true next inputs; the predicted dataset its predictions."""
+    task = _ocean_task(rollout=3)
+    names = ("atmo", "ocean")
+    data_indices = {name: _make_minimal_index_collection({"A": 0}) for name in names}
+    # The value at each loaded step is its position: atmo 0h..36h -> 0..6, ocean -12h..36h -> 0..4.
+    batch = _timed_batch({name: task.get_offsets(mode="training", dataset_name=name) for name in names})
+
+    x = task.get_inputs(batch, data_indices)
+    seen = []
+    steps = task.steps("training")
+    for index, step in enumerate(steps):
+        truth, template, _ = task.get_targets(batch, data_indices, **step)
+        # Only the predicted dataset is decoded.
+        prediction = truth.with_sources({"ocean": truth["ocean"].clone(values=truth["ocean"].values + 100.0)})
+        seen.append((x["atmo"].values.flatten().tolist(), x["ocean"].values.flatten().tolist(), sorted(truth)))
+        if index < len(steps) - 1:
+            x = task.advance_input(
+                x,
+                prediction,
+                truth,
+                data_indices=data_indices,
+                output_mask={name: NoOutputMask() for name in names},
+                **step,
+            )
+        assert "ocean" in template
+
+    assert seen == [
+        ([0.0, 1.0, 2.0], [0.0, 1.0], ["atmo", "ocean"]),
+        ([2.0, 3.0, 4.0], [1.0, 102.0], ["atmo", "ocean"]),
+        # The last step advances nothing, so the forcing's next inputs are not read.
+        ([4.0, 5.0, 6.0], [102.0, 103.0], ["ocean"]),
+    ]
+    assert x["atmo"].time == TimeAxis(tuple(_hours(0, 6, 12)), (_REF + 24 * _HOUR,))
+
+
+def test_input_only_dataset_metadata() -> None:
+    """The metadata of an input-only dataset records no outputs; a single input steps by the shift."""
+    task = OffsetForecaster(
+        input_offsets={"datasets": {"era": ["-6H", "0H"], "obs": ["0H"]}},
+        output_offsets={"datasets": {"era": ["6H"]}},
+    )
+    md_dict = {"metadata_inference": {"dataset_names": ["era", "obs"], "era": {}, "obs": {}}}
+
+    task.fill_metadata(md_dict)
+
+    obs = md_dict["metadata_inference"]["obs"]["timesteps"]
+    assert obs["output_offsets"] == []
+    assert obs["output_relative_date_indices"] == []
+    assert obs["timestep"] == "6h"

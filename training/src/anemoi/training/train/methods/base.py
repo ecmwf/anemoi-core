@@ -224,8 +224,10 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         self.dataset_names = list(data_indices.keys())
 
         # Define number of input/output timesteps per node for each dataset
-        self.n_step_input = dict.fromkeys(self.dataset_names, self.task.num_input_timesteps)
-        self.n_step_output = dict.fromkeys(self.dataset_names, self.task.num_output_timesteps)
+        self.n_step_input = {name: self.task.get_num_input_timesteps(dataset_name=name) for name in self.dataset_names}
+        self.n_step_output = {
+            name: self.task.get_num_output_timesteps(dataset_name=name) for name in self.dataset_names
+        }
 
         self.model = AnemoiModelInterface(
             config=config,
@@ -236,8 +238,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             metadata=metadata,
             n_step_input=self.n_step_input,
             n_step_output=self.n_step_output,
-            input_offsets=dict.fromkeys(self.dataset_names, self.task.get_input_offsets()),
-            output_offsets=dict.fromkeys(self.dataset_names, self.task.get_output_offsets()),
+            input_offsets={name: self.task.get_input_offsets(dataset_name=name) for name in self.dataset_names},
+            output_offsets={name: self.task.get_output_offsets(dataset_name=name) for name in self.dataset_names},
             supporting_arrays=supporting_arrays.copy(),
         )
 
@@ -283,7 +285,13 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         # Losses that declare needs_graph_data (spectral projections, on-the-fly multiscale
         # smoothers, graph scores) read the model graph.
         graph_data = self.model.graph_data
+        self._check_input_only_datasets()
+        self._warn_residuals_without_encoder()
         for dataset_name in self.dataset_names:
+            if self.task.is_input_only(dataset_name):
+                # Forcing: the task gives it no outputs, so it has nothing to be scored on.
+                LOGGER.info("Dataset %s is input-only: it is skipped for loss & metric computation.", dataset_name)
+                continue
             if dataset_name not in loss_configs or loss_configs[dataset_name] is None:
                 LOGGER.warning("Dataset %s is skipped for loss & metric computation.", dataset_name)
                 continue
@@ -1637,6 +1645,38 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             hyper_params = OmegaConf.to_container(self.config, resolve=True)
             hyper_params.update({"variable_loss_scaling": self._scaling_values_log})
             self.logger.log_hyperparams(hyper_params)
+
+    def _check_input_only_datasets(self) -> None:
+        """Raise if the model decodes a dataset the task gives no outputs (input-only, i.e. forcing)."""
+        decoded = getattr(self.model.model, "target_datasets", ())
+        input_only = [name for name in self.dataset_names if self.task.is_input_only(name)]
+        decoded_input_only = sorted(name for name in input_only if name in decoded)
+        if decoded_input_only:
+            msg = (
+                f"The datasets {decoded_input_only} are input-only (the task gives them no output offsets), "
+                "but the model decodes them. Remove them from the decoders' `target_datasets`, or give them "
+                "output offsets."
+            )
+            raise ValueError(msg)
+
+    def _warn_residuals_without_encoder(self) -> None:
+        """Warn about residual connections the model never applies: their dataset has no encoder.
+
+        The skip is built from a dataset's encoded input, so a dataset the model only decodes (e.g. a
+        target-only dataset with an unused input step) predicts without it.
+        """
+        model = self.model.model
+        residual = getattr(model, "residual", {})
+        encoded = getattr(model, "dataset2encoder", None)
+        if encoded is None:
+            return
+        unused = sorted(name for name in residual if name not in encoded)
+        if unused:
+            LOGGER.warning(
+                "model.residual configures residual connections for %s, which no encoder reads; they are not "
+                "applied. Remove them from model.residual.datasets.",
+                unused,
+            )
 
     def _build_loss_configs(self) -> dict:
         """Fetch the per-dataset training-loss configs and resolve pre-defined entries."""
