@@ -18,11 +18,9 @@ adding ensemble member handling without modifying the inner adapter's logic.
 
 from __future__ import annotations
 
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from anemoi.models.data.sources.base import Source
 

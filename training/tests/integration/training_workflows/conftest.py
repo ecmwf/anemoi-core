@@ -14,16 +14,12 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
-from hydra import compose
-from hydra import initialize_config_module
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
-from omegaconf import open_dict
+from hydra import compose, initialize_config_module
+from omegaconf import DictConfig, OmegaConf, open_dict
 
 from anemoi.models.migrations import Migrator
 from anemoi.training.testing import GetTmpPath
-from anemoi.utils.testing import GetTestData
-from anemoi.utils.testing import TemporaryDirectoryForTestData
+from anemoi.utils.testing import GetTestData, TemporaryDirectoryForTestData
 from tests.integration.helpers import handle_truncation_matrices
 
 CONFIG_DIR = Path(__file__).parent / "config"

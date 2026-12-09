@@ -22,35 +22,39 @@ import triton
 import triton.language as tl
 
 from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.triton.neighbourhood_common import _MASKED
-from anemoi.models.triton.neighbourhood_common import _RCP_LN2
-from anemoi.models.triton.neighbourhood_common import _base
-from anemoi.models.triton.neighbourhood_common import _check_dtype
-from anemoi.models.triton.neighbourhood_common import _dot_precision
-from anemoi.models.triton.neighbourhood_common import _needs_wide
-from anemoi.models.triton.neighbourhood_common import _point_major
-from anemoi.models.triton.neighbourhood_common import _rows
-from anemoi.models.triton.neighbourhood_common import _rows_readable
-from anemoi.models.triton.neighbourhood_common import _strides
-from anemoi.models.triton.reduced_grid_attention import _MAX_TILE_H
-from anemoi.models.triton.reduced_grid_attention import _backward_configs
-from anemoi.models.triton.reduced_grid_attention import _configs
-from anemoi.models.triton.reduced_grid_attention import _grid_tables
-from anemoi.models.triton.reduced_grid_attention import _launch_grid
-from anemoi.models.triton.reduced_grid_attention import _long_rows
-from anemoi.models.triton.reduced_grid_attention import _matching
-from anemoi.models.triton.reduced_grid_attention import _matching_shifted
-from anemoi.models.triton.reduced_grid_attention import _near_in_row
-from anemoi.models.triton.reduced_grid_attention import _over_the_pole
-from anemoi.models.triton.reduced_grid_attention import _packed_tiles
-from anemoi.models.triton.reduced_grid_attention import _pick
-from anemoi.models.triton.reduced_grid_attention import _rows_info
-from anemoi.models.triton.reduced_grid_attention import _shift_table
-from anemoi.models.triton.reduced_grid_attention import _spread
-from anemoi.models.triton.reduced_grid_attention import _tile_points
-from anemoi.models.triton.reduced_grid_attention import _tile_start
-from anemoi.models.triton.reduced_grid_attention import _union
-from anemoi.models.triton.reduced_grid_attention import _wrap
+from anemoi.models.triton.neighbourhood_common import (
+    _MASKED,
+    _RCP_LN2,
+    _base,
+    _check_dtype,
+    _dot_precision,
+    _needs_wide,
+    _point_major,
+    _rows,
+    _rows_readable,
+    _strides,
+)
+from anemoi.models.triton.reduced_grid_attention import (
+    _MAX_TILE_H,
+    _backward_configs,
+    _configs,
+    _grid_tables,
+    _launch_grid,
+    _long_rows,
+    _matching,
+    _matching_shifted,
+    _near_in_row,
+    _over_the_pole,
+    _packed_tiles,
+    _pick,
+    _rows_info,
+    _shift_table,
+    _spread,
+    _tile_points,
+    _tile_start,
+    _union,
+    _wrap,
+)
 
 # Larger than any row index, for taking minima and maxima over rows.
 _FAR = tl.constexpr(1 << 30)

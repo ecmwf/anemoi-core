@@ -30,12 +30,9 @@ from anemoi.models.triton import reduced_grid_cross_attention as xg
 from tests.integration.triton.test_triton_icosahedral_attention import _assert_close
 from tests.integration.triton.test_triton_icosahedral_attention import _reference as _ico_reference
 from tests.integration.triton.test_triton_icosahedral_attention import _triton as _ico_triton
-from tests.integration.triton.test_triton_reduced_grid_attention import _grid
-from tests.integration.triton.test_triton_reduced_grid_attention import _qkv
-from tests.integration.triton.test_triton_reduced_grid_attention import self_attention
+from tests.integration.triton.test_triton_reduced_grid_attention import _grid, _qkv, self_attention
 from tests.integration.triton.test_triton_reduced_grid_cross_attention import _run as _run_cross
-from tests.integration.triton.test_triton_reduced_grid_cross_attention import _tensors
-from tests.integration.triton.test_triton_reduced_grid_cross_attention import cross_attention
+from tests.integration.triton.test_triton_reduced_grid_cross_attention import _tensors, cross_attention
 
 pytestmark = [
     pytest.mark.gpu,

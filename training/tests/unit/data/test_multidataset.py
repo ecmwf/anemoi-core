@@ -16,13 +16,10 @@ import pytest
 import torch
 from pytest_mock import MockFixture
 
-from anemoi.models.data import BaseSample
-from anemoi.models.data import Batch
+from anemoi.models.data import BaseSample, Batch
 from anemoi.models.data.sample import create_batched_struct
-from anemoi.training.data.multidataset import MixedFrequencyDataset
-from anemoi.training.data.multidataset import MultiDataset
-from anemoi.training.data.usable_indices import ReaderAnchors
-from anemoi.training.data.usable_indices import get_usable_indices
+from anemoi.training.data.multidataset import MixedFrequencyDataset, MultiDataset
+from anemoi.training.data.usable_indices import ReaderAnchors, get_usable_indices
 
 
 class TestMultiDataset:
