@@ -7,6 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import numpy as np
 import pytest
 import torch
 from hydra.utils import instantiate
@@ -20,6 +21,7 @@ from anemoi.training.data.loading import GroupedDatasetLoadingPolicy
 from anemoi.training.data.loading import MultiDomainBatchSampler
 from anemoi.training.data.loading import MultiDomainLoadingPolicy
 from anemoi.training.data.loading import SynchronizedLoadingPolicy
+from anemoi.training.data.usable_indices import ReaderAnchors
 from anemoi.training.schemas.dataloader import DataLoadingPolicySchema
 
 
@@ -84,6 +86,24 @@ def test_grouped_policy_stores_groups_and_combinations() -> None:
     ]
 
 
+def test_grouped_policy_zip_pairs_datasets_by_position() -> None:
+    dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]
+
+    policy = GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups), combination="zip")
+    assert policy.dataset_groups == dataset_groups
+    assert policy.combinations == [("dataset_a", "dataset_c"), ("dataset_b", "dataset_d")]
+
+
+def test_grouped_policy_zip_rejects_groups_of_different_lengths() -> None:
+    with pytest.raises(ValueError, match="must have the same length for combination='zip'"):
+        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_c"]]), combination="zip")
+
+
+def test_grouped_policy_rejects_unknown_combination() -> None:
+    with pytest.raises(ValueError, match="Unknown combination type: cross"):
+        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a"], ["dataset_b"]]), combination="cross")
+
+
 @pytest.mark.parametrize("dataset_groups", [[[]], [["dataset_a"], []]])
 def test_grouped_policy_rejects_empty_groups(dataset_groups: list[list[str]]) -> None:
     with pytest.raises(ValueError, match="must not contain an empty group"):
@@ -93,6 +113,35 @@ def test_grouped_policy_rejects_empty_groups(dataset_groups: list[list[str]]) ->
 def test_grouped_policy_rejects_datasets_in_multiple_groups() -> None:
     with pytest.raises(ValueError, match="must belong to a single group"):
         GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_b"]]))
+
+
+@pytest.mark.parametrize("combination", ["product", "zip"])
+def test_grouped_policy_rejects_datasets_across_groups(combination: str) -> None:
+    with pytest.raises(ValueError, match="must belong to a single group"):
+        GroupedDatasetLoadingPolicy(
+            OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_a", "dataset_c"]]),
+            combination=combination,
+        )
+
+
+def test_grouped_policy_product_rejects_repeated_dataset_within_a_group() -> None:
+    with pytest.raises(ValueError, match="must not repeat within a group"):
+        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_a"], ["dataset_b"]]))
+
+
+def test_grouped_policy_zip_allows_repeated_dataset_within_a_group() -> None:
+    policy = GroupedDatasetLoadingPolicy(
+        OmegaConf.create([["dataset_a", "dataset_a"], ["dataset_b", "dataset_c"]]),
+        combination="zip",
+    )
+    assert policy.combinations == [("dataset_a", "dataset_b"), ("dataset_a", "dataset_c")]
+
+
+def test_grouped_policy_error_lists_every_dataset_shared_across_groups() -> None:
+    with pytest.raises(ValueError, match=r"\['dataset_a', 'dataset_b'\] appear in more than one group"):
+        GroupedDatasetLoadingPolicy(
+            OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_a", "dataset_b", "dataset_c"]]),
+        )
 
 
 def test_grouped_policy_builds_one_dataset_per_group_combination(mocker: MockFixture) -> None:
@@ -165,8 +214,12 @@ def test_grouped_policy_check_dataset_compatibility_accepts_datasets_with_same_v
 def build_grouped_dataset(
     mocker: MockFixture,
     sizes: tuple[int, ...],
+    combination: str = "product",
 ) -> tuple[GroupedDatasetLoadingPolicy, ConcatDataset]:
-    policy = GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]))
+    policy = GroupedDatasetLoadingPolicy(
+        OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]),
+        combination=combination,
+    )
     sizes_by_combination = dict(zip(policy.combinations, sizes, strict=True))
     data_readers = {name: mocker.MagicMock() for group in policy.dataset_groups for name in group}
     relative_date_indices = {name: [0] for name in data_readers}
@@ -206,6 +259,88 @@ def test_grouped_policy_batch_sampler_batches_each_combination_in_order(mocker: 
         [16, 17],
         [18, 19],
     ]
+
+
+def test_grouped_policy_zip_builds_one_dataset_per_position(mocker: MockFixture) -> None:
+    _, dataset = build_grouped_dataset(mocker, (8, 4), combination="zip")
+
+    assert [tuple(domain.data_readers) for domain in dataset.datasets] == [
+        ("dataset_a", "dataset_c"),
+        ("dataset_b", "dataset_d"),
+    ]
+    assert set(dataset.data_readers) == {"dataset_a", "dataset_b", "dataset_c", "dataset_d"}
+
+
+def test_grouped_policy_zip_batch_sampler_batches_each_position_in_order(mocker: MockFixture) -> None:
+    policy, dataset = build_grouped_dataset(mocker, (8, 4), combination="zip")
+
+    sampler = policy.build_batch_sampler(
+        dataset,
+        num_replicas=1,
+        rank=0,
+        shuffle=False,
+        seed=0,
+        batch_size=2,
+        drop_last=False,
+    )
+
+    assert list(sampler) == [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9], [10, 11]]
+
+
+def test_grouped_policy_zip_loads_samples_from_every_group_of_each_combination(mocker: MockFixture) -> None:
+    dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"], ["dataset_e", "dataset_f"]]
+    policy = GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups), combination="zip")
+    # Each combination has its own anchor positions, so the two combinations hold different numbers of samples.
+    positions_by_combination = {
+        ("dataset_a", "dataset_c", "dataset_e"): [3, 5, 9],
+        ("dataset_b", "dataset_d", "dataset_f"): [4, 6],
+    }
+    reader_ids = {name: index for index, name in enumerate(name for group in dataset_groups for name in group)}
+
+    data_readers = {}
+    for combination, positions in positions_by_combination.items():
+        rows = np.array([[0, position] for position in positions], dtype=np.int64)
+        for name in combination:
+            reader = mocker.MagicMock()
+            reader.sampling = None
+            reader.valid_anchors.return_value = ReaderAnchors(
+                rows[:, 1].astype("datetime64[s]"),
+                rows[:, 0],
+                rows[:, 1],
+            )
+            # The sample holds the reader's id and the anchor position it was read at.
+            reader.get_sample.side_effect = lambda _sequence, time_steps, name=name: torch.tensor(
+                [reader_ids[name], time_steps.start],
+            )
+            reader.measure_from_reference.side_effect = lambda sample, *_args: sample
+            data_readers[name] = reader
+
+    dataset = policy.build_dataset(data_readers, {name: [0] for name in data_readers})
+
+    expected = [
+        (("dataset_a", "dataset_c", "dataset_e"), 3),
+        (("dataset_a", "dataset_c", "dataset_e"), 5),
+        (("dataset_a", "dataset_c", "dataset_e"), 9),
+        (("dataset_b", "dataset_d", "dataset_f"), 4),
+        (("dataset_b", "dataset_d", "dataset_f"), 6),
+    ]
+    assert len(dataset) == len(expected)
+    for index, (combination, position) in enumerate(expected):
+        sample = dataset[index]
+        assert set(sample) == set(combination)
+        for name in combination:
+            assert torch.equal(sample[name], torch.tensor([reader_ids[name], position]))
+
+    sampler = policy.build_batch_sampler(
+        dataset,
+        num_replicas=1,
+        rank=0,
+        shuffle=False,
+        seed=0,
+        batch_size=1,
+        drop_last=False,
+    )
+    assert sorted(index for batch in sampler for index in batch) == list(range(len(expected)))
 
 
 def test_multi_domain_sampler_preserves_domain_order_across_sample_groups() -> None:

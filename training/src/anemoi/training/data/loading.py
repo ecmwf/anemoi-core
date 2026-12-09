@@ -456,11 +456,17 @@ class GroupedDatasetLoadingPolicy(MultiDomainLoadingPolicy):
         if not all(self.dataset_groups):
             msg = f"dataset_groups must not contain an empty group, got {self.dataset_groups}."
             raise ValueError(msg)
-        counts = Counter(name for group in self.dataset_groups for name in group)
-        if duplicates := sorted(name for name, count in counts.items() if count > 1):
-            msg = f"Datasets must belong to a single group, but {duplicates} appear more than once."
+        group_counts = Counter(name for group in self.dataset_groups for name in set(group))
+        if duplicates := sorted(name for name, count in group_counts.items() if count > 1):
+            msg = f"Datasets must belong to a single group, but {duplicates} appear in more than one group."
             raise ValueError(msg)
         if combination == "product":
+            repeated = sorted(
+                {name for group in self.dataset_groups for name, count in Counter(group).items() if count > 1},
+            )
+            if repeated:
+                msg = f"Datasets must not repeat within a group for combination='product', but {repeated} do."
+                raise ValueError(msg)
             self.combinations = list(itertools.product(*self.dataset_groups))
         elif combination == "zip":
             if not all(len(group) == len(self.dataset_groups[0]) for group in self.dataset_groups):
