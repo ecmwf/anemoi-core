@@ -688,11 +688,15 @@ class LossCurvePlot(BasePerBatchPlotCallback):
                     RuntimeWarning,
                 )
 
-            for i, task_kwargs in enumerate(pl_module.task.steps("validation")):
+            # _step returns predictions only for the steps with a loss (all steps unless validation_leads),
+            # and the batch was loaded for validation (sparse with validation_leads).
+            loss_steps = [kw for kw in pl_module.task.steps("validation") if kw.get("loss", True)]
+            for i, task_kwargs in enumerate(loss_steps):
                 y_hat = outputs.predictions[i][dataset_name]
                 y_true = pl_module.task.get_targets(
                     batch={dataset_name: batch[dataset_name]},
                     data_indices=pl_module.data_indices,
+                    mode="validation",
                     **task_kwargs,
                 )[dataset_name]
                 loss = reduce_to_last_dim(

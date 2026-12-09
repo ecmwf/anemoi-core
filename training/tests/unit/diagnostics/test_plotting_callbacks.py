@@ -744,6 +744,59 @@ def test_plot_loss_forecaster():
         assert mock_output_figure.call_count == output_times
 
 
+def test_plot_loss_forecaster_validation_leads():
+    """With validation_leads, _step returns predictions only at the loss steps: one figure per lead.
+
+    The targets come from the sparse validation batch, so get_targets needs mode="validation".
+    """
+    from unittest.mock import patch
+
+    from anemoi.training.losses.mse import MSELoss
+
+    callback = LossCurvePlot(parameter_groups={}, dataset_names=["data"])
+    callback.latlons = {}
+
+    nvar, batch_size, nlatlon = 3, 2, 10
+    task = Forecaster(
+        multistep_input=1,
+        multistep_output=1,
+        timestep="6h",
+        rollout={"start": 1, "epoch_increment": 0, "maximum": 1},
+        validation_rollout=4,
+        validation_leads=[2, 4],
+    )
+    trainer = MagicMock()
+    trainer.logger = MagicMock()
+    pl_module = MagicMock()
+    pl_module.local_rank = 0
+    pl_module.data_indices = {"data": MagicMock()}
+    pl_module.data_indices["data"].model.output.name_to_index = {"a": 0, "b": 1, "c": 2}
+    pl_module.data_indices["data"].data.output.full = torch.arange(nvar)
+    pl_module.model.metadata = {"dataset": {"variables_metadata": None}}
+    pl_module.task.steps = task.steps
+    pl_module.task.get_targets.return_value = {"data": torch.randn(batch_size, 1, 1, nlatlon, nvar)}
+    pl_module.task.get_metric_name.return_value = ""
+
+    batch = {"data": torch.randn(batch_size, 3, 1, nlatlon, nvar)}  # input + the two leads
+    outputs = _step_output([{"data": torch.randn(batch_size, 1, 1, nlatlon, nvar)} for _ in range(2)])
+    callback.loss = {"data": MSELoss()}
+
+    with (
+        patch.object(callback, "_output_figure") as mock_output_figure,
+        patch(
+            "anemoi.training.diagnostics.evaluation.plotting.loss.argsort_variablename_variablelevel",
+            return_value=np.arange(nvar),
+        ),
+        patch("anemoi.training.diagnostics.evaluation.plotting.loss.plot_loss", return_value=MagicMock()),
+    ):
+        callback._plot(trainer, pl_module, ["data"], outputs, batch, batch_idx=0, epoch=0)
+
+    assert mock_output_figure.call_count == 2
+    target_calls = pl_module.task.get_targets.call_args_list
+    assert [c.kwargs["rollout_step"] for c in target_calls] == [1, 3]
+    assert all(c.kwargs["mode"] == "validation" for c in target_calls)
+
+
 # ---- PlotSpectrum ----
 
 
