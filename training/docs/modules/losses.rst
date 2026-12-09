@@ -87,6 +87,9 @@ The options are:
    the nearest bound, with the right sign, so confidently wrong points
    keep learning. Near saturation gradients reach about ``1 / eps``, which
    can overflow in float16, so train with bfloat16 or float32.
+-  ``ensemble_mean`` (default false): with an ensemble, score the mean of
+   the members' probabilities instead of each member on its own, see
+   below.
 
 The loss is computed in float32 with autocast disabled. Points where the
 target is NaN are excluded from the loss and from its normalisation (the
@@ -97,7 +100,10 @@ prediction is NaN are excluded too.
 With an ensemble, each member is scored on its own and the members' losses
 are averaged, so as for ``CrossEntropyLoss`` (see
 :ref:`categorical-loss-functions`), the loss does not reward spread between
-members.
+members. With ``ensemble_mean: true`` it scores the mean of the members'
+probabilities instead (the clamp and the focal term apply to the mean),
+so that only the mean over the members is a calibrated probability, not
+each member on its own. With a single member, both give the same loss.
 
 .. warning::
 

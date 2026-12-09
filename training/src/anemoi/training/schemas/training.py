@@ -554,6 +554,8 @@ class BinaryCrossEntropyLossSchema(BaseLossSchema):
     "Extra factor on the positive term."
     eps: float = Field(default=1e-6, gt=0.0, lt=0.5)
     "Predictions are clamped to [eps, 1 - eps]."
+    ensemble_mean: bool = False
+    "Score the mean of the ensemble members' probabilities instead of each member on its own."
 
 
 class CrossEntropyLossSchema(BaseLossSchema):

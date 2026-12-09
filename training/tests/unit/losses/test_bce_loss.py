@@ -63,6 +63,14 @@ def _data(nvars: int = 1, bs: int = 2, seed: int = 0) -> tuple[torch.Tensor, tor
     return pred, target
 
 
+def _ensemble_data(ens: int = 3, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Predictions of ``ens`` members, shape (2, 1, ens, GRID, 1), and one target, shape (2, 1, 1, GRID, 1)."""
+    gen = torch.Generator().manual_seed(seed)
+    pred = torch.rand(2, 1, ens, GRID, 1, generator=gen) * 0.98 + 0.01
+    target = (torch.rand(2, 1, 1, GRID, 1, generator=gen) > 0.7).float()
+    return pred, target
+
+
 def test_is_functional_loss() -> None:
     assert isinstance(BinaryCrossEntropyLoss(), FunctionalLoss)
 
@@ -79,6 +87,24 @@ def test_plain_bce_matches_torch_with_soft_targets() -> None:
     target = torch.rand_like(pred)
     out = _loss()(_src(pred), _src(target))
     torch.testing.assert_close(out, F.binary_cross_entropy(pred, target), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("ensemble_mean", [False, True])
+def test_ensemble_matches_torch(ensemble_mean: bool) -> None:
+    """By default each member is scored and the losses averaged; with ensemble_mean the mean probability is scored."""
+    pred, target = _ensemble_data()
+    members = pred.clone().requires_grad_()
+    reference = pred.clone().requires_grad_()
+
+    out = _loss(ensemble_mean=ensemble_mean)(_src(members), _src(target))
+    if ensemble_mean:
+        expected = F.binary_cross_entropy(reference.mean(dim=2, keepdim=True), target)
+    else:
+        expected = F.binary_cross_entropy(reference, target.expand_as(reference))
+    out.backward()
+    expected.backward()
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(members.grad, reference.grad, rtol=1e-5, atol=1e-8)
 
 
 def test_unsquashed_and_sum_modes() -> None:
@@ -535,25 +561,28 @@ def test_loss_schema_round_trip() -> None:
         "alpha": 0.25,
         "pos_weight": 3.0,
         "eps": 1e-5,
+        "ensemble_mean": True,
     }
     adapter = TypeAdapter(LossSchemas)
     schema = adapter.validate_python(config)
     assert isinstance(schema, BinaryCrossEntropyLossSchema)
     assert (schema.focal_gamma, schema.alpha, schema.pos_weight, schema.eps) == (2.0, 0.25, 3.0, 1e-5)
+    assert schema.ensemble_mean is True
 
     dumped = adapter.dump_python(schema, by_alias=True, mode="json")
     assert dumped["_target_"] == TARGET
     assert adapter.validate_python(dumped) == schema
 
     # The validated parameters are accepted by the loss itself.
-    params = {k: v for k, v in dumped.items() if k in {"focal_gamma", "alpha", "pos_weight", "eps"}}
+    params = {k: v for k, v in dumped.items() if k in {"focal_gamma", "alpha", "pos_weight", "eps", "ensemble_mean"}}
     loss = BinaryCrossEntropyLoss(ignore_nans=True, **params)
     assert (loss.focal_gamma, loss.alpha, loss.pos_weight, loss.eps) == (2.0, 0.25, 3.0, 1e-5)
+    assert loss.ensemble_mean is True
 
 
 def test_loss_schema_defaults_and_combined_child() -> None:
     schema = TypeAdapter(LossSchemas).validate_python({"_target_": TARGET, "scalers": []})
-    assert (schema.focal_gamma, schema.alpha, schema.pos_weight) == (0.0, None, 1.0)
+    assert (schema.focal_gamma, schema.alpha, schema.pos_weight, schema.ensemble_mean) == (0.0, None, 1.0, False)
 
     combined = CombinedLossSchema.model_validate(
         {
