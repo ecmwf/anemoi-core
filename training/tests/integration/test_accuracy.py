@@ -74,7 +74,7 @@ def test_accuracy(tmp_path: Path, mlflow_server: str, pytestconfig: pytest.Confi
     trainer = AnemoiTrainer(config)
     trainer.train()
 
-    client = AnemoiMlflowClient(mlflow_server, authentication=True)
+    client = AnemoiMlflowClient(mlflow_server, authentication=config.diagnostics.log.mlflow.authentication)
 
     # Record every change of reference_id in config/CHANGELOG.md.
     reference_id: Final = "92c0ba2d85114d00bff1dd0f7d37bb11"
