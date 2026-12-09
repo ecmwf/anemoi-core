@@ -9,10 +9,8 @@
 
 from __future__ import annotations
 
-from abc import ABC
-from abc import abstractmethod
-from typing import TYPE_CHECKING
-from typing import Any
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any
 
 import torch
 from hydra.utils import instantiate
@@ -20,10 +18,12 @@ from torch import nn
 
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.activations import leaky_hardtanh
-from anemoi.models.preprocessing.normalization import check_normalization_method
-from anemoi.models.preprocessing.normalization import missing_statistics
-from anemoi.models.preprocessing.normalization import normalize_value
-from anemoi.models.preprocessing.normalization import remapped_statistics
+from anemoi.models.preprocessing.normalization import (
+    check_normalization_method,
+    missing_statistics,
+    normalize_value,
+    remapped_statistics,
+)
 
 if TYPE_CHECKING:
     from anemoi.models.data import Source
@@ -79,6 +79,29 @@ class ReluBounding(BaseBounding):
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
         data[..., indices] = torch.nn.functional.relu(data[..., indices])
+        return data
+
+
+class SigmoidBounding(BaseBounding):
+    """Bounding with a sigmoid activation, mapping the variables to (min_val, max_val).
+
+    Parameters
+    ----------
+    variables : list[str]
+        Variables that will be bounded.
+    min_val : float
+        The lower limit of the output range. Defaults to 0.
+    max_val : float
+        The upper limit of the output range. Defaults to 1.
+    """
+
+    def __init__(self, *, variables: list[str], min_val: float = 0.0, max_val: float = 1.0, **kwargs) -> None:
+        super().__init__(variables=variables)
+        self.min_val = min_val
+        self.max_val = max_val
+
+    def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
+        data[..., indices] = self.min_val + (self.max_val - self.min_val) * torch.sigmoid(data[..., indices])
         return data
 
 

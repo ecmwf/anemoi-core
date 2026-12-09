@@ -8,20 +8,15 @@
 # nor does it submit to any jurisdiction.
 
 from collections.abc import Sequence
-from dataclasses import dataclass
-from dataclasses import replace
-from typing import Any
-from typing import ClassVar
-from typing import Self
+from dataclasses import dataclass, replace
+from typing import Any, ClassVar, Self
 
 import torch
 
 from anemoi.models.data.layout import TensorLayout
 from anemoi.models.data.sample import sample_registry
-from anemoi.models.data.sample.base import BaseSample
-from anemoi.models.data.sample.base import host_float32
-from anemoi.models.data.sources import TabularSource
-from anemoi.models.data.sources import TabularTemplate
+from anemoi.models.data.sample.base import BaseSample, host_float32
+from anemoi.models.data.sources import TabularSource, TabularTemplate
 from anemoi.models.data.time import TimeAxis
 from anemoi.models.distributed.shapes import ShardSizes
 

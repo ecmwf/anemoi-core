@@ -9,12 +9,9 @@
 
 from __future__ import annotations
 
-from typing import Annotated
-from typing import Literal
-from typing import Union
+from typing import Annotated, Literal, Union
 
-from pydantic import Field
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from anemoi.utils.schemas import BaseModel
 
@@ -29,6 +26,15 @@ class ReluBoundingSchema(BaseModel):
 class LeakyReluBoundingSchema(ReluBoundingSchema):
     target_: Literal["anemoi.models.layers.bounding.LeakyReluBounding"] = Field(..., alias="_target_")
     "Leaky Relu bounding object defined in anemoi.models.layers.bounding."
+
+
+class SigmoidBoundingSchema(ReluBoundingSchema):
+    target_: Literal["anemoi.models.layers.bounding.SigmoidBounding"] = Field(..., alias="_target_")
+    "Sigmoid bounding object defined in anemoi.models.layers.bounding. Maps the variables to (min_val, max_val)."
+    min_val: float = 0.0
+    "The lower limit of the output range of the sigmoid."
+    max_val: float = 1.0
+    "The upper limit of the output range of the sigmoid."
 
 
 class FractionBoundingSchema(BaseModel):
@@ -94,6 +100,7 @@ BoundingSchema = Annotated[
     Union[
         ReluBoundingSchema,
         LeakyReluBoundingSchema,
+        SigmoidBoundingSchema,
         FractionBoundingSchema,
         LeakyFractionBoundingSchema,
         HardtanhBoundingSchema,

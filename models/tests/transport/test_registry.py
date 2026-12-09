@@ -11,11 +11,16 @@ import pytest
 
 from anemoi.models.samplers.transport_samplers import DIFFUSION_SAMPLERS
 from anemoi.models.transport.registry import build_registered
-from anemoi.models.transport.schedules import SIGMA_SCHEDULES
-from anemoi.models.transport.schedules import SIGMA_TRAINING_DISTRIBUTIONS
-from anemoi.models.transport.schedules import LinearSigmaTrainingDistribution
+from anemoi.models.transport.schedules import (
+    SIGMA_SCHEDULES,
+    SIGMA_TRAINING_DISTRIBUTIONS,
+    LinearSigmaTrainingDistribution,
+)
 
 NOISE_RANGE = {"sigma_max": 80.0, "sigma_min": 0.02}
+
+# Settings a schedule needs on top of the noise range and step count.
+SCHEDULE_EXTRA_SETTINGS = {"piecewise": {"sigma_transition": 1.0, "num_steps_high": 2}}
 
 
 @pytest.mark.parametrize("name", sorted(SIGMA_TRAINING_DISTRIBUTIONS))
@@ -28,7 +33,8 @@ def test_every_training_distribution_builds_from_the_noise_range(name: str) -> N
 
 @pytest.mark.parametrize("name", sorted(SIGMA_SCHEDULES))
 def test_every_sigma_schedule_builds_from_the_noise_range(name: str) -> None:
-    schedule = build_registered(SIGMA_SCHEDULES, name, {**NOISE_RANGE, "num_steps": 5}, "schedule")
+    settings = {**NOISE_RANGE, "num_steps": 5, **SCHEDULE_EXTRA_SETTINGS.get(name, {})}
+    schedule = build_registered(SIGMA_SCHEDULES, name, settings, "schedule")
 
     assert schedule.get_schedule().shape == (6,)
 

@@ -9,24 +9,16 @@
 
 """The base class of the samples, and the helpers shared by its kinds."""
 
-from abc import ABC
-from abc import abstractmethod
-from collections.abc import Callable
-from collections.abc import Mapping
-from collections.abc import Sequence
-from dataclasses import dataclass
-from dataclasses import field
-from dataclasses import replace
-from typing import Any
-from typing import ClassVar
-from typing import Self
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, ClassVar, Self
 
 import numpy as np
 import torch
 
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import BaseTemplate
-from anemoi.models.data.sources import Source
+from anemoi.models.data.sources import BaseTemplate, Source
 from anemoi.models.data.time import TimeAxis
 
 

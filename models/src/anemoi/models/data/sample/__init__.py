@@ -20,8 +20,7 @@ Each kind is registered in :data:`sample_registry` under its name (``"gridded"``
 canonical form.
 """
 
-from collections.abc import Mapping
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -35,8 +34,7 @@ from anemoi.utils.registry import Registry
 sample_registry = Registry(__name__)
 
 # Imported after the registry is defined: each kind registers itself on import.
-from anemoi.models.data.sample.base import BaseSample  # noqa: E402
-from anemoi.models.data.sample.base import host_float32  # noqa: E402
+from anemoi.models.data.sample.base import BaseSample, host_float32  # noqa: E402
 from anemoi.models.data.sample.gridded import GriddedSample  # noqa: E402
 from anemoi.models.data.sample.tabular import TabularSample  # noqa: E402
 

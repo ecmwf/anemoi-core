@@ -16,9 +16,7 @@ import torch
 from torch import nn
 from torch_geometric.data import HeteroData
 
-from anemoi.models.layers.graph import NodeTrainableParameters
-from anemoi.models.layers.graph import StaticGraphGeometry
-from anemoi.models.layers.graph import TrainableTensor
+from anemoi.models.layers.graph import NodeTrainableParameters, StaticGraphGeometry, TrainableTensor
 
 
 class TestTrainableTensor:
@@ -140,6 +138,16 @@ def test_static_graph_geometry_keeps_counts_and_the_named_coordinates() -> None:
     torch.testing.assert_close(geometry.coordinates("hidden"), graph["hidden"].x)
     with pytest.raises(KeyError, match="No coordinates kept for node set 'data'"):
         geometry.coordinates("data")
+
+
+def test_shared_coordinates_of_node_sets_on_the_same_nodes() -> None:
+    graph = _geometry_graph()
+    graph["data_copy"].x = graph["data"].x.clone()
+    geometry = StaticGraphGeometry(graph, coordinate_node_names=["data", "data_copy", "hidden"])
+
+    torch.testing.assert_close(geometry.shared_coordinates(["data", "data", "data_copy"]), graph["data"].x)
+    with pytest.raises(ValueError, match="'hidden' differs from 'data'"):
+        geometry.shared_coordinates(["data", "hidden"])
 
 
 def test_static_graph_geometry_is_pickled_with_the_model_but_not_in_its_state_dict() -> None:

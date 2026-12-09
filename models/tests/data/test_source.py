@@ -11,17 +11,11 @@
 import pytest
 import torch
 
-from anemoi.models.data import Batch
-from anemoi.models.data import GriddedSample
-from anemoi.models.data import TabularSample
-from anemoi.models.data import TensorLayout
-from anemoi.models.data.sources.gridded import GriddedSource
-from anemoi.models.data.sources.gridded import GriddedTemplate
-from anemoi.models.data.sources.tabular import TabularSource
-from anemoi.models.data.sources.tabular import TabularTemplate
+from anemoi.models.data import Batch, GriddedSample, TabularSample, TensorLayout
+from anemoi.models.data.sources.gridded import GriddedSource, GriddedTemplate
+from anemoi.models.data.sources.tabular import TabularSource, TabularTemplate
 from tests.batch_builders import build_batch
-from tests.sample_builders import gridded_sample
-from tests.sample_builders import tabular_sample
+from tests.sample_builders import gridded_sample, tabular_sample
 
 GRIDDED_LAYOUT = TensorLayout(time=0, ensemble=1, grid=2, variables=3)
 TABULAR_LAYOUT = TensorLayout(ensemble=0, grid=1, variables=2)

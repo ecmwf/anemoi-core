@@ -12,10 +12,7 @@ from __future__ import annotations
 import datetime
 import logging
 from collections import defaultdict
-from collections.abc import Callable
-from collections.abc import Iterable
-from collections.abc import Iterator
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,8 +22,7 @@ from rich.tree import Tree
 from torch.distributed import ProcessGroup
 
 from anemoi.models.data.sample import BaseSample
-from anemoi.models.data.sources.base import BaseTemplate
-from anemoi.models.data.sources.base import Source
+from anemoi.models.data.sources.base import BaseTemplate, Source
 
 LOGGER = logging.getLogger(__name__)
 

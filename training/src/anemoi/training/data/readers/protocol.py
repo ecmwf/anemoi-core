@@ -31,6 +31,9 @@ class DataReader(Protocol):
     #: Kind of sample the reader produces (``"gridded"``, ``"tabular"``).
     data_type: str
 
+    #: File whose tendency statistics replace the dataset's own, or ``None`` to keep them.
+    tendency_statistics_file: str | None
+
     @property
     def frequency(self) -> datetime.timedelta:
         """Spacing between consecutive positions of a sequence."""

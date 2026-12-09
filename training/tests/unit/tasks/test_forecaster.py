@@ -14,15 +14,11 @@ import pytest
 import torch
 from omegaconf import DictConfig
 
-from anemoi.models.data import Batch
-from anemoi.models.data import TabularSource
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Batch, TabularSource, TensorLayout
 from anemoi.models.data.time import TimeAxis
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.training.tasks import Forecaster
-from anemoi.training.tasks import OffsetForecaster
-from anemoi.training.utils.masks import Boolean1DMask
-from anemoi.training.utils.masks import NoOutputMask
+from anemoi.training.tasks import Forecaster, OffsetForecaster
+from anemoi.training.utils.masks import Boolean1DMask, NoOutputMask
 from tests.batch_builders import build_batch
 
 

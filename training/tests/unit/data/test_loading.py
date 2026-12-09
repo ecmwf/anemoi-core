@@ -9,13 +9,14 @@
 
 import pytest
 import torch
-from torch.utils.data import ConcatDataset
-from torch.utils.data import TensorDataset
+from torch.utils.data import ConcatDataset, TensorDataset
 
-from anemoi.training.data.loading import DataLoadingPolicy
-from anemoi.training.data.loading import MultiDomainBatchSampler
-from anemoi.training.data.loading import MultiDomainLoadingPolicy
-from anemoi.training.data.loading import SynchronizedLoadingPolicy
+from anemoi.training.data.loading import (
+    DataLoadingPolicy,
+    MultiDomainBatchSampler,
+    MultiDomainLoadingPolicy,
+    SynchronizedLoadingPolicy,
+)
 
 
 def make_sampler(
@@ -150,6 +151,18 @@ def test_encoder_fusion_check_accepts_sequential_and_single_sources() -> None:
     policy = SynchronizedLoadingPolicy()
     policy.check_encoder_fusion(encoders("sequential", ["era5", "cerra"]), DATASETS)
     policy.check_encoder_fusion(encoders("none", ["era5"]), DATASETS)
+
+
+def test_synchronized_policy_accepts_concat_channels_encoder() -> None:
+    SynchronizedLoadingPolicy().check_encoder_fusion(encoders("concat_channels", ["era5", "cerra"]), DATASETS)
+
+
+def test_multi_domain_policy_rejects_concat_channels_encoder_over_several_domains() -> None:
+    with pytest.raises(
+        ValueError,
+        match=r"Encoder 'shared' has dataset_fusing_strategy 'concat_channels'.*lacks \['cerra'\]",
+    ):
+        MultiDomainLoadingPolicy().check_encoder_fusion(encoders("concat_channels", ["era5", "cerra"]), DATASETS)
 
 
 def test_encoder_fusion_check_ignores_sources_that_are_not_loaded() -> None:

@@ -10,57 +10,46 @@
 
 from __future__ import annotations
 
+import dataclasses
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
-from typing import Any
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
 import pytorch_lightning as pl
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from torch_geometric.data import HeteroData
 
 from anemoi.models.data import Source
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import BaseTemplate
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import BaseTemplate, GriddedSource, TabularSource
 from anemoi.models.data.utils import apply_pairwise
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.interface import AnemoiModelInterface
 from anemoi.models.layers.graph import StaticGraphGeometry
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
+from anemoi.models.models.transport_encoder_processor_decoder import (
+    AnemoiTransportModelEncProcDec,
+    AnemoiTransportTendModelEncProcDec,
+)
 from anemoi.models.preprocessing import Processors
 from anemoi.models.preprocessing.imputer import InputImputer
 from anemoi.models.preprocessing.normalizer import InputNormalizer
 from anemoi.models.transport import EdmSettings
-from anemoi.models.transport.objectives import EDMDiffusionModelObjective
-from anemoi.models.transport.objectives import FlowMatchingModelObjective
-from anemoi.training.losses import CombinedLoss
-from anemoi.training.losses import MAELoss
-from anemoi.training.losses import MSELoss
-from anemoi.training.losses import RMSELoss
+from anemoi.models.transport.objectives import EDMDiffusionModelObjective, FlowMatchingModelObjective
+from anemoi.training.losses import CombinedLoss, LossGradientScaler, MAELoss, MSELoss, RMSELoss
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.multiscale import MultiscaleLossWrapper
 from anemoi.training.losses.scalers.base_scaler import BaseUpdatingScaler
-from anemoi.training.tasks import Autoencoder
-from anemoi.training.tasks import Forecaster
-from anemoi.training.tasks import TemporalDownscaler
+from anemoi.training.tasks import Autoencoder, Forecaster, TemporalDownscaler
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.methods.edm_diffusion import EDMDiffusionTransportObjective
 from anemoi.training.train.methods.ensemble import EnsembleTraining
 from anemoi.training.train.methods.flow_matching import FlowMatchingTransportObjective
 from anemoi.training.train.methods.single import SingleTraining
-from anemoi.training.train.methods.transport import StatePredictionMode
-from anemoi.training.train.methods.transport import TendencyPredictionMode
-from anemoi.training.train.methods.transport import TransportTraining
-from anemoi.training.train.methods.transport_base import PreparedPredictionTarget
-from anemoi.training.train.methods.transport_base import PreparedTransportObjective
+from anemoi.training.train.methods.transport import StatePredictionMode, TendencyPredictionMode, TransportTraining
+from anemoi.training.train.methods.transport_base import PreparedPredictionTarget, PreparedTransportObjective
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.index_space import IndexSpace
 from anemoi.training.utils.masks import NoOutputMask
@@ -243,6 +232,7 @@ def _wire_training_module(
     obj.n_step_output = dict.fromkeys(data_indices, n_step_output)
     obj.grid_dim = -2
     obj.model_comm_group = None
+    obj.loss_gradient_scaler = None
     obj.model_comm_group_size = 1
     obj.grid_shard_sizes = {"data": None}
     obj.grid_shard_slice = {"data": None}
@@ -572,6 +562,7 @@ def test_base_compute_loss_forwards_standard_loss_kwargs() -> None:
     shard_sizes = [1, 1]
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -608,6 +599,7 @@ def test_base_compute_loss_forwards_sharding_metadata_when_requested() -> None:
     shard_sizes = [1, 1]
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -652,6 +644,7 @@ def test_base_compute_loss_passes_none_shard_sizes_when_gathered() -> None:
     shard_sizes = [1, 1]
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -676,6 +669,105 @@ def test_base_compute_loss_passes_none_shard_sizes_when_gathered() -> None:
         "grid_dim": -2,
         "grid_shard_sizes": None,
     }
+
+
+# ── BaseTrainingModule: loss gradient scaling ─────────────────────────────────
+
+
+class WeightedSumLoss(BaseLoss):
+    """Linear loss ``sum(weights * pred)``: its gradient w.r.t. the prediction is ``weights``."""
+
+    def __init__(self, weights: torch.Tensor) -> None:
+        super().__init__()
+        self.weights = weights
+
+    def forward(self, pred: Source, target: Source, **_kwargs: Any) -> torch.Tensor:
+        del target
+        return (pred.values * self.weights).sum()
+
+
+def _scaling_module(scaler: object, group: object = None) -> MagicMock:
+    module = MagicMock(spec=BaseTrainingModule)
+    module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module._requires_grad = BaseTrainingModule._requires_grad
+    module._is_sharded = BaseTrainingModule._is_sharded
+    module.loss_gradient_scaler = scaler
+    module.model_comm_group = group
+    return module
+
+
+def _variable_norms(grad: torch.Tensor) -> torch.Tensor:
+    """Per-variable gradient norms over (ensemble, grid) of a (batch, time, ensemble, grid, variable) tensor."""
+    return grad.square().sum(dim=(2, 3)).sqrt()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_base_compute_loss_applies_loss_gradient_scaler(enabled: bool) -> None:
+    """With the scaler enabled, every output variable reaches the model with the same gradient norm."""
+    weights = torch.rand(2, 1, 1, 6, 3) * torch.tensor([1.0, 100.0, 0.01])
+    module = _scaling_module(LossGradientScaler() if enabled else None)
+    module.loss = {"data": WeightedSumLoss(weights)}
+
+    x = torch.zeros(2, 1, 1, 6, 3, requires_grad=True)
+    y = _gridded_view(torch.zeros(2, 1, 1, 6, 3), ["a", "b", "c"], {})
+    y_pred = _gridded_view(x, ["a", "b", "c"], {})
+    loss = BaseTrainingModule._compute_loss(module, y_pred=y_pred, y=y, dataset_name="data")
+
+    assert loss.item() == 0.0  # the reported loss value is unchanged
+    loss.backward()
+    if enabled:
+        norms = _variable_norms(x.grad)
+        torch.testing.assert_close(norms, norms[..., :1].expand_as(norms))
+    else:
+        torch.testing.assert_close(x.grad, weights)
+
+
+def test_base_compute_loss_skips_scaler_without_grad() -> None:
+    """Validation (no grad) and predictions that do not require grad bypass the scaler."""
+    scaler = MagicMock()
+    module = _scaling_module(scaler)
+    module.loss = {"data": CaptureLoss()}
+    y = _gridded_view(torch.zeros(1, 1, 1, 2, 3), ["a", "b", "c"], {})
+
+    BaseTrainingModule._compute_loss(module, y_pred=y, y=y, dataset_name="data")
+    with torch.no_grad():
+        x = torch.zeros(1, 1, 1, 2, 3, requires_grad=True)
+        BaseTrainingModule._compute_loss(module, y_pred=_gridded_view(x, ["a", "b", "c"], {}), y=y, dataset_name="data")
+
+    scaler.assert_not_called()
+
+
+@pytest.mark.parametrize(("shard_sizes", "expect_group"), [(None, False), ([2, 2], True)])
+def test_base_compute_loss_passes_group_to_scaler_only_when_sharded(
+    shard_sizes: list[int] | None,
+    expect_group: bool,
+) -> None:
+    group = object()
+    scaler = MagicMock(side_effect=lambda source, **_: source)
+    module = _scaling_module(scaler, group=group)
+    module.loss = {"data": CaptureLoss()}
+
+    x = torch.zeros(1, 1, 1, 2, 3, requires_grad=True)
+    y_pred = _gridded_view(x, ["a", "b", "c"], {}).clone(shard_sizes=shard_sizes)
+    BaseTrainingModule._compute_loss(module, y_pred=y_pred, y=y_pred, dataset_name="data")
+
+    scaler.assert_called_once()
+    assert scaler.call_args.kwargs["group"] is (group if expect_group else None)
+
+
+@pytest.mark.parametrize(
+    ("shard_sizes", "expected"),
+    [(None, False), ([None, None], False), ([None, [[2, 2]]], True)],
+)
+def test_is_sharded_for_tabular_sources(shard_sizes: list | None, expected: bool) -> None:
+    source = _tabular_view([torch.zeros(4, 2), torch.zeros(3, 2)], ["a", "b"], {}).clone(shard_sizes=shard_sizes)
+    assert BaseTrainingModule._is_sharded(source) is expected
+
+
+def test_requires_grad_checks_every_tabular_sample() -> None:
+    samples = [torch.zeros(4, 2), torch.zeros(3, 2, requires_grad=True)]
+    assert BaseTrainingModule._requires_grad(_tabular_view(samples, ["a", "b"], {}))
+    assert not BaseTrainingModule._requires_grad(_tabular_view([s.detach() for s in samples], ["a", "b"], {}))
 
 
 def test_base_compute_loss_forwards_shard_layout_to_combined_multiscale_loss(
@@ -703,6 +795,7 @@ def test_base_compute_loss_forwards_shard_layout_to_combined_multiscale_loss(
     combined_loss = CombinedLoss(multiscale_loss)
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": combined_loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -756,6 +849,7 @@ def test_edm_transport_compute_loss_forwards_standard_loss_kwargs() -> None:
     weights = {"data": torch.tensor([0.25])}
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -795,6 +889,7 @@ def test_edm_transport_compute_loss_forwards_sharding_metadata_when_requested() 
     weights = {"data": torch.tensor([0.25])}
 
     module._evaluate_loss = BaseTrainingModule._evaluate_loss
+    module.loss_gradient_scaler = None
     module.loss = {"data": loss}
     module.model_comm_group = group
     module.model_comm_group_size = 2
@@ -2523,10 +2618,20 @@ def test_flow_matching_training_uses_model_output_target_layout(
     assert captured["target_vars"] == len(data_indices["data"].model.output.full)
 
 
+class _ReferencePredictionMode(StatePredictionMode):
+    """State targets with a reference, as the tendency prediction mode gives them."""
+
+    def prepare_target(self, batch: Batch, x: Batch) -> PreparedPredictionTarget:
+        prepared = super().prepare_target(batch, x)
+        return dataclasses.replace(prepared, reference=prepared.metric_target.map_data(lambda data: data + 1.0))
+
+
+@pytest.mark.parametrize("prediction_mode", [StatePredictionMode, _ReferencePredictionMode], ids=["state", "reference"])
 def test_transport_validation_returns_conditioned_target_for_plotting(
     monkeypatch: pytest.MonkeyPatch,
+    prediction_mode: type[StatePredictionMode],
 ) -> None:
-    """TransportTraining returns the validation conditioned target consumed by PlotSample."""
+    """TransportTraining returns the validation conditioned target, and the reference if any, for the plots."""
 
     class _DummyTransportObjective:
         def __init__(self) -> None:
@@ -2583,11 +2688,19 @@ def test_transport_validation_returns_conditioned_target_for_plotting(
         post_processors={"data": Processors([], inverse=True)},
     )
     objective = _DummyTransportObjective()
-    forecaster._prediction_mode = StatePredictionMode(forecaster)
+    forecaster._prediction_mode = prediction_mode(forecaster)
     forecaster._transport_objective = objective
     forecaster.is_first_step = False
     forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
+    prepare_target = forecaster._prediction_mode.prepare_target
+    prepared_targets = []
+
+    def _record_prepare_target(batch: Batch, x: Batch) -> PreparedPredictionTarget:
+        prepared_targets.append(prepare_target(batch, x))
+        return prepared_targets[-1]
+
+    monkeypatch.setattr(forecaster._prediction_mode, "prepare_target", _record_prepare_target)
 
     def _compute_loss_metrics_stub(
         y_pred: Batch,
@@ -2617,6 +2730,11 @@ def test_transport_validation_returns_conditioned_target_for_plotting(
         objective.noisy_target["data"].values,
     )
     assert auxiliary_output["data"].values.requires_grad is False
+    reference = prepared_targets[-1].reference
+    if reference is None:
+        assert "plot_input" not in output.plot_kwargs
+    else:
+        torch.testing.assert_close(output.plot_kwargs["plot_input"]["data"].values, reference["data"].values)
 
 
 def test_flow_matching_tendency_training_step_uses_model_output_velocity_target(
@@ -2876,6 +2994,9 @@ def test_tendency_prediction_mode_reads_input_only_sparse_obs() -> None:
         def compute_tendency(self, _dataset_name: str, state: Source, *_args: Any) -> Source:
             return state.map_data(lambda data: data - 1.0)
 
+        def check_reference_alignment(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
     mode = TendencyPredictionMode.__new__(TendencyPredictionMode)
     mode._tendency_statistics = {"data": [{"mean": 1.0}]}
     mode.module = SimpleNamespace(
@@ -2913,6 +3034,9 @@ def test_tendency_prediction_mode_only_the_network_target_is_imputed() -> None:
 
         def compute_tendency(self, _dataset_name: str, state: Source, *_args: Any) -> Source:
             return state.map_data(lambda data: data - 1.0)
+
+        def check_reference_alignment(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
 
     mode = TendencyPredictionMode.__new__(TendencyPredictionMode)
     mode._tendency_statistics = {"data": [{"mean": 1.0}]}
@@ -3022,6 +3146,45 @@ def test_tendency_prediction_mode_requires_tendency_model() -> None:
 
     with pytest.raises(TypeError, match="needs a tendency transport model"):
         mode._resolve_tendency_statistics()
+
+
+def _downscaler_tend_model(hres_forcing: list[str]) -> AnemoiTransportTendModelEncProcDec:
+    """A tendency model predicting ``hres`` as tendencies against ``lres``."""
+    model = AnemoiTransportTendModelEncProcDec.__new__(AnemoiTransportTendModelEncProcDec)
+    torch.nn.Module.__init__(model)
+    model.tendency_reference = {"hres": "lres"}
+    model.data_indices = {
+        "lres": _make_minimal_index_collection({"2t": 0}, forcing=["2t"]),
+        "hres": _make_minimal_index_collection(
+            {name: index for index, name in enumerate([*hres_forcing, "2t"])},
+            forcing=hres_forcing,
+            diagnostic=["2t"],
+        ),
+    }
+    return model
+
+
+def test_tendency_prediction_mode_reference_from_another_dataset_needs_tendency_statistics_file() -> None:
+    """Without the file the reader's own tendency statistics (changes over time) would be used silently."""
+    mode = TendencyPredictionMode.__new__(TendencyPredictionMode)
+    reader_statistics = {"6h": {"mean": [0.0]}, "lead_times": ["6h"]}
+    mode.module = SimpleNamespace(
+        model=SimpleNamespace(model=_downscaler_tend_model(hres_forcing=["lsm"])),
+        statistics_tendencies={"lres": reader_statistics, "hres": reader_statistics},
+    )
+
+    with pytest.raises(ValueError, match=r"\['hres'\] take their tendency reference.*tendency_statistics_file"):
+        mode._resolve_tendency_statistics()
+
+
+def test_transport_training_rejects_a_reference_from_another_dataset_without_inputs() -> None:
+    """A limitation of anemoi-inference, checked by the training module, so also without config validation."""
+    model = _downscaler_tend_model(hres_forcing=[])
+    module = TransportTraining.__new__(TransportTraining)
+    module.__dict__.update(model=SimpleNamespace(model=model), data_indices=model.data_indices)
+
+    with pytest.raises(NotImplementedError, match=r"\['hres'\] .*no input variables.*anemoi-inference"):
+        module._check_inference_support()
 
 
 def test_flow_matching_training_compute_dataset_loss_metrics_uses_data_full_state(

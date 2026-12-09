@@ -18,15 +18,13 @@ from anemoi.models.data.time import format_offsets
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.diagnostics.callbacks.plot_adapter import ForecasterPlotAdapter
 from anemoi.training.tasks.base import BaseTask
-from anemoi.utils.dates import frequency_to_string
-from anemoi.utils.dates import frequency_to_timedelta
+from anemoi.utils.dates import frequency_to_string, frequency_to_timedelta
 
 LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from anemoi.models.data.batch import Batch
-    from anemoi.models.data.sources import Source
-    from anemoi.models.data.sources import TabularSource
+    from anemoi.models.data.sources import Source, TabularSource
 
 
 class RolloutConfig:

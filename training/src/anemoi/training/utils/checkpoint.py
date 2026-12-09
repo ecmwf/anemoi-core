@@ -17,9 +17,7 @@ from typing import Any
 
 import torch
 from omegaconf import open_dict
-from pytorch_lightning import Callback
-from pytorch_lightning import LightningModule
-from pytorch_lightning import Trainer
+from pytorch_lightning import Callback, LightningModule, Trainer
 
 from anemoi.models.migrations import Migrator
 from anemoi.models.preprocessing.imputer import BaseImputer
@@ -58,8 +56,7 @@ def load_and_prepare_model(
         pytorch model, metadata.
 
     """
-    from hydra.utils import get_class
-    from hydra.utils import instantiate
+    from hydra.utils import get_class, instantiate
 
     # memory-mapped: only the hyperparameters are needed here, not the weights
     hyper_parameters = torch.load(
