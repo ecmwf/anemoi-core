@@ -23,6 +23,7 @@ from anemoi.training.utils.cache_format import FULL_GRID
 from anemoi.training.utils.cache_transport import CacheServer
 from anemoi.training.utils.cache_transport import RemoteCacheError
 from anemoi.training.utils.dataset_cache import CacheFullError
+from anemoi.training.utils.dataset_cache import CachedWindows
 from anemoi.training.utils.dataset_cache import DatasetCache
 from anemoi.training.utils.dataset_cache import DatasetCacheNamespace
 from anemoi.training.utils.dataset_cache import _dataset_id
@@ -519,3 +520,144 @@ def test_datamodule_starts_and_stops_the_cache(tmp_path: Path, sample_data: np.n
         assert cache.server is None
     finally:
         dist.destroy_process_group()
+
+
+# ---------------------------------------------------------------------------
+# Observation (tabular) datasets
+# ---------------------------------------------------------------------------
+
+
+class FakeWindows:
+    """An observation dataset with a different number of observations in each 6-hour window.
+
+    As the anemoi-datasets tabular store, it accepts only an integer or a slice, and it has no tree.
+    A reference dataset (``reference=True``) also accepts a list of positions.
+    """
+
+    SIZES = (5, 3, 4, 2, 2, 1, 7, 6)  # the number of observations in each window
+
+    def __init__(self, variables: int = 3, *, window: str = "(-6h, 0h]", reference: bool = False) -> None:
+        self.reference = reference
+        rng = np.random.default_rng(0)
+        self.rows = [rng.standard_normal((size, variables + 3)).astype(np.float32) for size in self.SIZES]
+        self.dates = np.datetime64("2024-01-01T00") + np.arange(len(self.SIZES)) * np.timedelta64(6, "h")
+        self.variables = [f"v{index}" for index in range(variables)]
+        self.statistics = {"mean": np.zeros(variables, dtype=np.float32)}
+        self.dtype = np.dtype("float32")
+        self.arguments = {"args": ({"dataset": "/data/obs.zarr", "window": window, "frequency": "6h"},), "kwargs": {}}
+        self.reads: list[slice | int] = []
+
+    def tree(self) -> str:
+        raise NotImplementedError
+
+    def __len__(self) -> int:
+        return len(self.SIZES)
+
+    def __getitem__(self, index: int | slice) -> SimpleNamespace:
+        if isinstance(index, list) and self.reference:
+            windows = [self.rows[position] for position in index]
+        elif not isinstance(index, (int, slice)):
+            msg = f"invalid index type: {type(index)}"
+            raise TypeError(msg)
+        else:
+            windows = self.rows[index] if isinstance(index, slice) else [self.rows[index]]
+        self.reads.append(index)
+        rows = np.concatenate(windows)
+        offsets = np.cumsum([0] + [len(window) for window in windows])
+        return SimpleNamespace(
+            data=rows[:, 3:],
+            latitudes=rows[:, 0],
+            longitudes=rows[:, 1],
+            timedeltas=rows[:, 2],
+            boundaries=[slice(int(start), int(stop)) for start, stop in zip(offsets[:-1], offsets[1:])],
+        )
+
+
+def make_tabular_reader(data: FakeWindows):  # noqa: ANN201
+    from anemoi.training.data.readers import TabularDataReader
+
+    reader = TabularDataReader.__new__(TabularDataReader)
+    reader.data = data
+    reader.reader_group_rank, reader.reader_group_size = 0, 1
+    return reader
+
+
+def attach_tabular(cache_path: Path, reader, node_id: int = 0, num_nodes: int = 1) -> DatasetCache:  # noqa: ANN001
+    """Return a cache of one node, without torch distributed, with the reader attached."""
+    cache = DatasetCache(cache_path)
+    cache.cache_path, cache.min_free_bytes, cache.global_rank = cache_path, 0, 0
+    cache.node_id, cache.num_nodes = node_id, num_nodes
+    cache._gather = lambda value: [value]
+    cache.attach({"obs": reader})
+    return cache
+
+
+def test_record_of_named_arrays_round_trip() -> None:
+    record = {"data": np.arange(12, dtype=np.float32).reshape(4, 3), "latitudes": np.linspace(-1, 1, 4)}
+    decoded = cache_format.decode(cache_format.encode(record))
+    assert list(decoded) == list(record)
+    for name, value in record.items():
+        assert decoded[name].dtype == value.dtype
+        np.testing.assert_array_equal(decoded[name], value)
+    assert isinstance(cache_format.decode(cache_format.encode(record["data"])), np.ndarray)
+
+
+@pytest.mark.parametrize("positions", [slice(2, 5), [1, 3, 4], 6])
+def test_tabular_samples_are_read_from_the_cache(tmp_path: Path, positions: slice | list | int) -> None:
+    expected = make_tabular_reader(FakeWindows(reference=True)).get_sample(0, positions)
+    data = FakeWindows()
+    reader = make_tabular_reader(data)
+    cache = attach_tabular(tmp_path, reader)
+    assert isinstance(reader.data, CachedWindows)
+
+    for _ in range(2):
+        sample = reader.get_sample(0, positions)
+        for name in ("values", "coordinates", "timedeltas"):
+            assert getattr(sample, name).equal(getattr(expected, name)), name
+        assert sample.boundaries == expected.boundaries
+
+    windows = len(np.atleast_1d(np.arange(len(data))[positions]))
+    assert cache.cache_misses.value == windows
+    assert cache.cache_hits_local.value == windows  # the second read
+    assert all(isinstance(index, slice) for index in data.reads)  # one read for each run of windows
+    assert len(data.reads) == (2 if positions == [1, 3, 4] else 1)
+
+
+def test_tabular_reader_is_wrapped_once(tmp_path: Path) -> None:
+    data = FakeWindows()
+    reader = make_tabular_reader(data)
+    attach_tabular(tmp_path / "first", reader)
+    cache = attach_tabular(tmp_path / "second", reader)
+    assert reader.data.dataset is data
+    assert reader.data.cache is cache
+    assert reader.dates is data.dates  # the other attributes come from the dataset
+
+
+def test_tabular_dataset_id_uses_the_open_dataset_arguments() -> None:
+    ids = [
+        _dataset_id("obs", make_tabular_reader(FakeWindows(window=window)))
+        for window in ("(-6h, 0h]", "(-12h, 0h]", "(-6h, 0h]")
+    ]
+    assert ids[0] != ids[1]  # other windows: other records
+    assert ids[0] == ids[2]
+
+
+def test_tabular_record_is_read_from_another_node(tmp_path: Path) -> None:
+    node_1_reader = make_tabular_reader(FakeWindows())
+    node_1 = attach_tabular(tmp_path / "node-1", node_1_reader, node_id=1, num_nodes=2)
+    node_1_reader.get_sample(0, slice(6, 8))  # node 1 owns the last half of the windows
+    server = CacheServer(node_1.cache_path)
+    server.start()
+    try:
+        data = FakeWindows()
+        node_0_reader = make_tabular_reader(data)
+        node_0 = attach_tabular(tmp_path / "node-0", node_0_reader, node_id=0, num_nodes=2)
+        node_0.hostnames, node_0.ports = ["127.0.0.1", "127.0.0.1"], [0, server.port]
+        sample = node_0_reader.get_sample(0, slice(6, 8))
+        expected = make_tabular_reader(FakeWindows()).get_sample(0, slice(6, 8))
+        assert sample.values.equal(expected.values)
+        assert node_0.cache_hits_remote.value == 2
+        assert data.reads == []
+    finally:
+        node_0.teardown()
+        server.close()

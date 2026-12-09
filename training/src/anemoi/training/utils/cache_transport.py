@@ -106,7 +106,13 @@ class CacheClient:
         self.host, self.port = host, port
         self.socket = None
 
-    def request(self, dataset_id: str, sequence: int, grid_id: str, positions: list[int]) -> list[np.ndarray | None]:
+    def request(
+        self,
+        dataset_id: str,
+        sequence: int,
+        grid_id: str,
+        positions: list[int],
+    ) -> list[np.ndarray | dict[str, np.ndarray] | None]:
         """Return each requested record, or None for a record that the server does not have."""
         try:
             if self.socket is None:

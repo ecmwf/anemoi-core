@@ -10,7 +10,8 @@
 """Node-local dataset cache, with reads from the caches of the other nodes.
 
 Each node has one cache on its local disk. All the ranks and dataloader workers of the node use it.
-A record is one date of one dataset, or one grid shard of that date.
+A record is one date of one dataset, or one grid shard of that date. For an observation (tabular)
+dataset, a record is all the observations of one time window.
 
 The dates of each dataset are divided into one contiguous part for each node. A node caches only the
 full-grid records of its part. A worker gets a full-grid record from the cache of its node, then
@@ -25,8 +26,10 @@ import logging
 import os
 import shutil
 import socket
+from itertools import pairwise
 from multiprocessing import Value
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -52,7 +55,8 @@ class DatasetCacheNamespace:
         self.dataset_id = dataset_id
         self.num_sequences = int(reader.num_sequences)
         self.sequence_lengths = [int(reader.sequence_length(index)) for index in range(self.num_sequences)]
-        self.grid_size = int(reader.grid_size)
+        # observation datasets have no static grid: their records are never grid shards
+        self.grid_size = None if reader.grid_size is None else int(reader.grid_size)
         self.entries_path = cache_format.entries_path(cache_path, dataset_id)
         self.entries_path.mkdir(parents=True, exist_ok=True)
 
@@ -71,12 +75,19 @@ class DatasetCacheNamespace:
     def path(self, sequence: int, position: int, grid_id: str) -> Path:
         return cache_format.record_path(self.entries_path, sequence, position, grid_id)
 
-    def local(self, sequence: int, position: int, grid_id: str) -> np.ndarray | None:
+    def local(self, sequence: int, position: int, grid_id: str) -> np.ndarray | dict[str, np.ndarray] | None:
         """Return the record from the cache of this node, or None if it is not there."""
         payload = cache_format.read_payload(self.path(sequence, position, grid_id))
         return None if payload is None else cache_format.decode(payload)
 
-    def store(self, sequence: int, position: int, value: np.ndarray, grid_id: str, min_free_bytes: int) -> bool:
+    def store(
+        self,
+        sequence: int,
+        position: int,
+        value: np.ndarray | dict[str, np.ndarray],
+        grid_id: str,
+        min_free_bytes: int,
+    ) -> bool:
         """Write one record, if it is not in the cache. Return True if this call wrote it.
 
         The record is written to a temporary file, then linked to its path. The link fails if
@@ -116,16 +127,95 @@ def _dataset_id(name: str, reader: Any) -> str:
 
     Do not use the dates or the dataset metadata: for a cloned dataset, the dates can be invalid,
     and then the metadata changes from one process to the next.
+
+    An observation (tabular) dataset has no tree, and the number of its rows changes from one
+    window to the next. Its name comes from the ``open_dataset`` arguments, which give the zarr path,
+    the window, the frequency, start and end, and each other operation.
     """
-    identity = {
-        "name": name,
-        "tree": str(reader.data.tree()),
-        "shape": tuple(int(size) for size in reader.data.shape),
-        "dtype": str(reader.data.dtype),
-        "variables": list(reader.variables),
-    }
+    identity = {"name": name, "dtype": str(reader.data.dtype), "variables": list(reader.variables)}
+    if _is_tabular(reader):
+        identity |= {"arguments": reader.data.arguments, "windows": len(reader.data.dates)}
+    else:
+        identity |= {"tree": str(reader.data.tree()), "shape": tuple(int(size) for size in reader.data.shape)}
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:16]
     return f"{name}:{digest}"
+
+
+def _is_tabular(reader: Any) -> bool:
+    return getattr(reader, "data_type", None) == "tabular"
+
+
+class CachedWindows:
+    """A view of an observation (tabular) dataset that reads each time window through the dataset cache.
+
+    :meth:`DatasetCache.attach` puts this view in place of the dataset of a tabular reader. The
+    reader does not change: the view returns the same object as the dataset, with the fields of
+    :attr:`FIELDS` for all the windows, one after the other, and ``boundaries``, the slice of each
+    window. All other attributes come from the dataset.
+
+    A record is one full time window. The cache does not keep the part of a reader-group rank:
+    all the ranks of a group use the same records.
+    """
+
+    FIELDS = ("data", "latitudes", "longitudes", "timedeltas")
+    num_sequences = 1
+    grid_size = None  # the records are never grid shards
+
+    def __init__(self, dataset: Any, cache: "DatasetCache", dataset_id: str) -> None:
+        self.dataset, self.cache, self.dataset_id = dataset, cache, dataset_id
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "dataset":  # not set yet, for example during unpickling
+            raise AttributeError(name)
+        return getattr(self.dataset, name)
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def sequence_length(self, sequence: int = 0) -> int:
+        del sequence
+        return len(self.dataset.dates)
+
+    def __getitem__(self, positions: int | slice | list[int] | np.ndarray) -> SimpleNamespace:
+        if isinstance(positions, slice):
+            positions = list(range(*positions.indices(self.sequence_length())))
+        else:
+            positions = np.atleast_1d(positions).tolist()
+        records, missing = self.cache.check_cache(self.dataset_id, 0, positions)
+        if missing:
+            source_positions = [positions[index] for index in missing]
+            source = self._read(source_positions)
+            self.cache.store_records(self.dataset_id, 0, source_positions, source)
+            for index, record in zip(missing, source, strict=True):
+                records[index] = record
+
+        offsets = np.cumsum([0] + [len(record["data"]) for record in records]).tolist()
+        return SimpleNamespace(
+            **{name: np.concatenate([record[name] for record in records]) for name in self.FIELDS},
+            boundaries=[slice(start, stop) for start, stop in pairwise(offsets)],
+        )
+
+    def _read(self, positions: list[int]) -> list[dict[str, np.ndarray]]:
+        """Read the windows at ``positions`` from the dataset, and return one record for each window.
+
+        The dataset accepts only an integer or a slice. Thus, each run of consecutive positions
+        is one read.
+        """
+        runs: list[list[int]] = []
+        for position in positions:
+            if runs and position == runs[-1][-1] + 1:
+                runs[-1].append(position)
+            else:
+                runs.append([position])
+        records = []
+        for run in runs:
+            x = self.dataset[slice(run[0], run[-1] + 1)]
+            if len(x.boundaries) != len(run):
+                msg = f"The dataset returned {len(x.boundaries)} windows for the {len(run)} positions {run}"
+                raise ValueError(msg)
+            fields = {name: np.asarray(getattr(x, name)) for name in self.FIELDS}
+            records.extend({name: value[window] for name, value in fields.items()} for window in x.boundaries)
+        return records
 
 
 class DatasetCache:
@@ -221,11 +311,15 @@ class DatasetCache:
             raise RuntimeError(msg)
 
     def attach(self, readers: dict[str, Any]) -> None:
-        """Send the sample reads of each gridded reader through the cache.
+        """Send the sample reads of each reader through the cache.
 
-        Readers that have no ``set_cache`` method, for example the readers of observations, are not cached.
+        A gridded reader reads through the cache after ``set_cache``. For an observation (tabular)
+        reader, the dataset of the reader is put in a :class:`CachedWindows` view. Other readers
+        are not cached.
         """
-        skipped = sorted(name for name, reader in readers.items() if not hasattr(reader, "set_cache"))
+        skipped = sorted(
+            name for name, reader in readers.items() if not _is_tabular(reader) and not hasattr(reader, "set_cache")
+        )
         if skipped:
             LOGGER.info("The dataset cache does not cache the datasets %s", skipped)
         readers = {name: reader for name, reader in readers.items() if name not in skipped}
@@ -236,8 +330,13 @@ class DatasetCache:
             raise RuntimeError(msg)
         for name, reader in readers.items():
             dataset_id = dataset_ids[name]
-            self.namespaces[dataset_id] = DatasetCacheNamespace(self.cache_path, dataset_id, reader)
-            reader.set_cache(self, dataset_id)
+            if _is_tabular(reader):
+                dataset = reader.data.dataset if isinstance(reader.data, CachedWindows) else reader.data
+                reader.data = CachedWindows(dataset, self, dataset_id)
+                self.namespaces[dataset_id] = DatasetCacheNamespace(self.cache_path, dataset_id, reader.data)
+            else:
+                self.namespaces[dataset_id] = DatasetCacheNamespace(self.cache_path, dataset_id, reader)
+                reader.set_cache(self, dataset_id)
 
     # ------------------------------------------------------------------
     # Reads and writes, in the dataloader workers
@@ -274,7 +373,7 @@ class DatasetCache:
         sequence: int,
         positions: list[int],
         grid_indices: slice | np.ndarray | None = None,
-    ) -> tuple[list[np.ndarray | None], list[int]]:
+    ) -> tuple[list[np.ndarray | dict[str, np.ndarray] | None], list[int]]:
         """Return the records from the caches, and the indices in positions of the records that no cache has."""
         namespace = self.namespaces[dataset_id]
         grid_id = namespace.grid_id(grid_indices)
@@ -305,7 +404,7 @@ class DatasetCache:
         dataset_id: str,
         sequence: int,
         positions: list[int],
-        values: np.ndarray,
+        values: np.ndarray | list[dict[str, np.ndarray]],
         grid_indices: slice | np.ndarray | None = None,
     ) -> None:
         """Write the records that this node caches. When the cache is full, it does not change after that."""
