@@ -10,6 +10,7 @@
 from .aggregate import TimeAggregateLossWrapper
 from .bce import BinaryCrossEntropyLoss
 from .combined import CombinedLoss
+from .cross_entropy import CrossEntropyLoss
 from .energy_score import EnergyScoreLoss
 from .gradient_scaling import LossGradientScaler
 from .graph_edge_crps import GraphEdgeCRPSLoss
@@ -38,6 +39,7 @@ __all__ = [
     "CRPS",
     "BinaryCrossEntropyLoss",
     "CombinedLoss",
+    "CrossEntropyLoss",
     "EnergyScoreLoss",
     "FourierCorrelationLoss",
     "GraphEdgeCRPSLoss",
