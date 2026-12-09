@@ -10,8 +10,7 @@
 
 import datetime
 import logging
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -21,31 +20,22 @@ import numpy as np
 import pytorch_lightning as pl
 import torch
 from hydra.utils import instantiate
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from packaging import version
 from pytorch_lightning.loggers.logger import Logger
 
 from anemoi.models.utils.config import get_multiple_datasets_config
-from anemoi.training.checkpoint.runner import checkpoint_pipeline_configured
-from anemoi.training.checkpoint.runner import run_checkpoint_pipeline
+from anemoi.training.checkpoint.runner import checkpoint_pipeline_configured, run_checkpoint_pipeline
 from anemoi.training.data.datamodule import AnemoiDatasetsDataModule
-from anemoi.training.diagnostics.callbacks import CallbacksContext
-from anemoi.training.diagnostics.callbacks import get_callbacks
-from anemoi.training.diagnostics.logger import get_mlflow_logger
-from anemoi.training.diagnostics.logger import get_wandb_logger
+from anemoi.training.diagnostics.callbacks import CallbacksContext, get_callbacks
+from anemoi.training.diagnostics.logger import get_mlflow_logger, get_wandb_logger
 from anemoi.training.distributed.strategy import BaseDDPStrategy
-from anemoi.training.schemas.base_schema import BaseSchema
-from anemoi.training.schemas.base_schema import UnvalidatedBaseSchema
-from anemoi.training.schemas.base_schema import convert_to_omegaconf
+from anemoi.training.schemas.base_schema import BaseSchema, UnvalidatedBaseSchema, convert_to_omegaconf
 from anemoi.training.tasks.base import BaseTask
 from anemoi.training.utils.compile import prepare_compilation
 from anemoi.training.utils.hydra import instantiate_with_runtime_kwargs
 from anemoi.training.utils.jsonify import map_config_to_primitives
-from anemoi.training.utils.seeding import SeedContext
-from anemoi.training.utils.seeding import choose_base_seed
-from anemoi.training.utils.seeding import derive_seed
-from anemoi.training.utils.seeding import set_base_seed
+from anemoi.training.utils.seeding import SeedContext, choose_base_seed, derive_seed, set_base_seed
 from anemoi.utils.provenance import gather_provenance_info
 
 LOGGER = logging.getLogger(__name__)
@@ -65,9 +55,6 @@ class AnemoiTrainer(ABC):
             Config object from Hydra.
 
         """
-        # Allow for lower internal precision of float32 matrix multiplications.
-        # This can increase performance (and TensorCore usage, where available).
-        torch.set_float32_matmul_precision("high")
         # Resolve the config to avoid shenanigans with lazy loading
 
         if config.config_validation:
@@ -82,6 +69,9 @@ class AnemoiTrainer(ABC):
             LOGGER.info("Skipping config validation.")
 
         self.config = convert_to_omegaconf(self.config)
+
+        # "high" lets float32 matrix products use TF32 where the hardware has it, which is faster but less exact.
+        torch.set_float32_matmul_precision(self.config.training.get("float32_matmul_precision", "high"))
 
         # Optionally override the torch default BLAS backend.
         _blas_backend = self.config.training.get("preferred_blas_backend", None)

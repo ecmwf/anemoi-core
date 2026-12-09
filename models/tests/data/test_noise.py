@@ -9,9 +9,7 @@ import math
 import torch
 
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import GriddedTemplate
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import GriddedSource, GriddedTemplate, TabularSource
 from anemoi.models.distributed import noise as noise_module
 
 

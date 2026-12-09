@@ -11,24 +11,19 @@
 import logging
 import sys
 from pathlib import Path
-from typing import Any
-from typing import Self
-from typing import Union
+from typing import Any, Self, Union
 
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import model_validator
-from pydantic_core import PydanticCustomError
-from pydantic_core import ValidationError
+from pydantic_core import PydanticCustomError, ValidationError
 
 from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
 from anemoi.graphs.schemas.base_graph import BaseGraphSchema
 from anemoi.models.schemas.decoder import GraphTransformerDecoderSchema
 from anemoi.models.schemas.models import ModelSchema
 from anemoi.utils.schemas import BaseModel
-from anemoi.utils.schemas.errors import CUSTOM_MESSAGES
-from anemoi.utils.schemas.errors import convert_errors
+from anemoi.utils.schemas.errors import CUSTOM_MESSAGES, convert_errors
 
 # to make these available at runtime for pydantic, bug should be resolved in
 # future versions (see https://github.com/astral-sh/ruff/issues/7866)
@@ -354,8 +349,7 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
         if transport is None or model_transport is None:
             return self
         # Imported here: the distribution registries live with the model code.
-        from anemoi.models.transport.schedules import SIGMA_TRAINING_DISTRIBUTIONS
-        from anemoi.models.transport.schedules import TIME_TRAINING_DISTRIBUTIONS
+        from anemoi.models.transport.schedules import SIGMA_TRAINING_DISTRIBUTIONS, TIME_TRAINING_DISTRIBUTIONS
 
         registries = {"edm_diffusion": SIGMA_TRAINING_DISTRIBUTIONS, "flow_matching": TIME_TRAINING_DISTRIBUTIONS}
         objective = model_transport.objective
@@ -371,6 +365,31 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
             )
             error = "transport_training_condition_mismatch"
             raise PydanticCustomError(error, msg)
+        return self
+
+    @model_validator(mode="after")
+    def check_tendency_reference(self) -> Self:
+        """Check model.tendency_reference against the training datasets of the dataloader."""
+        tendency_reference = getattr(self.model, "tendency_reference", None)
+        if not tendency_reference:
+            return self
+        from anemoi.training.data.tendency_statistics import check_tendency_reference
+        from anemoi.training.utils.inference_support import check_inference_support
+
+        datasets = self.data.datasets or {}
+        training = self.dataloader.training
+        readers = training["datasets"] if isinstance(training, dict) else {DEFAULT_DATASET_NAME: training}
+        try:
+            check_tendency_reference(
+                tendency_reference,
+                {name: reader.tendency_statistics_file for name, reader in readers.items()},
+            )
+            # Such a dataset has no prognostics (the model rejects them), so its forcings are its only inputs.
+            check_inference_support(tendency_reference, {name: dataset.forcing for name, dataset in datasets.items()})
+        except (ValueError, NotImplementedError) as error:
+            # The message goes in the context: braces in a message template would be read as placeholders.
+            error_type, template = "invalid_tendency_reference", "{message}"
+            raise PydanticCustomError(error_type, template, {"message": str(error)}) from error
         return self
 
     @model_validator(mode="after")

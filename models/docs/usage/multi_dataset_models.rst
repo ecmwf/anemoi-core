@@ -103,7 +103,23 @@ choose stable, descriptive names.
      source dataset. The node embedder aligns node features only: the encoder edges of
      all source datasets must still carry the same number of edge features
      (see :ref:`usage-multi-dataset-edge-features`).
-   - ``"joint"``: planned, not yet supported. Setting it raises an error.
+   - ``"concat_channels"``: all source datasets sit on the same grid nodes, for example a
+     low-resolution dataset projected onto a high-resolution grid by its
+     ``spatial_processor`` next to the high-resolution dataset. Their assembled
+     inputs are concatenated along the channels, node by node, in the order listed in
+     ``source_datasets``, and encoded in one pass with the encoder edges of the
+     first source dataset. Since the nodes are the same, only the first source
+     dataset adds its node coordinates (sin/cos of latitude and longitude); the
+     others leave them out. Trainable node parameters are not left out: set
+     ``node_trainable_parameters`` of the other source datasets to ``0`` if the
+     first one's are enough. The mapper's input channels are the sum of the
+     datasets' assembled input channels, and the encoder gives one latent, named
+     after the first source dataset in the latent aggregator. Only the first
+     source dataset needs ``<dataset> -> hidden`` edges in the graph. The model
+     checks that the node sets have the same coordinates, every batch must hold
+     all source datasets, and observation (tabular) datasets cannot be concatenated.
+     With ``encoded_data`` as a decoder target feature, each source dataset's
+     decoder gets the concatenated input at its nodes.
 
 ``node_embedder``
    The per-dataset input embedding applied before the encoder mapper, named by
@@ -112,9 +128,9 @@ choose stable, descriptive names.
 
    - ``NoOpNodeEmbedder`` passes each source dataset's input through unchanged,
      much like ``NoOpProcessor`` stands in for a processor. It is the node embedder
-     of ``"none"`` groups and the default. ``null`` is read as
+     of ``"none"`` and ``"concat_channels"`` groups and the default. ``null`` is read as
      ``NoOpNodeEmbedder`` too, and any other node embedder set on a ``"none"``
-     group is ignored with a warning. It has no parameters.
+     or ``"concat_channels"`` group is ignored with a warning. It has no parameters.
    - ``LinearNodeEmbedder`` applies one linear layer per source dataset onto a
      positive ``num_channels``. ``"sequential"`` groups need it (or another
      projecting node embedder); ``NoOpNodeEmbedder`` is rejected there. It uses
@@ -278,6 +294,37 @@ Available aggregators (in ``anemoi.models.layers.aggregator``):
         gradient_checkpointing: true
         layer_kernels: ${model.layer_kernels}
 
+``GatedFusionAggregator``
+   Sequential gated fusion into a principal dataset latent. The latent of
+   ``principal_source`` (default: the first configured dataset) is the
+   running latent; every other active dataset latent is folded into it by
+   its own ``GatedLatentFusion`` block, which adds
+   ``sigmoid(gate) * MLP([LN(latent), LN(source)])`` as a residual.
+   Because the gate can close, a block can learn to be a no-op.
+   Dataset latents may have different channel dimensions; the output
+   width is that of the principal dataset and must match the processor
+   width. With three or more datasets,
+   the merge order of the non-principal dataset latents is shuffled during training and follows
+   the configured order in evaluation.
+
+   ``value_init_scale`` scales the default initialisation of the output
+   projection of each block's value MLP (and zeroes its bias), while the
+   gate stays open. With ``value_init_scale: 0.0`` every block starts as an
+   exact identity. This makes it possible to add a dataset to a trained
+   model: with the ``transfer_learning`` loading strategy the new dataset's
+   fusion block is missing from the checkpoint and keeps this
+   initialisation, so the model's predictions are unchanged at the start of
+   fine-tuning. With ``value_init_scale: 0.0``, the new dataset's encoder
+   gets no gradient at first.
+
+   .. code:: yaml
+
+      latent_aggregator:
+        _target_: anemoi.models.layers.aggregator.GatedFusionAggregator
+        principal_source: era5
+        value_init_scale: null
+        gradient_checkpointing: false
+
 *********************************
   Decoder target node features
 *********************************
@@ -368,6 +415,8 @@ first batch.
    dataset's ``name_to_index`` mapping, a ``KeyError`` is raised at
    construction time.
 
+The available bounding layers, all defined in
+:mod:`anemoi.models.layers.bounding`, are described in :ref:`usage-bounding`.
 
 A complete example is available in
 ``training/src/anemoi/training/config/model/graphtransformer_multi.yaml``.

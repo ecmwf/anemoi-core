@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from anemoi.training.losses.base import BaseLossWrapper
+from anemoi.training.losses.base import BaseLossWrapper, CheckpointedLoss
 from anemoi.training.losses.combined import CombinedLoss
 from anemoi.training.losses.scaler_tensor import as_dimension_tuple
 from anemoi.training.losses.variable_mapper import LossVariableMapper
@@ -91,7 +91,9 @@ def print_variable_scaling(loss: BaseLoss, data_indices: IndexCollection) -> dic
         variable_scaling = {}
         key_count_by_name: dict[str, int] = {}
         for sub_loss in loss.losses:
-            base_key = sub_loss.__class__.__name__
+            # A checkpointed sub-loss is listed under the loss it recomputes.
+            named = sub_loss.loss if isinstance(sub_loss, CheckpointedLoss) else sub_loss
+            base_key = named.__class__.__name__
             key_count_by_name[base_key] = key_count_by_name.get(base_key, 0) + 1
             suffix = "" if key_count_by_name[base_key] == 1 else f"_{key_count_by_name[base_key]}"
             variable_scaling[f"{base_key}{suffix}"] = print_variable_scaling(sub_loss, data_indices)
@@ -163,6 +165,8 @@ def check_loss_tree_variable_units(
             **node_options,
         )
 
-    # Recurse into composite losses (e.g. CombinedLoss.losses)
+    # Recurse into wrapped and composite losses (e.g. a CheckpointedLoss around a CombinedLoss)
+    if isinstance(loss, BaseLossWrapper):
+        check_loss_tree_variable_units(loss.loss, variables_metadata, **options)
     for sub_loss in getattr(loss, "losses", []):
         check_loss_tree_variable_units(sub_loss, variables_metadata, **options)

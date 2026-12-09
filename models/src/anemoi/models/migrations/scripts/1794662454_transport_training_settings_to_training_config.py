@@ -7,17 +7,15 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from omegaconf import OmegaConf
-from omegaconf import open_dict
+from omegaconf import OmegaConf, open_dict
 
-from anemoi.models.migrations import CkptType
-from anemoi.models.migrations import MigrationMetadata
+from anemoi.models.migrations import CkptType, MigrationMetadata
 
 # DO NOT CHANGE -->
 metadata = MigrationMetadata(
     versions={
         "migration": "1.0.0",
-        "anemoi-models": "%NEXT_ANEMOI_MODELS_VERSION%",
+        "anemoi-models": "0.21.1",
     },
 )
 # <-- END DO NOT CHANGE

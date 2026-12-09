@@ -15,12 +15,9 @@ import torch
 from einops import rearrange
 from rich.tree import Tree
 
-from anemoi.training.data.readers.gridded import GriddedDataReader
-from anemoi.training.data.readers.gridded import cache_data
-from anemoi.training.data.usable_indices import ReaderAnchors
-from anemoi.training.data.usable_indices import get_usable_indices
-from anemoi.training.utils.time_indices import TimeIndices
-from anemoi.training.utils.time_indices import normalize_time_indices
+from anemoi.training.data.readers.gridded import GriddedDataReader, cache_data
+from anemoi.training.data.usable_indices import ReaderAnchors, get_usable_indices
+from anemoi.training.utils.time_indices import TimeIndices, normalize_time_indices
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,8 +45,9 @@ class TrajectoryDataReader(GriddedDataReader):
         start: datetime.datetime | int | None = None,
         end: datetime.datetime | int | None = None,
         sampling: dict | None = None,
+        tendency_statistics_file: str | None = None,
     ) -> None:
-        super().__init__(dataset_config, start=start, end=end)
+        super().__init__(dataset_config, start=start, end=end, tendency_statistics_file=tendency_statistics_file)
         self.sampling = sampling if sampling is not None else {"stride": None}
 
     def _open_options(

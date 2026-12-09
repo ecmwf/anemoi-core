@@ -18,9 +18,7 @@ from torch.utils.data import Dataset
 from anemoi.models.data import BaseSample
 from anemoi.training.data.readers import DataReader
 from anemoi.training.data.usable_indices import compute_valid_anchors
-from anemoi.training.utils.time_indices import TimeIndices
-from anemoi.training.utils.time_indices import normalize_time_indices
-from anemoi.training.utils.time_indices import offset_time_indices
+from anemoi.training.utils.time_indices import TimeIndices, normalize_time_indices, offset_time_indices
 
 LOGGER = logging.getLogger(__name__)
 

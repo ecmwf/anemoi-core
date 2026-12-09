@@ -23,9 +23,7 @@ import torch
 from omegaconf import OmegaConf
 
 from anemoi.models.data.sample import GriddedSample
-from anemoi.training.data.readers import GriddedDataReader
-from anemoi.training.data.readers import TrajectoryDataReader
-from anemoi.training.data.readers import create_reader
+from anemoi.training.data.readers import GriddedDataReader, TrajectoryDataReader, create_reader
 
 
 class FakeTrajectoryDataset:

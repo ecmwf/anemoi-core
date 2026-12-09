@@ -19,20 +19,16 @@ import anemoi.models.models.transport_encoder_processor_decoder as transport_mod
 from anemoi.graphs.nodes.attributes import Timedeltas
 from anemoi.models.data import Batch
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import BaseTemplate
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import GriddedTemplate
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import BaseTemplate, GriddedSource, GriddedTemplate, TabularSource
 from anemoi.models.layers.aggregator import SumAggregator
 from anemoi.models.layers.diffusion import SinusoidalEmbeddings
 from anemoi.models.layers.graph import StaticGraphGeometry
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
+from anemoi.models.models.transport_encoder_processor_decoder import (
+    AnemoiTransportModelEncProcDec,
+    AnemoiTransportTendModelEncProcDec,
+)
 from anemoi.models.samplers import transport_samplers
-from anemoi.models.transport import EDMDiffusionModelObjective
-from anemoi.models.transport import EdmSettings
-from anemoi.models.transport import FlowMatchingModelObjective
-from anemoi.models.transport import schedules
+from anemoi.models.transport import EDMDiffusionModelObjective, EdmSettings, FlowMatchingModelObjective, schedules
 from anemoi.models.transport.objectives import condition_batch_shape
 from anemoi.models.transport.paths import flow_matching_noisy_target
 from tests.batch_builders import build_batch
@@ -55,6 +51,7 @@ def _transport_model_stub() -> AnemoiTransportModelEncProcDec:
     # Single hidden mesh: every dataset routes to "hidden".
     model.hidden_names = ["hidden"]
     model.dataset2hidden = defaultdict(lambda: "hidden")
+    model.dataset2encoder = {}  # no concat_channels encoder: every dataset carries its coordinates
     return model
 
 
@@ -371,6 +368,8 @@ def test_transport_encodes_a_sparse_dataset_without_points_in_the_batch() -> Non
     model = _transport_model_stub()
     model.node_attributes = _EmptyNodeAttributes()
     model.encoder_graph_provider = {"obs": _EmptyGraphProvider()}
+    model.dataset2encoder = {"obs": "obs"}
+    model.encoder_fusing_strategy = {"obs": "none"}
     x = _obs_source([0], n_variables=2, value=1.0, coordinate_offset=-1.0)
     noisy_target = _obs_source([0], n_variables=1, value=5.0, coordinate_offset=1.0)
 
@@ -438,6 +437,7 @@ def test_second_blocks_recovers_the_rows_joined_second() -> None:
 
 def test_tendency_transport_assemble_input_uses_dense_source_views_with_residual_conditioning() -> None:
     model = AnemoiTransportTendModelEncProcDec.__new__(AnemoiTransportTendModelEncProcDec)
+    model.dataset2encoder = {}
     model.hidden_names = ["hidden"]
     model.dataset2hidden = defaultdict(lambda: "hidden")
     model.node_attributes = _EmptyNodeAttributes()

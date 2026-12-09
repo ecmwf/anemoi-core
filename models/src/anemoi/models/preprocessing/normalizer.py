@@ -17,9 +17,11 @@ import torch
 
 from anemoi.models.preprocessing import BasePreprocessor
 from anemoi.models.preprocessing._caching import cached_parameters
-from anemoi.models.preprocessing.normalization import NORMALIZATION_STATISTICS
-from anemoi.models.preprocessing.normalization import missing_statistics
-from anemoi.models.preprocessing.normalization import normalization_coefficients
+from anemoi.models.preprocessing.normalization import (
+    NORMALIZATION_STATISTICS,
+    missing_statistics,
+    normalization_coefficients,
+)
 
 LOGGER = logging.getLogger(__name__)
 

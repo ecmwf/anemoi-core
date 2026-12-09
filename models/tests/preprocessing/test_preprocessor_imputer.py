@@ -14,11 +14,8 @@ import torch
 from omegaconf import DictConfig
 
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
-from anemoi.models.preprocessing.imputer import ConstantImputer
-from anemoi.models.preprocessing.imputer import CopyImputer
-from anemoi.models.preprocessing.imputer import InputImputer
+from anemoi.models.data.sources import GriddedSource, TabularSource
+from anemoi.models.preprocessing.imputer import ConstantImputer, CopyImputer, InputImputer
 
 VARIABLES = ["x", "y", "z", "q", "other", "prog"]
 

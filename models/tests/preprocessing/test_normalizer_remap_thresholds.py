@@ -25,8 +25,7 @@ from anemoi.models.data.layout import TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.interface import AnemoiModelInterface
-from anemoi.models.layers.bounding import NormalizedLeakyReluBounding
-from anemoi.models.layers.bounding import NormalizedReluBounding
+from anemoi.models.layers.bounding import NormalizedLeakyReluBounding, NormalizedReluBounding
 from anemoi.models.preprocessing import Processors
 from anemoi.models.preprocessing.normalization import remapped_statistics
 from anemoi.models.preprocessing.normalizer import InputNormalizer

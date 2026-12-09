@@ -11,40 +11,38 @@ from __future__ import annotations
 
 import logging
 from enum import Enum
-from typing import Annotated
-from typing import Any
-from typing import Literal
-from typing import Optional
-from typing import Union
+from typing import Annotated, Any, Literal, Optional, Union
 
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel as PydanticBaseModel
-from pydantic import Field
-from pydantic import NonNegativeInt
-from pydantic import PositiveFloat
-from pydantic import PositiveInt
-from pydantic import model_validator
+from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt, model_validator
 
+from anemoi.models.models.base import DatasetFusingStrategy
 from anemoi.models.models.target_features import VALID_TARGET_FEATURES
 from anemoi.models.schemas.schema_utils import DatasetDict
 from anemoi.utils.schemas import BaseModel
 
 from .aggregator import AggregatorSchema  # noqa: TC001
 from .bounding import BoundingSchema
-from .decoder import GNNDecoderSchema  # noqa: TC001
-from .decoder import GraphTransformerDecoderSchema  # noqa: TC001
-from .decoder import PointWiseBackwardMapperSchema  # noqa: TC001
-from .decoder import TransformerDecoderSchema  # noqa: TC001
-from .encoder import GNNEncoderSchema  # noqa: TC001
-from .encoder import GraphTransformerEncoderSchema  # noqa: TC001
-from .encoder import PointWiseForwardMapperSchema  # noqa: TC001
-from .encoder import TransformerEncoderSchema  # noqa: TC001
-from .processor import GNNProcessorSchema  # noqa: TC001
-from .processor import GraphTransformerProcessorSchema  # noqa: TC001
-from .processor import NoOpProcessorSchema  # noqa: TC001
-from .processor import PointWiseMLPProcessorSchema  # noqa: TC001
-from .processor import TransformerProcessorSchema  # noqa: TC001
+from .decoder import (
+    GNNDecoderSchema,  # noqa: TC001
+    GraphTransformerDecoderSchema,  # noqa: TC001
+    PointWiseBackwardMapperSchema,  # noqa: TC001
+    TransformerDecoderSchema,  # noqa: TC001
+)
+from .encoder import (
+    GNNEncoderSchema,  # noqa: TC001
+    GraphTransformerEncoderSchema,  # noqa: TC001
+    PointWiseForwardMapperSchema,  # noqa: TC001
+    TransformerEncoderSchema,  # noqa: TC001
+)
+from .processor import (
+    GNNProcessorSchema,  # noqa: TC001
+    GraphTransformerProcessorSchema,  # noqa: TC001
+    NoOpProcessorSchema,  # noqa: TC001
+    PointWiseMLPProcessorSchema,  # noqa: TC001
+    TransformerProcessorSchema,  # noqa: TC001
+)
 from .residual import ResidualConnectionSchema
 
 LOGGER = logging.getLogger(__name__)
@@ -149,7 +147,7 @@ class EncodersSchema(BaseModel):
 
     source_datasets: list[str] = Field(..., example=["dataset1", "dataset2"])
     "List of datasets for which the encoder is applicable."
-    dataset_fusing_strategy: Literal["none", "sequential", "joint"] = Field(default="none")
+    dataset_fusing_strategy: DatasetFusingStrategy = Field(default=DatasetFusingStrategy.NONE)
     """How the source datasets of this encoder are combined.
 
     - 'none' (default): no fusion; the node embedder is a ``NoOpNodeEmbedder``, so the mapper takes the
@@ -161,15 +159,18 @@ class EncodersSchema(BaseModel):
       ``node_embedder.num_channels`` and encoded in its own pass with the shared mapper weights, in
       the order listed in ``source_datasets``. The latents are combined by the latent
       aggregator. Source datasets may differ in their number of input channels.
-    - 'joint': planned, not yet supported.
+    - 'concat_channels': all source datasets sit on the same grid nodes (e.g. a dataset projected onto another's
+      grid by its spatial processor). Their assembled inputs are concatenated along the channels, node by node,
+      and encoded in one pass with the encoder edges of the first source dataset, which gives one latent. Every
+      source dataset must be in every batch. Only the first source dataset needs encoder edges in the graph.
     """
     node_embedder: Optional[NodeEmbedderSchemas] = Field(
         default_factory=lambda: NoOpNodeEmbedderSchema(_target_="anemoi.models.layers.node_embedder.NoOpNodeEmbedder")
     )
     """Per-dataset embedding onto the mapper input channels.
 
-    'none' uses ``NoOpNodeEmbedder`` (the default; ``null`` is read as it too, and any other node embedder is
-    ignored). 'sequential' needs a projecting one such as ``LinearNodeEmbedder``. A node embedder embeds node
+    'none' and 'concat_channels' use ``NoOpNodeEmbedder`` (the default; ``null`` is read as it too, and any other
+    node embedder is ignored). 'sequential' needs a projecting one such as ``LinearNodeEmbedder``. A node embedder embeds node
     features only: the encoder edges of all source datasets must still carry the same number of edge features."""
     mapper: Union[
         GNNEncoderSchema,
@@ -183,22 +184,23 @@ class EncodersSchema(BaseModel):
 
     @model_validator(mode="after")
     def check_fusing_strategy(self) -> EncodersSchema:
-        """Reject the planned 'joint' strategy and a 'sequential' encoder without a projecting node embedder."""
-        if self.dataset_fusing_strategy == "joint":
-            msg = "dataset_fusing_strategy 'joint' is planned but not yet supported; use 'none' or 'sequential'."
-            raise ValueError(msg)
+        """Reject a 'sequential' encoder without a projecting node embedder."""
         pass_through = self.node_embedder is None or isinstance(self.node_embedder, NoOpNodeEmbedderSchema)
-        if self.dataset_fusing_strategy == "sequential" and pass_through:
+        if self.dataset_fusing_strategy == DatasetFusingStrategy.SEQUENTIAL and pass_through:
             msg = (
                 "dataset_fusing_strategy 'sequential' needs a projecting node embedder (not NoOpNodeEmbedder), e.g. "
                 "node_embedder: {_target_: anemoi.models.layers.node_embedder.LinearNodeEmbedder, num_channels: 512}."
             )
             raise ValueError(msg)
-        if self.dataset_fusing_strategy == "none" and not pass_through:
+        if (
+            self.dataset_fusing_strategy in (DatasetFusingStrategy.NONE, DatasetFusingStrategy.CONCAT_CHANNELS)
+            and not pass_through
+        ):
             LOGGER.warning(
-                "Encoder with source_datasets %s has dataset_fusing_strategy 'none'; its node embedder %s is ignored "
+                "Encoder with source_datasets %s has dataset_fusing_strategy '%s'; its node embedder %s is ignored "
                 "and NoOpNodeEmbedder is used instead.",
                 self.source_datasets,
+                self.dataset_fusing_strategy,
                 self.node_embedder.target_,
             )
         return self
@@ -386,6 +388,18 @@ class TransportModelSchema(BaseModelSchema):
 class TransportTendModelSchema(TransportModelSchema):
     condition_on_residual: bool = Field(default=False)
     "Whether the encoder also reads the residual connection's reference state next to the noisy tendency."
+    tendency_reference: dict[str, str] = Field(default_factory=dict)
+    (
+        "Reference dataset of each predicted dataset, {predicted: reference}; by default a dataset is its own "
+        "reference. Outputs that the reference dataset has as inputs under the same name are learned as "
+        "tendencies against its latest input, built by the reference dataset's residual connection."
+    )
+    state_variables: dict[str, list[str]] = Field(default_factory=dict)
+    (
+        "Outputs of each predicted dataset learned as states instead of tendencies, {predicted: [variables]}. "
+        "A dataset that is its own reference may list only prognostic variables. Every output of a dataset with a "
+        "reference from another dataset must be an input of the reference dataset or listed here."
+    )
 
 
 class HierarchicalModelSchema(BaseModelSchema):

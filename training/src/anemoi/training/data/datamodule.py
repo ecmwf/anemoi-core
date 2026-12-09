@@ -29,9 +29,7 @@ from anemoi.training.data.readers import create_reader
 from anemoi.training.data.relative_time_indices import compute_relative_date_indices
 from anemoi.training.schemas.base_schema import BaseSchema
 from anemoi.training.tasks.base import BaseTask
-from anemoi.training.utils.seeding import SeedContext
-from anemoi.training.utils.seeding import derive_seed
-from anemoi.training.utils.seeding import get_base_seed
+from anemoi.training.utils.seeding import SeedContext, derive_seed, get_base_seed
 from anemoi.training.utils.worker_init import worker_init_func
 from anemoi.utils.dates import frequency_to_string
 
@@ -84,7 +82,12 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
 
     @cached_property
     def statistics_tendencies(self) -> dict[str, dict | None] | None:
-        """Return tendency statistics from all training datasets."""
+        """Return tendency statistics from all training datasets.
+
+        Each reader gives them per lead time, from the dataset itself or from its
+        ``tendency_statistics_file``, which is recorded under ``"file"`` so that the training module can
+        check that a dataset with a tendency reference from another dataset uses one.
+        """
         lead_times = [frequency_to_string(step) for step in self.task.get_output_offsets()]
 
         stats_by_dataset: dict[str, dict | None] = {}
@@ -93,6 +96,8 @@ class AnemoiDatasetsDataModule(pl.LightningDataModule):
             if all(stats is None for stats in stats_by_lead.values()):
                 stats_by_dataset[dataset_name] = None
                 continue
+            if reader.tendency_statistics_file is not None:
+                stats_by_lead["file"] = reader.tendency_statistics_file
             stats_by_lead["lead_times"] = lead_times
             stats_by_dataset[dataset_name] = stats_by_lead
 

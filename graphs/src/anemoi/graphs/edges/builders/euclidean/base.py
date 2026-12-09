@@ -9,35 +9,33 @@
 
 
 import logging
-from abc import ABC
-from abc import abstractmethod
-from typing import Literal
+from abc import ABC, abstractmethod
 
 import numpy as np
 import torch
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
+from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
 from anemoi.graphs.edges.builders.masking import NodeMaskingMixin
-from anemoi.graphs.utils import PYG_INSTRUCTIONS
-from anemoi.graphs.utils import cuda_device_of
-from anemoi.graphs.utils import is_pyg_lib_available
+from anemoi.graphs.utils import PYG_INSTRUCTIONS, cuda_device_of, is_pyg_lib_available
 
 LOGGER = logging.getLogger(__name__)
 
 
-class BaseDistanceEdgeBuilders(BaseEdgeBuilder, NodeMaskingMixin, ABC):
-    """Base class for edge builders based on distance.
+class BaseDistanceEdgeConnectionBuilder(BaseEdgeConnectionBuilder, NodeMaskingMixin, ABC):
+    """Base class for edge connection builders based on distance.
 
     Attributes
     ----------
     reversed_search : bool, optional
         Whether the neighbour search runs from the source nodes rather than from the target nodes. Default is False.
-    backend : Literal["auto", "sklearn"]
-        The backend to use for computing edges. "auto" will choose pyg-lib if available, otherwise sklearn.
+    backend : str
+        The backend to use for computing edges, one of ``BACKENDS``. "auto" will choose pyg-lib if available,
+        otherwise sklearn. Subclasses that implement :meth:`_compute_edge_index_lookup` also accept "lookup".
     """
 
     reversed_search: bool = False
+    BACKENDS: tuple[str, ...] = ("auto", "sklearn")
 
     def __init__(
         self,
@@ -45,9 +43,9 @@ class BaseDistanceEdgeBuilders(BaseEdgeBuilder, NodeMaskingMixin, ABC):
         target_name: str,
         source_mask_attr_name: str | None = None,
         target_mask_attr_name: str | None = None,
-        backend: Literal["auto", "sklearn"] = "auto",
+        backend: str = "auto",
     ):
-        assert backend in ("auto", "sklearn"), "Backend must be 'auto' or 'sklearn'."
+        assert backend in self.BACKENDS, f"Backend must be one of {self.BACKENDS}, got {backend!r}."
         self.backend = backend
         super().__init__(
             source_name=source_name,
@@ -69,6 +67,12 @@ class BaseDistanceEdgeBuilders(BaseEdgeBuilder, NodeMaskingMixin, ABC):
         self, source_coords: torch.Tensor, target_coords: torch.Tensor, skip_flip: bool = False, **kwargs
     ) -> torch.Tensor: ...
 
+    def _compute_edge_index_lookup(
+        self, source_coords: torch.Tensor, target_coords: torch.Tensor, skip_flip: bool = False, **kwargs
+    ) -> torch.Tensor:
+        """Edge index from the lookup-table search (``backend="lookup"``), for the builders that support it."""
+        raise NotImplementedError(f"{self.__class__.__name__} has no lookup backend.")
+
     @abstractmethod
     def _compute_adj_matrix_sklearn(
         self, source_coords: torch.Tensor, target_coords: torch.Tensor, **kwargs
@@ -77,7 +81,7 @@ class BaseDistanceEdgeBuilders(BaseEdgeBuilder, NodeMaskingMixin, ABC):
     def compute_edge_index_from_coords(
         self, source_coords: torch.Tensor, target_coords: torch.Tensor, **kwargs
     ) -> torch.Tensor:
-        """Compute edge index using pyg-lib (if available) or sklearn.
+        """Compute edge index with the selected backend: lookup, pyg-lib (if available) or sklearn.
 
         This is the entry point for both :meth:`compute_edge_index` at graph-build time and
         ``anemoi.models.layers.graph_provider.DynamicGraphProvider`` at runtime, which passes the
@@ -109,6 +113,11 @@ class BaseDistanceEdgeBuilders(BaseEdgeBuilder, NodeMaskingMixin, ABC):
         skip_flip = self.reversed_search
         if skip_flip:
             source_coords, target_coords = target_coords, source_coords
+
+        if self.backend == "lookup":
+            # the lookup query is a Triton kernel on CUDA, which, like pyg-lib, needs the device guard
+            with cuda_device_of(source_coords.device):
+                return self._compute_edge_index_lookup(source_coords, target_coords, skip_flip=skip_flip, **kwargs)
 
         if self._use_pyg_lib():
             # pyg-lib's kernels install no device guard of their own; see cuda_device_of.

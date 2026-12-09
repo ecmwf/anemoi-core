@@ -10,21 +10,16 @@
 
 import copy
 import logging
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Optional
-from typing import Union
+from typing import Optional, Union
 
 import einops
 import numpy as np
 import torch
 from hydra.utils import instantiate
-from scipy.sparse import coo_matrix
-from scipy.sparse import load_npz
-from scipy.sparse import spmatrix
-from torch import Tensor
-from torch import nn
+from scipy.sparse import coo_matrix, load_npz, spmatrix
+from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch.utils.checkpoint import checkpoint
 from torch_geometric.data import HeteroData
@@ -32,8 +27,7 @@ from torch_geometric.data.storage import NodeStorage
 from torch_geometric.typing import Adj
 
 from anemoi.graphs.generate.transforms import latlon_rad_to_cartesian
-from anemoi.models.distributed.khop_edges import shard_edges_1hop
-from anemoi.models.distributed.khop_edges import sort_edge_index_by_dst
+from anemoi.models.distributed.khop_edges import shard_edges_1hop, sort_edge_index_by_dst
 from anemoi.models.distributed.shapes import ShardSizes
 from anemoi.models.layers.graph import TrainableTensor
 
@@ -428,7 +422,7 @@ class DynamicGraphProvider(BaseGraphProvider):
         """
         super().__init__()
         self.edge_builder = instantiate(edge_builder_config[0], source_name="-", target_name="-")
-        self.attributes_config = {k: instantiate(v) for k, v in edge_attributes_configs.items()}
+        self.attributes_config = {k: instantiate(v, name=k) for k, v in edge_attributes_configs.items()}
         self._edge_dim = sum(attr.ndim for attr in self.attributes_config.values())
         self._capture_request: tuple[str, str] | None = None
         self._captured_graph: HeteroData | None = None

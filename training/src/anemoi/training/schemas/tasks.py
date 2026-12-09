@@ -7,13 +7,9 @@
 # nor does it submit to any jurisdiction.
 
 
-from typing import Annotated
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Discriminator
-from pydantic import Field
-from pydantic import NonNegativeInt
-from pydantic import PositiveInt
+from pydantic import Discriminator, Field, NonNegativeInt, PositiveInt
 
 from anemoi.utils.schemas import BaseModel
 
@@ -87,7 +83,20 @@ class TemporalDownscalerSchema(BaseModel):
     "Whether to include the right boundary in the output."
 
 
+class SpatialDownscalerSchema(BaseModel):
+    """Configuration for the spatial downscaling task."""
+
+    target_: Literal["anemoi.training.tasks.SpatialDownscaler"] = Field(..., alias="_target_")
+    "Task class path for the spatial downscaling task."
+    offsets: list[str] = Field(default=["0H"], example=["0H", "6H"], min_length=1)
+    "Times of the snapshots as duration strings, the same for inputs and outputs; they must be evenly spaced."
+
+
 TaskSchema = Annotated[
-    ForecasterSchema | OffsetForecasterSchema | AutoencoderTaskSchema | TemporalDownscalerSchema,
+    ForecasterSchema
+    | OffsetForecasterSchema
+    | AutoencoderTaskSchema
+    | TemporalDownscalerSchema
+    | SpatialDownscalerSchema,
     Discriminator("target_"),
 ]

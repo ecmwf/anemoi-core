@@ -9,12 +9,9 @@
 
 from __future__ import annotations
 
-from typing import Annotated
-from typing import Literal
-from typing import Union
+from typing import Annotated, Literal, Union
 
-from pydantic import Field
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from anemoi.utils.schemas import BaseModel
 
@@ -29,6 +26,15 @@ class ReluBoundingSchema(BaseModel):
 class LeakyReluBoundingSchema(ReluBoundingSchema):
     target_: Literal["anemoi.models.layers.bounding.LeakyReluBounding"] = Field(..., alias="_target_")
     "Leaky Relu bounding object defined in anemoi.models.layers.bounding."
+
+
+class SigmoidBoundingSchema(ReluBoundingSchema):
+    target_: Literal["anemoi.models.layers.bounding.SigmoidBounding"] = Field(..., alias="_target_")
+    "Sigmoid bounding object defined in anemoi.models.layers.bounding. Maps the variables to (min_val, max_val)."
+    min_val: float = 0.0
+    "The lower limit of the output range of the sigmoid."
+    max_val: float = 1.0
+    "The upper limit of the output range of the sigmoid."
 
 
 class FractionBoundingSchema(BaseModel):
@@ -90,16 +96,34 @@ class NormalizedLeakyReluBoundingSchema(NormalizedReluBoundingSchema):
     "Leaky normalized Relu bounding object defined in anemoi.models.layers.bounding."
 
 
+class ForcingMaskBoundingSchema(BaseModel):
+    target_: Literal["anemoi.models.layers.bounding.ForcingMaskBounding"] = Field(..., alias="_target_")
+    variables: list[str]
+    normalizer: list[str]
+    "Normalisation method of each variable, to normalise the fill value."
+    mask: dict
+    "Config (with a _target_) of a callable returning a boolean mask from the target forcings."
+    fill_value: float = 0.0
+    "Fill value in physical units."
+
+    @model_validator(mode="after")
+    def check_normalizers_match_variables(self) -> ForcingMaskBoundingSchema:
+        assert len(self.normalizer) == len(self.variables), f"{self.__class__} needs one normalizer per variable."
+        return self
+
+
 BoundingSchema = Annotated[
     Union[
         ReluBoundingSchema,
         LeakyReluBoundingSchema,
+        SigmoidBoundingSchema,
         FractionBoundingSchema,
         LeakyFractionBoundingSchema,
         HardtanhBoundingSchema,
         LeakyHardtanhBoundingSchema,
         NormalizedReluBoundingSchema,
         NormalizedLeakyReluBoundingSchema,
+        ForcingMaskBoundingSchema,
     ],
     Field(discriminator="target_"),
 ]

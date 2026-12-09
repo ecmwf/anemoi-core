@@ -30,6 +30,8 @@ The following loss functions are available by default:
 -  ``MAELoss``: mean-absolute-error.
 -  ``HuberLoss``: Huber loss.
 -  ``LogCoshLoss``: log-cosh loss.
+-  ``BinaryCrossEntropyLoss``: binary cross-entropy with an optional focal
+   term, for predicted probabilities (see below).
 -  ``CombinedLoss``: Combined component weighted loss.
 
 ``MSELoss``, ``MAELoss``, ``HuberLoss`` and ``LogCoshLoss`` also apply
@@ -60,6 +62,92 @@ reference it in the config as follows:
             # loss class to initialise
             _target_: anemoi.training.losses.MSELoss
             scalers: [pressure_level, general_variable, node_weights, time_steps]
+
+*********************************
+ Binary Cross-Entropy and Focal
+*********************************
+
+``BinaryCrossEntropyLoss`` is intended for rare 0/1 fields, such as a
+mask. The prediction must be a **probability in [0, 1]**, not a logit,
+for example the output of a sigmoid bounding on that variable. The
+target must also be in [0, 1], so the variable must not be standardised.
+The options are:
+
+-  ``focal_gamma`` (default 0): focusing parameter of the focal loss. 0
+   gives the plain binary cross-entropy; larger values down-weight points
+   that are already predicted well.
+-  ``alpha`` (default unset): weight ``alpha`` on positives and ``1 -
+   alpha`` on negatives.
+-  ``pos_weight`` (default 1): extra factor on the positive term.
+-  ``eps`` (default 1e-6): the prediction is clamped to ``[eps, 1 -
+   eps]``, so saturated predictions of exactly 0 or 1 give a finite loss.
+   The clamp is straight-through: outside it the gradient is the one at
+   the nearest bound, with the right sign, so confidently wrong points
+   keep learning. Near saturation gradients reach about ``1 / eps``, which
+   can overflow in float16, so train with bfloat16 or float32.
+
+The loss is computed in float32 with autocast disabled. Points where the
+target is NaN are excluded from the loss and from its normalisation (the
+result is the scaler-weighted mean over the valid points), whatever
+``ignore_nans`` is; with ``ignore_nans: true`` points where the
+prediction is NaN are excluded too.
+
+.. warning::
+
+   Only the plain loss (``focal_gamma: 0``, no ``alpha``, ``pos_weight:
+   1``) is minimised by the calibrated probability. With ``focal_gamma``,
+   ``alpha`` or ``pos_weight`` the trained output is a **score**, not a
+   calibrated probability: it ranks points, a decision threshold has to
+   be chosen on validation data, and it should not be read as a
+   probability.
+
+As the loss averages over the variables it covers, use it as a child of
+``CombinedLoss`` with ``predicted_variables`` to apply it to one variable
+only, next to other losses on the remaining variables:
+
+.. code:: yaml
+
+   training_loss:
+      datasets:
+         your_dataset_name:
+            _target_: anemoi.training.losses.combined.CombinedLoss
+            losses:
+               - _target_: anemoi.training.losses.MSELoss
+                 predicted_variables: [2t, 10u, 10v]
+                 scalers: [general_variable, nan_mask_weights, node_weights]
+               - _target_: anemoi.training.losses.BinaryCrossEntropyLoss
+                 predicted_variables: [tc_mask]
+                 focal_gamma: 2.0
+                 alpha: 0.25
+                 scalers: [general_variable, nan_mask_weights, node_weights]
+                 ignore_nans: true
+            loss_weights: [1.0, 1.0]
+
+The loss is computed in normalised space, and it checks the targets of
+its first batch: it raises a ``ValueError`` if any valid target lies
+outside [0, 1], as happens when the variable is normalised with
+``mean-std``. Variables not listed in the normaliser config get its
+``default`` method, often ``mean-std``. List the variable under ``none``
+(or use ``min-max`` or ``max``) in
+``data.datasets.<dataset>.processors.normalizer.config``:
+
+.. code:: yaml
+
+   data:
+      datasets:
+         your_dataset_name:
+            processors:
+               normalizer:
+                  _target_: anemoi.models.preprocessing.normalizer.InputNormalizer
+                  config:
+                     default: "mean-std"
+                     none:
+                        - "tc_mask"
+
+.. note::
+
+   Only the first batch is checked, so the normaliser config remains
+   your responsibility.
 
 ******************************
  Probabilistic Loss Functions
@@ -1265,9 +1353,46 @@ individual loss config.
 There is also generic functions that are useful for losses in
 ``anemoi/training/losses/utils.py``.
 
-Loss gradient scaling (https://arxiv.org/pdf/2306.06079.pdf, section
-4.3.2) is temporarily unavailable: ``config.training.loss_gradient_scaling``
-must be ``False``. We expect it to be reintroduced in a future PR.
+``LossGradientScaler`` (in
+``anemoi/training/losses/gradient_scaling.py``) rescales the loss
+gradients using the formula in
+https://arxiv.org/pdf/2306.06079.pdf, section 4.3.2. It is the identity
+in the forward pass. In the backward pass it takes, for every (batch,
+time) row, the L2 norm of the gradient of each output variable over the
+ensemble and grid dimensions, and rescales the gradients so that all
+active variables get the same norm. Variables with a zero gradient (for
+example outputs the loss does not see, or fully masked observations) are
+left at zero and do not take part in the normalisation. For tabular
+datasets, where time is folded into the grid axis, the
+norm is taken per sample, over all of its time steps. When the
+prediction is sharded across the model group, the norms are all-reduced
+over the group. Each dataset is rescaled on its own.
+
+It is off by default and is configured under
+``training.loss_gradient_scaling``:
+
+.. code:: yaml
+
+   training:
+     loss_gradient_scaling:
+       enabled: True
+       # 1 equalises the gradient norms, 0 leaves the gradients unchanged
+       power: 1.0
+       # optional cap on the weight of the weakest variable relative to
+       # the strongest one
+       max_gain: null
+
+The legacy form ``loss_gradient_scaling: True`` is equivalent to
+``enabled: True`` with the default ``power`` and ``max_gain``. The
+scaler has no state, so it can be switched on or off when resuming from
+a checkpoint.
+
+.. warning::
+
+   With ``power: 1`` the per-variable gradient norms are equalised, so
+   per-variable loss weights (variable and pressure-level scalers) no
+   longer affect the parameter update. Dataset, rollout and node
+   weights are unaffected. The reported loss value does not change.
 
 ``ScaleTensor`` is a class that can record and apply arbitrary scaling
 factors to tensors. It supports relative indexing, combining multiple

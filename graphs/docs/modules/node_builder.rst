@@ -12,7 +12,7 @@
 .. automodule:: anemoi.graphs.nodes.builders.from_icon
    :members:
    :no-undoc-members:
-   :exclude-members: ICONTopologicalBaseEdgeBuilder
+   :exclude-members: ICONTopologicalBaseEdgeConnectionBuilder
    :show-inheritance:
 
 .. automodule:: anemoi.graphs.nodes.builders.from_healpix
@@ -23,5 +23,10 @@
 .. automodule:: anemoi.graphs.nodes.builders.from_refined_icosahedron
    :members:
    :exclude-members: IcosahedralNodes,LimitedAreaIcosahedralNodes,StretchedIcosahedronNodes
+   :no-undoc-members:
+   :show-inheritance:
+
+.. automodule:: anemoi.graphs.nodes.builders.from_kmeans_clusters
+   :members:
    :no-undoc-members:
    :show-inheritance:
