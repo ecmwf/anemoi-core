@@ -19,8 +19,7 @@ from torch.utils.checkpoint import checkpoint
 
 pytest.importorskip("triton")
 
-from anemoi.models.layers.normalization import ConditionalLayerNorm
-from anemoi.models.layers.normalization import TritonConditionalLayerNorm
+from anemoi.models.layers.normalization import ConditionalLayerNorm, TritonConditionalLayerNorm
 from anemoi.models.triton.conditional_layer_norm import conditional_layer_norm
 
 pytestmark = [
