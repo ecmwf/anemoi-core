@@ -7,9 +7,11 @@
 # nor does it submit to any jurisdiction.
 #
 
-from typing import Any, Literal, Optional, Union
+from typing import Annotated, Any, Literal, Optional, Union
 
-from pydantic import ConfigDict, Field, NonNegativeFloat, NonNegativeInt, model_validator
+from pydantic import ConfigDict, Field, NonNegativeFloat, NonNegativeInt, PositiveFloat, model_validator
+
+from anemoi.utils.schemas import BaseModel
 
 from .common_components import (
     GNNModelComponent,
@@ -19,6 +21,29 @@ from .common_components import (
     TransformerModelComponent,
     check_neighbourhood_attention,
 )
+
+
+class LinearDataExtractorSchema(BaseModel):
+    """The default decoder head applies LayerNorm then Linear."""
+
+    target_: Literal["anemoi.models.layers.data_extractor.LinearDataExtractor"] = Field(..., alias="_target_")
+
+
+class GainDataExtractorSchema(BaseModel):
+    """A linear decoder head with a learned gain for each node and output variable."""
+
+    target_: Literal["anemoi.models.layers.data_extractor.GainDataExtractor"] = Field(..., alias="_target_")
+    max_log_gain: PositiveFloat = Field(default=2.0)
+    "Maximum absolute log gain. Default to 2.0."
+
+
+DataExtractorSchemas = Annotated[
+    Union[LinearDataExtractorSchema, GainDataExtractorSchema], Field(discriminator="target_")
+]
+
+
+def _default_data_extractor() -> LinearDataExtractorSchema:
+    return LinearDataExtractorSchema(_target_="anemoi.models.layers.data_extractor.LinearDataExtractor")
 
 
 class GNNDecoderSchema(GNNModelComponent):
@@ -45,6 +70,8 @@ class GraphTransformerDecoderSchema(TransformerModelComponent):
     "Normalize the query and key vectors. Default to False."
     initialise_data_extractor_zero: bool = Field(example=False)
     "Initialise the data extractor with zeros. Default to False."
+    data_extractor: DataExtractorSchemas = Field(default_factory=_default_data_extractor)
+    "Layer that maps hidden channels to output variables. Default to LinearDataExtractor."
 
     @model_validator(mode="after")
     def check_valid_extras(self) -> Any:
@@ -86,6 +113,8 @@ class TransformerDecoderSchema(TransformerModelComponent):
     "Grid and neighbourhood size for attention_implementation 'neighbourhood'. Default to None."
     rotary_embeddings: Optional[RotaryEmbeddingsSchema] = Field(default=None)
     "Rotary position embeddings from the positions of the nodes on the sphere; off when None. Default to None."
+    data_extractor: DataExtractorSchemas = Field(default_factory=_default_data_extractor)
+    "Layer that maps hidden channels to output variables. Default to LinearDataExtractor."
 
     @model_validator(mode="after")
     def check_neighbourhood(self) -> Any:
@@ -99,3 +128,5 @@ class PointWiseBackwardMapperSchema(PointWiseMapperComponent):
     "Hidden dimension of the Point-wise decoder. Default to 512."
     initialise_data_extractor_zero: bool = Field(default=False)
     "Initialise the data extractor with zeros. Default to False."
+    data_extractor: DataExtractorSchemas = Field(default_factory=_default_data_extractor)
+    "Layer that maps hidden channels to output variables. Default to LinearDataExtractor."

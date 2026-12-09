@@ -56,6 +56,8 @@ decoders:
       _target_: anemoi.models.layers.mapper.PointWiseBackwardMapper
       trainable_size: ${model.edge_trainable_parameters.hidden2data}
       initialise_data_extractor_zero: False
+      data_extractor:
+        _target_: anemoi.models.layers.data_extractor.LinearDataExtractor # options: LinearDataExtractor, GainDataExtractor (learned output gain, max_log_gain defaults to 2.0)
       cpu_offload: ${model.cpu_offload}
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}
