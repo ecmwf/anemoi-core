@@ -32,8 +32,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from torch import Tensor
-from torch import nn
+from torch import Tensor, nn
 
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.utils.config import DotDict

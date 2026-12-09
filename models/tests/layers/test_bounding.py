@@ -11,25 +11,24 @@ import numpy as np
 import pytest
 import torch
 from hydra.utils import instantiate
-from pydantic import TypeAdapter
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
-from anemoi.models.layers.bounding import FractionBounding
-from anemoi.models.layers.bounding import HardtanhBounding
-from anemoi.models.layers.bounding import LeakyFractionBounding
-from anemoi.models.layers.bounding import LeakyHardtanhBounding
-from anemoi.models.layers.bounding import LeakyReluBounding
-from anemoi.models.layers.bounding import NormalizedLeakyReluBounding
-from anemoi.models.layers.bounding import NormalizedReluBounding
-from anemoi.models.layers.bounding import ReluBounding
-from anemoi.models.layers.bounding import SigmoidBounding
+from anemoi.models.data.sources import GriddedSource, TabularSource
+from anemoi.models.layers.bounding import (
+    FractionBounding,
+    HardtanhBounding,
+    LeakyFractionBounding,
+    LeakyHardtanhBounding,
+    LeakyReluBounding,
+    NormalizedLeakyReluBounding,
+    NormalizedReluBounding,
+    ReluBounding,
+    SigmoidBounding,
+)
 from anemoi.models.preprocessing.normalization import NORMALIZATION_STATISTICS
 from anemoi.models.preprocessing.normalizer import InputNormalizer
-from anemoi.models.schemas.bounding import BoundingSchema
-from anemoi.models.schemas.bounding import SigmoidBoundingSchema
+from anemoi.models.schemas.bounding import BoundingSchema, SigmoidBoundingSchema
 from anemoi.utils.config import DotDict
 
 

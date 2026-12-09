@@ -9,10 +9,8 @@
 
 
 import logging
-from collections.abc import Callable
-from collections.abc import Sequence
-from dataclasses import dataclass
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -20,13 +18,10 @@ from rich.tree import Tree
 from torch.distributed import ProcessGroup
 
 from anemoi.models.data.flat import FlatSource
-from anemoi.models.data.sources.base import BaseTemplate
-from anemoi.models.data.sources.base import Source
-from anemoi.models.data.sources.base import _index_list
+from anemoi.models.data.sources.base import BaseTemplate, Source, _index_list
 from anemoi.models.distributed.graph import gather_tensor
 from anemoi.models.distributed.noise import draw_noise
-from anemoi.models.distributed.shapes import ShardSizes
-from anemoi.models.distributed.shapes import check_shard_sizes_match_group
+from anemoi.models.distributed.shapes import ShardSizes, check_shard_sizes_match_group
 from anemoi.models.distributed.utils import model_is_distributed
 
 LOGGER = logging.getLogger(__name__)

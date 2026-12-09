@@ -8,16 +8,13 @@
 
 
 import logging
-from typing import TYPE_CHECKING
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.distributed.distributed_c10d import ProcessGroup
 
 from anemoi.models.data import TensorLayout
-from anemoi.training.losses.base import FunctionalLoss
-from anemoi.training.losses.base import Squash_mode
-from anemoi.training.losses.base import _tabular_shard_group
+from anemoi.training.losses.base import FunctionalLoss, Squash_mode, _tabular_shard_group
 
 if TYPE_CHECKING:
     from anemoi.models.data import Source
