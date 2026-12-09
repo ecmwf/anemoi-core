@@ -46,6 +46,22 @@ jobs:
             # propagate to the sbatch job); secrets and vars are valid inside this template.
             export MLFLOW_TEST_URL=${{ vars.MLFLOW_TEST_URL }}
             export DATASET_ROOT_PATH=${{ secrets.DATASET_ROOT_PATH }}
+
+            # authentication is disabled in the training config so citester doesn't read/write tokens to disk
+            # instead we obtain and set the MLflow access token here, it only lives in the environment for the duration of this job
+            set +x
+            MLFLOW_TRACKING_TOKEN=$(
+              set -o pipefail
+              printf '{"refresh_token": "%s"}' '${{ secrets.CI_MLFLOW_TEST_REFRESH_TOKEN }}' \
+                | curl -sS --fail -X POST -H "Content-Type: application/json" \
+                    --data @- "$MLFLOW_TEST_URL/refreshtoken" 2>/dev/null \
+                | jq -er '.response.access_token' 2>/dev/null
+            ) || { echo "ERROR: failed to obtain MLflow access token." >&2; exit 1; }
+
+            echo "Setting MLFLOW_TRACKING_TOKEN"
+            export MLFLOW_TRACKING_TOKEN
+            set -x
+
             ${{ inputs.pytest_cmd }}
             deactivate
           sbatch_options: ${{ inputs.sbatch_options }}
