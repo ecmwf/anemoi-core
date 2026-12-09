@@ -11,13 +11,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from anemoi.models.transport.paths import flow_matching_clean
-from anemoi.models.transport.paths import flow_matching_noisy_target
-from anemoi.models.transport.paths import flow_matching_velocity
+from anemoi.models.transport.paths import flow_matching_clean, flow_matching_noisy_target, flow_matching_velocity
 from anemoi.models.transport.schedules import TIME_TRAINING_DISTRIBUTIONS
-from anemoi.training.train.methods.transport_base import PreparedPredictionTarget
-from anemoi.training.train.methods.transport_base import PreparedTransportObjective
-from anemoi.training.train.methods.transport_base import TransportObjective
+from anemoi.training.train.methods.transport_base import (
+    PreparedPredictionTarget,
+    PreparedTransportObjective,
+    TransportObjective,
+)
 from anemoi.training.utils.index_space import IndexSpace
 
 if TYPE_CHECKING:

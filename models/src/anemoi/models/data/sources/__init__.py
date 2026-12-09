@@ -7,12 +7,9 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from .base import BaseTemplate
-from .base import Source
-from .gridded import GriddedSource
-from .gridded import GriddedTemplate
-from .tabular import TabularSource
-from .tabular import TabularTemplate
+from .base import BaseTemplate, Source
+from .gridded import GriddedSource, GriddedTemplate
+from .tabular import TabularSource, TabularTemplate
 
 __all__ = [
     "GriddedSource",

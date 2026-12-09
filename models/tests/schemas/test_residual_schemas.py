@@ -8,13 +8,14 @@
 # nor does it submit to any jurisdiction.
 
 import pytest
-from pydantic import TypeAdapter
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from anemoi.models.schemas.models import BaseModelSchema
-from anemoi.models.schemas.residual import TruncatedConnectionSchema
-from anemoi.models.schemas.residual import TruncationConfigDiskSchema
-from anemoi.models.schemas.residual import TruncationConfigOnTheFlySchema
+from anemoi.models.schemas.residual import (
+    TruncatedConnectionSchema,
+    TruncationConfigDiskSchema,
+    TruncationConfigOnTheFlySchema,
+)
 
 
 def test_truncation_config_disk_valid() -> None:

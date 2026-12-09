@@ -17,13 +17,11 @@ from torch_geometric.data import HeteroData
 
 import anemoi.models.data.sources.gridded as gridded_module
 import anemoi.models.preprocessing.spatial as spatial_module
-from anemoi.models.data import Batch
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Batch, TensorLayout
 from anemoi.models.models.base import BaseGraphModel
 from anemoi.models.preprocessing.spatial import SpatialPreprocessor
 from anemoi.models.utils.config import COORDS_DIM
-from anemoi.models.utils.graphs import hidden_node_names
-from anemoi.models.utils.graphs import split_graph_config
+from anemoi.models.utils.graphs import hidden_node_names, split_graph_config
 from tests.batch_builders import build_batch
 
 
