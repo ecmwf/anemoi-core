@@ -21,10 +21,7 @@ from rich.tree import Tree
 from anemoi.datasets import open_dataset
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sample import BaseSample
-from anemoi.training.data.readers.utils import _merge_tendency_statistics
 from anemoi.training.data.readers.utils import _normalize_dataset_config
-from anemoi.training.data.readers.utils import _tendency_statistics
-from anemoi.training.data.readers.utils import _tendency_statistics_by_variable
 from anemoi.training.data.tendency_statistics import load_tendency_statistics
 from anemoi.training.data.usable_indices import ReaderAnchors
 from anemoi.training.data.usable_indices import get_usable_indices
@@ -167,21 +164,15 @@ class BaseAnemoiReader(ABC):
         """Return dataset tendency statistics at ``timestep``, or ``None`` if the dataset has none.
 
         With a ``tendency_statistics_file`` they come from that file, the same for every ``timestep``.
+        Otherwise they come from the dataset. In a join of datasets of which only some have tendency
+        statistics, such as a forecast dataset joined with static fields, the variables of the others are NaN.
         """
         if self.tendency_statistics_file is not None:
             return self._file_tendency_statistics
-        statistics = _tendency_statistics(self.data, timestep)
-        if statistics is not None:
-            return statistics
-
-        # Fall back to the sources that do have tendency statistics, so that a
-        # joined auxiliary dataset without them does not silently disable the
-        # tendency scalers for every variable.
-        return _merge_tendency_statistics(
-            list(self.data.variables),
-            self.statistics,
-            _tendency_statistics_by_variable(self.data, timestep),
-        )
+        try:
+            return self.data.statistics_tendencies(timestep)
+        except (KeyError, AttributeError, TypeError):
+            return None
 
     @cached_property
     def _file_tendency_statistics(self) -> dict:

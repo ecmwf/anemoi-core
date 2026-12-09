@@ -12,6 +12,7 @@ import logging
 from abc import abstractmethod
 from collections.abc import Mapping
 
+import numpy as np
 import torch
 
 from anemoi.models.data_indices.collection import IndexCollection
@@ -58,6 +59,7 @@ class BaseTendencyScaler(BaseScaler):
         super().__init__(norm=norm)
         del kwargs
         self.data_indices = data_indices
+        self.nodes_name = nodes_name
         self.statistics = statistics
         self.statistics_tendencies = None
         self.timestep = None
@@ -93,6 +95,8 @@ class BaseTendencyScaler(BaseScaler):
 
     def get_scaling_values(self, **_kwargs) -> torch.Tensor:
         variable_level_scaling = torch.ones((len(self.data_indices.model.output.full),), dtype=torch.float32)
+        # Prognostic variables whose tendency statistics are missing (NaN) keep a scaling of one.
+        without_tendencies = []
 
         # Without tendency statistics every prognostic keeps a scaling of one.
         has_tendencies = self.statistics_tendencies is not None
@@ -106,9 +110,20 @@ class BaseTendencyScaler(BaseScaler):
                 prog_idx = self.data_indices.data.output.name_to_index[key]
                 variable_stdev = self.statistics["stdev"][prog_idx] if has_tendencies else 1
                 variable_tendency_stdev = self.statistics_tendencies["stdev"][prog_idx] if has_tendencies else 1
+                if not np.isfinite(variable_tendency_stdev):
+                    without_tendencies.append(key)
+                    continue
                 scaling = self.get_level_scaling(variable_stdev, variable_tendency_stdev)
                 variable_level_scaling[idx] *= scaling
 
+        if without_tendencies:
+            LOGGER.warning(
+                "%s: dataset %r has no tendency statistics for the prognostic variables %s, "
+                "which keep a scaling of 1.0 while the others are scaled by their tendency statistics.",
+                type(self).__name__,
+                self.nodes_name,
+                without_tendencies,
+            )
         return variable_level_scaling
 
 

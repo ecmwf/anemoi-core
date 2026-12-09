@@ -178,6 +178,23 @@ def test_tendency_statistics_rejects_incomplete_statistics(statistics, message: 
         _tendency_model().tendency_statistics("data", statistics)
 
 
+def test_tendency_statistics_need_finite_values_for_prognostic_variables_only() -> None:
+    """A dataset joined from sources with and without tendency statistics has NaN for the latter."""
+    model = _tendency_model(n_step_output=1)
+    forcing_and_diagnostic_missing = {
+        "lead_times": ["6h"],
+        "6h": {"mean": np.array([0.1, 0.2, np.nan, np.nan]), "stdev": np.array([0.5, 0.25, np.nan, np.nan])},
+    }
+    prognostic_missing = {
+        "lead_times": ["6h"],
+        "6h": {"mean": np.array([0.1, np.nan, 9.0, 9.0]), "stdev": np.array([0.5, np.nan, 9.0, 9.0])},
+    }
+
+    assert model.tendency_statistics("data", forcing_and_diagnostic_missing) == [forcing_and_diagnostic_missing["6h"]]
+    with pytest.raises(ValueError, match=r"missing or not finite for variables \['prog1'\]"):
+        model.tendency_statistics("data", prognostic_missing)
+
+
 def test_compute_tendency_normalises_each_step_with_its_tendency_statistics() -> None:
     model = _tendency_model()
     pre_processors, post_processors = _normalizer_processors()

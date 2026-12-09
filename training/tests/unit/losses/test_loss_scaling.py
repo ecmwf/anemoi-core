@@ -12,6 +12,7 @@ import functools
 import logging
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from _pytest.fixtures import SubRequest
@@ -796,3 +797,29 @@ def test_tendency_scaler_without_tendency_statistics_leaves_scaling_at_one(
     assert "StdevTendencyScaler" in caplog.text
     assert "era5" in caplog.text
     assert torch.allclose(scaler.get_scaling_values(), torch.ones(3))
+
+
+@pytest.mark.parametrize("scaler_cls", [StdevTendencyScaler, VarTendencyScaler])
+def test_tendency_scaler_leaves_variables_without_tendency_statistics_at_one(
+    scaler_cls: type[BaseTendencyScaler],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Missing (NaN) tendency statistics give a scaling of one, with a warning naming prognostic variables only."""
+    config = DictConfig({"forcing": ["lsm"], "diagnostic": [], "target": []})
+    name_to_index = {"a": 0, "lsm": 1, "b": 2, "c": 3}
+    data_indices = IndexCollection(data_config=config, name_to_index=name_to_index)
+
+    scaler = scaler_cls(
+        data_indices=data_indices,
+        statistics={"stdev": [10.0, 40.0, 20.0, 30.0]},
+        statistics_tendencies={"lead_times": ["6h"], "6h": {"stdev": [5.0, np.nan, np.nan, 6.0]}},
+        timestep="6h",
+        nodes_name="era5",
+    )
+    with caplog.at_level(logging.WARNING):
+        values = scaler.get_scaling_values()
+
+    first, last = (2.0, 5.0) if scaler_cls is StdevTendencyScaler else (4.0, 25.0)
+    assert torch.allclose(values, torch.tensor([first, 1.0, last]))
+    assert "era5" in caplog.text
+    assert "['b']" in caplog.text
