@@ -15,8 +15,7 @@ from pytorch_lightning.utilities.types import LRSchedulerConfig
 from timm.scheduler import CosineLRScheduler
 
 from anemoi.training.optimizers.AdEMAMix import AdEMAMix
-from anemoi.training.train.methods.base import BaseTrainingModule
-from anemoi.training.train.methods.base import resolve_learning_rates
+from anemoi.training.train.methods.base import BaseTrainingModule, resolve_learning_rates
 from anemoi.training.train.methods.ensemble import EnsembleTraining
 
 _ADAM_CFG = OmegaConf.create({"_target_": "torch.optim.Adam", "betas": [0.9, 0.95], "weight_decay": 0.1})
