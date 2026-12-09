@@ -60,6 +60,9 @@ caches all the grid shards that its ranks read, because the other nodes
 possibly do not read the same shards. A worker does not ask other nodes
 for grid shards.
 
+The cache does not do any cleanup of the cache dir at the end of a job.
+Instead, it relies on the workload scheduler to clean up TMPDIR.
+
 *************
  Limitations
 *************
