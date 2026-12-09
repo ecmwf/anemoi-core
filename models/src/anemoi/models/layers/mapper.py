@@ -40,12 +40,12 @@ from anemoi.models.layers.neighbourhood_attention import LayerSplit
 from anemoi.models.layers.neighbourhood_attention import NeighbourhoodBand
 from anemoi.models.layers.neighbourhood_attention import build_grid_neighbourhood
 from anemoi.models.layers.spherical_rotary import build_spherical_rotary
-from anemoi.models.layers.utils import ComputePrecision
 from anemoi.models.layers.utils import compute_mlp_hidden_dim
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.models.layers.utils import maybe_checkpoint
 from anemoi.models.layers.utils import refuse_dropout_when_sharded
 from anemoi.models.layers.utils import run_in_precision
+from anemoi.models.schemas.decoder import ComputePrecision
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -622,7 +622,6 @@ class GraphTransformerForwardMapper(GraphTransformerBaseMapper):
 class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
     """Graph Transformer Mapper from hidden -> data."""
 
-    # Backward compatibility with pickled checkpoints
     data_extractor_precision: ComputePrecision = "autocast"
 
     def __init__(
@@ -1010,7 +1009,6 @@ class GNNForwardMapper(GNNBaseMapper):
 class GNNBackwardMapper(GNNBaseMapper):
     """Graph Neural Network Mapper from hidden -> data."""
 
-    # Backward compatibility with pickled checkpoints
     data_extractor_precision: ComputePrecision = "autocast"
 
     def __init__(
@@ -1277,7 +1275,6 @@ class PointWiseForwardMapper(PointWiseMapper):
 class PointWiseBackwardMapper(PointWiseMapper):
     """PointWise Mapper from hidden -> data."""
 
-    # Backward compatibility with pickled checkpoints
     data_extractor_precision: ComputePrecision = "autocast"
 
     def __init__(
@@ -1697,7 +1694,6 @@ class TransformerForwardMapper(TransformerBaseMapper):
 class TransformerBackwardMapper(TransformerBaseMapper):
     """Graph Transformer Mapper from hidden -> data."""
 
-    # Backward compatibility with pickled checkpoints
     data_extractor_precision: ComputePrecision = "autocast"
 
     def __init__(

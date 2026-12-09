@@ -214,3 +214,8 @@ class TestRunInPrecision:
         for param, ref_param in zip(extractor.parameters(), reference.parameters()):
             assert param.grad.dtype == torch.float32
             assert torch.equal(param.grad, ref_param.grad.float())
+
+    @pytest.mark.parametrize("precision", ["int8", "nn"])
+    def test_unknown_precision_raises(self, extractor, x, precision):
+        with pytest.raises(ValueError, match="Unknown precision"):
+            run_in_precision(extractor, x, precision)
