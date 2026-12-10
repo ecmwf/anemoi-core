@@ -72,8 +72,6 @@ jobs:
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
-          # The legacy image's build-package-hpc; job containers set HOME=/github/home.
-          path: /opt/build-package-hpc
           template: |
             env | grep SLURM # helps with debugging
             set -eux
@@ -193,8 +191,6 @@ jobs:
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
-          # The legacy image's build-package-hpc; job containers set HOME=/github/home.
-          path: /opt/build-package-hpc
           template: |
             env | grep SLURM
             set -eux
@@ -221,8 +217,6 @@ jobs:
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
-          # The legacy image's build-package-hpc; job containers set HOME=/github/home.
-          path: /opt/build-package-hpc
           template: |
             set -eux
             mkdir -p "$PERM/TESTING/integration-venvs"
