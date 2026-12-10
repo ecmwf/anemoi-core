@@ -33,6 +33,7 @@ from .spectral import (
     SpectralAMSELoss,
     SpectralCRPSLoss,
 )
+from .temporal_variogram_score import TemporalVariogramScoreLoss
 from .variable_mapper import LossVariableMapper
 
 __all__ = [
@@ -59,6 +60,7 @@ __all__ = [
     "RMSELoss",
     "SpectralAMSELoss",
     "SpectralCRPSLoss",
+    "TemporalVariogramScoreLoss",
     "TimeAggregateLossWrapper",
     "get_loss_function",
 ]
