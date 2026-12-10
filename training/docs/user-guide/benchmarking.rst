@@ -30,7 +30,7 @@ possible to generate a model summary and a CUDA memory snapshot.
 
 -  **Memory (GPU) Snapshot** - memory snapshot that records the state of
    allocated CUDA memory at any point in time, and optionally record the
-   history of allocation events that led up to that snapshot.​
+   history of allocation events that led up to that snapshot.
 
 .. figure:: ../images/profiler/anemoi_profiler_high_level.png
    :alt: Schematic of the concept behind AnemoiProfiler
@@ -62,14 +62,15 @@ Memory snapshot is abstracted as an additional callback that can be
 switched on/off through the config.
 
 -  Details about the definition of AnemoiProfiler can be found in
-   ``src/anemoi/training/commands/profiler.py``
+   ``src/anemoi/training/train/profiler.py`` (the ``anemoi-training
+   profile`` command itself is in ``src/anemoi/training/commands/profiler.py``)
 
 -  Details about the definition of the different classes used by the
    AnemoiProfiler can be found in:
    ``src/anemoi/training/diagnostics/profilers.py``
 
 -  Details about the definition of the memory snapshot recorder:
-   ``src/anemoi/training/diagnostics/callbacks/__init__.py``
+   ``src/anemoi/training/diagnostics/callbacks/profiler.py``
 
 .. figure:: ../images/profiler/anemoi_profiler_architecture.png
    :alt: Schematic of the AnemoiProfiler architecture
@@ -82,7 +83,7 @@ The profiler has been built on top of the work already run in
 anemoi-training. For that we have defined a new class ``AnemoiProfiler``
 that inherits from ``AnemoiTrainer`` where we just add new features and
 methods relevant to the generation of the reports and activation of the
-profiling mode. Similarly to how we do ``anemoi-trainining train`` to
+profiling mode. Similarly to how we do ``anemoi-training train`` to
 submit a new training job, we had added an new command to execute a
 profiler job, so we just need to do ``anemoi-training profile``.
 
@@ -103,14 +104,18 @@ doing:
 
 .. code:: bash
 
-   pip install -e anemoi-training[profile]
+   pip install "anemoi-training[profile]"
+   # or, from a clone of anemoi-core:
+   pip install -e "training[profile]"
 
 Config
 ======
 
 To control the execution of the anemoi benchmark profiler, we have to
-define the following fields in the eval_rollout.yaml (inside the
-diagnostics folder) file under benchmark_profiler key.
+define the following fields under the ``diagnostics.benchmark_profiler``
+key. The config group ``diagnostics/benchmark_profiler`` provides two
+presets, ``simple.yaml`` and ``detailed.yaml``; the default
+``diagnostics/evaluation.yaml`` selects ``detailed``.
 
 As we mentioned the benchmark profiler can generate different reports.
 For each report there is an entry in the config, that decide if we want
@@ -119,8 +124,8 @@ generated, if enable:False, then the report is skipped). Some reports
 have additional keys:
 
 -  For the **time report**, we can also control the length/verbosity of
-   the report. If ``verbose: True``, the report will provide a more
-   concise set of actions while if False, the report will include the
+   the report. If ``verbose: False``, the report will provide a more
+   concise set of actions while if True, the report will include the
    full list of profiled actions. See Time Report section for more
    information
 
@@ -128,29 +133,19 @@ have additional keys:
    statistics the MemoryProfiler can also provide some additional
    insights that include memory traces and memory timeline, those can be
    switched on by settings extra_plots entry. Additional config entries:
-   ``warmup``, ``steps`` and ``track_rank0_only`` provide more control
+   ``warmup``, ``steps`` and ``trace_rank0_only`` provide more control
    regarding the generation of the memory timeline and traces and are
    explained in the memory profiler section.
 
--  For the **(memory) snapshot**, we can also control the
-   length/verbosity of the report. If ``verbose: True``, the report will
-   provide a more concise set of actions while if False, the report will
-   include the full list of profiled actions. See Time Report section
-   for more information
+-  For the **(memory) snapshot**, ``steps`` sets how many steps are
+   recorded and ``warmup`` how many steps are skipped before the
+   recording starts. See the MemorySnapshotRecorder section for more
+   information
 
 .. figure:: ../images/profiler/anemoi_profiler_config.png
    :alt: AnemoiProfiler Config Settings
    :align: center
 
-**Note** - Anemoi Training also provides some functionality for quick
-troubleshooting using just the PytorchProfiler. To know more about this
-you can check the Troubleshooting section. This functionality is
-activated by setting ``profiler:True`` in the diagnostics config. **When
-using the benchmark profiler it's not necessary to set this flag**,
-since the benchmark profiler will automatically activate the
-PytorchProfiler when enabling the memory profiler. When running
-``anemoi-training profile`` it's then **recommended** to set
-``profiler:False`` in the diagnostics config to avoid any conflicts.
 
 BenchmarkProfiler
 =================
@@ -162,7 +157,7 @@ Profiler Class. Pytorch Lightning already provides built in
 functionality that can be easily integrated with the Pytorch Lightning
 Trainer to profile the code. In particular, it provides access to some
 profilers
-(https://pytorch-lightning.readthedocs.io/en/1.5.10/advanced/profiler.html)
+(https://lightning.ai/docs/pytorch/stable/tuning/profiler.html)
 that track performance across the training cycle in terms of execution
 time (``Simple`` and ``Advanced`` Profilers) and in terms of CPU and GPU
 usage (``Pytorch Profiler``). We have designed the Benchmark Profiler
@@ -196,8 +191,8 @@ there is an option to generate a shorter and more concise version of the
 time report with verbose:False, so that it focuses on the callbacks and
 hooks coming from 3 main categories:
 
--  ``LightningDataModule (AnemoiDatasetDataModule)``
--  ``LightningModule (GraphForecaster)``
+-  ``LightningDataModule (AnemoiDatasetsDataModule)``
+-  ``LightningModule`` (the training method, e.g. ``SingleTraining``)
 -  ``ParallelisationStrategy (DDPGroupStrategy)``
 
 Aside from these 3 categories, the report also includes:
@@ -238,9 +233,9 @@ System Report
 
 This report provides a table with summary metrics in terms of GPU
 utilisation & memory usage, CPU usage (system), average disk usage and
-total execution time. For now the System profiler relies on the metrics
-tracked by MlFlow which is the tool we use to track out ML-experiments.
-If you run the profiler without MlFlow, it would still be possible to
+total execution time. The System profiler relies on the system metrics
+tracked by the experiment logger, MLflow or Weights & Biases. If you run
+the profiler without either logger, it would still be possible to
 generate all the other reports, but the code will indicate that the
 system report can't be generated.
 
@@ -678,7 +673,8 @@ explored,
    `validation_avg_throughput` the rate allows to see the evolution of
    the throughput in time.
 
-Note - to get those metrics it's need to enable the ``SpeedProfiler``.
+Note - to get those metrics the ``speed`` report must be enabled
+(``diagnostics.benchmark_profiler.speed.enabled: True``).
 Below you can find an example of how the ``training_rate`` and
 ``validation_rate`` look like for two different runs.
 
@@ -690,69 +686,41 @@ Below you can find an example of how the ``training_rate`` and
    :alt: Example of AnemoiProfiler's Validation Rates
    :align: center
 
-****************************
- Limitations & Improvements
-****************************
-
-Limitations​
-============
+*************
+ Limitations
+*************
 
 -  General challenge for AI code benchmarking results → Noise coming
-   from hardware and AI stochastic behaviour​
+   from hardware and AI stochastic behaviour
 
 -  ``SpeedReport`` → Robustness of the metrics (val/train rates and
-   throughput) ​​
+   throughput)
 
 -  ``TimeProfiler`` → Ability to profile just part of the code (so far
    the SimplerProfiler just records 'pre-defined' hardcoded actions
    according to the PROFILER_ACTIONS defined in the codebase. And as
    mentioned above those actions need to be a DataHook, ModelHook or
-   Callback. ​
+   Callback.
 
--  ``TimeProfiler`` → Limitations to time asyncronous part of the code​
+-  ``TimeProfiler`` → Limitations to time asynchronous part of the code
 
 -  ``MemoryProfiler`` → Report requires good understanding of pytorch
    profiler model's operators
 
 -  ``SpeedReport`` → Train/val rates categorisation
 
-Improvements​​
-==============
-
--  https://pytorch.org/tutorials/recipes/recipes/benchmark.html​
-
--  Decorator style to do partial profiling -
-   https://github.com/pythonprofilers/memory_profiler or
-   https://github.com/pyutils/line_profiler
-
--  Defining a decorator o wrapper for the ``TimeProfiler`` could be
-   helpful to provide more control and access to time profiling other
-   parts of the codebase​
-
--  Asynchronous code profiling -> https://github.com/sumerc/yappi​
-
--  Performance benchmarking and integration with CI/CD - possibility to
-   run the profiler for different code releases as part of github
-   actions​
-
--  Energy reports ​
-
--  Better compatibility with other hardware ( AMD GPUs, IPUs, etc). -
-   System metrics monitor might not work out of the box with other
-   hardware different from Nvidia, since the library it uses to record
-   the gpu metrics it's pynvml. We could extend the functionality to be
-   able to profile other hardware like AMS GPUs or Graphcore IPUs
-
--  Support other components of Anemoi like ``anemoi-inference``
-
 *********************
  Benchmarking pytest
 *********************
 
 Anemoi training now supports automatic and reproducible benchmarking as
-an integration test. Currently the following components are benchmarked:
-* throughput * time per batch * total memory 'throughput, time per batch
-and total memory usage'. The benchmark tests are run once a day on the
+an integration test. Currently the following metrics are benchmarked:
+
+-  throughput
+-  time per batch
+-  total memory usage
+
+The benchmark tests are run once a day on the
 main branch. The results are then logged, alongside the date and the
 commit, to a server. In this way we can track the performance of anemoi
 over time and ensure that no pull requests unintentionally reduce
@@ -762,23 +730,30 @@ against the most recent shared commit in the servers database. To run
 the benchmarking tests on a PR, you can navigate to this page_, select
 your branch and run. If the performance degrades beyond an acceptable
 percentage, the tests will fail. Benchmarking tests failing does not
-necessarily mean your PR will be rejected. At this point, the PR authour
+necessarily mean your PR will be rejected. At this point, the PR author
 and reviewers should investigate the performance more closely.
 
 .. _page: https://github.com/ecmwf/anemoi-core/actions/workflows/integration-tests-hpc.yml/
 
 A suite of different anemoi configurations are tested. The current list
-of configurations is * Global GraphTransformer model * LAM model *
-Stretched grid model * Ensemble model The exact configuration for each
-benchmark can be found under
+of configurations is:
+
+-  Global GraphTransformer model
+-  LAM model
+-  Stretched grid model
+-  Ensemble (CRPS) model
+-  EDM diffusion model (tendency)
+-  Ensemble temporal downscaler
+
+The exact configuration for each benchmark can be found under
 ``anemoi-core/training/tests/integration/benchmark/config``. Each
 benchmark is run over two GPUs to ensure the model sharding performance
 is captured in the automatic benchmarks. The tests take approximately 40
 minutes. A successful test looks like
 
-.. code::
+.. code:: text
 
-    11:54:52 INFO Reference benchmark results:
+   11:54:52 INFO Reference benchmark results:
    --------------------
    avThroughputIterPerS: 0.41iter/s (commit: 1d58f, date: 2025-08-25)
    peakMemoryMB: 21541.33MB (commit: 1d58f, date: 2025-08-25)
@@ -798,7 +773,7 @@ minutes. A successful test looks like
 
 A failed test looks like
 
-.. code::
+.. code:: text
 
    11:26:24 INFO Reference benchmark results:
    --------------------
@@ -830,7 +805,7 @@ retrieve these, navigate to the artifacts directory under the test you
 are interested in. The server location, and commit compared against can
 be found in the pytest log.
 
-.. code::
+.. code:: text
 
    cd lam/
    ls artifacts/

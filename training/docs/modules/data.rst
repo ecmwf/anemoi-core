@@ -3,9 +3,10 @@
 ######
 
 This module is used to initialise datasets (constructed using
-anemoi-datasets) and load data into the model. It performs
-validation checks, such as ensuring that the training dataset end date is
-before the start date of the validation dataset.
+anemoi-datasets) and load data into the model. It builds the data
+readers, computes the dataset statistics and the time indices each task
+needs, and checks that the configured loading policy is compatible with
+the datasets and with the model's encoders.
 
 Each training, validation, and test dataset is a map-style dataset:
 an index selects one sample, which ``__getitem__`` reads from all data
@@ -177,6 +178,14 @@ Data Loading Policy API
 ------------------------
 
 .. automodule:: anemoi.training.data.loading
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Data Module API
+---------------
+
+.. automodule:: anemoi.training.data.datamodule
    :members:
    :no-undoc-members:
    :show-inheritance:

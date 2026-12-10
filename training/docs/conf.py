@@ -20,13 +20,14 @@
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 #
 import datetime
+import importlib
 import os
 import sys
 from pathlib import Path
 
 read_the_docs_build = os.environ.get("READTHEDOCS", None) == "True"
 
-sys.path.insert(0, Path("..").absolute() / "src")
+sys.path.insert(0, str(Path("..").absolute() / "src"))
 
 
 source_suffix = ".rst"
@@ -53,6 +54,24 @@ try:
     release = __version__
 except ImportError:
     release = "0.0.0"
+
+# Sphinx >= 9 rewrites ``__annotations__`` of every class in the MRO of a
+# documented object (including ``pydantic.BaseModel``) regardless of
+# ``autodoc_use_type_comments``. Pydantic models declared with
+# ``extra="allow"`` that are first imported *after* that rewrite fail to build
+# ("The type annotation for `__pydantic_extra__` must be `dict[str, ...]`"),
+# which silently empties the API reference. Importing the documented modules
+# here builds those models before autodoc touches any annotations.
+_PREIMPORTED_MODULES = (
+    "anemoi.models.schemas.models",
+    "anemoi.training.schemas.base_schema",
+    "anemoi.training.train.train",
+)
+for _module in _PREIMPORTED_MODULES:
+    try:
+        importlib.import_module(_module)
+    except Exception:  # noqa: BLE001, PERF203 - autodoc reports import failures itself
+        pass
 
 
 # -- General configuration ---------------------------------------------------
@@ -136,6 +155,30 @@ html_css_files = ["style.css"]
 
 
 todo_include_todos = not read_the_docs_build
+
+# -- Diagrams ------------------------------------------------------------------
+# Render graphviz diagrams as SVG (crisp at any zoom, selectable text) and give
+# every diagram the same look, so individual ``.. graphviz::`` blocks only
+# describe structure.
+graphviz_output_format = "svg"
+graphviz_dot_args = [
+    "-Gfontname=Helvetica",
+    "-Gfontsize=11",
+    "-Gbgcolor=transparent",
+    "-Gnodesep=0.3",
+    "-Granksep=0.35",
+    "-Nfontname=Helvetica",
+    "-Nfontsize=11",
+    "-Nshape=box",
+    "-Nstyle=rounded,filled",
+    "-Nfillcolor=#eef4fb",
+    "-Ncolor=#4a78a8",
+    "-Nmargin=0.15,0.06",
+    "-Efontname=Helvetica",
+    "-Efontsize=9",
+    "-Ecolor=#555555",
+    "-Earrowsize=0.7",
+]
 
 autodoc_member_order = "bysource"  # Keep file order
 # Do not merge legacy type comments into runtime annotations because doing so

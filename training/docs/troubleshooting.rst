@@ -7,20 +7,14 @@ this guide will help you identify and resolve common problems. We'll
 cover various debugging techniques, including those specific to PyTorch
 Lightning, which Anemoi Training uses under the hood.
 
-****************************
- Using Debug Configurations
-****************************
+**************************
+ Making a Small Debug Run
+**************************
 
 To troubleshoot errors when trying to train a model for the first time,
-it is advisable to use the debug configuration
-``anemoi/training/config/debug.yaml``. This configuration:
-
--  Runs a small model
--  Trains on a limited number of batches per epoch
--  Helps identify errors more quickly
-
-If you're using a custom configuration, consider making these temporary
-adjustments:
+make a small run that trains on a limited number of batches per epoch on
+a single GPU, so that errors show up quickly. Consider making these
+temporary adjustments to your configuration:
 
 .. code:: yaml
 
@@ -31,32 +25,25 @@ adjustments:
 
    system:
       hardware:
-      num_gpus_per_node: 1
+         num_gpus_per_node: 1
 
 These settings limit the data processed and use a single GPU, helping
 isolate issues related to data or parallelization.
 
-****************
- PyTorch errors
-****************
+*****************************************
+ ImportError: missing plotting libraries
+*****************************************
 
-1. Error when opening checkpoints > 2 GB
-========================================
+The default ``diagnostics`` configuration enables plotting callbacks.
+If the plotting libraries are not installed, training stops at start-up
+with an error such as:
 
-If you're using a version of PyTorch < 2.6 with checkpoint files > 2 GB
-you may encounter an error such as
+.. code:: text
 
-.. code:: python
+   ImportError: Plotting callbacks are configured but matplotlib is not installed. Install it with: pip install anemoi-training[plotting]
 
-   RuntimeError: PytorchStreamReader failed reading zip archive: invalid header or archive is corrupted
-
-This is due to a limitation with the zip implementation. If you're
-unable to move to a more recent version of PyTorch you can try to remove
-the metadata stored in the checkpoint using
-
-.. code:: bash
-
-   anemoi-utils metadata checkpoint.ckpt --remove --output output.ckpt
+Either install the ``plotting`` extra (see :doc:`introduction/installing`)
+or disable the plotting callbacks (see `3. Disable Plotting`_ below).
 
 ***********************************
  PyTorch Lightning Debugging Tools
@@ -65,8 +52,13 @@ the metadata stored in the checkpoint using
 Anemoi Training leverages PyTorch Lightning, which provides several
 useful debugging tools.
 
-Currently these aren't implemented as config settings yet, but could
-easily be added, if needed.
+.. note::
+
+   The options in this section are arguments of the Lightning
+   ``Trainer``, which anemoi-training creates for you. They are not
+   exposed as config settings, so they are only useful when developing
+   or debugging anemoi-training itself. To train on fewer batches from
+   the configuration, use ``dataloader.limit_batches`` (see above).
 
 1. Overfit on a Single Batch
 ============================
@@ -104,7 +96,8 @@ Enable PyTorch's anomaly detection in the diagnostics configuration:
 
 .. code:: yaml
 
-   debug:
+   diagnostics:
+     debug:
        anomaly_detection: true
 
 This helps identify issues like NaN or infinity values in your model's
@@ -120,24 +113,24 @@ detailed error information:
 1. Verbose Mode
 ===============
 
-Enable verbose logging:
+Enable verbose logging from the command line:
 
-.. code:: yaml
+.. code:: bash
 
-   hydra.verbose=true
+   anemoi-training train hydra.verbose=true
 
 You can set the log level of the logger NAME to DEBUG. Equivalent to
 ``import logging; logging.getLogger(NAME).setLevel(logging.DEBUG)``.
 
-.. code:: yaml
+.. code:: bash
 
-   hydra.verbose=NAME
+   anemoi-training train hydra.verbose=NAME
 
 And even provide multiple targets.
 
-.. code:: yaml
+.. code:: bash
 
-   hydra.verbose=[NAME1,NAME2]
+   anemoi-training train hydra.verbose=[NAME1,NAME2]
 
 This increases the verbosity of log outputs, providing more detailed
 information about the training process.
@@ -151,7 +144,8 @@ Disable asynchronous callbacks for clearer error messages:
 
    diagnostics:
      plot:
-       asynchronous: false
+       settings:
+         asynchronous: false
 
 This makes error messages generally easier to understand by ensuring
 callbacks are executed synchronously.
@@ -197,7 +191,7 @@ training complexities:
 
    system:
       hardware:
-      num_gpus_per_node: 1
+         num_gpus_per_node: 1
 
 The code is still distributed, but at least it removes the multi-GPU
 aspect and you can use debug statements.
@@ -235,9 +229,10 @@ This can be enabled in the diagnostics configuration:
 
 .. code:: yaml
 
-   log:
+   diagnostics:
+     log:
        mlflow:
-           system: true
+         system: true
 
 4. Gradient Checking
 ====================
@@ -248,6 +243,9 @@ gradient checking to verify correct gradient computations.
 ****************************
  Seeking Further Assistance
 ****************************
+
+For errors when loading, resuming or fine-tuning from a checkpoint, see
+:doc:`checkpoint_troubleshooting`.
 
 If you've tried these troubleshooting steps and still encounter issues,
 consider:

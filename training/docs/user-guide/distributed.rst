@@ -10,6 +10,48 @@ anemoi-training:
 
 These can either be used individually or both at the same time.
 
+The figure shows both combined on 2 nodes with 4 GPUs each and
+``system.hardware.num_gpus_per_model: 2``. Each model group shards one
+replica of the model over its GPUs. The 4 replicas train on different
+samples, and their gradients are averaged across all groups before each
+optimiser step.
+
+.. graphviz::
+   :align: center
+   :caption: Model sharding inside each model group, data parallelism across groups (8 GPUs, ``num_gpus_per_model: 2``).
+
+   digraph ranks {
+     rankdir=TB;
+     compound=true;
+     newrank=true;
+     node [width=0.9, height=0.4];
+
+     subgraph cluster_node0 {
+       label="node 0"; fontsize=10; color="#bbbbbb"; style="dashed,rounded";
+       subgraph cluster_m0 { label="model group 0 (replica 0)"; fontsize=9; color="#4a78a8"; style=rounded;
+         g0 [label="GPU 0"]; g1 [label="GPU 1"]; }
+       subgraph cluster_m1 { label="model group 1 (replica 1)"; fontsize=9; color="#4a78a8"; style=rounded;
+         g2 [label="GPU 2"]; g3 [label="GPU 3"]; }
+     }
+     subgraph cluster_node1 {
+       label="node 1"; fontsize=10; color="#bbbbbb"; style="dashed,rounded";
+       subgraph cluster_m2 { label="model group 2 (replica 2)"; fontsize=9; color="#4a78a8"; style=rounded;
+         g4 [label="GPU 4"]; g5 [label="GPU 5"]; }
+       subgraph cluster_m3 { label="model group 3 (replica 3)"; fontsize=9; color="#4a78a8"; style=rounded;
+         g6 [label="GPU 6"]; g7 [label="GPU 7"]; }
+     }
+     {rank=same; g0; g1; g4; g5;}
+     {rank=same; g2; g3; g6; g7;}
+
+     g0 -> g1 [dir=both, color="#4a78a8", fontcolor="#4a78a8", label="shard"];
+     g2 -> g3 [dir=both, color="#4a78a8", fontcolor="#4a78a8", label="shard"];
+     g4 -> g5 [dir=both, color="#4a78a8", fontcolor="#4a78a8", label="shard"];
+     g6 -> g7 [dir=both, color="#4a78a8", fontcolor="#4a78a8", label="shard"];
+
+     g1 -> g3 [ltail=cluster_m0, lhead=cluster_m1, dir=both, style=dashed, color="#c0504d", fontcolor="#c0504d", label="gradient all-reduce"];
+     g5 -> g7 [ltail=cluster_m2, lhead=cluster_m3, dir=both, style=dashed, color="#c0504d", fontcolor="#c0504d", label="gradient all-reduce"];
+   }
+
 ******************
  Data-Distributed
 ******************
@@ -170,8 +212,9 @@ base learning rate as
             {\texttt{num\_gpus\_per\_model}}
 
 so if you want to keep the *global* learning rate fixed while changing
-the number of GPUs, adjust ``local_lr`` accordingly. See
-``config/training/single.yaml`` for the reference values.
+the number of GPUs, adjust ``local_lr`` (the config key
+``training.optimization.lr``) accordingly. See
+``config/training/optimization/default.yaml`` for the reference value.
 
 Trade-offs and tips
 ===================
@@ -202,10 +245,13 @@ Trade-offs and tips
 
 It is also possible to shard a single model across multiple GPUs.
 To use model sharding, set ``config.system.hardware.num_gpus_per_model``
-to the number of GPUs you wish to shard the model across. Set
-``config.model.keep_batch_sharded=True`` to also keep batches fully
-sharded throughout training and dataloading, reducing memory usage for
-large inputs or long rollouts.
+to the number of GPUs you wish to shard the model across. By default
+(``config.model.keep_batch_sharded: True`` in the ``graphtransformer`` and
+``transformer`` model configs) batches also stay fully sharded throughout
+training and dataloading, reducing memory usage for large inputs or long
+rollouts. This requires ``config.dataloader.read_group_size`` to equal
+``num_gpus_per_model`` (the default); set ``keep_batch_sharded: False``
+to use a smaller read group.
 
 Note that model sharding comes with communication overhead, so it is
 recommended to first maximise data parallelism before sharding the
@@ -228,17 +274,24 @@ and discarded afterwards. This is illustrated below.
    partition (inner nodes). Halo nodes received from the neighbouring
    partition are shown in red/green along the partition boundary.
 
-This *edge sharding* strategy is enabled by default for the GraphTransformer:
+This *edge sharding* strategy is enabled by default for the GraphTransformer
+(``config/model/graphtransformer.yaml``). Encoders and decoders are configured
+per entry, under ``model.encoders.<key>.mapper`` and
+``model.decoders.<key>.mapper`` (the default configs use the key ``"0"``):
 
 .. code:: yaml
 
    model:
-     encoder:
-       shard_strategy: edges
+     encoders:
+       "0":             # user-defined encoder key
+         mapper:
+           shard_strategy: edges
      processor:
        shard_strategy: edges
-     decoder:
-       shard_strategy: edges
+     decoders:
+       "0":
+         mapper:
+           shard_strategy: edges
 
 Dense attention layers without a sparse graph (e.g. the sliding-window
 processor) instead shard the attention heads across GPUs, as shown in
@@ -249,12 +302,16 @@ Head sharding can also be selected for the GraphTransformer:
 .. code:: yaml
 
    model:
-     encoder:
-       shard_strategy: heads
+     encoders:
+       "0":
+         mapper:
+           shard_strategy: heads
      processor:
        shard_strategy: heads
-     decoder:
-       shard_strategy: heads
+     decoders:
+       "0":
+         mapper:
+           shard_strategy: heads
 
 This may be beneficial when the graph is very densely connected, but
 note that head sharding requires an all-to-all communication at every
@@ -271,34 +328,57 @@ sliding-window attention) rather than sparse GNN message passing.
 Anemoi Training provides different sharding strategies depending if the
 model task is deterministic or ensemble based.
 
-For deterministic models, the ``DDPGroupStrategy`` is used:
+For deterministic models, the ``DDPGroupStrategy`` is used
+(``config/training/single.yaml``):
 
 .. code:: yaml
 
-   strategy:
-      _target_: anemoi.training.distributed.strategy.DDPGroupStrategy
-      num_gpus_per_model: ${system.hardware.num_gpus_per_model}
-      read_group_size: ${dataloader.read_group_size}
+   training:
+     strategy:
+       _target_: anemoi.training.distributed.strategy.DDPGroupStrategy
+       num_gpus_per_model: ${system.hardware.num_gpus_per_model}
+       read_group_size: ${dataloader.read_group_size}
+       use_local_synchronization: True
+       broadcast_buffers: False
+       static_graph: False
+       find_unused_parameters: True
 
 When using model sharding, ``config.dataloader.read_group_size`` allows
-for sharded data loading in subgroups. This should be set to the number
-of GPUs per model for optimal performance.
+for sharded data loading in subgroups: each reader in a group reads only
+``1/read_group_size`` of the grid. ``num_gpus_per_model`` must be
+divisible by ``read_group_size``. The default,
+``${system.hardware.num_gpus_per_model}``, is usually the fastest and is
+required when ``keep_batch_sharded`` is ``True``.
 
-For ensemble models, the ``DDPEnsGroupStrategy`` is used which in
-addition to sharding the model also distributes the ensemble members
-across GPUs:
+For ensemble models, the ``DDPEnsGroupStrategy`` is used
+(``config/training/ensemble.yaml``) which in addition to sharding the
+model also distributes the ensemble members across GPUs:
 
 .. code:: yaml
 
-   strategy:
-     _target_: anemoi.training.distributed.strategy.DDPEnsGroupStrategy
-     num_gpus_per_model: ${system.hardware.num_gpus_per_model}
-     read_group_size: ${dataloader.read_group_size}
+   training:
+     strategy:
+       _target_: anemoi.training.distributed.strategy.DDPEnsGroupStrategy
+       num_gpus_per_ensemble: ${system.hardware.num_gpus_per_ensemble}
+       num_gpus_per_model: ${system.hardware.num_gpus_per_model}
+       read_group_size: ${dataloader.read_group_size}
+       use_local_synchronization: True
+       broadcast_buffers: False
+       static_graph: False
+       find_unused_parameters: True
 
 This requires setting ``config.system.hardware.num_gpus_per_ensemble``
 to the number of GPUs you wish to parallelise the ensemble members
 across and ``config.training.ensemble_size_per_device`` to the number of
-ensemble members per GPU.
+ensemble members per GPU. ``num_gpus_per_ensemble`` is not part of the
+default ``system/hardware`` presets: add it to your hardware config (the
+``ensemble_crps`` config sets it to ``1``).
+
+For runs on a single device without any distribution,
+``anemoi.training.distributed.single.SingleDeviceStrategy`` accepts the same
+arguments and ignores the distributed ones.
+
+.. _ddp-static-graph:
 
 Both strategies pass ``static_graph`` and ``find_unused_parameters`` on
 to PyTorch's ``DistributedDataParallel``. With the defaults,

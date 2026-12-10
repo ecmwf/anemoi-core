@@ -17,9 +17,35 @@ the training loop relies on:
   model inputs and targets.
 * ``steps()`` — an iterable of per-step keyword dicts consumed by the
   training loop (one dict = one forward pass).
-* ``advance_input()`` — update model inputs between rollout steps
-  (only relevant for multi-step tasks).
 
+Tasks then derive from one of two bases, which add ``advance_input()``,
+the update of the model inputs between rollout steps:
+
+* ``BaseSingleStepTask`` — one forward pass per sample;
+  ``advance_input()`` returns the inputs unchanged. Used by
+  ``TemporalDownscaler``, ``SpatialDownscaler`` and ``Autoencoder``.
+* ``BaseForecaster`` — autoregressive rollout; ``advance_input()`` feeds
+  the predictions back as inputs for the next step. Used by
+  ``Forecaster`` and ``OffsetForecaster``.
+
+
+.. graphviz::
+   :align: center
+   :caption: Task class hierarchy. Leaf classes are the tasks you select with ``task:``.
+
+   digraph tasks {
+     rankdir=TB;
+     node [width=1.6];
+     base [label="BaseTask", fillcolor="#f4f4f4", color="#999999"];
+     single [label="BaseSingleStepTask\none forward pass", fillcolor="#f4f4f4", color="#999999"];
+     fc [label="BaseForecaster\nautoregressive rollout", fillcolor="#f4f4f4", color="#999999"];
+     timeless [label="BaseTimelessTask", fillcolor="#f4f4f4", color="#999999"];
+     td [label="TemporalDownscaler"]; sd [label="SpatialDownscaler"]; ae [label="Autoencoder"];
+     f [label="Forecaster"]; of [label="OffsetForecaster"];
+     base -> single; base -> fc;
+     single -> td; single -> sd; single -> timeless -> ae;
+     fc -> f; fc -> of;
+   }
 
 ************
  Our tasks
@@ -31,8 +57,11 @@ The five built-in tasks are:
    Autoregressive rollout training. Inputs are ``multistep_input``
    consecutive frames ending at ``t=0``; outputs are
    ``multistep_output`` frames per rollout step. The rollout window
-   grows progressively from ``rollout.start`` up to ``rollout.maximum``
-   every ``rollout.epoch_increment`` epochs.
+   grows from ``rollout.start`` up to ``rollout.maximum``, by one every
+   ``rollout.epoch_increment`` epochs (``0`` keeps it fixed). The shipped
+   ``task/forecaster.yaml`` trains with a fixed rollout of 1.
+   ``validation_rollout`` lets validation unroll more steps than training;
+   see :ref:`Rollout <user-guide/training:Rollout>`.
 
    .. code:: yaml
 
@@ -45,12 +74,57 @@ The five built-in tasks are:
           start: 1
           epoch_increment: 1
           maximum: 12
+        validation_rollout: null
+
+   With these settings and a rollout of 3, one training sample covers
+   five time steps. After each step the prediction is fed back as the
+   newest input, and the loss is the mean of the three step losses:
+
+   .. graphviz::
+      :align: center
+      :caption: Rollout of a ``Forecaster`` with ``multistep_input: 2``, ``timestep: 6H`` and rollout 3.
+
+      digraph rollout {
+
+        grid [shape=plain, style=solid, fillcolor=white, color=white, label=<
+          <table border="0" cellborder="1" cellspacing="3" cellpadding="7" color="#bbbbbb">
+            <tr>
+              <td border="0"></td>
+              <td border="0"><b>t-6h</b></td><td border="0"><b>t</b></td>
+              <td border="0"><b>t+6h</b></td><td border="0"><b>t+12h</b></td><td border="0"><b>t+18h</b></td>
+            </tr>
+            <tr>
+              <td border="0" align="right">rollout step 1</td>
+              <td width="80" bgcolor="#fff8e1">input<br/>(data)</td><td width="80" bgcolor="#fff8e1">input<br/>(data)</td>
+              <td width="80" bgcolor="#fbe9e7">target</td><td border="0"></td><td border="0"></td>
+            </tr>
+            <tr>
+              <td border="0" align="right">rollout step 2</td>
+              <td border="0"></td><td width="80" bgcolor="#fff8e1">input<br/>(data)</td>
+              <td width="80" bgcolor="#d6e6f7">input<br/>(prediction)</td><td width="80" bgcolor="#fbe9e7">target</td><td border="0"></td>
+            </tr>
+            <tr>
+              <td border="0" align="right">rollout step 3</td>
+              <td border="0"></td><td border="0"></td>
+              <td width="80" bgcolor="#d6e6f7">input<br/>(prediction)</td><td width="80" bgcolor="#d6e6f7">input<br/>(prediction)</td><td width="80" bgcolor="#fbe9e7">target</td>
+            </tr>
+          </table>
+        >];
+      }
 
 ``OffsetForecaster``
    An experimental generalization of ``Forecaster`` where inputs and
    outputs are specified directly as time offsets relative to the start
    of the forecast, allowing irregular time intervals. The latest input
-   offset must be ``0H``.
+   offset must be ``0H`` and every output offset must be later than every
+   input offset.
+
+   ``rollout_shift`` is how far the offsets move forward between rollout
+   steps. The default, ``"default"``, picks the largest valid shift: the
+   shifted inputs must fall on known input or output offsets, and the
+   outputs of one step must all come before the outputs of the next. If
+   no shift is valid the task cannot be rolled out, in training or in
+   inference.
 
    .. code:: yaml
 
@@ -58,6 +132,7 @@ The five built-in tasks are:
         _target_: anemoi.training.tasks.OffsetForecaster
         input_offsets: ["-6H", "0H"]
         output_offsets: ["1H", "2H", "3H", "4H", "5H", "6H"]
+        rollout_shift: default   # here 6H
         rollout:
           start: 1
           epoch_increment: 1
@@ -66,7 +141,9 @@ The five built-in tasks are:
 ``TemporalDownscaler``
    Generates a dense sequence of intermediate time steps between two
    coarse input frames. The output resolution must evenly divide the
-   input resolution.
+   input resolution. By default the targets are only the times strictly
+   between the two inputs; the boundary flags add the input times
+   themselves. Both flags are required by the config schema.
 
    .. code:: yaml
 
@@ -74,7 +151,8 @@ The five built-in tasks are:
         _target_: anemoi.training.tasks.TemporalDownscaler
         input_timestep: "6H"
         output_timestep: "3H"
-        output_left_boundary: true   # include t=0 in targets
+        output_left_boundary: false   # true: also predict t=0
+        output_right_boundary: false  # true: also predict t=+6H
 
 ``SpatialDownscaler``
    Predicts a dataset at the times of its inputs, for example a
@@ -130,6 +208,7 @@ Create a new file
 
    from datetime import timedelta
 
+   from anemoi.training.diagnostics.callbacks.plot_adapter import TemporalDownscalerPlotAdapter
    from anemoi.training.tasks.base import BaseSingleStepTask
    from anemoi.utils.dates import frequency_to_timedelta
 
@@ -148,13 +227,22 @@ Create a new file
 
        name: str = "backward-forecaster"
 
-       def __init__(self, timestep: str, **kwargs) -> None:
+       def __init__(self, timestep: str, **_kwargs) -> None:
+           self.timestep_str = timestep
            self.timestep = frequency_to_timedelta(timestep)
 
            input_offsets = [timedelta(0), self.timestep]
            output_offsets = [-self.timestep]
 
            super().__init__(input_offsets=input_offsets, output_offsets=output_offsets)
+
+           # Plot callbacks read the task's plot adapter. This one plots the
+           # first input next to each output, which suits any single-step task.
+           self._plot_adapter = TemporalDownscalerPlotAdapter(self)
+
+       def _get_timestep_for_metadata(self) -> str:
+           # Written to the checkpoint metadata by ``fill_metadata``.
+           return self.timestep_str
 
 
 Key points:
@@ -166,6 +254,10 @@ Key points:
   ``timedelta`` objects. The base class sorts them and builds the
   combined offset list that the datamodule uses to decide how many
   time steps to load per sample.
+* Every task must set ``self._plot_adapter`` (used by the plot callbacks,
+  see ``anemoi.training.diagnostics.callbacks.plot_adapter``) and
+  implement ``_get_timestep_for_metadata()``, which ``fill_metadata()``
+  calls when the checkpoint metadata is written.
 
 
 **Step 2** — Add a Hydra configuration file
@@ -207,9 +299,11 @@ the bottom of the same file:
 
    TaskSchema = Annotated[
        ForecasterSchema
+       | OffsetForecasterSchema
        | AutoencoderTaskSchema
        | TemporalDownscalerSchema
-       | **BackwardForecasterSchema**,
+       | SpatialDownscalerSchema
+       | BackwardForecasterSchema,  # new
        Discriminator("target_"),
    ]
 
@@ -224,19 +318,24 @@ Open ``src/anemoi/training/tasks/__init__.py`` and add the new task:
 
 .. code:: python
 
-   from .backward_forecaster import BackwardForecaster
-   from .forecaster import Forecaster
+   from .backward_forecaster import BackwardForecaster  # new
+   from .forecaster import Forecaster, OffsetForecaster
+   from .spatial_downscaler import SpatialDownscaler
    from .temporal_downscaler import TemporalDownscaler
    from .timeless import Autoencoder
 
    __all__ = [
        "Autoencoder",
-       "BackwardForecaster",
+       "BackwardForecaster",  # new
        "Forecaster",
+       "OffsetForecaster",
+       "SpatialDownscaler",
        "TemporalDownscaler",
    ]
 
-This is only needed to import it directly from ``anemoi.training.tasks``.
+This export is required: the config and the schema refer to the task as
+``anemoi.training.tasks.BackwardForecaster``, which Hydra can only
+instantiate if the class is importable from ``anemoi.training.tasks``.
 
 
 **Step 5** — Use the new task

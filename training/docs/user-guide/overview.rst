@@ -1,47 +1,58 @@
 .. _usage-getting-started:
 
-Welcome to the Anemoi Training user guide. Anemoi Training is a
-framework designed for training machine learning models for weather
-forecasting. This guide will walk you through the key components and
-processes involved in using Anemoi Training effectively.
+########################
+ Building an experiment
+########################
 
-Anemoi Training is built to be flexible and customizable, allowing you
-to adjust various aspects of the model and training process without
-modifying the underlying code. The framework supports different model
-architectures, including Graph Neural Networks (GNNs), Graph
-Transformers, and Transformers.
+An experiment is defined by four choices, each in its own part of the
+configuration. You can change one without touching the others: the same
+graph transformer can be trained as a deterministic forecaster, as an
+ensemble or as a diffusion model, on one dataset or on several.
 
-##############
- User Journey
-##############
+.. graphviz::
+   :align: center
+   :caption: The four choices of an experiment and the config section of each.
 
-As you progress through this guide, you'll learn how to:
+   digraph choices {
+     rankdir=LR;
+     node [width=2.0];
 
-#. :doc:`Configure Your Training <configuring>`: Understand how to set
-   up and customize your training pipeline using YAML-based
-   configuration files.
+     data   [label="Data\ndata:, dataloader:\nwhich datasets, variables,\nnormalisation, periods"];
+     task   [label="Task\ntask:\nwhat is learned: inputs,\ntargets, rollout"];
+     method [label="Training method\ntraining.method\nhow it is learned: single,\nensemble, transport"];
+     model  [label="Model\nmodel:, graph:\nthe architecture and\nthe graph it runs on"];
+     run    [label="training run", fillcolor="#e8f3e8", color="#4f8a4f"];
 
-#. :doc:`Choose and Configure Models <models>`: Explore the different
-   model architectures available and how to select the best one for your
-   needs.
+     data -> run; task -> run; method -> run; model -> run;
+   }
 
-#. :doc:`Monitor Experiments <tracking>`: Get hands-on with
-   tracking your experiments using tools
-   like MLflow.
+Read the pages in this section in the order that fits your question:
 
-#. :doc:`Optimize Performance <performance-optimisation>`: Discover
-   techniques for improving computational performance, including
-   throughput optimization and efficient resource usage during training.
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
 
-#. :doc:`Debug and Troubleshoot </troubleshooting>`: Learn strategies
-   for identifying and resolving issues that may arise during the
-   training process.
+   -  -  Page
+      -  Read it to ...
+   -  -  :doc:`training`
+      -  set up data routing, normalisation, the loss, the learning rate
+         and the other settings every run needs.
+   -  -  :doc:`tasks`
+      -  choose between forecasting, downscaling and autoencoding, and
+         set up rollout.
+   -  -  :doc:`training-methods`
+      -  train deterministically, as an ensemble (CRPS) or with
+         diffusion / flow matching.
+   -  -  :doc:`models`
+      -  pick an architecture and configure its encoders, processor and
+         decoders.
+   -  -  :doc:`multi-datasets`
+      -  train on several datasets at once (for example gridded data
+         and observations).
+   -  -  :doc:`multi-domain-training`
+      -  train one model on several domains, one domain per batch.
 
-#. :doc:`Scale Your Training <distributed>`: Understand how to leverage
-   distributed training to accelerate your model development.
-
-Whether you're new to machine learning for weather forecasting or an
-experienced practitioner, this guide will provide you with the knowledge
-and tools to make the most of Anemoi Training.
-
-Let's begin by training your first model in the next section.
+Before this section, :doc:`basic-set-up` and :doc:`hydra-intro` explain
+how to get a first configuration. After it, :doc:`evaluation`,
+:doc:`tracking` and :doc:`distributed` cover running, monitoring and
+scaling the experiment.

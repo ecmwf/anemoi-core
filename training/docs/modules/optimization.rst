@@ -45,8 +45,8 @@ integration options:
 
 All preset configs are activated by adding ``- optimization: default``
 to the defaults list of a training config, which is the case for all
-built-in training configs (``default``, ``autoencoder``, ``ensemble``,
-etc.).
+built-in training configs (``single``, ``ensemble``, ``downscaling``,
+``lam``, ``multi``, ``stretched``, ``transport_settings``).
 
 **************************
  Configuring an Optimizer
@@ -62,10 +62,11 @@ config group. The default is AdamW:
    betas: [0.9, 0.95]
 
 The learning rate is set separately via ``config.training.optimization.lr``
-and is not part of the optimizer config. At runtime, ``BaseGraphModule``
+and is not part of the optimizer config. At runtime, ``BaseTrainingModule``
 computes an effective LR by scaling ``optimization.lr`` by the total
-number of GPUs divided by the number of GPUs per model, and passes
-that as the ``lr`` argument when instantiating the optimizer.
+number of GPUs divided by the number of GPUs per model
+(``EnsembleTraining`` divides by ``num_gpus_per_ensemble`` instead), and
+passes that as the ``lr`` argument when instantiating the optimizer.
 
 To override the optimizer at the command line:
 
@@ -117,7 +118,7 @@ to ``null``:
      optimization:
        lr_scheduler: null
 
-``BaseGraphModule.configure_optimizers`` returns just the optimizer when
+``BaseTrainingModule.configure_optimizers`` returns just the optimizer when
 ``lr_scheduler`` is absent or null. When a scheduler is configured, it
 returns a tuple of ``([optimizer], [{"scheduler": scheduler,
 **pl_lr_scheduler}])``, which is the format Lightning expects when both
@@ -150,7 +151,7 @@ be added here — for example, ``monitor: val/loss`` when using
 for the full list of options.
 
 For ``timm`` schedulers, the stepping is handled by a custom
-``lr_scheduler_step`` in ``BaseGraphModule`` that calls
+``lr_scheduler_step`` in ``BaseTrainingModule`` that calls
 ``scheduler.step_update`` instead of the standard Lightning path, so
 ``interval: step`` works correctly with ``timm`` schedulers out of the
 box.

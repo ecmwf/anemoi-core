@@ -8,18 +8,56 @@ The **training method** is the PyTorch Lightning module that implements
 the forward pass, loss computation, and metric calculation. It is
 separate from the task: the task says *what* time steps to load; the
 method says *how* to train on them. Methods are configured via Hydra
-under ``training.training_method``.
+under ``training.method``.
 
 All methods inherit from
 :class:`~anemoi.training.train.methods.base.BaseTrainingModule`, which
 provides distributed training, loss scaling, normalization, and
 validation metric hooks.
 
+Every method implements one training step. The deterministic
+``SingleTraining`` step below shows how the method uses the task. The
+other methods change what happens around the model call: ensemble
+training runs several members and scores them together, and transport
+training adds noise to the target and learns to remove it.
+
+.. graphviz::
+   :align: center
+   :caption: One training step of ``SingleTraining``. The task decides the inputs, the targets and how many steps run.
+
+   digraph step {
+     rankdir=TB;
+     node [width=2.6];
+
+     batch [label="Batch from the DataModule\n(all time steps the task needs)", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     inputs [label="task.get_inputs()\n+ input pre-processors\n(normalise, impute NaNs)"];
+
+     subgraph cluster_loop {
+       label="for each step in task.steps()\n(one step, or one per rollout step)"; fontsize=10; color="#4a78a8"; style=rounded;
+       targets [label="task.get_targets()\n+ target pre-processors"];
+       fwd     [label="model forward\nencoder → processor → decoder", fillcolor="#d6e6f7"];
+       loss    [label="loss + metrics per dataset\n(summed over datasets)", fillcolor="#fbe9e7", color="#c0504d"];
+       adv     [label="task.advance_input()\nprediction → next input window"];
+       targets -> fwd;
+       fwd -> loss;
+       loss -> adv [label=" not the last step"];
+     }
+
+     combine [label="mean of the step losses\n(TrainingStepOutput)", fillcolor="#fbe9e7", color="#c0504d"];
+     back    [label="Lightning: backward,\noptimizer + LR scheduler step", fillcolor="#e8f3e8", color="#4f8a4f"];
+
+     batch -> inputs -> fwd;
+     batch -> targets [style=dashed];
+     adv -> fwd [constraint=false, style=dashed, color="#4a78a8", label="next step"];
+     loss -> combine -> back;
+   }
+
 The three built-in methods are:
 
 ``SingleTraining`` (``anemoi.training.train.methods.single``)
-   Deterministic single-member training. Suitable for ``Forecaster``,
-   ``TemporalDownscaler``, and ``Autoencoder`` tasks. Uses
+   Deterministic single-member training. Works with every task:
+   ``Forecaster``, ``OffsetForecaster``, ``TemporalDownscaler``,
+   ``SpatialDownscaler`` and ``Autoencoder``. Uses
    ``DDPGroupStrategy`` for distributed execution.
 
 ``EnsembleTraining`` (``anemoi.training.train.methods.ensemble``)
@@ -37,6 +75,10 @@ The three built-in methods are:
    probabilistic forecasters. The model config sets the objective
    (``model.model.transport.objective``: ``edm_diffusion`` or
    ``flow_matching``), and the model class sets state or tendency targets.
+   Transport training does not implement rollout: the task must use
+   ``task.rollout.start: 1``, ``task.rollout.maximum: 1`` and
+   ``task.validation_rollout: null``, otherwise training stops with an
+   error. Single-step tasks (downscalers, autoencoder) have no rollout.
 
 .. note::
 
@@ -114,11 +156,11 @@ specify the number of GPUs per ensemble.
 Changes in model config
 =======================
 
-The config group for the model is set to `transformer_ens.yaml`, which
+The config group for the model is set to ``transformer_ens.yaml``, which
 specifies the :class:`AnemoiEnsModelEncProcDec` class with the Graph
 Transformer encoder/decoder and a transformer processor.
 
-Changes in `transformer_ens.yaml` with respect to `transformer.yaml`
+Changes in ``transformer_ens.yaml`` with respect to ``transformer.yaml``
 are:
 
 .. code:: yaml
@@ -148,7 +190,7 @@ forms:
 
 - ``noise_matrix`` loads a precomputed sparse matrix from a ``.npz``
   file created with ``anemoi-graphs export_to_sparse`` (see
-  :ref:`usage-create_sparse_matrices`).
+  :ref:`anemoi-graphs:usage-create_sparse_matrices`).
 - ``noise_edges_name`` identifies a graph edge type that maps a custom
   source node set to the hidden grid.
 
@@ -225,15 +267,28 @@ members per device needs to be specified.
 
 .. note::
 
-   The total number of ensemble members is the product of the
-   `ensemble_size_per_device` and the ratio of `num_gpus_per_ensemble` to `num_gpus_per_model` .
+   The GPUs of an ensemble group (``num_gpus_per_ensemble``) all work on
+   the same sample, and each model instance is sharded over
+   ``num_gpus_per_model`` of them, so a group holds
+   ``num_gpus_per_ensemble / num_gpus_per_model`` model instances. The
+   number of ensemble members per sample is therefore
+
+   .. code:: text
+
+      ensemble members = ensemble_size_per_device * num_gpus_per_ensemble / num_gpus_per_model
+
+   ``num_gpus_per_ensemble`` must be a multiple of ``num_gpus_per_model``.
+   Because every GPU of an ensemble group trains on the same sample, the
+   learning rate is scaled with ``num_nodes * num_gpus_per_node /
+   num_gpus_per_ensemble`` (see :ref:`Learning rate
+   <user-guide/training:Learning rate>`).
 
 .. literalinclude:: yaml/example_crps_config.yaml
    :language: yaml
    :start-after: # Changes in strategy
    :end-before: # Changes in training loss
 
-The CRPS training uses a different :ref:`Strategy` which allows to
+The CRPS training uses a different :doc:`strategy <../modules/strategy>` which allows to
 parallelise the training over the ensemble members and shard the model.
 
 .. literalinclude:: yaml/example_crps_config.yaml
@@ -249,7 +304,7 @@ al. (2024b) <https://arxiv.org/abs/2412.15832>`_):
 
    \text{afCRPS}_\alpha := \alpha\text{fCRPS} + (1-\alpha)\text{CRPS}
 
-The `alpha` parameter is a trade-off parameter between the CRPS and the
+The ``alpha`` parameter is a trade-off parameter between the CRPS and the
 fair CRPS.
 ``alpha=0`` gives standard CRPS, ``alpha=1`` gives fair CRPS, and values
 between 0 and 1 give the almost fair CRPS formulation. By default,
@@ -266,12 +321,16 @@ The ``backend`` parameter selects how the score is computed:
    :start-after: # Changes in validation metrics
 
 Typically, the validation metrics are the same as the training loss, but
-different validation metrics can be added here (see :ref:`Losses`).
+different validation metrics can be added here (see :doc:`../modules/losses`).
 
 CRPS example config
 ===================
 
-A typical config file for CRPS training is:
+A typical config file for CRPS training is shown below. The shipped
+``ensemble_crps.yaml`` top-level config is a ready-to-run starting point
+(``anemoi-training train --config-name=ensemble_crps``); it uses
+``training: ensemble``, whose default loss wraps ``CRPS`` in a
+``MultiscaleLossWrapper``.
 
 .. literalinclude:: yaml/example_crps_config.yaml
    :language: yaml
@@ -360,16 +419,18 @@ settings under ``model.model.transport``:
 
 .. code:: yaml
 
+   # config/model/graphtransformer_transport.yaml
    model:
-     _target_: anemoi.models.models.AnemoiTransportModelEncProcDec
-     transport:
-       sigma_data: 1.0
-       noise_channels: 32
-       noise_cond_dim: 16
-       noise_embedder:
-         _target_: anemoi.models.layers.diffusion.SinusoidalEmbeddings
-         num_channels: ${model.model.transport.noise_channels}
-         max_period: 1000
+     model:
+       _target_: anemoi.models.models.AnemoiTransportModelEncProcDec
+       transport:
+         sigma_data: 1.0
+         noise_channels: 32
+         noise_cond_dim: 16
+         noise_embedder:
+           _target_: anemoi.models.layers.diffusion.SinusoidalEmbeddings
+           num_channels: ${model.model.transport.noise_channels}
+           max_period: 1000
 
 ``graphtransformer_transport_tendency`` loads ``graphtransformer_transport``
 and switches to :class:`AnemoiTransportTendModelEncProcDec`, with a skip

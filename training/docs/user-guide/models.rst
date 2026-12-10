@@ -13,6 +13,20 @@ anemoi-training:
 #. Transformer Neural Network
 #. Point-wise Multilayer Perceptron
 
+These choices (the processor and the encoder/decoder layers) are
+combined with a model class, set in ``model.model._target_``:
+
+-  ``AnemoiModelEncProcDec``: the deterministic encoder-processor-decoder
+   model;
+-  ``AnemoiEnsModelEncProcDec``: the ensemble model, which conditions the
+   processor on noise (see :ref:`ensemble-crps-training`);
+-  ``AnemoiTransportModelEncProcDec`` and
+   ``AnemoiTransportTendModelEncProcDec``: models for diffusion and flow
+   matching, predicting states or tendencies (see
+   :ref:`diffusion-training`);
+-  ``AnemoiModelEncProcDecHierarchical``: a hierarchical model with
+   several processing levels (``config/hierarchical.yaml``).
+
 The model types specify the model architecture and can be chosen
 independently of the model task. Currently, all models have a
 Encoder-Processor-Decoder structure, with physical data being encoded on
@@ -283,10 +297,12 @@ For detailed information and examples, see
  Field Truncation
 ******************
 
-Field truncation is a pre-processing step applied during autoregressive
-rollout. It smooths the skipped connection data which helps maintain
-stability during rollout and can be used for multi-scale loss
-computation.
+Field truncation is a form of the residual (skip) connection, applied in
+every forward pass: the skip-connection data are coarse-grained and
+reconstructed before they are added to the model output. This smooths
+the skipped connection data, which helps maintain stability during
+autoregressive rollout. The same truncation matrices can also be used
+for multi-scale loss computation.
 
 **********
  Overview
@@ -327,11 +343,13 @@ coarser grid:
 
    model:
      residual:
-       _target_: anemoi.models.layers.residual.TruncatedConnection
-       truncation_config:
-         grid: o32
-         num_nearest_neighbours: 3
-         sigma: 1.0
+       datasets:
+         data:   # the dataset key under data.datasets
+           _target_: anemoi.models.layers.residual.TruncatedConnection
+           truncation_config:
+             grid: o32
+             num_nearest_neighbours: 3
+             sigma: 1.0
 
 **File-based mode** — load pre-computed sparse matrices from disk:
 
@@ -339,10 +357,12 @@ coarser grid:
 
    model:
      residual:
-       _target_: anemoi.models.layers.residual.TruncatedConnection
-       truncation_config:
-         truncation_down_file_path: /path/to/truncation_down.npz
-         truncation_up_file_path: /path/to/truncation_up.npz
+       datasets:
+         data:
+           _target_: anemoi.models.layers.residual.TruncatedConnection
+           truncation_config:
+             truncation_down_file_path: /path/to/truncation_down.npz
+             truncation_up_file_path: /path/to/truncation_up.npz
 
 .. _multiscale-loss-userguide:
 
@@ -413,24 +433,23 @@ scales (smoothed + full-res).
  Ensemble Size
 ***************
 
-For ensemble forecasting tasks (:class:`GraphEnsForecaster`), the number
-of ensemble members used during training is specified in the
-configuration:
+For ensemble training (``EnsembleTraining``), the number of ensemble
+members generated per device is specified in the configuration:
 
 .. code:: yaml
 
    training:
       ensemble_size_per_device: 4
 
-This determines how many ensemble members are generated per device
-during training. Effective ensemble size is then the number of ensemble
-members per device times the number of GPUs per ensemble.
+The number of members per sample also depends on
+``num_gpus_per_ensemble`` and ``num_gpus_per_model``; see the note in
+:ref:`ensemble-crps-training` for the formula.
 
 *************
  Compilation
 *************
 
-PyTorch supports JIT-compiliation of code. This can speed up execution
+PyTorch supports JIT-compilation of code. This can speed up execution
 and reduce peak memory usage. For more information, consult `the
 introduction to torch.compile
 <https://docs.pytorch.org/tutorials/intermediate/torch_compile_tutorial.html>`__
@@ -438,7 +457,7 @@ and `the official documentation
 <https://docs.pytorch.org/docs/stable/generated/torch.compile.html>`__.
 
 Compilation requires Triton. Normally Triton is pulled in as a
-dependancy when PyTorch is installed. Otherwise, Triton can be `built
+dependency when PyTorch is installed. Otherwise, Triton can be `built
 from source
 <https://github.com/triton-lang/triton?tab=readme-ov-file#install-from-source>`__
 . Compilation requires torch >= 2.6 and torch_geometric >= 2.6. If these
@@ -450,7 +469,7 @@ config. Below is an example:
 
 .. code:: yaml
 
-   #training/config/models/transformer_ens.yaml
+   # config/model/transformer_ens.yaml
    compile:
    - module: anemoi.models.layers.conv.GraphTransformerConv
      options:

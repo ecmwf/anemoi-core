@@ -47,7 +47,9 @@ Config files are resolved in decreasing priority order: a path supplied via
 ``--config-path`` always takes precedence, followed by the current working
 directory, and finally the packaged defaults shipped with ``anemoi-training``.
 A file or group override found in a higher-priority location shadows any
-matching file in a lower-priority location.
+matching file in a lower-priority location. If the current working
+directory contains a ``config/`` directory, that directory is searched
+instead of the working directory itself.
 
 *****************************
  YAML-based config overrides
@@ -55,12 +57,13 @@ matching file in a lower-priority location.
 
 The config files are written in YAML format. This allows for easy
 overrides of the default settings. For example, to change the model from
-the default GNN to a transformer, you can use the following config in
-the config groups.:
+the default GNN to a transformer, select a different option in the
+``defaults`` list:
 
 .. code:: yaml
 
-   model: transformer
+   defaults:
+   - model: transformer
 
 This will override the default model config with the transformer model.
 
@@ -71,8 +74,8 @@ the following to the config you're using:
 .. code:: yaml
 
    training:
-      lr:
-         rate: 1e-3
+      optimization:
+         lr: 1e-3
 
 You can also change the GPU count to whatever you have available:
 
@@ -85,34 +88,36 @@ You can also change the GPU count to whatever you have available:
 This matches the interface of the underlying defaults in Anemoi
 training.
 
-***********************************
- Dataloader Breaking Change
-***********************************
+***************************
+ Dataloader dataset layout
+***************************
 
-Starting from the current configuration schema, dataloader dataset reader
-settings must be provided under ``dataset_config``.
+.. note::
 
-Use:
+   The dataset reader settings of each dataset are given under
+   ``dataset_config``. The dataset name (``your_dataset_name`` below) must
+   match the name used under ``data.datasets`` (``data`` in the default
+   configs):
 
-.. code:: yaml
+   .. code:: yaml
 
-   dataloader:
-      training:
-         datasets:
-            your_dataset_name:
-               dataset_config:
-                  dataset: ${system.input.dataset}
-                  frequency: ${data.frequency}
-                  drop: []
-               start: 1985
-               end: 2020
+      dataloader:
+         training:
+            datasets:
+               your_dataset_name:
+                  dataset_config:
+                     dataset: ${system.input.dataset}
+                     frequency: ${data.frequency}
+                     drop: []
+                  start: 1985
+                  end: 2020
 
-Do not use the previous ``dataset``/``name`` nesting. Configuration
-validation now enforces the new layout.
+   The older layout without ``dataset_config`` is rejected by config
+   validation.
 
-
-Example Config File
-===================
+*********************
+ Example Config File
+*********************
 
 Here is an example of a config file that changes the model to a
 transformer, the learning rate to 1e-3, and the number of GPUs to 1. We
@@ -125,10 +130,11 @@ using the `Anemoi Datasets
 You can create a graph using `Anemoi Graphs
 <https://anemoi-graphs.readthedocs.io/en/latest/>`_ or one will be
 created for you at runtime. Note that you must specify a filename for
-the graph, here we use `first_graph_m320.pt`.
+the graph, here we use ``first_graph_n320.pt``.
 
-You'll also notice we've specified a resolution for the data, this must
-match the dataset you provide.
+The MLflow logger is disabled by default, but its ``tracking_uri`` has no
+default value and must still be set (``null`` is fine while MLflow is
+disabled).
 
 .. code:: yaml
 
@@ -144,8 +150,15 @@ match the dataset you provide.
    - _self_
 
    config_validation: True
-   data:
-      resolution: n320
+
+   diagnostics:
+      log:
+         mlflow:
+            tracking_uri: null
+
+   training:
+      optimization:
+         lr: 1e-3
 
    system:
       hardware:
@@ -153,7 +166,7 @@ match the dataset you provide.
       output:
          root: /home/username/anemoi/training/output
       input:
-         dataset: datset-n320-2019-2021-6h.zarr
+         dataset: dataset-n320-2019-2021-6h.zarr
          graph: first_graph_n320.pt
 
 When we save this `example.yaml` file, we can run the training with this
@@ -184,7 +197,7 @@ or combine everything together
 
 .. code:: bash
 
-   anemoi-training train --config-name=debug.yaml model=transformer system.hardware.num_gpus_per_node=1
+   anemoi-training train --config-name=example.yaml model=transformer system.hardware.num_gpus_per_node=1
 
 .. _config-validation:
 
@@ -197,7 +210,7 @@ run using the following command:
 
 .. code:: bash
 
-   anemoi-training config validate --config-name debug.yaml
+   anemoi-training config validate --config-name example.yaml
 
 By default the config is looked up on the search path described above (the
 current working directory and the packaged defaults). To validate a config
@@ -206,52 +219,45 @@ at its directory, exactly as for ``anemoi-training train``:
 
 .. code:: bash
 
-   anemoi-training config validate --config-path /path/to/configs --config-name debug.yaml
+   anemoi-training config validate --config-path /path/to/configs --config-name example.yaml
 
 This will check that the configuration is valid and that all the
 required fields are present. If your config is correctly defined then
 the command will show an output similar to:
 
-.. code:: bash
+.. code:: text
 
-   2025-01-28 09:37:23 INFO Validating configs.
-   2025-01-28 09:37:23 INFO Appending current working directory (/repos_path/config_anemoi_core) to the search path.
-   2025-01-28 09:37:23 INFO Search path is now: [provider=hydra, path=pkg://hydra.conf, provider=main, path=/repos_path/anemoi-core/training/src/anemoi/training/commands, provider=anemoi-cwd-searchpath-plugin, path=/repos_path/config_anemoi_core, provider=anemoi-package-searchpath-plugin, path=pkg://anemoi.training/config]
-   cfg = BaseSchema(**cfg)
-   2025-01-28 09:37:23 INFO Config files validated.
+   INFO Validating configs.
+   INFO Appending current working directory (/path/to/configs) to the search path.
+   INFO Search path is now: [...]
+   INFO Config files validated.
 
 Otherwise if there is an issue with some of your configuration fields,
 Pydantic will report an error message. If your config is missing the
 definition of a required field, then the validation will also fail. This
 can be the case if you pull the defaults anemoi configs and do not
-replace the empty fields (usually represented by '??') with the actual
+replace the empty fields (represented by ``???``) with the actual
 values. Similarly if you have a field that is expected to use an
 environment variable and you do not have it set, the validation will
 fail. To overcome this issue and still be able to validate the config,
-you can use the `----mask_env_vars` flag, which will skip the validation
-of the environment variables. When using this flag, the validation will
-still be performed, but the environment variables will be masked with
-the default values. See below an example output where we have 5
-environment variables that are not set and are masked with the default
-values:
+you can use the ``--mask_env_vars`` (``-m``) flag. When using this
+flag, the validation is still performed, but environment variables that
+are not set are masked with placeholder values. For example, with the
+``system/hardware/slurm.yaml`` hardware config outside a SLURM job:
 
 .. code:: bash
 
-   (anemoi_core_venv)[] $ anemoi-training config validate --config-name=debug --mask_env_vars
-   2025-02-16 17:48:38 INFO Validating configs.
-   2025-02-16 17:48:38 WARNING Note that this command is not taking into account if your config has
-   set the config_validation flag to false.So this command will validate the config regardless of the flag.
-   2025-01-28 09:37:23 INFO Appending current working directory (/repos_path/config_anemoi_core) to the search path.
-   2025-01-28 09:37:23 INFO Search path is now: [provider=hydra, path=pkg://hydra.conf, provider=main, path=/repos_path/anemoi-core/training/src/anemoi/training/commands, provider=anemoi-cwd-searchpath-plugin, path=/repos_path/config_anemoi_core, provider=anemoi-package-searchpath-plugin, path=pkg://anemoi.training/config]
-   2025-02-16 17:48:39 WARNING Environment variable EXP_NAME not found, masking with default
-   2025-02-16 17:48:39 WARNING Environment variable RUN_NAME not found, masking with default
-   2025-02-16 17:48:39 WARNING Environment variable SLURM_GPUS_PER_NODE not found, masking with 0
-   2025-02-16 17:48:39 WARNING Environment variable SLURM_NNODES not found, masking with 0
-   2025-02-16 17:48:39 WARNING Environment variable LOCAL_LR not found, masking with 0
-   2025-02-16 17:48:39 INFO Config files validated.
+   $ anemoi-training config validate --config-name=example --mask_env_vars
+   INFO Validating configs.
+   WARNING Environment variable SLURM_GPUS_PER_NODE not found, masking with 0
+   WARNING Environment variable SLURM_NNODES not found, masking with 0
+   INFO Config files validated.
 
-See example below where we have a `debug.yaml` file with a field not
-correctly indented (in this case the `diagnostics.log` field):
+Note that ``config validate`` always validates, even if the config sets
+``config_validation: False``.
+
+Below is an example config with a field that is not correctly indented
+(in this case ``log`` should be nested under ``diagnostics``):
 
 .. code:: yaml
 
@@ -269,95 +275,51 @@ correctly indented (in this case the `diagnostics.log` field):
 
    diagnostics:
    log:
-   mlflow:
-      enabled: True
-      offline: True
-      experiment_name: 'test'
-      project_name: 'AIFS'
-      run_name: 'test_anemoi_core'
-      tracking_uri: 'https://mlflow-server.int'
-      authentication: True
-      terminal: True
+     mlflow:
+       tracking_uri: null
 
-If we try to validate the above then the validate command will report
-the following error:
+Validating it reports the following error:
 
-.. code:: python
+.. code:: text
 
-   2025-01-28 09:37:23 INFO Validating configs.
-   2025-01-28 09:37:23 INFO Appending current working directory (/repos_path/config_anemoi_core) to the search path.
-   2025-01-28 09:37:23 INFO Search path is now: [provider=hydra, path=pkg://hydra.conf, provider=main, path=/repos_path/anemoi-core/training/src/anemoi/training/commands, provider=anemoi-cwd-searchpath-plugin, path=/repos_path/config_anemoi_core, provider=anemoi-package-searchpath-plugin, path=pkg://anemoi.training/config]
-   pydantic_core._pydantic_core.ValidationError: 1 validation error for BaseSchema
-   diagnostics.log
-    Input should be a valid dictionary or instance of LoggingSchema [type=model_type, input_value=None, input_type=NoneType]
-      For further information visit https://errors.pydantic.dev/2.10/v/model_type
-   2025-01-28 09:54:08 ERROR
+   ERROR
+   💣 2 validation errors for BaseSchema
+   diagnostics
+     Input should be a valid dictionary or instance of DiagnosticsSchema [type=model_type, input_value=None, input_type=NoneType]
+   log
+     Extra inputs are not permitted [type=extra_forbidden, input_value={'mlflow': {'tracking_uri': None}}, input_type=DictConfig]
+   ERROR 💣 Exiting
+
+``diagnostics`` is empty (``None``) because ``log`` is not indented, and
+``log`` is reported as an unknown top-level entry.
+
+Most sections forbid unknown entries, so a typo in a key name is
+reported as an error. For example, misspelling ``offline`` as
+``ofline``:
+
+.. code:: yaml
+
+   diagnostics:
+     log:
+       mlflow:
+         tracking_uri: null
+         ofline: True # typo, should be offline
+
+is reported as:
+
+.. code:: text
+
    💣 1 validation error for BaseSchema
-   diagnostics.log
-   Input should be a valid dictionary or instance of LoggingSchema [type=model_type, input_value=None, input_type=NoneType]
-      For further information visit https://errors.pydantic.dev/2.10/v/model_type
-   2025-01-28 09:54:08 ERROR 💣 Exiting
+   diagnostics.log.mlflow.`anemoi.training.diagnostics.mlflow.logger.AnemoiMLflowLogger`.ofline
+     Extra inputs are not permitted [type=extra_forbidden, input_value=True, input_type=bool]
 
-Which indicates that the `diagnostics.log` field is not correctly
-defined as it should be a dictionary or instance of `LoggingSchema`.
 Please note there might still be cases not captured by the current
-schemas, so it is always good to double check the configuration file
-before running the training. See below an example of a config with some
-typos that might still need to be fixed manually:
-
-.. code:: yaml
-
-   defaults:
-   - data: zarr
-   - dataloader: native_grid
-   - diagnostics: evaluation
-   - system: example
-   - graph: multi_scale
-   - model: transformer # Change from default group
-   - task: forecaster
-   - training: single
-   - _self_
-
-
-   diagnostics:
-   log:
-      mlflow:
-         enabled: True
-         ofline: True # this is a typo - should be offline
-         experiment_name: 'test'
-         project_name: 'AIFS'
-         run_name: 'test_anemoi_core'
-         tracking_uri: 'https://mlflow-server.int'
-         authentication: True
-         terminal: True
-
-In the example above, if there is a default already defined for
-`offline` under `diagnostics: evaluation` then the validation will be
-successful, and in the high-level config (ie `debug`) `ofline` it will
-just simply not be used, since it has a typo. Otherwise, if there is no
-default for `offline` then the validation will fail, with the following
-error:
-
-.. code:: python
-
-   2025-01-28 09:37:23 INFO Validating configs.
-   2025-01-28 09:37:23 INFO Appending current working directory (/repos_path/config_anemoi_core) to the search path.
-   2025-01-28 09:37:23 INFO Search path is now:  [provider=hydra, path=pkg://hydra.conf, provider=main, path=/repos_path/anemoi-core/training/src/anemoi/training/commands, provider=anemoi-cwd-searchpath-plugin, path=/repos_path/config_anemoi_core, provider=anemoi-package-searchpath-plugin, path=pkg://anemoi.training/config]
-   pydantic_core._pydantic_core.ValidationError: 1 validation error for BaseSchema
-   diagnostics.log.mlflow.offline
-   Field required [type=missing, input_value={'enabled': True, 'authen...onfig'], 'ofline': True}, input_type=DictConfig]
-      For further information visit https://errors.pydantic.dev/2.10/v/missing
-   2025-01-28 10:14:49 ERROR
-   💣 1 validation error for BaseSchema
-   diagnostics.log.mlflow.offline
-   Field required [type=missing, input_value={'enabled': True, 'authen...onfig'], 'ofline': True}, input_type=DictConfig]
-      For further information visit https://errors.pydantic.dev/2.10/v/missing
-   2025-01-28 10:14:49 ERROR 💣 Exiting
-
-That will indicate that the `offline` field is required and it is
-missing from the configuration file. If you identify any issues with the
-schemas or missing functionality, please raise an issue on the `Anemoi
-Core repository`.
+schemas. For example, the ``data`` section accepts unknown entries, so a
+misspelled key there is silently ignored. It is always good to double
+check the configuration file before running the training. If you
+identify any issues with the schemas or missing functionality, please
+raise an issue on the `Anemoi Core repository
+<https://github.com/ecmwf/anemoi-core/issues>`_.
 
 Another type of error that we can see when working with Pydantic, is
 when we have a union of schemas, and then we try to validate using on
@@ -380,85 +342,51 @@ let's say we have a config with a union of schemas like the following:
    - _self_
 
 
-   graphs:
-      attributes:
-         nodes:
-             area_weight:
-               _target_: anemoi.graphs.nodes.attributes.SphericalAreaWeights # options: Area, Uniform
-               norm: unit-max # options: l1, l2, unit-max, unit-sum, unit-std
+   graph:
+      nodes:
+         hidden:
+            attributes:
+               area_weight:
+                  _target_: anemoi.graphs.nodes.attributes.SphericalAreaWeights
+                  norm: unit-max
 
 In the example above, Pydantic will try to validate the
-SphericalAreaWeights schema using the union NodeAttributeSchemas, which
-contains a list of all the possible schemas for graph nodes attributes.
+``area_weight`` entry against the union ``NodeAttributeSchemas``, which
+contains all the possible schemas for graph node attributes:
 
 .. code:: python
 
-   NodeAttributeSchemas = Union[
-      PlanarAreaWeightSchema
-      | SphericalAreaWeightSchema
-      | CutOutMaskSchema
-      | NonmissingAnemoiDatasetVariableSchema
-      | BooleanOperationSchema
-   ]
+   SingleAttributeSchema = (
+       PlanarAreaWeightSchema
+       | MaskedPlanarAreaWeightsSchema
+       | SphericalAreaWeightSchema
+       | CutOutMaskSchema
+       | GridsMaskSchema
+       | NonmissingAnemoiDatasetVariableSchema
+       | TimedeltasSchema
+   )
 
-If the schema is not correctly defined, then the validation will fail,
-with the following error:
+   NodeAttributeSchemas = SingleAttributeSchema | BooleanOperationSchema
 
-.. code:: python
+If the entry does not match any schema, the validation fails with one
+error per schema in the union (abbreviated):
 
-   2025-01-28 09:37:23 INFO Validating configs.
-   2025-01-28 09:37:23 INFO Appending current working directory (/repos_path/config_anemoi_core) to the search path.
-   2025-01-28 09:37:23 INFO Search path is now:  [provider=hydra, path=pkg://hydra.conf, provider=main, path=/repos_path/anemoi-core/training/src/anemoi/training/commands, provider=anemoi-cwd-searchpath-plugin, path=/repos_path/config_anemoi_core, provider=anemoi-package-searchpath-plugin, path=pkg://anemoi.training/config]
-   pydantic_core._pydantic_core.ValidationError: 1 validation error for BaseSchema
-   2025-01-28 10:14:49 ERROR
-   💣 14 validation error for BaseSchema
-   graph.nodes.data.attributes.area_weight.PlanarAreaWeightSchema._target_
-   Input should be 'anemoi.graphs.nodes.attributes.AreaWeights', 'anemoi.graphs.nodes.attributes.PlanarAreaWeights', 'anemoi.graphs.nodes.attributes.CutOutMask' or 'anemoi.graphs.nodes.attributes.UniformWeights' [type=literal_error, input_value='anemoi.graphs.nodes.attr...es.SphericalAreaWeights', input_type=str]
-      For further information visit https://errors.pydantic.dev/2.10/v/literal_error
-   graph.nodes.data.attributes.area_weight.function-after[convert_centre_to_ndarray(), SphericalAreaWeightSchema].fill_value
-   Field required [type=missing, input_value={'_target_': 'anemoi.grap...ts', 'norm': 'unit-max'}, input_type=DictConfig]
-      For further information visit https://errors.pydantic.dev/2.10/v/missing
-   graph.nodes.data.attributes.area_weight.CutOutMaskSchema._target_
-   Input should be 'anemoi.graphs.nodes.attributes.CutOutMask' [type=literal_error, input_value='anemoi.graphs.nodes.attr...es.SphericalAreaWeights', input_type=str]
-      For further information visit https://errors.pydantic.dev/2.10/v/literal_error
-   graph.nodes.data.attributes.area_weight.NonmissingAnemoiDatasetVariableSchema._target_
-   Input should be 'anemoi.graphs.nodes.attributes.NonmissingAnemoiDatasetVariable' [type=literal_error, input_value='anemoi.graphs.nodes.attr...es.SphericalAreaWeights', input_type=str]
-      For further information visit https://errors.pydantic.dev/2.10/v/literal_error
-   graph.nodes.data.attributes.area_weight.NonmissingAnemoiDatasetVariableSchema.variable
-   Field required [type=missing, input_value={'_target_': 'anemoi.grap...ts', 'norm': 'unit-max'}, input_type=DictConfig]
-      For further information visit https://errors.pydantic.dev/2.10/v/missing
-   graph.nodes.data.attributes.area_weight.BooleanOperationSchema._target_
-   Input should be 'anemoi.graphs.nodes.attributes.BooleanNot', 'anemoi.graphs.nodes.attributes.BooleanAndMask' or 'anemoi.graphs.nodes.attributes.BooleanOrMask' [type=literal_error, input_value='anemoi.graphs.nodes.attr...es.SphericalAreaWeights', input_type=str]
-      For further information visit https://errors.pydantic.dev/2.10/v/literal_error
+.. code:: text
+
+   💣 17 validation errors for BaseSchema
    graph.nodes.hidden.attributes.area_weight.PlanarAreaWeightSchema._target_
-   Input should be 'anemoi.graphs.nodes.attributes.AreaWeights', 'anemoi.graphs.nodes.attributes.PlanarAreaWeights', 'anemoi.graphs.nodes.attributes.CutOutMask' or 'anemoi.graphs.nodes.attributes.UniformWeights' [type=literal_error, input_value='anemoi.graphs.nodes.attr...es.SphericalAreaWeights', input_type=str]
-      For further information visit https://errors.pydantic.dev/2.10/v/literal_error
-   graph.nodes.hidden.attributes.area_weight.function-after[convert_centre_to_ndarray(), SphericalAreaWeightSchema].fill_value
-   Field required [type=missing, input_value={'_target_': 'anemoi.grap...ts', 'norm': 'unit-max'}, input_type=DictConfig]
-      For further information visit https://errors.pydantic.dev/2.10/v/missing
+     Input should be 'anemoi.graphs.nodes.attributes.PlanarAreaWeights', ... [type=literal_error, ...]
+   graph.nodes.hidden.attributes.area_weight.MaskedPlanarAreaWeightsSchema._target_
+     Input should be 'anemoi.graphs.nodes.attributes.MaskedPlanarAreaWeights' [type=literal_error, ...]
+   graph.nodes.hidden.attributes.area_weight.SphericalAreaWeightSchema.fill_value
+     Field required [type=missing, input_value={'_target_': 'anemoi.grap...ts', 'norm': 'unit-max'}, input_type=DictConfig]
    graph.nodes.hidden.attributes.area_weight.CutOutMaskSchema._target_
-   Input should be 'anemoi.graphs.nodes.attributes.CutOutMask' [type=literal_error, input_value='anemoi.graphs.nodes.attr...es.SphericalAreaWeights', input_type=str]
-      For further information visit https://errors.pydantic.dev/2.10/v/literal_error
-   graph.nodes.hidden.attributes.area_weight.NonmissingAnemoiDatasetVariableSchema._target_
-   Input should be 'anemoi.graphs.nodes.attributes.NonmissingAnemoiDatasetVariable' [type=literal_error, input_value='anemoi.graphs.nodes.attr...es.SphericalAreaWeights', input_type=str]
-      For further information visit https://errors.pydantic.dev/2.10/v/literal_error
-   graph.nodes.hidden.attributes.area_weight.NonmissingAnemoiDatasetVariableSchema.variable
-   Field required [type=missing, input_value={'_target_': 'anemoi.grap...ts', 'norm': 'unit-max'}, input_type=DictConfig]
-      For further information visit https://errors.pydantic.dev/2.10/v/missing
-   graph.nodes.hidden.attributes.area_weight.BooleanOperationSchema._target_
-   Input should be 'anemoi.graphs.nodes.attributes.BooleanNot', 'anemoi.graphs.nodes.attributes.BooleanAndMask' or 'anemoi.graphs.nodes.attributes.BooleanOrMask' [type=literal_error, input_value='anemoi.graphs.nodes.attr...es.SphericalAreaWeights', input_type=str]
-      For further information visit https://errors.pydantic.dev/2.10/v/literal_error
-   training.scale_validation_metrics
-   Extra inputs are not permitted [type=extra_forbidden, input_value={'scalars_to_apply': ['va...e'], 'metrics': ['all']}, input_type=DictConfig]
-      For further information visit https://errors.pydantic.dev/2.10/v/extra_forbidden
-   2025-02-07 16:13:33 ERROR 💣 Exiting
+     Input should be 'anemoi.graphs.nodes.attributes.CutOutMask' or 'anemoi.graphs.nodes.attributes.LimitedAreaMask' [type=literal_error, ...]
+   ...
+   ERROR 💣 Exiting
 
-What's happening here, is that Pydantic can't match the config schema
-with the defined SphericalAreaWeightSchema (since it's missing the entry
-`fill_value: 0`. ) and it then tries to see if any of the other schemas
-in the union match our config, going from left to right and throwing an
-error for each of the schemas in the union. We understand the current
-error reported is not very intuitive and indeed hides the real issue. We
-will work on improving this on future releases, but mean time we
-recommend to double check the schemas and the config files to make sure
-they are correctly defined.
+Pydantic cannot match the entry with ``SphericalAreaWeightSchema``
+(it is missing ``fill_value``), so it tries every other schema in the
+union and reports an error for each. To find the real issue, look for
+the error of the schema whose ``_target_`` you intended to use, here
+``SphericalAreaWeightSchema.fill_value``.
