@@ -9,6 +9,8 @@
 
 import datetime
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 
 import numpy as np
@@ -23,6 +25,34 @@ from anemoi.training.data.usable_indices import get_usable_indices
 from anemoi.training.utils.time_indices import TimeIndices
 
 LOGGER = logging.getLogger(__name__)
+
+# Opt-in threaded sample reads: ANEMOI_READ_THREADS=N reads the dates of a sample window in N threads.
+# Joins of many small per-date zarr chunks are latency-bound (~50 ms per file open, 15 members ~0.75 s
+# per date), so a 6-date window drops from ~4.2 s to ~1.0 s with 8 threads. One pool per process
+# (created lazily, so each forked / forkserver dataloader worker gets its own).
+_READ_POOL: tuple[int, ThreadPoolExecutor] | None = None
+
+
+def _read_pool() -> ThreadPoolExecutor | None:
+    global _READ_POOL
+    n = int(os.environ.get("ANEMOI_READ_THREADS", "0"))
+    if n <= 1:
+        return None
+    if _READ_POOL is None or _READ_POOL[0] != os.getpid():
+        _READ_POOL = (os.getpid(), ThreadPoolExecutor(max_workers=n, thread_name_prefix="anemoi-read"))
+        LOGGER.info("Threaded sample reads: %d threads (pid %d)", n, os.getpid())
+    return _READ_POOL[1]
+
+
+def _as_position_list(positions: "TimeIndices") -> list[int] | None:
+    """Return the time positions as a list of ints, or None for anything else (left to the default path)."""
+    if isinstance(positions, slice):
+        if positions.start is None or positions.stop is None or positions.start < 0 or positions.stop < 0:
+            return None
+        return list(range(positions.start, positions.stop, positions.step or 1))
+    if isinstance(positions, list | np.ndarray) and np.ndim(positions) == 1:
+        return [int(p) for p in positions]
+    return None
 
 
 def _as_dict(value: str | dict | DictConfig) -> str | dict:
@@ -290,6 +320,14 @@ class BaseAnemoiReader:
         ignored and ``positions`` index the time axis directly.
         """
         del sequence  # analysis datasets have a single sequence
+        pool = _read_pool()
+        if pool is not None and isinstance(grid_shard_indices, slice | None):
+            dates = _as_position_list(positions)
+            if dates is not None and len(dates) > 1:
+                grid = slice(None) if grid_shard_indices is None else grid_shard_indices
+                x = np.stack(list(pool.map(lambda p: self.data[p, :, :, grid], dates)))
+                x = rearrange(x, "dates variables ensemble gridpoints -> dates ensemble gridpoints variables")
+                return torch.from_numpy(x)
         if isinstance(grid_shard_indices, slice):
             x = self.data[positions, :, :, grid_shard_indices]
         else:

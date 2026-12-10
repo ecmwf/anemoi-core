@@ -309,13 +309,16 @@ class CategoricalEmbeddingSchema(BaseModel):
     "Width of each embedding vector."
     unknown_prob: float = Field(default=0.0, ge=0.0, lt=1.0)
     "Training-only probability of replacing a known code with UNKNOWN, per sample and code."
+    aliases: dict[int, int] = Field(default_factory=dict)
+    "Unseen code -> known code whose row it uses (e.g. a successor satellite -> its predecessor)."
 
     @model_validator(mode="after")
     def check_codes(self) -> CategoricalEmbeddingSchema:
         # Lazy import keeps the schemas importable without torch.
+        from anemoi.models.layers.categorical import validate_aliases
         from anemoi.models.layers.categorical import validate_codes
 
-        validate_codes(self.codes)
+        validate_aliases(self.aliases, validate_codes(self.codes))
         return self
 
 

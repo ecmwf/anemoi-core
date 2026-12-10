@@ -167,3 +167,49 @@ def test_extend_categorical_state_dict_survives_shape_filter() -> None:
     state_dict = dict(old.state_dict())
     extend_categorical_state_dict(reordered, state_dict)
     assert state_dict["rt.embedding.weight"].shape[0] == 4
+
+
+def test_alias_uses_target_row() -> None:
+    emb = CategoricalEmbedding([270, 272], embedding_dim=3, aliases={273: 270})
+    raw = torch.tensor([[270.0, 272.0, 273.0, 274.0, 0.0]])
+    assert emb.codes_to_index(raw).tolist() == [[2, 3, 2, 1, 0]]
+    assert emb.aliases == {273: 270}
+    emb.eval()
+    out = emb(raw)
+    torch.testing.assert_close(out[0, 2], out[0, 0])
+
+
+def test_alias_shares_target_unknown_draw() -> None:
+    torch.manual_seed(0)
+    emb = CategoricalEmbedding([270, 272], embedding_dim=2, unknown_prob=0.5, aliases={273: 270})
+    idx = emb._replace_with_unknown(emb.codes_to_index(torch.tensor([[270.0, 273.0]]).repeat(500, 1)))
+    assert torch.equal(idx[:, 0], idx[:, 1])
+
+
+def test_aliases_leave_state_dict_unchanged() -> None:
+    plain = CategoricalEmbedding([270, 272], embedding_dim=3)
+    aliased = CategoricalEmbedding([270, 272], embedding_dim=3, aliases={273: 270})
+    assert plain.state_dict().keys() == aliased.state_dict().keys()
+    aliased.load_state_dict(plain.state_dict())
+    plain.load_state_dict(aliased.state_dict())
+
+
+def test_model_pickled_before_aliases_still_works() -> None:
+    emb = CategoricalEmbedding([270, 272], embedding_dim=3)
+    del emb.alias_src, emb.alias_dst  # as unpickled from a checkpoint written before aliases existed
+    assert emb.codes_to_index(torch.tensor([[270.0, 273.0]])).tolist() == [[2, 1]]
+    assert emb.aliases == {}
+
+
+@pytest.mark.parametrize(
+    ("aliases", "match"),
+    [({270: 272}, "already in the vocabulary"), ({273: 999}, "not in the vocabulary"), ({0: 270}, "non-zero")],
+)
+def test_invalid_aliases(aliases: dict, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        CategoricalEmbedding([270, 272], embedding_dim=2, aliases=aliases)
+
+
+def test_build_categorical_embeddings_passes_aliases() -> None:
+    embs = build_categorical_embeddings({"sat": {"codes": [270, 272], "aliases": {"273": 270}}}, embedding_dim=2)
+    assert embs["sat"].aliases == {273: 270}

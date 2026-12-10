@@ -17,6 +17,12 @@ def test_defaults() -> None:
     schema = CategoricalEmbeddingSchema(codes=[49001, 21009])
     assert schema.embedding_dim == 8
     assert schema.unknown_prob == 0.0
+    assert schema.aliases == {}
+
+
+def test_aliases() -> None:
+    schema = CategoricalEmbeddingSchema(codes=[270, 272], aliases={273: 270})
+    assert schema.aliases == {273: 270}
 
 
 @pytest.mark.parametrize(
@@ -29,6 +35,8 @@ def test_defaults() -> None:
         {"codes": [1], "unknown_prob": 1.0},
         {"codes": [1], "embedding_dim": 0},
         {"codes": [1], "extra": True},
+        {"codes": [1, 2], "aliases": {1: 2}},
+        {"codes": [1, 2], "aliases": {3: 4}},
     ],
 )
 def test_invalid(kwargs: dict) -> None:

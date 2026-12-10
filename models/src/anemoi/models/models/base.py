@@ -208,7 +208,7 @@ class BaseGraphModel(nn.Module):
             LOGGER.info(
                 "Dataset '%s': embedding categorical inputs %s",
                 dataset_name,
-                {name: (e.num_codes, e.embedding_dim, e.unknown_prob) for name, e in embeddings.items()},
+                {name: (e.num_codes, e.embedding_dim, e.unknown_prob, e.aliases) for name, e in embeddings.items()},
             )
 
     def _embed_categorical_inputs(self, x: Tensor, dataset_name: str) -> Tensor:

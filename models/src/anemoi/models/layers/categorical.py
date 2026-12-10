@@ -19,6 +19,9 @@ inside the network. Index convention:
   during training with probability ``unknown_prob``.
 - known codes: ``2 .. K + 1`` in vocabulary list order. The list is append-only, so
   existing rows never move when a code is added.
+
+``aliases`` send an unseen code to a known code's row, e.g. a successor satellite
+that only appears after the training period to its predecessor in the same slot.
 """
 
 from __future__ import annotations
@@ -54,15 +57,26 @@ class CategoricalEmbedding(nn.Module):
         a sample carrying that code is replaced together. By default 0.0.
     name : str, optional
         Variable name, used in log messages.
+    aliases : Mapping[int, int], optional
+        ``{code: known_code}``: raw ``code`` uses ``known_code``'s row (and its
+        ``unknown_prob`` draw). Keys must not be in ``codes``; values must be.
     """
 
     MISSING = 0
     UNKNOWN = 1
 
-    def __init__(self, codes: Sequence[int], embedding_dim: int, unknown_prob: float = 0.0, name: str = "") -> None:
+    def __init__(
+        self,
+        codes: Sequence[int],
+        embedding_dim: int,
+        unknown_prob: float = 0.0,
+        name: str = "",
+        aliases: Mapping[int, int] | None = None,
+    ) -> None:
         super().__init__()
         self.name = name
         codes = validate_codes(codes)
+        aliases = validate_aliases(aliases or {}, codes)
         if embedding_dim < 1:
             msg = f"embedding_dim must be positive, got {embedding_dim}."
             raise ValueError(msg)
@@ -76,6 +90,16 @@ class CategoricalEmbedding(nn.Module):
         self.register_buffer("codes", codes_t)
         self.register_buffer("sorted_codes", codes_t[order].to(torch.float32), persistent=False)
         self.register_buffer("perm", order, persistent=False)
+        # Non-persistent: derived from the config like sorted_codes, so state dicts (and checkpoints
+        # loaded into a model with or without aliases) are unchanged; a pickled model still carries them.
+        if aliases:
+            src = sorted(aliases)
+            self.register_buffer("alias_src", torch.tensor(src, dtype=torch.float32), persistent=False)
+            self.register_buffer(
+                "alias_dst", torch.tensor([aliases[c] for c in src], dtype=torch.float32), persistent=False
+            )
+        else:
+            self.alias_src = self.alias_dst = None
         self.unknown_prob = float(unknown_prob)
         self.embedding = nn.Embedding(len(codes) + 2, embedding_dim)
         self._checked_integer = False
@@ -89,8 +113,16 @@ class CategoricalEmbedding(nn.Module):
     def embedding_dim(self) -> int:
         return self.embedding.embedding_dim
 
+    @property
+    def aliases(self) -> dict[int, int]:
+        src = getattr(self, "alias_src", None)  # absent in models pickled before aliases existed
+        if src is None:
+            return {}
+        return dict(zip(src.long().tolist(), self.alias_dst.long().tolist()))
+
     def extra_repr(self) -> str:
-        return f"num_codes={self.num_codes}, embedding_dim={self.embedding_dim}, unknown_prob={self.unknown_prob}"
+        r = f"num_codes={self.num_codes}, embedding_dim={self.embedding_dim}, unknown_prob={self.unknown_prob}"
+        return r + (f", aliases={self.aliases}" if self.aliases else "")
 
     def codes_to_index(self, raw: Tensor) -> Tensor:
         """Convert raw codes (float32/float64, any shape) to embedding row indices."""
@@ -107,6 +139,7 @@ class CategoricalEmbedding(nn.Module):
             self._check_integer(r, rounded)
             self._checked_integer = True
         rounded = rounded.to(torch.float32)
+        rounded = self._apply_aliases(rounded)
 
         pos = torch.searchsorted(self.sorted_codes, rounded).clamp(max=self.num_codes - 1)
         known = self.sorted_codes[pos] == rounded
@@ -115,6 +148,13 @@ class CategoricalEmbedding(nn.Module):
         if not self.training:
             self._log_unknown_codes(rounded[idx == self.UNKNOWN])
         return idx
+
+    def _apply_aliases(self, rounded: Tensor) -> Tensor:
+        src = getattr(self, "alias_src", None)
+        if src is None:
+            return rounded
+        pos = torch.searchsorted(src, rounded).clamp(max=src.numel() - 1)
+        return torch.where(src[pos] == rounded, self.alias_dst[pos], rounded)
 
     def _log_unknown_codes(self, codes: Tensor) -> None:
         """Log each out-of-vocabulary code once, the first time it is seen outside training."""
@@ -226,6 +266,28 @@ def validate_codes(codes: Sequence[int]) -> list[int]:
     return as_int
 
 
+def validate_aliases(aliases: Mapping[Any, Any], codes: Sequence[int]) -> dict[int, int]:
+    """Check ``{code: known_code}`` aliases against a validated vocabulary ``codes``."""
+    out: dict[int, int] = {}
+    for src, dst in aliases.items():
+        for c in (src, dst):
+            if isinstance(c, bool) or float(c) != int(c):
+                msg = f"Categorical aliases must map integers to integers, got {src!r}: {dst!r}."
+                raise ValueError(msg)
+        src, dst = int(src), int(dst)
+        if src == 0 or abs(src) >= MAX_CODE:
+            msg = f"Alias source {src} must be non-zero with |code| < 2**24."
+            raise ValueError(msg)
+        if src in codes:
+            msg = f"Alias source {src} is already in the vocabulary: it has its own row."
+            raise ValueError(msg)
+        if dst not in codes:
+            msg = f"Alias target {dst} (for {src}) is not in the vocabulary."
+            raise ValueError(msg)
+        out[src] = dst
+    return out
+
+
 def build_categorical_embeddings(
     specs: Mapping[str, Mapping[str, Any]],
     *,
@@ -237,7 +299,7 @@ def build_categorical_embeddings(
     Parameters
     ----------
     specs : Mapping[str, Mapping[str, Any]]
-        ``{variable: {codes: [...], embedding_dim: int, unknown_prob: float}}``.
+        ``{variable: {codes: [...], embedding_dim: int, unknown_prob: float, aliases: {code: code}}}``.
     embedding_dim, unknown_prob : optional
         Overrides applied to every variable (e.g. the corrector's own settings).
 
@@ -250,7 +312,8 @@ def build_categorical_embeddings(
     for name, spec in specs.items():
         dim = embedding_dim if embedding_dim is not None else spec.get("embedding_dim", 8)
         prob = unknown_prob if unknown_prob is not None else spec.get("unknown_prob", 0.0)
-        embeddings[name] = CategoricalEmbedding(list(spec["codes"]), int(dim), float(prob), name=name)
+        aliases = {int(k): int(v) for k, v in (spec.get("aliases") or {}).items()}
+        embeddings[name] = CategoricalEmbedding(list(spec["codes"]), int(dim), float(prob), name=name, aliases=aliases)
     return embeddings
 
 
