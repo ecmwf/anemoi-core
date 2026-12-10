@@ -20,26 +20,12 @@ from anemoi.training.utils.enums import TensorDim
 
 
 class GraphLaplacianSmoothnessLoss(BaseGraphScoreLoss):
-    """Penalise the squared graph Laplacian of the prediction.
+    """Penalise the squared graph Laplacian using only prediction values.
 
-    For each destination node ``i`` of the loss graph, with edge weights ``w_ij``
-    from its source nodes ``j``::
+    ``score_i = mean_over_members((sum_j w_ij * (f_i - f_j)) ** 2)``
 
-        lap_i = sum_j w_ij * (f_i - f_j)
-
-    With ``row_normalize: true`` the weights of each node sum to 1, so ``lap_i`` is
-    the difference between the value at the node and the weighted mean of its
-    neighbours. The score at a node is ``lap_i ** 2`` averaged over the ensemble
-    members, so deterministic and ensemble forecasts are both accepted.
-
-    The score depends only on the prediction; the target is not read, and its
-    missing values do not mask anything. Self-edges are removed before row
-    normalisation, so the closed KNN neighbourhood used by the graph scores can
-    be reused unchanged.
-
-    With ``ignore_nans`` missing prediction values are left out of the
-    neighbourhoods, with the weights normalised again over the neighbours that
-    are present, and nodes whose own value is missing do not count.
+    Self-edges are dropped from the loss graph. With ``row_normalize``, the sum
+    is the node value minus the weighted mean of its neighbours.
     """
 
     min_ensemble_size: int = 1
@@ -74,10 +60,7 @@ class GraphLaplacianSmoothnessLoss(BaseGraphScoreLoss):
         grid_shard_sizes: ShardSizes,
         layout: TensorLayout,
     ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
-        """Gather the whole grid of the prediction, with the variables shared out over the ranks.
-
-        The target is returned as it came, since the score never reads it.
-        """
+        """Gather the full prediction grid for each rank's share of the variables."""
         channel_shard_sizes = get_shard_sizes(y_pred_ens, layout.axis(TensorDim.VARIABLE), group)
         y_pred_ens_full = all_to_all_transpose(
             y_pred_ens,
@@ -103,15 +86,13 @@ class GraphLaplacianSmoothnessLoss(BaseGraphScoreLoss):
         assert destination_index is None
         assert edge_weights is None
         if not self.ignore_nans:
-            # Total edge weight arriving at each node: 1 everywhere when the rows are normalised.
+            # Sum the incoming edge weights at each node.
             row_weight = csr_matmul(matrix, y_pred_ens.new_ones(matrix.shape[1], 1))
             laplacian = row_weight * y_pred_ens - csr_matmul(matrix, y_pred_ens)
             return laplacian.square().mean(dim=2)
 
-        # Missing values are set to zero and left out of every neighbourhood; the weights are
-        # worked out again over the neighbours that are present. A node is dropped (NaN, which the
-        # base class turns into zero) when its own value is missing in any member or none of its
-        # neighbours is present. The values stay finite throughout, so the gradient does too.
+        # Use only finite neighbours and renormalise their weights if row_normalize is set.
+        # Skip the node if any member has a missing value there or has no finite neighbour.
         valid = torch.isfinite(y_pred_ens)
         values = torch.where(valid, y_pred_ens, torch.zeros_like(y_pred_ens))
         valid_weight = csr_matmul(matrix, valid.to(dtype=values.dtype))
