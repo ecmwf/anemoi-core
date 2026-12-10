@@ -111,6 +111,7 @@ decoders:
         grid: octahedral
         kernel_size: [3, 5]
         backend: triton
+      data_extractor_precision: autocast # options: autocast (follow training precision), float64, float32, bfloat16, float16
       qk_norm: False
       cpu_offload: ${model.cpu_offload}
       gradient_checkpointing: True
