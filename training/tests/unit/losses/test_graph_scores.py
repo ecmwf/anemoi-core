@@ -27,6 +27,7 @@ from anemoi.training.losses import (
     GraphEdgeCRPSLoss,
     GraphEdgeEnergyScoreLoss,
     GraphEnergyScoreLoss,
+    GraphLaplacianSmoothnessLoss,
     GraphVariogramScoreLoss,
     MultiscaleLossWrapper,
     get_loss_function,
@@ -598,7 +599,13 @@ def test_graph_edge_energy_avoids_cancellation_for_locally_close_values() -> Non
 
 @pytest.mark.parametrize(
     "loss_cls",
-    [GraphEnergyScoreLoss, GraphVariogramScoreLoss, GraphEdgeCRPSLoss, GraphEdgeEnergyScoreLoss],
+    [
+        GraphEnergyScoreLoss,
+        GraphVariogramScoreLoss,
+        GraphEdgeCRPSLoss,
+        GraphEdgeEnergyScoreLoss,
+        GraphLaplacianSmoothnessLoss,
+    ],
 )
 def test_graph_scores_expand_the_graph_across_batch(
     graph_data: HeteroData,
@@ -635,7 +642,13 @@ def test_graph_provider_reuses_one_csr_matrix_across_the_batch(
 
 @pytest.mark.parametrize(
     "loss_cls",
-    [GraphEnergyScoreLoss, GraphVariogramScoreLoss, GraphEdgeCRPSLoss, GraphEdgeEnergyScoreLoss],
+    [
+        GraphEnergyScoreLoss,
+        GraphVariogramScoreLoss,
+        GraphEdgeCRPSLoss,
+        GraphEdgeEnergyScoreLoss,
+        GraphLaplacianSmoothnessLoss,
+    ],
 )
 def test_all_graph_scores_use_csr_graphs(
     graph_data: HeteroData,
@@ -831,7 +844,13 @@ def test_graph_scores_compile_with_checkpointing_and_nans(
 
 @pytest.mark.parametrize(
     "loss_cls",
-    [GraphEnergyScoreLoss, GraphVariogramScoreLoss, GraphEdgeCRPSLoss, GraphEdgeEnergyScoreLoss],
+    [
+        GraphEnergyScoreLoss,
+        GraphVariogramScoreLoss,
+        GraphEdgeCRPSLoss,
+        GraphEdgeEnergyScoreLoss,
+        GraphLaplacianSmoothnessLoss,
+    ],
 )
 @pytest.mark.parametrize("num_variables", [1, 2])
 def test_graph_scores_follow_standard_output_shape_contract(

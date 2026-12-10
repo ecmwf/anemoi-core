@@ -689,6 +689,52 @@ self-containing graph above can be reused. For example:
 Use ``GraphEdgeCRPSLoss`` with ``alpha`` or ``GraphVariogramScoreLoss`` with
 ``p`` to select the other edge statistics.
 
+Graph Laplacian smoothness
+==========================
+
+``GraphLaplacianSmoothnessLoss`` penalises roughness of the prediction on the
+``data``-to-``data`` loss graph of the graph scores, set up as in `Neighbour
+graph for graph scores`_. At each node ``i`` it forms the graph Laplacian
+
+.. code-block:: text
+
+   lap_i = sum_j w_ij * (f_i - f_j)
+
+over the edges arriving at ``i``, squares it, and averages over the ensemble
+members. With ``row_normalize: true`` the weights at each node sum to 1, so
+``lap_i`` is the difference between the value at the node and the weighted
+mean of its neighbours. Like the edge scores, it removes self-edges before row
+normalization.
+
+The penalty reads only the prediction: the target, and its missing values, do
+not enter it. It accepts deterministic and ensemble forecasts, and it works on
+grid-sharded models the same way as the graph scores. Since the Laplacian of a
+feature of size ``L`` on a grid of spacing ``h`` scales like ``(h / L)^2``, the
+penalty falls mostly on grid-scale noise, but it also damps sharp real features
+such as fronts. It is usually added with a small weight next to a pointwise loss:
+
+.. code-block:: yaml
+
+   training:
+     training_loss:
+       datasets:
+         data:
+           _target_: anemoi.training.losses.combined.CombinedLoss
+           loss_weights: [1.0, 0.05]
+           losses:
+             - _target_: anemoi.training.losses.MSELoss
+               scalers: [pressure_level, general_variable, nan_mask_weights, node_weights]
+             - _target_: anemoi.training.losses.GraphLaplacianSmoothnessLoss
+               scalers: [node_weights]
+               predicted_variables: [z_500, t_850]
+               target_variables: [z_500, t_850]
+               loss_graph:
+                 edges_name: [data, to, data]
+                 row_normalize: true
+
+The penalty depends on the grid spacing, so the same weight smooths
+differently at different resolutions.
+
 Example: energy score at multiple scales
 ========================================
 
@@ -779,6 +825,9 @@ Graph scores can be selected through ``model.compile``:
          options:
            dynamic: false
        - module: anemoi.training.losses.GraphEdgeEnergyScoreLoss
+         options:
+           dynamic: false
+       - module: anemoi.training.losses.GraphLaplacianSmoothnessLoss
          options:
            dynamic: false
 
