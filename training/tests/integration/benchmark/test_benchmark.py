@@ -46,6 +46,7 @@ def get_tree_rss_mib() -> float:
 def test_benchmark_training_dataloader(
     benchmark_config: tuple[DictConfig, str],  # cfg, benchmarkTestCase,
     monkeypatch: pytest.MonkeyPatch,
+    pytestconfig: pytest.Config,
 ) -> None:
     """Runs a benchmark for dataloader performance, testing MultiDataset batch sampling speed."""
     from anemoi.training.data.datamodule import AnemoiDatasetsDataModule
@@ -121,6 +122,7 @@ def test_benchmark_training_dataloader(
         tracking_uri=mlflow_cfg.tracking_uri,
         authentication=mlflow_cfg.authentication,
         experiment_name=mlflow_cfg.experiment_name,
+        update_reference=pytestconfig.getoption("update_reference"),
     )
 
 
@@ -129,6 +131,7 @@ def test_benchmark_training_dataloader(
 @pytest.mark.slow
 def test_benchmark_training_cycle(
     benchmark_config: tuple[DictConfig, str],  # cfg, benchmarkTestCase, task
+    pytestconfig: pytest.Config,
 ) -> None:
     """Runs a benchmark and then compares the results against a reference run in MLflow."""
     cfg, test_case = benchmark_config
@@ -145,4 +148,4 @@ def test_benchmark_training_cycle(
     profiler = AnemoiProfiler(cfg)
     profiler.profile()
 
-    benchmark(cfg, test_case, run_id=profiler.run_id)
+    benchmark(cfg, test_case, run_id=profiler.run_id, update_reference=pytestconfig.getoption("update_reference"))

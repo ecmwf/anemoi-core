@@ -11,7 +11,6 @@ import csv
 import json
 import logging
 import operator
-import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -42,11 +41,6 @@ MLFLOW_TEST_CASE_TAG: Final = "anemoi.benchmark.test_case"
 MLFLOW_PASSED_TAG: Final = "anemoi.benchmark.passed"
 # Run tag set to "true" on runs that later runs can compare against: runs from main that passed.
 MLFLOW_REFERENCE_TAG: Final = "anemoi.benchmark.reference"
-
-# Environment variable which the nightly CI workflow sets to "1" on main. Only then can a run
-# become a reference run, and only then are old runs pruned. Thus, local runs on a branch with
-# the name "main" (other hardware, stale or changed code) do not change the references.
-REFERENCE_ENV_VAR: Final = "ANEMOI_BENCHMARK_REFERENCE"
 
 # A full git commit hash. The commit tags come from the MLflow server, which other users can
 # write to. Thus, they are checked before they go to git.
@@ -120,13 +114,14 @@ def _current_branch() -> str:
         return ""
 
 
-def _can_update_references() -> bool:
+def _can_update_references(update_reference: bool) -> bool:
     """Return True if this run can become a reference run, and can prune old runs.
 
-    This is True only in the nightly CI workflow on main: the environment variable
-    ``REFERENCE_ENV_VAR`` must be "1" and the active git branch must be main.
+    Only the nightly CI workflow sets ``update_reference`` (with the pytest option
+    ``--update-reference``). Also, the active git branch must be main. Thus, local runs
+    and manual CI runs (other hardware, stale or changed code) do not change the references.
     """
-    return os.environ.get(REFERENCE_ENV_VAR) == "1" and _current_branch() == "main"
+    return update_reference and _current_branch() == "main"
 
 
 def _is_commit_in_project(commit: str) -> bool:
@@ -245,13 +240,14 @@ def track_dataloader_benchmark_results(
     tracking_uri: str,
     authentication: bool = True,
     experiment_name: str = MLFLOW_BENCHMARK_EXPERIMENT,
+    update_reference: bool = False,
 ) -> None:
     """Log the dataloader throughput to a new MLflow run, in the nightly CI workflow on main.
 
     The dataloader benchmark does not train, thus no MLflow run exists yet. This function
     creates a run, logs the throughput to it and tags it with the git commit.
     """
-    if not _can_update_references():
+    if not _can_update_references(update_reference):
         LOGGER.info("Skipping dataloader benchmark tracking: not the nightly CI run on main")
         return
 
@@ -278,7 +274,12 @@ def track_dataloader_benchmark_results(
     client.set_terminated(run.info.run_id)
     LOGGER.info("Logged dataloader benchmark results to MLflow run %s", run.info.run_id)
 
-    prune_mlflow_runs(client=client, experiment_name=experiment_name, run_name=run_name)
+    prune_mlflow_runs(
+        client=client,
+        experiment_name=experiment_name,
+        run_name=run_name,
+        update_reference=update_reference,
+    )
 
 
 @rank_zero_only
@@ -317,6 +318,7 @@ def prune_mlflow_runs(
     run_name: str,
     keep_latest: int = MLFLOW_LOG_RETENTION_LIMIT,
     protected_run_ids: list[str] | None = None,
+    update_reference: bool = False,
 ) -> None:
     """Deletes old mlflow runs for a benchmark/accuracy test, keeping only the most recently used ones.
 
@@ -330,8 +332,10 @@ def prune_mlflow_runs(
 
     client: an mlflow tracking client (e.g. AnemoiMlflowClient) exposing the standard
             MlflowClient interface (get_experiment_by_name, search_runs, delete_run).
+    update_reference: prune only if this is True and the git branch is main (see
+            ``_can_update_references``).
     """
-    if not _can_update_references():
+    if not _can_update_references(update_reference):
         LOGGER.info("Skipping mlflow run pruning: not the nightly CI run on main")
         return
 
@@ -449,13 +453,14 @@ def benchmark(
     cfg: DictConfig,
     test_case: str,
     run_id: str,
+    update_reference: bool = False,
 ) -> None:
     """Compare the benchmark results of a run with a reference run in MLflow.
 
     The local results are logged to the MLflow run ``run_id``. The reference run is the most
     recent reference run for ``test_case`` with a commit in the history of the current branch.
-    If all results pass in the nightly CI workflow on main, the run becomes a reference for
-    later runs, and old runs are pruned.
+    If all results pass, ``update_reference`` is True and the git branch is main, the run
+    becomes a reference for later runs, and old runs are pruned.
     """
     from anemoi.utils.mlflow.client import AnemoiMlflowClient
 
@@ -511,7 +516,12 @@ def benchmark(
         raise ValueError(msg)
 
     # The tests passed. In the nightly CI workflow on main, make this run a reference for later runs.
-    if _can_update_references():
+    if _can_update_references(update_reference):
         LOGGER.info("Marking MLflow run %s as a reference for '%s'", run_id, test_case)
         client.set_tag(run_id, MLFLOW_REFERENCE_TAG, "true")
-        prune_mlflow_runs(client=client, experiment_name=experiment_name, run_name=mlflow_cfg.run_name)
+        prune_mlflow_runs(
+            client=client,
+            experiment_name=experiment_name,
+            run_name=mlflow_cfg.run_name,
+            update_reference=update_reference,
+        )

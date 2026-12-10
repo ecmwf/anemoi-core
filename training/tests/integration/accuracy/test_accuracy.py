@@ -148,10 +148,11 @@ def test_accuracy(tmp_path: Path, mlflow_server: str, pytestconfig: pytest.Confi
 
     # Runs are pruned by last use; compare_id was tagged as used above, so a candidate
     # reference that is being compared against survives other branches' runs.
-    # Pruning occurs only in the nightly CI workflow on main (see prune_mlflow_runs).
+    # Pruning occurs only with --update-reference on main, i.e. in the nightly CI workflow (see prune_mlflow_runs).
     prune_mlflow_runs(
         client=client,
         experiment_name=config.diagnostics.log.mlflow.experiment_name,
         run_name=config.diagnostics.log.mlflow.run_name,
         protected_run_ids=[reference_id],
+        update_reference=pytestconfig.getoption("update_reference"),
     )

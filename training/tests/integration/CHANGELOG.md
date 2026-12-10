@@ -69,8 +69,9 @@ Changes to the benchmark tests (`test_benchmark.py`) and their configurations (`
   with a reference run there, in place of the CSV files on the data server. A run becomes a reference
   run when it passes on main. The reference for a test is the newest reference run whose commit is in
   the history of the branch. The experiment starts empty, thus the tests pass until the first run on main.
-  Only the nightly CI workflow on main makes reference runs and prunes old runs: it sets
-  `ANEMOI_BENCHMARK_REFERENCE=1`. Local runs on a branch with the name main do not change the references.
+  Only the nightly CI workflow on main makes reference runs and prunes old runs: it gives the pytest
+  option `--update-reference`. Manual CI runs and local runs on a branch with the name main do not
+  change the references.
 
 ### 2026-10-26 - richer batch ([#1435](https://github.com/ecmwf/anemoi-core/pull/1435))
 

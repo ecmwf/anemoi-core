@@ -801,9 +801,9 @@ decreased.
 
 A run becomes a reference run only if the test passes in the nightly CI
 workflow on the main branch. The test then sets the tag
-``anemoi.benchmark.reference`` to ``true``. For this, the workflow sets the
-environment variable ``ANEMOI_BENCHMARK_REFERENCE`` to ``1``, and the git
-branch must be main. Runs from other branches, and local runs, do not become
+``anemoi.benchmark.reference`` to ``true``. For this, the nightly workflow
+gives the pytest option ``--update-reference``, and the git branch must be
+main. Runs from other branches, manual CI runs and local runs do not become
 reference runs.
 
 To find the reference run, the test examines the reference runs of the same
@@ -878,7 +878,6 @@ MLflow server:
 
 A local run does not become a reference run, also on a branch with the
 name main. Thus, a local run does not change the reference for other users.
-Do not set ``ANEMOI_BENCHMARK_REFERENCE`` for a local run.
 
 The benchmark datasets are read from paths which are set in
 ``tests/integration/benchmark/config/``. Change these paths if you run the
