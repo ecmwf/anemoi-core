@@ -1258,6 +1258,13 @@ configuration would look like this:
 This will scale all variables in the ``pl`` group by max(0.2, 0.001 *
 level), where ``level`` is the pressure level of the variable.
 
+The other variable level scalers take the same ``slope`` and
+``y_intercept``:
+
+.. plot:: level_scalers.py
+   :align: center
+   :caption: Loss weight per pressure level of each variable level scaler, computed with the scaler classes.
+
 Variable Groups
 ---------------
 

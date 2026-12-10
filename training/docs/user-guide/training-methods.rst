@@ -98,6 +98,29 @@ This section is intended for users who want to train an ensemble
 CRPS-based model and are already familiar with the basic training
 configurations.
 
+.. graphviz::
+   :align: center
+   :caption: One ``EnsembleTraining`` step: members of one sample are scored together against the single target.
+
+   digraph ensemble {
+     rankdir=LR;
+     node [width=1.4];
+
+     x    [label="inputs\n(one sample)", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     tile [label="copy into\nensemble_size_per_device\nmembers"];
+     subgraph cluster_members {
+       label="model, with different noise injected\nin the latent space of each member"; fontsize=10; color="#4a78a8"; style=rounded;
+       m1 [label="member 1", fillcolor="#d6e6f7"]; m2 [label="member 2", fillcolor="#d6e6f7"]; m3 [label="member ...", fillcolor="#d6e6f7"];
+     }
+     gather [label="gather the members\nof all GPUs in the\nensemble group"];
+     crps [label="CRPS-type loss\nensemble vs one target", fillcolor="#fbe9e7", color="#c0504d"];
+     y    [label="target", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+
+     x -> tile; tile -> m1; tile -> m2; tile -> m3;
+     m1 -> gather; m2 -> gather; m3 -> gather;
+     gather -> crps; y -> crps [style=dashed];
+   }
+
 The CRPS training requires the following changes to the deterministic
 training:
 
@@ -347,6 +370,29 @@ endpoint and train a model to recover either the clean endpoint or the
 transport vector field. The supported objectives are ``edm_diffusion`` and
 ``flow_matching``.
 
+.. graphviz::
+   :align: center
+   :caption: One ``TransportTraining`` step. The objective comes from ``model.model.transport.objective``, the prediction mode from the model class.
+
+   digraph transport {
+     rankdir=LR;
+     node [width=1.5];
+
+     x    [label="inputs", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     y    [label="target", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     mode [label="prediction mode\nstate, or tendency\nagainst a reference"];
+     noise [label="objective\ndraw a noise level,\nnoise the target\n(EDM: sigma, FM: t)"];
+     model [label="model\n(inputs, noisy target,\nnoise level)", fillcolor="#d6e6f7", penwidth=1.6];
+     loss [label="weighted loss vs the loss target\nEDM: clean target\nFM: velocity noise → target", fillcolor="#fbe9e7", color="#c0504d"];
+     val  [label="validation only:\nreconstruct the\nprediction → metrics", fillcolor="#f4f4f4", color="#999999"];
+
+     y -> mode -> noise -> model;
+     x -> model;
+     model -> loss;
+     noise -> loss [style=dashed, label="loss\ntarget"];
+     model -> val [style=dashed];
+   }
+
 Use :class:`~anemoi.training.train.methods.transport.TransportTraining`
 with :class:`AnemoiTransportModelEncProcDec`, which learns future states, or
 :class:`AnemoiTransportTendModelEncProcDec`, which learns tendencies from the
@@ -582,6 +628,10 @@ Default sampler settings live under
        num_steps: 50
      sampler:
        sampler: heun
+
+.. plot:: karras_schedule.py
+   :align: center
+   :caption: Noise levels of the default sampling schedule (``karras``, 50 steps, ``sigma_max`` 100, ``sigma_min`` 0.02). A larger ``rho`` spends more steps at low noise.
 
 These defaults can be overridden at inference time with
 ``schedule_params`` and ``sampler_params`` passed to ``predict_step``.

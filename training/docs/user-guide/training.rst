@@ -224,6 +224,37 @@ variables, for example observations such as ``imerg`` that the model's
 neither inputs nor model outputs, and they cannot also be prognostic or
 diagnostic.
 
+.. graphviz::
+   :align: center
+   :caption: Where each kind of variable goes. Variables not listed under ``forcing``, ``diagnostic`` or ``target`` are prognostic.
+
+   digraph routing {
+     rankdir=LR;
+     node [width=1.6];
+
+     ds [shape=plain, style=solid, color=white, fillcolor=white, label=<
+       <table border="0" cellborder="1" cellspacing="0" cellpadding="5" color="#c9a227">
+         <tr><td bgcolor="#fff8e1"><b>dataset variables</b></td></tr>
+         <tr><td port="p" align="left">prognostic: t, u, v, q, ...<br/><font point-size="9">(everything not listed)</font></td></tr>
+         <tr><td port="f" align="left">forcing: lsm, insolation, ...</td></tr>
+         <tr><td port="d" align="left">diagnostic: tp, cp, ...</td></tr>
+         <tr><td port="t" align="left">target: imerg, ...</td></tr>
+       </table>
+     >];
+
+     inp   [label="model input"];
+     model [label="model", fillcolor="#d6e6f7", penwidth=1.6];
+     out   [label="model output"];
+     loss  [label="loss", fillcolor="#fbe9e7", color="#c0504d"];
+
+     ds:p -> inp; ds:f -> inp;
+     inp -> model -> out -> loss [label=""];
+     ds:p -> loss [style=dashed, label="truth"];
+     ds:d -> loss [style=dashed, label="truth"];
+     ds:t -> loss [style=dashed, label="truth only"];
+     out -> loss [label="prognostic +\ndiagnostic"];
+   }
+
 The user can specify the routing of the data for each dataset separately
 by setting ``config.data.datasets.your_dataset_name.forcing``,
 ``config.data.datasets.your_dataset_name.diagnostic`` and, optionally,
@@ -344,6 +375,30 @@ ensure that the model can learn effectively, it is important to
 normalise the input data, so all variables exhibit a similar range. This
 ensures variables have comparable contributions to the loss function,
 and enables the model to learn effectively.
+
+The normaliser is one of the dataset's *processors*. They run in the
+order they are listed in ``data.datasets.<name>.processors`` before the
+model, and are inverted in reverse order on the model output:
+
+.. graphviz::
+   :align: center
+   :caption: Pre- and post-processing around the model. The training loss is computed on normalised values.
+
+   digraph procs {
+     rankdir=LR;
+     node [width=1.2];
+
+     raw  [label="raw batch\n(physical units)", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     pre  [label="processors, in config order\nimputer → normalizer → remapper", width=2.6];
+     model [label="model", fillcolor="#d6e6f7", penwidth=1.6];
+     loss [label="loss\n(normalised space)", fillcolor="#fbe9e7", color="#c0504d"];
+     post [label="inverse processors,\nreverse order", width=2.0];
+     phys [label="prediction in\nphysical units\n(plots, metrics, inference)", shape=note, style=filled, fillcolor="#e8f3e8", color="#4f8a4f"];
+
+     raw -> pre -> model -> loss;
+     pre -> loss [style=dashed, label="normalised\ntargets"];
+     model -> post -> phys;
+   }
 
 The normaliser is one of many 'preprocessors' within anemoi, it
 implements multiple strategies that can be applied to the data using the
@@ -570,6 +625,10 @@ period is set to 0, the learning rate will start at the maximum
 learning rate. The default (see
 ``config/training/optimization/lr_scheduler/cosine_scheduler.yaml``)
 uses a warmup period of 1000 steps.
+
+.. plot:: lr_schedule.py
+   :align: center
+   :caption: The default learning rate schedule for a 150,000-step run, computed with the shipped ``cosine_scheduler.yaml``.
 
 .. _restart target:
 
