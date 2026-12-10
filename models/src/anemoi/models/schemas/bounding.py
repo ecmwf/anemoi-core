@@ -37,6 +37,13 @@ class SigmoidBoundingSchema(ReluBoundingSchema):
     "The upper limit of the output range of the sigmoid."
 
 
+class SoftmaxBoundingSchema(BaseModel):
+    target_: Literal["anemoi.models.layers.bounding.SoftmaxBounding"] = Field(..., alias="_target_")
+    "Softmax bounding object defined in anemoi.models.layers.bounding. Turns the class variables into probabilities."
+    variables: list[str] = Field(..., min_length=2)
+    "The class variables of one categorical variable, at least two."
+
+
 class FractionBoundingSchema(BaseModel):
     target_: Literal["anemoi.models.layers.bounding.FractionBounding"] = Field(..., alias="_target_")
     "Fraction bounding object defined in anemoi.models.layers.bounding."
@@ -117,6 +124,7 @@ BoundingSchema = Annotated[
         ReluBoundingSchema,
         LeakyReluBoundingSchema,
         SigmoidBoundingSchema,
+        SoftmaxBoundingSchema,
         FractionBoundingSchema,
         LeakyFractionBoundingSchema,
         HardtanhBoundingSchema,
