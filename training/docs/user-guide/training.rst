@@ -914,6 +914,21 @@ that run in float32, for example in losses that switch autocast off. It is one o
 default, or ``medium``. With ``high``, the products use TF32 where the GPU supports it, which is faster but less
 exact, and ``highest`` keeps them in full float32.
 
+The data extractor, the last layers of each decoder that turn the hidden features into the output
+variables, can run in its own precision:
+
+.. code:: yaml
+
+   model:
+      decoders:
+         "0":
+            mapper:
+               data_extractor_precision: float32
+
+``autocast``, the default, follows ``training.precision``. ``float64``, ``float32``, ``bfloat16`` and
+``float16`` switch autocast off for the data extractor and run its input, weights and buffers in that
+dtype; the stored weights keep their own dtype. Its output stays in the chosen dtype.
+
 ******************
  Weight Averaging
 ******************
