@@ -127,6 +127,25 @@ will be saved to a local directory. After training is done, the user can
 synchronise the logs with an online MLflow server from a machine with
 internet access.
 
+.. graphviz::
+   :align: center
+   :caption: Online and offline MLflow tracking.
+
+   digraph mlflow {
+     rankdir=LR;
+     node [width=1.6];
+
+     train [label="training run\n(compute node)", fillcolor="#d6e6f7", penwidth=1.6];
+     server [label="MLflow server", fillcolor="#e8f3e8", color="#4f8a4f"];
+     local [label="local MLflow files\nsystem.output.logs.mlflow", shape=folder, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     sync [label="anemoi-training\nmlflow sync"];
+
+     train -> server [label="online:\ntracking_uri"];
+     train -> local [label="offline: true"];
+     local -> sync [label="later, from a node\nwith access to the server"];
+     sync -> server;
+   }
+
 To enable this functionality, the `mlflow-export-import
 <https://github.com/mlflow/mlflow-export-import>`_ package needs to be
 manually installed:

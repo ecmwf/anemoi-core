@@ -177,6 +177,32 @@ The five built-in tasks are:
 
 For the full API reference, see :doc:`../modules/tasks`.
 
+The single-step tasks load these time steps (the ``Forecaster`` is shown
+in its section above):
+
+.. graphviz::
+   :align: center
+   :caption: Inputs and targets of the single-step tasks. Which *datasets* are inputs and which are predicted is set by the model encoders and decoders.
+
+   digraph tasks_io {
+     grid [shape=plain, style=solid, color=white, fillcolor=white, label=<
+       <table border="0" cellborder="1" cellspacing="3" cellpadding="6" color="#bbbbbb">
+         <tr><td border="0"></td>
+           <td border="0"><b>t</b></td><td border="0"><b>t+1h</b></td><td border="0"><b>t+2h</b></td>
+           <td border="0"><b>...</b></td><td border="0"><b>t+5h</b></td><td border="0"><b>t+6h</b></td></tr>
+         <tr><td border="0" align="right">TemporalDownscaler<br/><font point-size="9">input_timestep: 6H, output_timestep: 1H</font></td>
+           <td width="60" bgcolor="#fff8e1">input</td><td width="60" bgcolor="#fbe9e7">target</td><td width="60" bgcolor="#fbe9e7">target</td>
+           <td width="60" bgcolor="#fbe9e7">...</td><td width="60" bgcolor="#fbe9e7">target</td><td width="60" bgcolor="#fff8e1">input</td></tr>
+         <tr><td border="0" align="right">SpatialDownscaler<br/><font point-size="9">offsets: ["0H"]</font></td>
+           <td width="60" bgcolor="#fff8e1">input<br/><font point-size="8">low-res</font><br/>+ target<br/><font point-size="8">high-res</font></td>
+           <td border="0"></td><td border="0"></td><td border="0"></td><td border="0"></td><td border="0"></td></tr>
+         <tr><td border="0" align="right">Autoencoder</td>
+           <td width="60" bgcolor="#fff8e1">input<br/>= target</td>
+           <td border="0"></td><td border="0"></td><td border="0"></td><td border="0"></td><td border="0"></td></tr>
+       </table>
+     >];
+   }
+
 ************************
  Writing a custom task
 ************************

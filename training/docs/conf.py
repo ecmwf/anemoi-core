@@ -84,6 +84,7 @@ extensions = [
     "sphinx_rtd_theme",
     "nbsphinx",
     "sphinx.ext.graphviz",
+    "matplotlib.sphinxext.plot_directive",
     "sphinx.ext.intersphinx",
     "sphinx.ext.autodoc",
     "sphinx.ext.napoleon",
@@ -161,6 +162,15 @@ todo_include_todos = not read_the_docs_build
 # every diagram the same look, so individual ``.. graphviz::`` blocks only
 # describe structure.
 graphviz_output_format = "svg"
+
+# Plots (``.. plot:: <script>.py``) are scripts in ``_plots/`` that call the
+# package code, so a figure changes when the code it shows changes.
+plot_basedir = str(Path(__file__).parent / "_plots")
+plot_formats = ["svg"]
+plot_html_show_formats = False
+plot_html_show_source_link = False
+plot_include_source = False
+plot_rcparams = {"savefig.bbox": "tight", "savefig.transparent": True}
 graphviz_dot_args = [
     "-Gfontname=Helvetica",
     "-Gfontsize=11",
