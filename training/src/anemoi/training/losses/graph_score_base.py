@@ -71,6 +71,8 @@ class BaseGraphScoreLoss(BaseLoss):
 
     needs_graph_data: bool = True
     uses_edge_tensors: bool = False
+    # Smallest number of ensemble members the score is defined for.
+    min_ensemble_size: int = 2
     graph: GraphScoreGraph | None
 
     def __init__(
@@ -271,7 +273,10 @@ class BaseGraphScoreLoss(BaseLoss):
     ) -> tuple[torch.Tensor, bool]:
         layout = layout.normalized(y_pred_ens.ndim)
         self._validate_input_shapes(y_pred_ens, y_target, layout)
-        assert y_pred_ens.shape[layout.axis(TensorDim.ENSEMBLE_DIM)] > 1, "Ensemble size must be greater than 1."
+        ensemble_size = y_pred_ens.shape[layout.axis(TensorDim.ENSEMBLE_DIM)]
+        assert ensemble_size >= self.min_ensemble_size, (
+            f"{self.__class__.__name__} needs at least {self.min_ensemble_size} ensemble members, got {ensemble_size}."
+        )
 
         is_sharded = grid_shard_slice is not None
         is_model_sharded = self.graph is not None and is_sharded

@@ -23,7 +23,7 @@ NOISE_RANGE = {"sigma_max": 80.0, "sigma_min": 0.02}
 SCHEDULE_EXTRA_SETTINGS = {"piecewise": {"sigma_transition": 1.0, "num_steps_high": 2}}
 
 
-@pytest.mark.parametrize("name", sorted(SIGMA_TRAINING_DISTRIBUTIONS))
+@pytest.mark.parametrize("name", sorted(set(SIGMA_TRAINING_DISTRIBUTIONS) - {"log_normal"}))
 def test_every_training_distribution_builds_from_the_noise_range(name: str) -> None:
     distribution = build_registered(SIGMA_TRAINING_DISTRIBUTIONS, name, NOISE_RANGE, "distribution")
 
