@@ -94,6 +94,7 @@ class WeightsOnlyLoader(LoadingStrategy):
             Context with weights loaded.
         """
         self._apply_corrections(context)
+        self._check_node_coordinates(context)
 
         state_dict = self._extract_state_dict(context)
 
@@ -256,6 +257,7 @@ class TransferLearningLoader(LoadingStrategy):
         from anemoi.training.checkpoint.loading.utils import filter_state_dict
 
         self._apply_corrections(context)
+        self._check_node_coordinates(context)
 
         source_state = self._extract_state_dict(context)
         target_state = context.model.state_dict()
