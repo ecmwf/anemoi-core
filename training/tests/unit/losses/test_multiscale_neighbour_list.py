@@ -22,6 +22,7 @@ from torch_geometric.data import HeteroData
 
 from anemoi.graphs.builders import build_node_to_node_projection_subgraph
 from anemoi.graphs.projection_helpers import DEFAULT_EDGE_WEIGHT_ATTRIBUTE
+from anemoi.graphs.utils import FORCE_CPU_ENV_VAR
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources.gridded import GriddedSource
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
@@ -118,6 +119,17 @@ def _file_config(graph: HeteroData, num_neighbours: int, path: Path) -> dict:
     return {"loss_matrices_path": str(path), "loss_matrices": [*files, None]}
 
 
+@pytest.fixture
+def graphs_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build the comparison matrices with the CPU search, as the neighbour table is.
+
+    The octahedral grid has many points at exactly the same distance from a node. The CPU and GPU
+    searches pick different ones among those, so both sides of a comparison must use the same search.
+    """
+    monkeypatch.setenv(FORCE_CPU_ENV_VAR, "1")
+
+
+@pytest.mark.usefixtures("graphs_on_cpu")
 def test_neighbour_list_gives_the_scales_of_the_smoothing_matrices(tmp_path: Path) -> None:
     graph = octahedral_graph(6)
     neighbour_list = _wrapper(graph, {"num_nearest_neighbours": 16, "sigmas": list(SIGMAS)})
@@ -137,6 +149,7 @@ def test_neighbour_list_gives_the_scales_of_the_smoothing_matrices(tmp_path: Pat
         torch.testing.assert_close(target_a, target_b, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.usefixtures("graphs_on_cpu")
 def test_neighbour_list_ignores_nan_targets_as_the_smoothing_matrices_do(tmp_path: Path) -> None:
     """With NaN targets both modes give the same loss and gradient, which is 0 where the target is missing."""
     graph = octahedral_graph(6)

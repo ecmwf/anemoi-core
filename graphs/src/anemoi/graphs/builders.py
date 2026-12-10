@@ -67,8 +67,10 @@ def build_neighbour_table(
 ) -> torch.Tensor:
     """Table of the K nearest data nodes of every data node, the node itself included.
 
-    Uses the search of :class:`~anemoi.graphs.edges.KNNEdges`, so the result matches the edges it
-    would build, but runs it block by block into an ``(N, K)`` table instead of a full edge index.
+    Uses the search of :class:`~anemoi.graphs.edges.KNNEdges` on the CPU, block by block, into an
+    ``(N, K)`` table in place of a full edge index. The table holds the same neighbours as the edges
+    ``KNNEdges`` builds on the CPU. On a GPU, ``KNNEdges`` may pick other nodes among those at exactly
+    the same distance as the K-th neighbour.
 
     Parameters
     ----------
