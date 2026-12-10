@@ -36,6 +36,10 @@ class GraphLaplacianSmoothnessLoss(BaseGraphScoreLoss):
     missing values do not mask anything. Self-edges are removed before row
     normalisation, so the closed KNN neighbourhood used by the graph scores can
     be reused unchanged.
+
+    With ``ignore_nans`` missing prediction values are left out of the
+    neighbourhoods, with the weights normalised again over the neighbours that
+    are present, and nodes whose own value is missing do not count.
     """
 
     min_ensemble_size: int = 1
@@ -98,7 +102,24 @@ class GraphLaplacianSmoothnessLoss(BaseGraphScoreLoss):
         assert source_index is None
         assert destination_index is None
         assert edge_weights is None
-        # Total edge weight arriving at each node: 1 everywhere when the rows are normalised.
-        row_weight = csr_matmul(matrix, y_pred_ens.new_ones(matrix.shape[1], 1))
-        laplacian = row_weight * y_pred_ens - csr_matmul(matrix, y_pred_ens)
-        return laplacian.square().mean(dim=2)
+        if not self.ignore_nans:
+            # Total edge weight arriving at each node: 1 everywhere when the rows are normalised.
+            row_weight = csr_matmul(matrix, y_pred_ens.new_ones(matrix.shape[1], 1))
+            laplacian = row_weight * y_pred_ens - csr_matmul(matrix, y_pred_ens)
+            return laplacian.square().mean(dim=2)
+
+        # Missing values are set to zero and left out of every neighbourhood; the weights are
+        # worked out again over the neighbours that are present. A node is dropped (NaN, which the
+        # base class turns into zero) when its own value is missing in any member or none of its
+        # neighbours is present. The values stay finite throughout, so the gradient does too.
+        valid = torch.isfinite(y_pred_ens)
+        values = torch.where(valid, y_pred_ens, torch.zeros_like(y_pred_ens))
+        valid_weight = csr_matmul(matrix, valid.to(dtype=values.dtype))
+        neighbour_sum = csr_matmul(matrix, values)
+        if self.row_normalize:
+            safe_weight = torch.where(valid_weight > 0, valid_weight, torch.ones_like(valid_weight))
+            laplacian = values - neighbour_sum / safe_weight
+        else:
+            laplacian = valid_weight * values - neighbour_sum
+        score = laplacian.square().masked_fill(~valid | (valid_weight <= 0), torch.nan)
+        return score.mean(dim=2)

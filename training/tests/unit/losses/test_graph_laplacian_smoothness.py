@@ -120,6 +120,79 @@ def test_laplacian_smoothness_does_not_read_the_target(graph_data: HeteroData) -
     torch.testing.assert_close(gradients[0], gradients[1])
 
 
+def _reference_score_with_nans(pred: torch.Tensor, graph: HeteroData, row_normalize: bool) -> torch.Tensor:
+    """Laplacian over the neighbours present, point by point; NaN where a node does not count."""
+    store = graph["data", "to", "data"]
+    src, dst = store.edge_index
+    weights = store.weight.to(pred.dtype)
+    keep = src != dst
+    src, dst, weights = src[keep], dst[keep], weights[keep]
+    batch, time, members, nodes, variables = pred.shape
+    score = torch.full_like(pred, torch.nan)
+    for b in range(batch):
+        for t in range(time):
+            for e in range(members):
+                for v in range(variables):
+                    field = pred[b, t, e, :, v]
+                    for node in range(nodes):
+                        rows = dst == node
+                        node_weights = weights[rows]
+                        if row_normalize:
+                            node_weights = node_weights / node_weights.sum()
+                        neighbours = field[src[rows]]
+                        present = torch.isfinite(neighbours)
+                        if not torch.isfinite(field[node]) or not present.any():
+                            continue
+                        node_weights = node_weights[present]
+                        if row_normalize:
+                            node_weights = node_weights / node_weights.sum()
+                        laplacian = (node_weights * (field[node] - neighbours[present])).sum()
+                        score[b, t, e, node, v] = laplacian.square()
+    return score.mean(dim=2)
+
+
+@pytest.mark.parametrize("row_normalize", [True, False])
+def test_laplacian_smoothness_leaves_out_missing_predictions(graph_data: HeteroData, row_normalize: bool) -> None:
+    pred, target = _inputs(ensemble_size=2)
+    # Node 1 is missing in one member, so nodes 0 and 2 lose a neighbour and node 1 drops out. Node 2
+    # is missing in every member of the second sample, which also leaves node 3 with no neighbour.
+    pred[0, 0, 0, 1, 0] = torch.nan
+    pred[1, :, :, 2, 2] = torch.nan
+    actual_pred = pred.clone().requires_grad_()
+    reference_pred = pred.clone().requires_grad_()
+    loss = GraphLaplacianSmoothnessLoss(
+        loss_graph=_loss_graph(row_normalize),
+        graph_data=graph_data,
+        ignore_nans=True,
+    )
+
+    actual = loss(_view(actual_pred), _view(target), squash=False)
+    actual.sum().backward()
+    reference = _reference_score_with_nans(reference_pred, graph_data, row_normalize)
+    expected = torch.nan_to_num(reference, nan=0.0).sum(dim=(1, 2)).mean(dim=0)
+    expected.sum().backward()
+
+    torch.testing.assert_close(actual, expected)
+    assert torch.isfinite(actual_pred.grad).all()
+    torch.testing.assert_close(actual_pred.grad, torch.nan_to_num(reference_pred.grad, nan=0.0))
+
+
+def test_laplacian_smoothness_matches_plain_path_without_missing_values(graph_data: HeteroData) -> None:
+    pred, target = _inputs(ensemble_size=2)
+    plain = GraphLaplacianSmoothnessLoss(loss_graph=_loss_graph(True), graph_data=graph_data)
+    masked = GraphLaplacianSmoothnessLoss(loss_graph=_loss_graph(True), graph_data=graph_data, ignore_nans=True)
+
+    torch.testing.assert_close(masked(_view(pred), _view(target)), plain(_view(pred), _view(target)))
+
+
+def test_laplacian_smoothness_is_nan_for_missing_predictions_without_ignore_nans(graph_data: HeteroData) -> None:
+    pred, target = _inputs(ensemble_size=2)
+    pred[0, 0, 0, 1, 0] = torch.nan
+    loss = GraphLaplacianSmoothnessLoss(loss_graph=_loss_graph(True), graph_data=graph_data)
+
+    assert torch.isnan(loss(_view(pred), _view(target)))
+
+
 def test_laplacian_smoothness_ignores_self_edges(graph_data: HeteroData) -> None:
     store = graph_data["data", "to", "data"]
     keep = store.edge_index[0] != store.edge_index[1]

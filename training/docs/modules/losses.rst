@@ -707,7 +707,9 @@ mean of its neighbours. Like the edge scores, it removes self-edges before row
 normalization.
 
 The penalty reads only the prediction: the target, and its missing values, do
-not enter it. It accepts deterministic and ensemble forecasts, and it works on
+not enter it. With ``ignore_nans: true``, missing prediction values are left
+out of each neighbourhood, the weights are re-normalized over the neighbours
+that are present, and nodes whose own value is missing do not count. It accepts deterministic and ensemble forecasts, and it works on
 grid-sharded models the same way as the graph scores. Since the Laplacian of a
 feature of size ``L`` on a grid of spacing ``h`` scales like ``(h / L)^2``, the
 penalty falls mostly on grid-scale noise, but it also damps sharp real features
