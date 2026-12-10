@@ -70,7 +70,7 @@ def test_find_reference_returns_newest_run_in_history(monkeypatch: pytest.Monkey
     monkeypatch.setattr(benchmark_server, "_is_commit_in_project", lambda commit: commit.startswith("in-branch"))
     client = FakeClient(runs)
 
-    run = find_mlflow_reference_run(client, "anemoi-benchmarks", "lam")
+    run = find_mlflow_reference_run(client, "anemoi-core benchmark test", "lam")
 
     assert run.info.run_id == "mid"
     filter_string = client.search_kwargs["filter_string"]
@@ -80,14 +80,14 @@ def test_find_reference_returns_newest_run_in_history(monkeypatch: pytest.Monkey
 
 
 def test_find_reference_without_runs_returns_none() -> None:
-    assert find_mlflow_reference_run(FakeClient([]), "anemoi-benchmarks", "lam") is None
-    assert find_mlflow_reference_run(FakeClient(has_experiment=False), "anemoi-benchmarks", "lam") is None
+    assert find_mlflow_reference_run(FakeClient([]), "anemoi-core benchmark test", "lam") is None
+    assert find_mlflow_reference_run(FakeClient(has_experiment=False), "anemoi-core benchmark test", "lam") is None
 
 
 def test_find_reference_without_shared_commit_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(benchmark_server, "_is_commit_in_project", lambda _commit: False)
     with pytest.raises(RuntimeError, match="merging 'main'"):
-        find_mlflow_reference_run(FakeClient([_run("a", "abc", 1)]), "anemoi-benchmarks", "lam")
+        find_mlflow_reference_run(FakeClient([_run("a", "abc", 1)]), "anemoi-core benchmark test", "lam")
 
 
 def test_log_and_read_back_reference_values(monkeypatch: pytest.MonkeyPatch) -> None:

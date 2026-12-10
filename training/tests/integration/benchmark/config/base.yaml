@@ -67,5 +67,5 @@ diagnostics:
       enabled: true
       offline: False
       authentication: True
-      experiment_name: 'anemoi-benchmarks'
+      experiment_name: 'anemoi-core benchmark test'
     interval: 1

@@ -784,7 +784,7 @@ sharding. The tests take approximately 40 minutes.
 MLflow runs and reference runs
 ==============================
 
-All benchmark runs go to the MLflow experiment ``anemoi-benchmarks``. The
+All benchmark runs go to the MLflow experiment ``anemoi-core benchmark test``. The
 name of each run is ``benchmark-<test_case>``, for example
 ``benchmark-lam``. After the training, the test adds these items to the
 run:

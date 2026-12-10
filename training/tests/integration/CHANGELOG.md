@@ -65,7 +65,7 @@ Changes to the benchmark tests (`test_benchmark.py`) and their configurations (`
 
 - Benchmark changed: Yes
 - Performance change: No
-- Reason: The benchmarks log their results to the MLflow experiment `anemoi-benchmarks` and compare
+- Reason: The benchmarks log their results to the MLflow experiment `anemoi-core benchmark test` and compare
   with a reference run there, in place of the CSV files on the data server. A run becomes a reference
   run when it passes on main. The reference for a test is the newest reference run whose commit is in
   the history of the branch. The experiment starts empty, thus the tests pass until the first run on main.

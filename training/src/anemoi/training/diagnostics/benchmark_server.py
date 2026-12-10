@@ -32,7 +32,7 @@ MLFLOW_LOG_RETENTION_LIMIT: Final = 60
 MLFLOW_LAST_USED_TAG: Final = "anemoi.last_used_as_reference"
 
 # MLflow experiment which holds the runs of the performance benchmarks.
-MLFLOW_BENCHMARK_EXPERIMENT: Final = "anemoi-benchmarks"
+MLFLOW_BENCHMARK_EXPERIMENT: Final = "anemoi-core benchmark test"
 # Prefix of the metrics which hold the benchmark results of a run (e.g. "benchmark/peakMemoryMB").
 MLFLOW_BENCHMARK_METRIC_PREFIX: Final = "benchmark/"
 # Run tags which identify a benchmark run.
