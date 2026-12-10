@@ -2,154 +2,191 @@
  Overview
 ##########
 
-Anemoi Training is a comprehensive framework designed for developing and
-training machine learning models for weather forecasting. It is part of
-the larger Anemoi ecosystem, which aims to provide a complete toolkit
-for data-driven weather prediction. This overview will introduce you to
-the key features and components of Anemoi Training, helping both users
-and developers understand its capabilities and structure.
+*Anemoi Training* trains machine-learning models for weather and climate
+forecasting. It takes a dataset prepared with :ref:`anemoi-datasets
+<anemoi-datasets:index-page>`, a model architecture from
+:ref:`anemoi-models <anemoi-models:index-page>` and a graph from
+:ref:`anemoi-graphs <anemoi-graphs:index-page>`, and produces a
+checkpoint that :ref:`anemoi-inference <anemoi-inference:index-page>` can
+run. Every part of a run is described by a YAML configuration, so most
+experiments need no code changes.
+
+*************************
+ Place in the ecosystem
+*************************
+
+.. graphviz::
+   :align: center
+   :caption: Where anemoi-training sits in the Anemoi workflow.
+
+   digraph ecosystem {
+     rankdir=LR;
+     node [width=1.6];
+
+     datasets [label="anemoi-datasets\n(Zarr dataset)"];
+     graphs   [label="anemoi-graphs\n(graph .pt, or built\non the fly)"];
+     models   [label="anemoi-models\n(architectures,\npre/post-processors)"];
+     training [label="anemoi-training", fillcolor="#d6e6f7", penwidth=1.6];
+     tracking [label="MLflow / W&B\n(experiment tracking)", fillcolor="#f4f4f4", color="#999999"];
+     ckpt     [label="checkpoint\n(inference-ready)", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     inference [label="anemoi-inference"];
+
+     datasets -> training [label="system.input.dataset"];
+     graphs   -> training [label="system.input.graph"];
+     models   -> training [label="model: config"];
+     training -> ckpt;
+     ckpt     -> inference;
+     training -> tracking [style=dashed, label="metrics,\nplots"];
+   }
+
+*****************
+ How a run works
+*****************
+
+``anemoi-training train`` composes the configuration with Hydra,
+validates it with Pydantic and hands it to the ``AnemoiTrainer``. The
+trainer builds the components below from the config and passes them to a
+PyTorch Lightning ``Trainer``.
+
+.. graphviz::
+   :align: center
+   :caption: Components built by ``AnemoiTrainer`` and the config section each one comes from.
+
+   digraph run {
+     rankdir=LR;
+     node [width=1.7];
+     compound=true;
+
+     cfg     [label="YAML config\n(Hydra + Pydantic)", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     trainer [label="AnemoiTrainer", fillcolor="#d6e6f7", penwidth=1.6];
+
+     task  [label="Task\ntask:"];
+     data  [label="DataModule\ndata:, dataloader:"];
+     strat [label="Strategy\ntraining.strategy"];
+     cbs   [label="Callbacks, loggers\ndiagnostics:"];
+     ckpt  [label="Checkpoint pipeline\ntraining.checkpoint\n(optional)", fillcolor="#f4f4f4", color="#999999"];
+
+     subgraph cluster_method {
+       label="Training method (LightningModule)\ntraining.method"; fontsize=10;
+       color="#4a78a8"; style="rounded"; margin=10;
+       model [label="AnemoiModelInterface\nmodel:, graph:"];
+       loss  [label="Losses, metrics, scalers\ntraining.training_loss, ..."];
+     }
+
+     fit [label="Lightning\nTrainer.fit()", fillcolor="#e8f3e8", color="#4f8a4f"];
+
+     cfg -> trainer;
+     trainer -> task; trainer -> data; trainer -> strat; trainer -> cbs;
+     trainer -> model [lhead=cluster_method];
+     task -> data [style=dashed, label="time offsets"];
+     task -> model [lhead=cluster_method, style=dashed, label="inputs/targets,\nrollout"];
+     ckpt -> model [lhead=cluster_method, style=dashed, label="weights"];
+     model -> fit [ltail=cluster_method];
+     data -> fit; strat -> fit; cbs -> fit;
+   }
+
+Four ideas separate the main choices of an experiment. Each one is a
+separate config group, so you can change one without touching the others:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 32 50
+
+   -  -  Concept
+      -  Config
+      -  Decides
+   -  -  **Task**
+      -  ``task:`` (``config/task/``)
+      -  *What* is learned: which time steps are inputs and which are
+         targets, and whether the model is rolled out. Examples are
+         ``Forecaster``, ``OffsetForecaster``, ``TemporalDownscaler``,
+         ``SpatialDownscaler`` and ``Autoencoder``. See
+         :doc:`../user-guide/tasks`.
+   -  -  **Training method**
+      -  ``training.method``
+      -  *How* the model is trained: ``SingleTraining``
+         (deterministic), ``EnsembleTraining`` (CRPS-type losses over
+         ensemble members) or ``TransportTraining`` (diffusion and flow
+         matching). See :doc:`../user-guide/training-methods`.
+   -  -  **Model**
+      -  ``model:``, ``graph:``
+      -  The architecture: GNN, graph transformer, transformer,
+         hierarchical or point-wise models, and the graph they operate
+         on. See :doc:`../user-guide/models`.
+   -  -  **Data**
+      -  ``data:``, ``dataloader:``
+      -  One or more datasets, how variables are routed (prognostic,
+         forcing, diagnostic), normalisation and the sample periods. See
+         :doc:`../user-guide/training` and
+         :doc:`../user-guide/multi-datasets`.
 
 **************
- Key Features
+ Key features
 **************
 
-1. Flexible Model Architectures
-===============================
+-  **Configurable training pipeline**: Hydra config groups, validated
+   with Pydantic before a run starts (:doc:`../user-guide/configuring`).
 
-Anemoi Training supports multiple model architectures, including:
+-  **Several tasks and training methods**: deterministic and ensemble
+   forecasting, diffusion and flow matching, temporal and spatial
+   downscaling, and autoencoders.
 
--  Graph Neural Networks (GNNs)
--  Graph Transformers
--  Transformers
+-  **Multiple datasets and domains**: train on several datasets at once,
+   for example a global and a limited-area dataset, or observations and
+   gridded data (:doc:`../user-guide/multi-datasets`,
+   :doc:`../user-guide/multi-domain-training`).
 
-This flexibility allows researchers and practitioners to experiment with
-different approaches and select the most suitable architecture for their
-specific forecasting tasks.
+-  **Flexible losses**: a library of losses with per-variable,
+   per-node and per-level scalers, combined, multiscale and spectral
+   losses (:doc:`../modules/losses`).
 
-2. Configurable Training Pipeline
-=================================
+-  **Scaling out**: data parallelism, model sharding across GPUs
+   (``system.hardware.num_gpus_per_model``) and ensemble parallelism
+   (:doc:`../user-guide/distributed`).
 
-The framework uses a YAML-based configuration system, enabling users to
-adjust various aspects of the training process without modifying the
-underlying code. This includes:
+-  **Checkpoint pipeline**: resume, fork, warm start, transfer learning
+   and freezing, all configured under ``training.checkpoint``
+   (:ref:`checkpoint_pipeline_configuration`).
 
--  Data preprocessing and normalization
--  Model hyperparameters
--  Training settings (e.g., learning rate, batch size)
--  Hardware utilization
+-  **Experiment tracking and diagnostics**: MLflow (including offline
+   runs that are synced later), Weights & Biases, plotting callbacks and
+   a profiler (:doc:`../user-guide/tracking`,
+   :doc:`../user-guide/benchmarking`).
 
-3. Data Handling and Routing
-============================
+*******************
+ Package structure
+*******************
 
-Anemoi Training integrates seamlessly with the Anemoi Datasets module,
-providing efficient data loading and preprocessing capabilities. It
-offers:
+The main sub-packages of ``anemoi.training``:
 
--  Support for various meteorological variables
--  Customizable data routing for input/output variables
--  Multiple normalization strategies
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
 
-4. Experiment Tracking
-======================
-
-The framework includes built-in support for experiment tracking in
-existing tools like MlFlow, allowing users to:
-
--  Monitor training progress in real-time
--  Compare different runs and model configurations
--  Log metrics, hyperparameters, and model artifacts
-
-Anemoi Training is compatible with popular tracking tools like MLflow,
-making it easier to manage and analyze your experiments.
-
-5. Distributed Training
-=======================
-
-To accelerate model development and handle large-scale datasets, Anemoi
-Training supports distributed training across multiple GPUs and nodes.
-This feature enables:
-
--  Data parallelism for improved training speed
--  Efficient resource utilization on high-performance computing systems
-
-6. Advanced Training Techniques
-===============================
-
-The framework incorporates several advanced training techniques to
-enhance model performance:
-
--  Rollout training for improved long-term forecasting
--  Customizable loss function scaling
--  Flexible learning rate scheduling
-
-7. Debugging and Troubleshooting
-================================
-
-Anemoi Training provides tools and configurations to help users identify
-and resolve issues during the training process, including:
-
--  Debug configurations for quick error identification
--  Guidance on isolating and addressing common problems
-
-8. Benchmarking and HPC Profiling
-=================================
-
-Anemoi Training offers tools and configurations to support benchmarking
-and High-Performance Computing (HPC) profiling, allowing users to
-optimize training performance. This includes:
-
--  Benchmarking configurations for evaluating training efficiency across
-   different hardware setups.
--  Profiling tools for monitoring resource utilization (CPU, GPU,
-   memory) and identifying performance bottlenecks.
-
-**************************
- Components and Structure
-**************************
-
-Anemoi Training is organized into several key modules:
-
-1. Data Module
-==============
-
-Handles data loading, preprocessing, and routing. It interfaces with
-Anemoi Datasets to ensure efficient data management.
-
-2. Training Module
-==================
-
-Orchestrates the training process, including loss calculation,
-optimization, and learning rate scheduling.
-
-3. Loss Module
-==============
-
-Implements various loss functions and manages the model's optimisation.
-
-4. Diagnostics Module
-=====================
-
-Manages experiment tracking, metric logging, and visualization of
-training progress.
-
-5. Strategy Module
-==================
-
-Implements training strategies, including distributed training and
-advanced techniques.
-
-***********************************
- Integration with Anemoi Ecosystem
-***********************************
-
-Anemoi Training is designed to work seamlessly with other components of
-the Anemoi ecosystem:
-
--  Anemoi Datasets: Provides preprocessed data for training
--  Anemoi Graphs: Defines the structure for graph-based models
--  Anemoi Models: Offers pre-defined model architectures
--  Anemoi Registry: Stores and manages trained models
--  Anemoi Inference: Enables operational use of trained models
-
-This integration ensures a smooth workflow from data preparation to
-model deployment in operational settings.
+   -  -  Sub-package
+      -  Contents
+   -  -  ``commands``
+      -  The ``anemoi-training`` command line (``train``, ``config``,
+         ``checkpoint``, ``mlflow``, ``profile``, ``evaluate``).
+   -  -  ``config``
+      -  The default YAML configuration groups.
+   -  -  ``schemas``
+      -  Pydantic schemas that validate the configuration.
+   -  -  ``train``
+      -  ``AnemoiTrainer`` and the training methods (Lightning modules).
+   -  -  ``tasks``
+      -  Task definitions (input/target time steps, rollout).
+   -  -  ``data``
+      -  Data module, dataset readers, samplers and loading policies.
+   -  -  ``losses``
+      -  Loss functions, scalers and loss utilities.
+   -  -  ``optimizers``
+      -  Optimisers that are not part of PyTorch, for example AdEMAMix.
+   -  -  ``distributed``
+      -  Lightning strategies and process groups for model, reader and
+         ensemble parallelism.
+   -  -  ``checkpoint``
+      -  The checkpoint pipeline: sources, loading strategies, modifiers.
+   -  -  ``diagnostics``
+      -  Callbacks (plots, checkpoints, provenance), loggers and
+         profilers.

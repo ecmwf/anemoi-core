@@ -14,28 +14,27 @@ ECMWF provides a dataset of ERA5 reanalysis data on a O96 `octahedral
 reduced Gaussian grid
 <https://confluence.ecmwf.int/display/FCST/Introducing+the+octahedral+reduced+Gaussian+grid>`__,
 which has a resolution of approximately 1°. The dataset provides
-6-hourly data for the period from 1979 to 2023. The list of variable is
+6-hourly data for the period from 1979 to 2023. The list of variables is
 provided below.
 
 The dataset contains data from the `Copernicus Climate Data Store
 <https://cds.climate.copernicus.eu>`__ and is available under the
 `CC-BY-4.0 license <https://creativecommons.org/licenses/by/4.0/>`__.
 
-The dataset can be download from
+The dataset can be downloaded from
 https://data.ecmwf.int/anemoi-datasets/era5-o96-1979-2023-6h-v8.zarr.
 
 *************************
  Downloading the dataset
 *************************
 
-To download the dataset, you can use the `anemoi-datasets` :ref:`copy
-<anemoi-datasets:copy_command>` command. You will need version
-``0.5.22`` of the package or above.
+To download the dataset, you can use the ``anemoi-datasets`` :ref:`copy
+<anemoi-datasets:copy_command>` command. The ``anemoi-datasets`` version
+installed with anemoi-training already supports it:
 
-.. code::
+.. code:: bash
 
-   % pip install "anemoi-datasets>=0.5.22"
-   % anemoi-datasets copy \
+   anemoi-datasets copy \
        https://data.ecmwf.int/anemoi-datasets/era5-o96-1979-2023-6h-v8.zarr \
        era5-o96-1979-2023-6h-v8.zarr
 
@@ -150,7 +149,7 @@ Each of the variables above are named in the dataset as
 
    -  -  tcw
       -  Total column water
-      -  m
+      -  kg/m²
 
    -  -  tp
       -  Total precipitation (6h accumulation)
@@ -204,4 +203,21 @@ Each of the variables above are named in the dataset as
       -  .
 
 For more information on the forcing variables, see the :ref:`forcings
-<anemoi-datasets:forcing_variables>` in the `anemoi-datasets` package.
+<anemoi-datasets:forcing_variables>` in the ``anemoi-datasets`` package.
+
+***************************
+ Using it to train a model
+***************************
+
+Point ``system.input.dataset`` at the downloaded copy, for example in
+your top-level config:
+
+.. code:: yaml
+
+   system:
+     input:
+       dataset: /path/to/era5-o96-1979-2023-6h-v8.zarr
+
+The default dataloader configuration trains on the dataset up to 2020 and
+validates on 2021, which are within the period covered by the
+dataset.

@@ -48,8 +48,8 @@ integration options:
 
 All preset configs are activated by adding ``- optimization: default``
 to the defaults list of a training config, which is the case for all
-built-in training configs (``default``, ``autoencoder``, ``ensemble``,
-etc.).
+built-in training configs (``single``, ``ensemble``, ``downscaling``,
+``lam``, ``multi``, ``stretched``, ``transport_settings``).
 
 **************************
  Configuring an Optimizer

@@ -1,8 +1,8 @@
 .. _checkpoint_integration:
 
-#################################
+#######################################
  Checkpoint Pipeline (Developer Guide)
-#################################
+#######################################
 
 This is the **developer-level companion** to
 :ref:`checkpoint_pipeline_configuration`. The configuration guide tells you how
@@ -17,17 +17,29 @@ If you just want to configure a run, you do not need this page — start with
    :local:
    :depth: 2
 
-***************
+*****************
  The big picture
-***************
+*****************
 
 A checkpoint load is a small **assembly line** of *stages*. Each stage receives
 a shared :class:`CheckpointContext`, changes it, and passes it on:
 
-.. code:: text
+.. graphviz::
+   :align: center
+   :caption: A ``CheckpointContext`` passing through the pipeline stages.
 
-   CheckpointContext  ──▶  source  ──▶  loading  ──▶  modifier(s)  ──▶  CheckpointContext
-   (model in)              (fetch)      (apply)        (adjust)         (model out)
+   digraph chain {
+     rankdir=LR;
+     node [width=1.3];
+     cin  [label="CheckpointContext\n(model in)", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     src  [label="source\nfetch"];
+     load [label="loading\napply"];
+     mod  [label="modifier(s)\nadjust"];
+     cout [label="CheckpointContext\n(model out)", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     cin -> src;
+     src -> load [label="checkpoint_path /\ncheckpoint_data"];
+     load -> mod -> cout;
+   }
 
 -  **Sources** put the checkpoint onto the context (``checkpoint_path`` /
    ``checkpoint_data``).
@@ -92,6 +104,10 @@ Fields:
 
    -  -  ``config``
       -  Optional Hydra config, used by stages that read run settings.
+
+   -  -  ``pl_module``
+      -  Optional Lightning training module, set when the load needs the full
+         Lightning context (e.g. resuming training).
 
 PipelineStage
 =============
@@ -306,7 +322,7 @@ Format detection
    state_dict = extract_state_dict(data)   # handles the various checkpoint shapes
 
 Checkpoint utilities
-===================
+====================
 
 .. code:: python
 
@@ -344,7 +360,7 @@ want to see what is available:
 
    ComponentCatalog.list_sources()     # ['http', 'local', 'run_id', 's3']
    ComponentCatalog.list_loaders()     # ['cold_start', 'transfer_learning', 'warm_start', 'weights_only']
-   ComponentCatalog.list_modifiers()   # model modifiers
+   ComponentCatalog.list_modifiers()   # ['freezing_modifier_stage']
    ComponentCatalog.get_source_target("local")  # full _target_ path
 
 .. important::
@@ -357,9 +373,9 @@ want to see what is available:
    their base class and ``process`` method, never by catalog membership. You do
    not need to register anything.
 
-******************************
+********************************
  Writing your own stage (recap)
-******************************
+********************************
 
 The configuration guide has a full worked example
 (:ref:`cp_extensibility`). In short:
