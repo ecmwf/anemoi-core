@@ -7,9 +7,13 @@
 # nor does it submit to any jurisdiction.
 #
 
-from typing import Any, Literal, Optional, Union
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal, Optional, Union
 
-from pydantic import ConfigDict, Field, NonNegativeFloat, NonNegativeInt, model_validator
+from pydantic import ConfigDict, Discriminator, Field, NonNegativeFloat, NonNegativeInt, Tag, model_validator
+
+from anemoi.models.layers.stage_layout import StageLayout
+from anemoi.utils.schemas import BaseModel
 
 from .common_components import (
     GNNModelComponent,
@@ -18,6 +22,12 @@ from .common_components import (
     RotaryEmbeddingsSchema,
     TransformerModelComponent,
     check_neighbourhood_attention,
+)
+from .processor import (
+    GNNProcessorSchema,
+    GraphTransformerProcessorSchema,
+    PointWiseMLPProcessorSchema,
+    TransformerProcessorSchema,
 )
 
 ComputePrecision = Literal["autocast", "float64", "float32", "bfloat16", "float16"]
@@ -109,3 +119,91 @@ class PointWiseBackwardMapperSchema(PointWiseMapperComponent):
     "Initialise the data extractor with zeros. Default to False."
     data_extractor_precision: ComputePrecision = Field(default="autocast")
     "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
+
+
+DecoderProcessorSchemas = Annotated[
+    Union[
+        GNNProcessorSchema,
+        GraphTransformerProcessorSchema,
+        TransformerProcessorSchema,
+        PointWiseMLPProcessorSchema,
+    ],
+    Field(discriminator="target_"),
+]
+
+
+DecoderStageMapperSchemas = Annotated[
+    Union[
+        GNNDecoderSchema,
+        GraphTransformerDecoderSchema,
+        TransformerDecoderSchema,
+        PointWiseBackwardMapperSchema,
+    ],
+    Field(discriminator="target_"),
+]
+
+
+class ProcessorStageSchema(BaseModel):
+    """A stage that runs a processor on the nodes the features are on."""
+
+    processor: DecoderProcessorSchemas
+    """The processor. Its ``num_channels`` must match the width of the features it receives.
+
+    A GNNProcessor or GraphTransformerProcessor needs edges between the nodes it runs on."""
+
+
+class MapperStageSchema(BaseModel):
+    """A stage that maps the features onto another node set, or changes their width on the same nodes."""
+
+    mapper: DecoderStageMapperSchemas
+    """The mapper. A GNN or graph transformer mapper needs edges from the current nodes to ``nodes``, and a
+    PointWiseBackwardMapper keeps the nodes it is given."""
+    nodes: str = Field(..., min_length=1)
+    "A node set of the graph, or ``target`` for the dataset being decoded."
+
+
+def _stage_tag(stage: Any) -> str | None:
+    """Tell a processor stage from a mapper stage by its key, so a bad stage reports the errors of its own kind."""
+    if isinstance(stage, ProcessorStageSchema):
+        return "processor"
+    if isinstance(stage, MapperStageSchema):
+        return "mapper"
+    if isinstance(stage, Mapping):
+        return "processor" if "processor" in stage else "mapper" if "mapper" in stage else None
+    return None
+
+
+DecoderStageSchemas = Annotated[
+    Union[Annotated[ProcessorStageSchema, Tag("processor")], Annotated[MapperStageSchema, Tag("mapper")]],
+    Discriminator(_stage_tag),
+]
+
+
+class StagedBackwardMapperSchema(BaseModel):
+    """Settings for a decoder made of an ordered list of processor and mapper stages."""
+
+    target_: Literal["anemoi.models.layers.mapper.StagedBackwardMapper"] = Field(..., alias="_target_")
+    "The decoder class to create."
+    stages: list[DecoderStageSchemas] = Field(..., min_length=1)
+    """The stages in order. The chain starts on the hidden mesh, must reach ``target`` through a mapper, and
+    stays on the target nodes from then on. A mapper produces the width of the processor after it, or its own
+    ``num_channels`` when a mapper follows. If the last stage is a processor, a LayerNorm and a linear layer turn
+    its features into predictions. ``initialise_data_extractor_zero`` may only be set on the last mapper, where it
+    sets the layer that makes the predictions to zero. The last mapper's ``data_extractor_precision`` also sets the
+    precision that layer runs in."""
+
+    def layout(self) -> StageLayout:
+        """The stages as the layer reads them."""
+        return StageLayout.from_config([stage.model_dump(by_alias=True) for stage in self.stages])
+
+    @model_validator(mode="after")
+    def check_stages(self) -> "StagedBackwardMapperSchema":
+        self.layout()
+        for index, (stage, next_stage) in enumerate(zip(self.stages, self.stages[1:])):
+            if isinstance(stage, ProcessorStageSchema) and isinstance(next_stage, ProcessorStageSchema):
+                if stage.processor.num_channels != next_stage.processor.num_channels:
+                    raise ValueError(
+                        f"Stages {index} and {index + 1} are processors with {stage.processor.num_channels} and "
+                        f"{next_stage.processor.num_channels} channels; a processor keeps the width it is given."
+                    )
+        return self

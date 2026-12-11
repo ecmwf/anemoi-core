@@ -136,8 +136,9 @@ class GraphPlotFn(Protocol):
         Node attribute container from the model.
     node_trainable_tensors : dict[str, Tensor]
         Mapping of node-set name → trainable parameter tensor.
-    edge_trainable_modules : dict[tuple[str, str], Any]
-        Mapping of ``(src, dst)`` → graph mapper module with trainable params.
+    edge_trainable_modules : dict[tuple[str, ...], Any]
+        Mapping of ``(src, dst)`` → graph mapper module with trainable params; the edge sets of the stages
+        of a staged decoder are keyed by ``(src, dst, stage)``.
     **kwargs
         Extra keyword arguments (e.g. ``q_extreme_limit``, ``settings``).
 

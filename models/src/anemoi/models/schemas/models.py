@@ -28,6 +28,7 @@ from .decoder import (
     GNNDecoderSchema,  # noqa: TC001
     GraphTransformerDecoderSchema,  # noqa: TC001
     PointWiseBackwardMapperSchema,  # noqa: TC001
+    StagedBackwardMapperSchema,  # noqa: TC001
     TransformerDecoderSchema,  # noqa: TC001
 )
 from .encoder import (
@@ -220,10 +221,17 @@ class DecodersSchema(BaseModel):
         GraphTransformerDecoderSchema,
         TransformerDecoderSchema,
         PointWiseBackwardMapperSchema,
+        StagedBackwardMapperSchema,
     ] = Field(
         ...,
         discriminator="target_",
     )
+
+    @model_validator(mode="after")
+    def check_staged_node_sets(self) -> "DecodersSchema":
+        if isinstance(self.mapper, StagedBackwardMapperSchema):
+            self.mapper.layout().check_node_sets(self.target_datasets)
+        return self
 
 
 class BaseModelSchema(PydanticBaseModel):
@@ -355,6 +363,12 @@ NoiseInjectorUnion = Annotated[
 class EnsModelSchema(BaseModelSchema):
     noise_injector: NoiseInjectorUnion = Field(...)
     "Noise injection configuration. Use NoOpNoiseInjector to disable, NoiseConditioning for conditioning, or NoiseInjector for direct injection."
+    decoder_noise_injector: Optional[NoiseConditioningSchema] = Field(default=None)
+    """Draw noise separately for each decoder target row.
+
+    Decoders receive the main processor's noise on the hidden mesh and these draws on the target nodes.
+    Decoder layers that use the noise need normalization that accepts conditioning. The main ``noise_injector``
+    must be a ``NoiseConditioning`` with the same ``noise_channels_dim``."""
     condition_on_residual: bool = Field(default=False)
     "Whether to condition the noise injection on the residual connection."
 

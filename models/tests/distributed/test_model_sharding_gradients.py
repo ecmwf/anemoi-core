@@ -77,6 +77,20 @@ MODELS = {
     "edm_tendency_obs_input_only": {"model_class": AnemoiTransportTendModelEncProcDec, "obs_predicted": False},
     # One 'sequential' encoder fuses the grid and the observations, with different input channels, through a node embedder.
     "fused_sequential": {"model_class": AnemoiModelEncProcDec, "obs_predicted": True, "fused": True},
+    # These cases decode in stages (see _big_decoders): with processing on the hidden mesh, output grid and
+    # observation rows, or through a further mesh between the hidden mesh and the target nodes.
+    "big_decoder": {"model_class": AnemoiModelEncProcDec, "obs_predicted": True, "big_decoder": "processors"},
+    "edm_transport_big_decoder": {
+        "model_class": AnemoiTransportModelEncProcDec,
+        "obs_predicted": True,
+        "big_decoder": "processors",
+    },
+    "mesh_decoder": {"model_class": AnemoiModelEncProcDec, "obs_predicted": True, "big_decoder": "mesh"},
+    "edm_transport_mesh_decoder": {
+        "model_class": AnemoiTransportModelEncProcDec,
+        "obs_predicted": True,
+        "big_decoder": "mesh",
+    },
 }
 # Observation rows per input window and in the target window.
 OBS_ROWS = {
@@ -90,6 +104,8 @@ OBS_ROWS = {
 EMPTY_OBS_ROWS = [name for name in OBS_ROWS if name != "observed"]
 # Whole-model tests only: a sharded tabular source supports a single ensemble member.
 ENSEMBLE_MODEL = {"model_class": AnemoiEnsModelEncProcDec, "obs_predicted": True}
+ENSEMBLE_BIG_DECODER_MODEL = {**ENSEMBLE_MODEL, "big_decoder": "processors"}
+ENSEMBLE_MESH_DECODER_MODEL = {**ENSEMBLE_MODEL, "big_decoder": "mesh"}
 # Observation rows (per input window, target) of the two samples of a mixed batch.
 MIXED_BATCHES = {
     "both_observed": (OBS_ROWS["observed"], OBS_ROWS["observed"]),
@@ -116,7 +132,11 @@ def _points_on_sphere(num_points: int, generator: torch.Generator) -> tuple[np.n
 
 
 def _graph_config(
-    grid_latitudes: np.ndarray, grid_longitudes: np.ndarray, max_obs_neighbours: int, with_grid: bool = True
+    grid_latitudes: np.ndarray,
+    grid_longitudes: np.ndarray,
+    max_obs_neighbours: int,
+    with_grid: bool = True,
+    big_decoder: str | None = None,
 ) -> DictConfig:
     edge_attributes = {
         "edge_length": {"_target_": "anemoi.graphs.edges.attributes.EdgeLength", "norm": "unit-std"},
@@ -162,13 +182,29 @@ def _graph_config(
             ],
         },
     )
+    if big_decoder == "processors":
+        # Connect neighbouring grid points for the decoder's output processor.
+        config.edges.append(
+            edges("grid", "grid", {"_target_": "anemoi.graphs.edges.KNNEdges", "num_nearest_neighbours": 4})
+        )
+    if big_decoder == "mesh":
+        # A finer mesh without data between the hidden mesh and the target nodes.
+        config.nodes["mesh"] = {"node_builder": {"_target_": "anemoi.graphs.nodes.TriNodes", "resolution": 2}}
+        for source, target in (("hidden", "mesh"), ("mesh", "mesh"), ("mesh", "grid"), ("mesh", "obs")):
+            config.edges.append(edges(source, target, knn))
     if not with_grid:
         del config.nodes["grid"]
         config.edges = [edge for edge in config.edges if "grid" not in (edge.source_name, edge.target_name)]
     return config
 
 
-def _model_config(model_class: type, obs_predicted: bool, with_grid: bool = True, fused: bool = False) -> DictConfig:
+def _model_config(
+    model_class: type,
+    obs_predicted: bool,
+    with_grid: bool = True,
+    fused: bool = False,
+    big_decoder: str | None = None,
+) -> DictConfig:
     transport = issubclass(model_class, AnemoiTransportModelEncProcDec)
     tendency = issubclass(model_class, AnemoiTransportTendModelEncProcDec)
     ensemble = issubclass(model_class, AnemoiEnsModelEncProcDec)
@@ -289,6 +325,11 @@ def _model_config(model_class: type, obs_predicted: bool, with_grid: bool = True
                 "autocast": False,
             },
         }
+    if ensemble and big_decoder:
+        # Use the main processor's noise on the hidden mesh and draw separate noise for the target rows.
+        config["decoder_noise_injector"] = deepcopy(config["noise_injector"])
+        for decoder in config["decoders"].values():
+            decoder["mapper"]["layer_kernels"] = deepcopy(config["processor"]["layer_kernels"])
     if fused:
         config["encoders"] = {
             "fused": {
@@ -301,6 +342,8 @@ def _model_config(model_class: type, obs_predicted: bool, with_grid: bool = True
                 "mapper": mapper("GraphTransformerForwardMapper", 0, shard_strategy="edges"),
             }
         }
+    if big_decoder:
+        _big_decoders(config, block, channels=8, layout=big_decoder)
     if not obs_predicted:
         del config["decoders"]["obs"]
         del config["bounding"]["datasets"]["obs"]
@@ -310,6 +353,94 @@ def _model_config(model_class: type, obs_predicted: bool, with_grid: bool = True
         del config["node_trainable_parameters"]["grid"]
         config["residual"] = {"datasets": {}}
     return OmegaConf.create(config)
+
+
+def _big_decoders(config: dict, block: dict, channels: int, layout: str) -> None:
+    """Turn both decoders into staged decoders that use fewer channels than the hidden mesh in places.
+
+    With ``layout="processors"``, the grid decoder runs a graph transformer before and after its mapper.
+    Observation rows vary by sample, so their decoder runs an MLP on each row after mapping.
+
+    With ``layout="mesh"``, the grid decoder processes on the hidden mesh, maps onto a finer mesh without data,
+    processes there, maps onto the grid and changes the width with a point-wise mapper. The observation decoder
+    maps onto the finer mesh and from there onto the observations, whose edges are built for each batch.
+
+    The graph transformers use the main processor's normalization settings, and the mappers keep their own, so
+    they can use the transport noise level or the ensemble noise.
+    """
+
+    def narrow(layer_kernels: dict) -> dict:
+        layer_kernels = deepcopy(layer_kernels)
+        layer_kernels["LayerNorm"]["normalized_shape"] = channels
+        return layer_kernels
+
+    grid_mapper, obs_mapper = config["decoders"]["grid"]["mapper"], config["decoders"]["obs"]["mapper"]
+    narrow_processor = {
+        **block,
+        "_target_": "anemoi.models.layers.processor.GraphTransformerProcessor",
+        "num_channels": channels,
+        "layer_kernels": narrow(config["processor"]["layer_kernels"]),
+        "trainable_size": 2,
+        "num_layers": 2,
+    }
+    if layout == "processors":
+        grid_stages = [
+            {"processor": deepcopy(config["processor"])},
+            {"mapper": grid_mapper, "nodes": "target"},
+            {"processor": narrow_processor},
+        ]
+        obs_stages = [
+            {"mapper": obs_mapper, "nodes": "target"},
+            {
+                "processor": {
+                    "_target_": "anemoi.models.layers.processor.PointWiseMLPProcessor",
+                    "num_channels": channels,
+                    "num_layers": 2,
+                    "num_chunks": 1,
+                    "mlp_hidden_ratio": 2,
+                    "cpu_offload": False,
+                    "gradient_checkpointing": False,
+                    # Each pointwise block uses plain LayerNorm and passes in the width of its hidden layer.
+                    "layer_kernels": {
+                        **config["processor"]["layer_kernels"],
+                        "LayerNorm": {"_target_": "torch.nn.LayerNorm"},
+                    },
+                }
+            },
+        ]
+    else:
+        narrow_mapper = {
+            **grid_mapper,
+            "num_channels": channels,
+            "layer_kernels": narrow(grid_mapper["layer_kernels"]),
+            "trainable_size": 0,
+        }
+        grid_stages = [
+            {"processor": deepcopy(config["processor"])},
+            {"mapper": {**deepcopy(grid_mapper), "trainable_size": 1}, "nodes": "mesh"},
+            {"processor": narrow_processor},
+            {"mapper": narrow_mapper, "nodes": "target"},
+            {
+                "mapper": {
+                    "_target_": "anemoi.models.layers.mapper.PointWiseBackwardMapper",
+                    "num_channels": channels,
+                    "cpu_offload": False,
+                    "gradient_checkpointing": False,
+                    "layer_kernels": {**block["layer_kernels"], "LayerNorm": {"_target_": "torch.nn.LayerNorm"}},
+                },
+                "nodes": "target",
+            },
+        ]
+        obs_stages = [
+            {"mapper": {**deepcopy(obs_mapper), "trainable_size": 1}, "nodes": "mesh"},
+            {"mapper": {**obs_mapper, "trainable_size": 0}, "nodes": "target"},
+        ]
+        config["node_trainable_parameters"]["mesh"] = 2
+    for name, stages in (("grid", grid_stages), ("obs", obs_stages)):
+        config["decoders"][name]["mapper"] = {
+            "_target_": "anemoi.models.layers.mapper.StagedBackwardMapper",
+            "stages": stages,
+        }
 
 
 def _data_indices() -> dict[str, IndexCollection]:
@@ -338,19 +469,24 @@ def _statistics() -> dict[str, dict[str, np.ndarray]]:
 
 
 def _build_model(
-    model_class: type, obs_predicted: bool, max_obs_neighbours: int, with_grid: bool = True, fused: bool = False
+    model_class: type,
+    obs_predicted: bool,
+    max_obs_neighbours: int,
+    with_grid: bool = True,
+    fused: bool = False,
+    big_decoder: str | None = None,
 ) -> torch.nn.Module:
     generator = torch.Generator().manual_seed(0)
     latitudes, longitudes = _points_on_sphere(NUM_GRID_POINTS, generator)
     datasets = ["grid", "obs"] if with_grid else ["obs"]
     torch.manual_seed(1)
     static_graph_data, dynamic_graph_config = build_graph(
-        DotDict(_graph_config(latitudes, longitudes, max_obs_neighbours, with_grid)),
+        DotDict(_graph_config(latitudes, longitudes, max_obs_neighbours, with_grid, big_decoder)),
         is_dataset_static={name: name == "grid" for name in datasets},
         hidden_nodes_name="hidden",
     )
     model = model_class(
-        model_config=_model_config(model_class, obs_predicted, with_grid, fused),
+        model_config=_model_config(model_class, obs_predicted, with_grid, fused, big_decoder),
         static_graph_data=static_graph_data,
         dynamic_graph_config=dynamic_graph_config,
         data_indices={name: index for name, index in _data_indices().items() if name in datasets},
@@ -363,6 +499,10 @@ def _build_model(
     if isinstance(model, AnemoiEnsModelEncProcDec):
         # The ensemble model draws its noise in the injector's default float32.
         model.noise_injector.forward = partial(model.noise_injector.forward, noise_dtype=DTYPE)
+        if model.decoder_noise_injector is not None:
+            model.decoder_noise_injector.noise_for_rows = partial(
+                model.decoder_noise_injector.noise_for_rows, noise_dtype=DTYPE
+            )
     return model.to(DTYPE)
 
 
@@ -552,6 +692,7 @@ def _run_whole_model(model: dict, obs_rows: dict, max_obs_neighbours: int) -> tu
         max_obs_neighbours,
         model.get("with_grid", True),
         model.get("fused", False),
+        model.get("big_decoder"),
     )
     outputs = _forward(network, _synthetic_batches(network, **obs_rows), transport, group=None)
     generator = torch.Generator().manual_seed(3)
@@ -580,11 +721,16 @@ def _check_sharded_model(
         max_obs_neighbours,
         model.get("with_grid", True),
         model.get("fused", False),
+        model.get("big_decoder"),
     )
+    if model.get("decoder_noise_std"):
+        reference_model.decoder_noise_injector.noise_std = model["decoder_noise_std"]
     sharded_model = deepcopy(reference_model)
     batches = _synthetic_batches(reference_model, **obs_rows)
 
-    # Reference: the whole batch on one rank, no communication.
+    # Reference: the whole batch on one rank, no communication. Both runs start from the same random state, so a
+    # model that draws noise draws the same values whether or not it is split.
+    torch.manual_seed(4)
     reference_out = _forward(reference_model, batches, transport, group=None)
     generator = torch.Generator().manual_seed(3)
     weights = {
@@ -598,6 +744,7 @@ def _check_sharded_model(
     if keep_batch_sharded:
         batches = {key: _shard_batch(batch, rank, world_size, group) for key, batch in batches.items()}
         rows = {name: _local_rows(source, rank, world_size) for name, source in reference_out.items()}
+    torch.manual_seed(4)
     sharded_out = _forward(sharded_model, batches, transport, group=group)
     _loss(sharded_out, weights, rows).backward()
 
@@ -660,6 +807,31 @@ def test_sharded_model_with_empty_observations_matches_whole_model(
         keep_batch_sharded=keep_batch_sharded,
         neighbour_search=NEIGHBOUR_SEARCH["pyg_all_neighbours"],
         obs_rows=OBS_ROWS[obs_rows],
+    )
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("keep_batch_sharded", [False, True], ids=["batch_gathered", "batch_sharded"])
+@pytest.mark.parametrize("layout", ["processors", "mesh"])
+def test_sharded_ensemble_decoder_noise_matches_whole_model(
+    distributed_backend, distributed_world_size, keep_batch_sharded, layout
+):
+    """The ensemble's decoder noise and the gradients of its noise network do not depend on how the model is split.
+
+    The decoder noise is switched on, so each target row, and each node of the mesh the decoder maps onto, gets its
+    own draw. With the batch gathered, every rank starts with all target rows; with it sharded, each rank holds its
+    own rows. In both cases the outputs and the gradients, combined as the strategy combines them, must match the
+    run on a single device.
+    """
+    if distributed_backend != "gloo":
+        pytest.skip("Float64 comparison runs on CPU only.")
+    _run_distributed_test(
+        _check_sharded_model,
+        backend=distributed_backend,
+        world_size=distributed_world_size,
+        model={**ENSEMBLE_MODEL, "big_decoder": layout, "decoder_noise_std": 1.0},
+        keep_batch_sharded=keep_batch_sharded,
+        neighbour_search=NEIGHBOUR_SEARCH["pyg_all_neighbours"],
     )
 
 
@@ -778,7 +950,18 @@ def _assert_gradients_add_up(joined: dict, parts: list[dict]) -> None:
 
 
 @pytest.mark.parametrize("batch_rows", list(MIXED_BATCHES))
-@pytest.mark.parametrize("model", ["deterministic", "deterministic_obs_only", "ensemble"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deterministic",
+        "deterministic_obs_only",
+        "big_decoder",
+        "mesh_decoder",
+        "ensemble",
+        "ensemble_big_decoder",
+        "ensemble_mesh_decoder",
+    ],
+)
 def test_mixed_batch_matches_single_samples(model, batch_rows) -> None:
     """Samples without observations do not change the outputs or gradients of their batch-mates.
 
@@ -787,18 +970,24 @@ def test_mixed_batch_matches_single_samples(model, batch_rows) -> None:
     wrong sample; the batch gradient must be the sum of the single-sample gradients.
     """
     os.environ["ANEMOI_GRAPHS_FORCE_CPU"] = "1"
-    spec = ENSEMBLE_MODEL if model == "ensemble" else MODELS[model]
+    ensemble_models = {
+        "ensemble": ENSEMBLE_MODEL,
+        "ensemble_big_decoder": ENSEMBLE_BIG_DECODER_MODEL,
+        "ensemble_mesh_decoder": ENSEMBLE_MESH_DECODER_MODEL,
+    }
+    spec = ensemble_models.get(model) or MODELS[model]
     network = _build_model(
         spec["model_class"],
         spec["obs_predicted"],
         NEIGHBOUR_SEARCH["pyg_all_neighbours"]["max_obs_neighbours"],
         spec.get("with_grid", True),
         spec.get("fused", False),
+        spec.get("big_decoder"),
     )
 
     def single_sample(obs_rows: dict, shift: float) -> dict[str, Batch]:
         batches = _shifted(_synthetic_batches(network, **obs_rows), shift)
-        if model == "ensemble":  # two members that differ
+        if model.startswith("ensemble"):  # two members that differ
             batches = _join(batches, _shifted(batches, 0.25), axis="member")
         return batches
 
@@ -817,8 +1006,11 @@ def test_mixed_batch_matches_single_samples(model, batch_rows) -> None:
     _assert_gradients_add_up(joint_grads, [first_grads, second_grads])
 
 
+@pytest.mark.parametrize(
+    "big_decoder", [None, "processors", "mesh"], ids=["plain_decoder", "big_decoder", "mesh_decoder"]
+)
 @pytest.mark.parametrize("obs_rows", list(OBS_ROWS))
-def test_ensemble_members_match_single_members(obs_rows) -> None:
+def test_ensemble_members_match_single_members(obs_rows, big_decoder) -> None:
     """The members of an ensemble are encoded and decoded independently, also with empty observations.
 
     Without noise, each member of a two-member run must get the outputs of a one-member run on its
@@ -827,7 +1019,10 @@ def test_ensemble_members_match_single_members(obs_rows) -> None:
     """
     os.environ["ANEMOI_GRAPHS_FORCE_CPU"] = "1"
     network = _build_model(
-        ENSEMBLE_MODEL["model_class"], True, NEIGHBOUR_SEARCH["pyg_all_neighbours"]["max_obs_neighbours"]
+        ENSEMBLE_MODEL["model_class"],
+        True,
+        NEIGHBOUR_SEARCH["pyg_all_neighbours"]["max_obs_neighbours"],
+        big_decoder=big_decoder,
     )
     first = _synthetic_batches(network, **OBS_ROWS[obs_rows])
     second = _shifted(first, 0.25)
