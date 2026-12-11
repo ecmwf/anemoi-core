@@ -46,3 +46,15 @@ Set logo size
 .wy-side-nav-search .wy-dropdown > a img.logo, .wy-side-nav-search > a img.logo {
     width: 200px;
 }
+
+/* Graphviz diagrams: centre them and never overflow the content column */
+.rst-content .graphviz {
+    text-align: center;
+    margin: 1em 0 1.5em;
+}
+
+.rst-content .graphviz object,
+.rst-content .graphviz img {
+    max-width: 100%;
+    height: auto;
+}

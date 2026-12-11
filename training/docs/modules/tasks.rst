@@ -55,10 +55,23 @@ Key properties and methods:
 ********************
 
 :class:`~anemoi.training.tasks.base.BaseSingleStepTask` is a convenience
-subclass for tasks with a single training step (no rollout). Both
-:class:`~anemoi.training.tasks.temporal_downscaler.TemporalDownscaler`
-and :class:`~anemoi.training.tasks.timeless.BaseTimelessTask` inherit
-from it.
+subclass for tasks with a single training step (no rollout).
+:class:`~anemoi.training.tasks.temporal_downscaler.TemporalDownscaler`,
+:class:`~anemoi.training.tasks.spatial_downscaler.SpatialDownscaler` and
+:class:`~anemoi.training.tasks.timeless.BaseTimelessTask` inherit from
+it. Its ``advance_input`` is a no-op.
+
+****************
+ BaseForecaster
+****************
+
+:class:`~anemoi.training.tasks.forecaster.BaseForecaster` holds the
+rollout logic shared by
+:class:`~anemoi.training.tasks.forecaster.Forecaster` and
+:class:`~anemoi.training.tasks.forecaster.OffsetForecaster`: the
+rollout ``steps``, the ``rollout_shift`` between steps, the rollout
+offsets loaded by the datamodule and ``advance_input``, which feeds the
+predictions of one rollout step back as inputs of the next.
 
 ************
  Forecaster
@@ -100,7 +113,7 @@ by calling ``rollout.increase()``, which is triggered by the trainer at
 the end of each epoch via ``on_train_epoch_end``.
 
 .. automodule:: anemoi.training.tasks.forecaster
-   :members: RolloutConfig, Forecaster
+   :members: RolloutConfig, BaseForecaster, Forecaster, OffsetForecaster
    :no-undoc-members:
    :show-inheritance:
 

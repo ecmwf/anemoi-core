@@ -49,8 +49,37 @@ based on the area of the nodes needs is done using the ``node_weights``
 as a scaler. For more details on the loss function scaling please refer
 to :ref:`loss-function-scaling`.
 
-These are available in the ``anemoi.training.losses`` module, at
-``anemoi.training.losses.{short_name}.{class_name}``.
+.. graphviz::
+   :align: center
+   :caption: How a configured loss gets its weights. Each dataset has its own scalers and its own loss.
+
+   digraph lossbuild {
+     rankdir=LR;
+     node [width=1.7];
+
+     scfg [label="training.scalers\n(per dataset)", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     lcfg [label="training.training_loss\n(per dataset)\n_target_, scalers: [...]", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+
+     pool [label="available scalers\ngeneral_variable, pressure_level,\nnode_weights, time_steps, ..."];
+     select [label="select scalers\nnames, '*' (all),\n'!name' (exclude)"];
+     loss [label="loss object\n(e.g. MSELoss)\nweights = product of\nselected scalers", fillcolor="#fbe9e7", color="#c0504d"];
+     wrap [label="optional wrappers\nCombinedLoss, Multiscale,\nTimeAggregate", fillcolor="#f4f4f4", color="#999999"];
+
+     scfg -> pool [label="create_scalers()"];
+     pool -> select;
+     lcfg -> select;
+     select -> loss [label="get_loss_function()"];
+     wrap -> loss [style=dashed, label="wrap one or\nmore losses"];
+   }
+
+These are available in the ``anemoi.training.losses`` module and are
+referenced by their flat path, ``anemoi.training.losses.{class_name}``
+(for example ``anemoi.training.losses.MSELoss``). Config validation only
+accepts this flat form for the losses listed above and the spectral
+losses; the wrappers are referenced by their module path
+(``anemoi.training.losses.combined.CombinedLoss``,
+``anemoi.training.losses.aggregate.TimeAggregateLossWrapper``) or as
+``anemoi.training.losses.MultiscaleLossWrapper``.
 
 For example, to use the ``MSELoss`` class, you would
 reference it in the config as follows:
@@ -127,12 +156,12 @@ only, next to other losses on the remaining variables:
             losses:
                - _target_: anemoi.training.losses.MSELoss
                  predicted_variables: [2t, 10u, 10v]
-                 scalers: [general_variable, nan_mask_weights, node_weights]
+                 scalers: [general_variable, node_weights]
                - _target_: anemoi.training.losses.BinaryCrossEntropyLoss
                  predicted_variables: [tc_mask]
                  focal_gamma: 2.0
                  alpha: 0.25
-                 scalers: [general_variable, nan_mask_weights, node_weights]
+                 scalers: [general_variable, node_weights]
                  ignore_nans: true
             loss_weights: [1.0, 1.0]
 
@@ -214,7 +243,7 @@ deterministic:
             # loss class to initialise
             _target_: anemoi.training.losses.CRPS
             alpha: 0.95
-            scalers: [pressure_level, general_variable, nan_mask_weights, node_weights, time_steps]
+            scalers: [pressure_level, general_variable, node_weights, time_steps]
 
 The ensemble examples below use the standard global ensemble scaler set. Adapt
 the list when the selected training scaler configuration defines different
@@ -279,11 +308,11 @@ A member's loss does not depend on the other members, so the loss does not
 reward the members for having spread: every member is trained towards the
 same calibrated class probabilities. The members' probabilities can still
 differ where their predicted weather differs, but the loss itself creates
- no spread. Each member's output is a usable probability on its own, and
- the forecast probability is the mean of the members' probabilities.
+no spread. Each member's output is a usable probability on its own, and
+the forecast probability is the mean of the members' probabilities.
 
 With ``ensemble_mean: true`` the loss scores the mean of the members'
-probabilities instead, ``-sum_c q(c) log(mean_m sum_m p_m(c))``. This scores the
+probabilities instead, ``-sum_c q(c) log((1/M) sum_m p_m(c))``. This scores the
 ensemble as a whole: members can disagree at less cost as long as their mean
 is right, but the loss still has no term that rewards spread. Only the mean
 over the members is then a calibrated probability, not each member on its
@@ -294,6 +323,7 @@ loss.
 .. code:: yaml
 
    - _target_: anemoi.training.losses.CrossEntropyLoss
+     scalers: [node_weights]
      predicted_variables: [ptype_rain, ptype_snow, ptype_sleet]
      ensemble_mean: true
 
@@ -362,7 +392,7 @@ precipitation type classes with the cross-entropy:
      datasets:
        your_dataset_name:
          _target_: anemoi.training.losses.combined.CombinedLoss
-         scalers: [pressure_level, general_variable, nan_mask_weights, node_weights, time_steps]
+         scalers: [pressure_level, general_variable, node_weights, time_steps]
          loss_weights: [1.0, 0.1]
          losses:
            - _target_: anemoi.training.losses.CRPS
@@ -462,6 +492,26 @@ be listed there.
    greater than one, as it is not
    meaningful for single-step tasks.
 
+The aggregations are selected with ``time_aggregation_types`` and the
+wrapped loss with ``loss_fn``. The wrapper's ``scalers`` are passed on to
+``loss_fn``. A typical setup combines it with the per-step loss:
+
+.. code:: yaml
+
+   training_loss:
+      datasets:
+         your_dataset_name:
+            _target_: anemoi.training.losses.combined.CombinedLoss
+            loss_weights: [0.6, 0.4]
+            losses:
+               - _target_: anemoi.training.losses.MSELoss
+                 scalers: [pressure_level, general_variable, node_weights, time_steps]
+               - _target_: anemoi.training.losses.aggregate.TimeAggregateLossWrapper
+                 scalers: [pressure_level, general_variable, node_weights]
+                 time_aggregation_types: [mean, max, min, diff]
+                 loss_fn:
+                    _target_: anemoi.training.losses.MSELoss
+
 The time aggregate loss is very useful when training any
 temporal downscaler. The pre-built config variants ``single_MSE_aggregation``
 and ``ensemble_multiscale_aggregation`` combine it with the primary loss inside a
@@ -506,7 +556,7 @@ On-the-fly mode (builds smoothing matrices from the graph at runtime):
                scale_factor: 2                 # neighbours and sigma double each level
             per_scale_loss:
                _target_: anemoi.training.losses.CRPS
-               scalers: [pressure_level, general_variable, nan_mask_weights, node_weights, time_steps]
+               scalers: [pressure_level, general_variable, node_weights, time_steps]
                ignore_nans: False
                no_autocast: True
                alpha: 0.95
@@ -572,7 +622,7 @@ File-based mode (load precomputed ``.npz`` matrices from disk):
                   - null                                # full resolution (no smoothing)
             per_scale_loss:
                _target_: anemoi.training.losses.CRPS
-               scalers: [pressure_level, general_variable, nan_mask_weights, node_weights, time_steps]
+               scalers: [pressure_level, general_variable, node_weights, time_steps]
                ignore_nans: False
                no_autocast: True
                alpha: 1.0
@@ -656,14 +706,14 @@ low weight energy score anchor over the complete spatial field for each variable
            losses:
              - _target_: anemoi.training.losses.GraphEnergyScoreLoss
                fair: true
-               scalers: [pressure_level, general_variable, nan_mask_weights, node_weights, time_steps]
+               scalers: [pressure_level, general_variable, node_weights, time_steps]
                loss_graph:
                  edges_name: [data, to, data]
                  row_normalize: true
              - _target_: anemoi.training.losses.EnergyScoreLoss
                fair: true
                norm_over: [grid]
-               scalers: [pressure_level, general_variable, nan_mask_weights, node_weights, time_steps]
+               scalers: [pressure_level, general_variable, node_weights, time_steps]
 
 Edge scores
 ===========
@@ -681,7 +731,7 @@ self-containing graph above can be reused. For example:
          data:
            _target_: anemoi.training.losses.GraphEdgeEnergyScoreLoss
            fair: true
-           scalers: [pressure_level, general_variable, nan_mask_weights, node_weights, time_steps]
+           scalers: [pressure_level, general_variable, node_weights, time_steps]
            loss_graph:
              edges_name: [data, to, data]
              row_normalize: true
@@ -760,7 +810,7 @@ Any ensemble score supported as ``per_scale_loss`` can be used within
              _target_: anemoi.training.losses.EnergyScoreLoss
              fair: true
              norm_over: [grid, variables]
-             scalers: [pressure_level, general_variable, nan_mask_weights, node_weights, time_steps]
+             scalers: [pressure_level, general_variable, node_weights, time_steps]
 
 Example: multiscale CRPS with an edge CRPS for one variable
 ===========================================================
@@ -788,7 +838,7 @@ CRPS only for ``tp``:
                per_scale_loss:
                  _target_: anemoi.training.losses.CRPS
                  alpha: 0.95
-                 scalers: [pressure_level, general_variable, nan_mask_weights, node_weights, time_steps]
+                 scalers: [pressure_level, general_variable, node_weights, time_steps]
              - _target_: anemoi.training.losses.MultiscaleLossWrapper
                weights: [1.0, 1.0, 1.0, 1.0]
                multiscale_config:
@@ -799,7 +849,7 @@ CRPS only for ``tp``:
                per_scale_loss:
                  _target_: anemoi.training.losses.GraphEdgeCRPSLoss
                  alpha: 1.0
-                 scalers: [pressure_level, general_variable, nan_mask_weights, node_weights, time_steps]
+                 scalers: [pressure_level, general_variable, node_weights, time_steps]
                  predicted_variables: [tp]
                  target_variables: [tp]
                  loss_graph:
@@ -921,7 +971,8 @@ axis ahead of ``l, m`` when passing the forward wrapper's output to the inverse.
       training_loss:
         datasets:
           your_dataset_name:
-            _target_: anemoi.training.losses.spectral.LogSpectralDistance
+            _target_: anemoi.training.losses.LogSpectralDistance
+            scalers: [general_variable]
             transform: fft2d
             x_dim: 10
             y_dim: 10
@@ -959,7 +1010,8 @@ regular array expected by FFT2D.
    training_loss:
      datasets:
        your_dataset_name:
-         _target_: anemoi.training.losses.spectral.SpectralCRPSLoss
+         _target_: anemoi.training.losses.SpectralCRPSLoss
+         scalers: [general_variable]
          transform: fft2d
          x_dim: 256
          y_dim: 128
@@ -981,12 +1033,13 @@ Gaussian-weighted nearest-neighbour weights.
    training_loss:
      datasets:
        your_dataset_name:
-         _target_: anemoi.training.losses.spectral.LogSpectralDistance  # any spectral loss
+         _target_: anemoi.training.losses.LogSpectralDistance  # any spectral loss
+         scalers: [general_variable]
          transform: fft2d
          x_dim: 256
          y_dim: 128
          projection_config:
-           edges_name: data/to/target_grid  # "src/rel/dst" or [src, rel, dst]
+           edges_name: [data, to, target_grid]  # [source nodes, relation, target nodes]
 
 .. code-block:: yaml
 
@@ -994,7 +1047,8 @@ Gaussian-weighted nearest-neighbour weights.
    training_loss:
      datasets:
        your_dataset_name:
-         _target_: anemoi.training.losses.spectral.LogSpectralDistance  # any spectral loss
+         _target_: anemoi.training.losses.LogSpectralDistance  # any spectral loss
+         scalers: [general_variable]
          transform: fft2d
          x_dim: 256
          y_dim: 128
@@ -1038,7 +1092,8 @@ Use this for limited-area or other regular 2D fields that can be reshaped to
    training_loss:
      datasets:
        your_dataset_name:
-         _target_: anemoi.training.losses.spectral.SpectralCRPSLoss
+         _target_: anemoi.training.losses.SpectralCRPSLoss
+         scalers: [general_variable]
          # Transform selection / geometry
          transform: fft2d
          x_dim: 256
@@ -1056,6 +1111,7 @@ Use this for global models on the reduced Gaussian grid (only N320 supported):
      datasets:
        your_dataset_name:
          _target_: anemoi.training.losses.SpectralCRPSLoss
+         scalers: [general_variable]
          transform: reduced_sht
          grid: n320
 
@@ -1081,7 +1137,8 @@ supported.
    training_loss:
      datasets:
        your_dataset_name:
-         _target_: anemoi.training.losses.spectral.SpectralAMSELoss
+         _target_: anemoi.training.losses.SpectralAMSELoss
+         scalers: [general_variable]
          transform: fft2d
          x_dim: 256
          y_dim: 128
@@ -1168,7 +1225,9 @@ Spectral losses can be combined with standard grid-point losses through
          _target_: anemoi.training.losses.combined.CombinedLoss
          losses:
            - _target_: anemoi.training.losses.MSELoss
-           - _target_: anemoi.training.losses.spectral.SpectralCRPSLoss
+             scalers: [general_variable, node_weights]
+           - _target_: anemoi.training.losses.SpectralCRPSLoss
+             scalers: [general_variable]
              transform: fft2d
              x_dim: 256
              y_dim: 128
@@ -1180,9 +1239,11 @@ Spectral losses can be combined with standard grid-point losses through
 *********
 
 In addition to node scaling, the loss function can also be scaled by a
-scaler. These are provided by the ``Forecaster`` class, and a user can
-define whether to include them in the loss function by setting
-``scalers`` in the loss config dictionary.
+scaler. The scalers are defined under ``training.scalers.datasets.<dataset>``
+and built by
+:func:`~anemoi.training.losses.scalers.create_scalers` when the
+training module is set up. A user can define whether to include them in
+the loss function by setting ``scalers`` in the loss config dictionary.
 
 .. code:: yaml
 
@@ -1192,13 +1253,13 @@ define whether to include them in the loss function by setting
          your_dataset_name:
             # loss class to initialise
             _target_: anemoi.training.losses.MSELoss
-            scalers: ['scaler1', 'scaler2']
+            scalers: [general_variable, node_weights]
 
 Scalers can be added as options for the loss functions using the
-`scaler` builders in `config.training.scaler`.
+scaler builders in ``training.scalers.datasets.<dataset>``.
 
-``*`` is a valid entry to use all `scalers` given, if a scaler is to be
-excluded add `!scaler_name`, i.e. ``['*', '!scaler_1']``, and
+``*`` is a valid entry to use all ``scalers`` given. If a scaler is to be
+excluded add ``!scaler_name``, i.e. ``['*', '!scaler_1']``, and
 ``scaler_1`` will not be added.
 
 Tendency Scalers
@@ -1218,10 +1279,11 @@ unintended bias in the training process.
 
 .. code:: yaml
 
+   # training.scalers.datasets.<dataset>
    stdev_tendency:
       _target_: anemoi.training.losses.scalers.StdevTendencyScaler
    var_tendency:
-     _target_: anemoi.training.losses.scalers.VarTendencyScaler
+      _target_: anemoi.training.losses.scalers.VarTendencyScaler
 
 Variable Level Scalers
 ======================
@@ -1229,22 +1291,30 @@ Variable Level Scalers
 Variable level scalers allow the user to scale variables by its level,
 i.e. model or pressure levels for upper air variables. The variable
 level scalers are applied to groups that are defined under
-`scalers.variable_groups`.
+``training.variable_groups``.
 
 For a pressure level scaler applied to all pressure level variables the
 configuration would look like this:
 
 .. code:: yaml
 
+   # training.scalers.datasets.<dataset>
    pressure_level:
-      # Variable level scaler to be used
+      # Variable level scaler to be used
       _target_: anemoi.training.losses.scalers.ReluVariableLevelScaler
       group: pl
       y_intercept: 0.2
       slope: 0.001
 
-This will scale all variables in the `pl` group by max(0.2, 0.001 *
-level), where `level` is the pressure level of the variable.
+This will scale all variables in the ``pl`` group by max(0.2, 0.001 *
+level), where ``level`` is the pressure level of the variable.
+
+The other variable level scalers take the same ``slope`` and
+``y_intercept``:
+
+.. plot:: level_scalers.py
+   :align: center
+   :caption: Loss weight per pressure level of each variable level scaler, computed with the scaler classes.
 
 Variable Groups
 ---------------
@@ -1254,10 +1324,12 @@ level scalers.
 
 .. code:: yaml
 
-   # Variable groups to be used in the variable level scalers
+   # Variable groups to be used in the variable level scalers
    variable_groups:
-      default: sfc
-      pl: [q, t, u, v, w, z]
+      datasets:
+         your_dataset_name:
+            default: sfc
+            pl: [q, t, u, v, w, z]
 
 If working with upper-air variables from variable levels, the
 temperature fields start with the variable reference `t` followed by the
@@ -1266,13 +1338,13 @@ group `pl`, all temperature fields are considered group `pl`.
 
 If the datasets are built from mars the variable reference is extracted
 from metadata, otherwise it is found by splitting the variable name by
-`_` and taking the first part, see class
-`anemoi.training.utils.ExtractVariableGroupAndLevel`.
+``_`` and taking the first part, see class
+``anemoi.training.utils.variables_metadata.ExtractVariableGroupAndLevel``.
 
 If more complex variable groups are required, it is possible to define
 the group values as a dictionary, such that the variable's metadata must
 contain the key and value pair. See
-`anemoi.transforms.variable.Variable` for the metadata attributes that
+``anemoi.transform.variables.Variable`` for the metadata attributes that
 are available.
 
 .. code:: yaml
@@ -1302,9 +1374,8 @@ The list of available metadata attributes is:
 -  ``is_accumulation``: whether the variable is an accumulation,
 -  ``param``: the parameter name of the variable,
 -  ``grib_keys``: the GRIB keys for the variable,
--  ``is_computed_forcing``: whether if the variable is a computed
-   forcing,
--  ``is_from_input``: whether the variable is from input.
+-  ``is_computed_forcing``: whether the variable is a computed
+   forcing.
 
 For example, to set a different scaler coefficient for a particular
 level, several groups can be defined:
@@ -1327,7 +1398,7 @@ If metadata is not available, complex variable groups cannot be defined,
 and an error will be raised.
 
 If multiple groups are defined for a variable, the first group in the
-`variable_groups` is used. If the variable is not in any group, it is
+``variable_groups`` is used. If the variable is not in any group, it is
 assigned to the default group.
 
 .. _spectral-loss-scalers:
@@ -1455,10 +1526,10 @@ do not require an updating scaler.
 ********************
 
 Validation metrics as defined in the config file at
-``config.training.validation_metrics`` follow the same initialisation
-behaviour as the loss function, but can be a list. In this case all
-losses are calculated and logged as a dictionary with the corresponding
-name.
+``config.training.validation_metrics.datasets.<dataset>`` follow the
+same initialisation behaviour as the loss function. They are given as a
+dictionary keyed by metric name; every metric is calculated and logged
+under its name.
 
 Validation metrics can **not** be scaled by scalers across
 the variable dimension, but can be by all other scalers.
@@ -1475,14 +1546,16 @@ allows you to just specify the difference calculation.
 
 .. code:: python
 
-   from anemoi.training.losses.weightedloss import BaseLoss
+   from anemoi.training.losses.base import FunctionalLoss
 
    class MyLossFunction(FunctionalLoss):
       def calculate_difference(self, pred, target):
          return (pred - target) ** 2
 
-Then in the config, set ``_target_`` to the class name, and any
-additional kwargs to the loss function.
+Then in the config, set ``_target_`` to the class path, and any
+additional kwargs to the loss function. The loss schema only accepts the
+built-in loss targets, so a custom loss needs ``config_validation: false``
+(or an extension of the schema).
 
 *****************
  Combined Losses
@@ -1505,20 +1578,18 @@ losses above.
             losses:
                - _target_: anemoi.training.losses.MSELoss
                - _target_: anemoi.training.losses.MAELoss
-            scalers: ['variable']
-            loss_weights: [1.0,0.5]
+            scalers: [general_variable, node_weights]
+            loss_weights: [1.0, 0.5]
 
-All extra kwargs passed to ``CombinedLoss`` are passed to each of the
-loss functions, and the loss weights are used to scale the individual
-losses before combining them.
+The ``loss_weights`` scale the individual losses before they are summed;
+if they are not set, all losses are weighted equally.
 
-If ``scalers`` is not given in the underlying loss functions, all the
-scalers given to the ``CombinedLoss`` are used.
+If ``scalers`` is not given in a sub-loss, the scalers of the
+``CombinedLoss`` are used for it.
 
-If different scalers are required for each loss, the root level scalers
-of the ``CombinedLoss`` should contain all the scalers required by the
-individual losses. Then the scalers for each loss can be set in the
-individual loss config.
+If different scalers are required for each loss, set ``scalers`` in the
+individual loss configs. A sub-loss that sets its own ``scalers``
+overrides the ones of the ``CombinedLoss``.
 
 .. code:: yaml
 
@@ -1528,11 +1599,10 @@ individual loss config.
             _target_: anemoi.training.losses.combined.CombinedLoss
             losses:
                - _target_: anemoi.training.losses.MSELoss
-                 scalers: ['variable']
+                 scalers: [general_variable, pressure_level, node_weights]
                - _target_: anemoi.training.losses.MAELoss
-                 scalers: ['loss_weights_mask']
+                 scalers: [node_weights]
             loss_weights: [1.0, 1.0]
-            scalers: ['*']
 
 .. automodule:: anemoi.training.losses.combined
    :members:
@@ -1596,4 +1666,159 @@ exactly.
 .. automodule:: anemoi.training.losses.utils
    :members:
    :no-undoc-members:
+   :show-inheritance:
+
+***************
+ API Reference
+***************
+
+Loss classes
+============
+
+The loss classes, under the path used in the configuration.
+
+.. autoclass:: anemoi.training.losses.MSELoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.RMSELoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.MAELoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.HuberLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.LogCoshLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.BinaryCrossEntropyLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.CrossEntropyLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.CRPS
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.EnergyScoreLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.GraphEnergyScoreLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.GraphVariogramScoreLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.GraphEdgeCRPSLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.GraphEdgeEnergyScoreLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.FourierCorrelationLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.LogSpectralDistance
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.LogFFT2Distance
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.PowerSpectrumLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.SpectralCRPSLoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.SpectralAMSELoss
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.MultiscaleLossWrapper
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.LossVariableMapper
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.LossGradientScaler
+   :members: forward
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.aggregate.TimeAggregateLossWrapper
+   :members: forward
+   :show-inheritance:
+
+.. autofunction:: anemoi.training.losses.get_loss_function
+
+Scaler classes
+==============
+
+The scaler classes, under the path used in ``training.scalers``.
+
+.. autofunction:: anemoi.training.losses.scalers.create_scalers
+
+.. autoclass:: anemoi.training.losses.scalers.GeneralVariableLossScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.ReluVariableLevelScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.LinearVariableLevelScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.PolynomialVariableLevelScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.NoVariableLevelScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.StdevTendencyScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.VarTendencyScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.NoTendencyScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.GraphNodeAttributeScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.ReweightedGraphNodeAttributeScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.TimeStepScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.UniformTimeStepScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.LeadTimeDecayScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.VariableMaskingLossScaler
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.losses.scalers.SpectralDimensionScaler
    :show-inheritance:

@@ -3,9 +3,10 @@
 ######
 
 This module is used to initialise datasets (constructed using
-anemoi-datasets) and load data into the model. It performs
-validation checks, such as ensuring that the training dataset end date is
-before the start date of the validation dataset.
+anemoi-datasets) and load data into the model. It builds the data
+readers, computes the dataset statistics and the time indices each task
+needs, and checks that the configured loading policy is compatible with
+the datasets and with the model's encoders.
 
 Each training, validation, and test dataset is a map-style dataset:
 an index selects one sample, which ``__getitem__`` reads from all data
@@ -37,6 +38,25 @@ with per-observation coordinates and timedeltas. The timedeltas are in
 seconds from the sample's reference time, so observations in earlier
 windows have more negative values; during rollout they are measured from
 the forecast time of the current step.
+
+.. graphviz::
+   :align: center
+   :caption: What one sample holds for a gridded and a tabular dataset at the same task offsets. The number of observations differs per window.
+
+   digraph obswindows {
+     grid [shape=plain, style=solid, color=white, fillcolor=white, label=<
+       <table border="0" cellborder="1" cellspacing="3" cellpadding="6" color="#bbbbbb">
+         <tr><td border="0"></td>
+           <td border="0"><b>t-6h</b></td><td border="0"><b>t</b></td><td border="0"><b>t+6h</b></td></tr>
+         <tr><td border="0" align="right">task offsets</td>
+           <td width="110" bgcolor="#fff8e1">input</td><td width="110" bgcolor="#fff8e1">input</td><td width="110" bgcolor="#fbe9e7">target</td></tr>
+         <tr><td border="0" align="right">gridded dataset<br/><font point-size="9">(e.g. ERA5)</font></td>
+           <td>field at t-6h<br/><font point-size="9">fixed grid</font></td><td>field at t<br/><font point-size="9">fixed grid</font></td><td>field at t+6h<br/><font point-size="9">fixed grid</font></td></tr>
+         <tr><td border="0" align="right">tabular dataset<br/><font point-size="9">window: "(-6h,+0]"</font></td>
+           <td>obs in (t-12h, t-6h]<br/><font point-size="9">N₁ points</font></td><td>obs in (t-6h, t]<br/><font point-size="9">N₂ points</font></td><td>obs in (t, t+6h]<br/><font point-size="9">N₃ points</font></td></tr>
+       </table>
+     >];
+   }
 
 Trajectory Data Reader
 ----------------------
@@ -177,6 +197,14 @@ Data Loading Policy API
 ------------------------
 
 .. automodule:: anemoi.training.data.loading
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Data Module API
+---------------
+
+.. automodule:: anemoi.training.data.datamodule
    :members:
    :no-undoc-members:
    :show-inheritance:

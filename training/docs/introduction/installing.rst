@@ -6,10 +6,7 @@
  Python Version
 ****************
 
--  Python (3.9 to 3.12)
-
-We require at least Python 3.9, and currently do not support >3.12. This
-is due to an issue with one of the required dependencies.
+anemoi-training supports Python 3.11, 3.12 and 3.13.
 
 **************
  Installation
@@ -37,13 +34,38 @@ To install the package, you can use the following command:
 
    python -m pip install anemoi-training
 
-We also maintain other dependency sets for different subsets of
-functionality:
+Optional functionality is grouped into extras:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   -  -  Extra
+      -  Use it for
+   -  -  ``plotting``
+      -  Plotting callbacks (matplotlib, cartopy, datashader, ...). The
+         default ``diagnostics`` configuration enables plot callbacks, so
+         training fails with an ``ImportError`` asking for
+         ``anemoi-training[plotting]`` unless this extra is installed or
+         plotting is disabled.
+   -  -  ``wandb``
+      -  Logging to Weights & Biases.
+   -  -  ``azure``
+      -  Logging to MLflow on Azure ML.
+   -  -  ``s3``
+      -  Loading checkpoints from S3 with the checkpoint pipeline.
+   -  -  ``profile``
+      -  The ``anemoi-training profile`` benchmark profiler.
+   -  -  ``tests``
+      -  Running the test suite.
+   -  -  ``docs``
+      -  Building this documentation.
+
+For example, a typical installation for training with plots is:
 
 .. code:: bash
 
-   python -m pip install "anemoi-training[profile]" # Install optional dependencies for profiling gpu usage
-   python -m pip install "anemoi-training[docs]" # Install optional dependencies for generating docs
+   python -m pip install "anemoi-training[plotting]"
 
 .. warning::
 
@@ -77,14 +99,20 @@ functionality:
 
 To install the most recent development version, install from github:
 
-.. code::
+.. code:: bash
 
-   $ python -m pip install git+https://github.com/ecmwf/anemoi-core.git#subdirectory=training
+   python -m pip install git+https://github.com/ecmwf/anemoi-core.git#subdirectory=training
 
 *********
  Testing
 *********
 
-To run the test suite after installing anemoi-training, install (via
-pypi) `py.test <https://pytest.org>`__ and run ``pytest`` in the
-``training`` directory of the anemoi-core repository.
+To run the test suite, install anemoi-training from a clone of the
+anemoi-core repository with the ``tests`` extra, then run ``pytest`` in
+the ``training`` directory:
+
+.. code:: bash
+
+   python -m pip install -e "training[tests]"
+   cd training
+   pytest

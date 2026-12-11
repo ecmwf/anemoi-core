@@ -100,12 +100,14 @@ write new checkpoint files or update model weights.
 
 ``anemoi-training evaluate`` works exactly like ``anemoi-training train``
 for config selection and Hydra overrides. Pass ``--config-name`` to select
-a config file and any Hydra overrides as positional arguments:
+a config file (``<your_config>`` below stands for the config you trained
+with, for example ``config``) and any Hydra overrides as positional
+arguments:
 
 .. code:: bash
 
    anemoi-training evaluate \
-       --config-name evaluate_ana_short \
+       --config-name <your_config> \
        training/checkpoint/source=run \
        +training.checkpoint.source.run_id=<run_id>
 
@@ -120,12 +122,12 @@ You can also override individual keys without a dedicated config file:
 .. code:: bash
 
    anemoi-training evaluate \
-       --config-name debug_ana_short \
+       --config-name <your_config> \
        training/checkpoint/source=run \
        +training.checkpoint.source.run_id=<run_id> \
        training/checkpoint/loading=weights_only \
        dataloader.limit_batches.validation=10 \
-       diagnostics.plot.enabled=true
+       diagnostics/plot=simple
 
 A minimal evaluation config that pairs with a training config is shown below.
 It inherits the same defaults and overrides only the evaluation-specific keys:

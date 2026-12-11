@@ -25,7 +25,7 @@ deterministic or ensemble-based model tasks.
  Base strategy template
 -------------------------
 
-The :class:`BaseDDPStrategy` bundles the common logic shared by all
+The :class:`~anemoi.training.distributed.strategy.BaseDDPStrategy` bundles the common logic shared by all
 strategies:
 
 * initializes the different process group layouts (model, reader, ensemble)
@@ -39,7 +39,8 @@ strategies:
    is the same on all ranks
 * seeds ``torch``, ``numpy`` and PyTorch Lightning RNGs in a controlled way
 
-To implement a new strategy inherit from :class:`BaseDDPStrategy` and
+To implement a new strategy inherit from
+:class:`~anemoi.training.distributed.strategy.BaseDDPStrategy` and
 override:
 
 * ``_setup_communication_groups``: define how the ranks are split across
@@ -73,6 +74,11 @@ Understanding communication groups
    (all ranks holding different members) and subgroups (used for member
    specific reductions).
 
+.. autoclass:: anemoi.training.distributed.strategy.BaseDDPStrategy
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 Because the layouts are computed centrally inside the strategy, models
 and dataloaders receive a consistent view of the world even when the
 hardware topology changes between runs.
@@ -86,7 +92,7 @@ to sharding the model also distributes the ensemble members across GPUs.
 ******************
 
 ``DDPGroupStrategy`` is the default choice for deterministic models.
-It extends :class:`BaseDDPStrategy` by:
+It extends :class:`~anemoi.training.distributed.strategy.BaseDDPStrategy` by:
 
 * building model and reader layouts during ``_setup_communication_groups``
 * wiring the resulting communication groups into the model via
@@ -108,8 +114,9 @@ data.
  DDPEnsGroupStrategy
 *********************
 
-``DDPEnsGroupStrategy`` starts from ``DDPGroupStrategy`` and adds a
-second set of communication groups so that ensemble members can be
+``DDPEnsGroupStrategy`` also subclasses
+:class:`~anemoi.training.distributed.strategy.BaseDDPStrategy`. Compared
+with ``DDPGroupStrategy`` it adds a second set of communication groups so that ensemble members can be
 distributed across GPUs. The strategy keeps three invariants in place:
 
 * Each model shard still runs inside a model communication group, so the
@@ -121,11 +128,39 @@ distributed across GPUs. The strategy keeps three invariants in place:
    to collect statistics across ensemble members (for example mean and
    spread) without interfering with the gradient exchange streams.
 
-Use this strategy whenever the task configuration defines
-``num_gpus_per_ensemble`` greater than one or when ensemble-specific
+Use this strategy whenever ``system.hardware.num_gpus_per_ensemble`` is
+greater than one or when ensemble-specific
 metrics must be aggregated online.
 
 .. autoclass:: anemoi.training.distributed.strategy.DDPEnsGroupStrategy
    :members:
    :no-undoc-members:
    :show-inheritance:
+
+**********************
+ SingleDeviceStrategy
+**********************
+
+``SingleDeviceStrategy`` wraps PyTorch Lightning's single-device strategy
+for runs on one device (for example a CPU or a single GPU while
+debugging). It accepts the distributed strategies' arguments, but requires
+``num_gpus_per_model``, ``num_gpus_per_ensemble`` and ``read_group_size``
+to all equal 1. It ignores the supported DDP keyword arguments. When
+switching from a sharded configuration, reset the group sizes as well as
+changing ``_target_``.
+
+.. autoclass:: anemoi.training.distributed.single.SingleDeviceStrategy
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+**********************
+ Communication groups
+**********************
+
+Helpers that compute the model, reader and ensemble layouts and create
+the corresponding process groups.
+
+.. automodule:: anemoi.training.distributed.groups
+   :members:
+   :no-undoc-members:

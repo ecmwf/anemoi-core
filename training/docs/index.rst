@@ -11,7 +11,7 @@
    This documentation is work in progress.
 
 *Anemoi* is a framework for developing machine learning weather
-forecasting models. It comprises of components or packages for preparing
+forecasting models. It comprises packages for preparing
 training datasets, conducting ML model training and a registry for
 datasets and trained models. *Anemoi* provides tools for operational
 inference, including interfacing to verification software. As a
@@ -23,56 +23,66 @@ This package provides the *Anemoi* training functionality.
 
 .. toctree::
    :maxdepth: 1
-   :caption: Introduction
+   :caption: Getting started
 
    introduction/overview
    introduction/installing
+   user-guide/basic-set-up
+   user-guide/download-era5-o96
 
 .. toctree::
    :maxdepth: 1
-   :caption: User Guide
+   :caption: Configuration
 
-   user-guide/overview
-   user-guide/basic-set-up
    user-guide/hydra-intro
    user-guide/configuring
-   user-guide/multi-datasets
-   user-guide/multi-domain-training
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Building an experiment
+
+   user-guide/overview
    user-guide/training
-   user-guide/evaluation
    user-guide/tasks
    user-guide/training-methods
    user-guide/models
-   user-guide/tracking
-   user-guide/benchmarking
-   user-guide/distributed
-   user-guide/download-era5-o96
-   user-guide/performance-optimisation
+   user-guide/multi-datasets
+   user-guide/multi-domain-training
 
 .. toctree::
    :maxdepth: 1
-   :caption: Checkpoint Pipeline
+   :caption: Running and monitoring
 
-   checkpoint_integration
+   user-guide/evaluation
+   user-guide/tracking
    checkpoint_pipeline_configuration
    checkpoint_troubleshooting
 
 .. toctree::
    :maxdepth: 1
+   :caption: Scaling and performance
+
+   user-guide/distributed
+   user-guide/performance-optimisation
+   user-guide/benchmarking
+
+.. toctree::
+   :maxdepth: 1
    :glob:
-   :caption: API Reference
+   :caption: Reference
 
    modules/*
 
 .. toctree::
    :maxdepth: 1
-   :caption: Contributing
+   :caption: Developer guide
 
    contributing
+   checkpoint_integration
 
 .. toctree::
    :maxdepth: 1
-   :caption: FAQ/Troubleshooting
+   :caption: FAQ / Troubleshooting
 
    troubleshooting
 
