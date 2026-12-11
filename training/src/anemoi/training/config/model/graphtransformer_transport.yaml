@@ -94,6 +94,7 @@ decoders:
       initialise_data_extractor_zero: False
       data_extractor:
         _target_: anemoi.models.layers.data_extractor.LinearDataExtractor # options: LinearDataExtractor, GainDataExtractor (learned output gain, max_log_gain defaults to 2.0)
+      data_extractor_precision: autocast # options: autocast (follow training precision), float64, float32, bfloat16, float16
       qk_norm: True
       cpu_offload: ${model.cpu_offload}
       gradient_checkpointing: True

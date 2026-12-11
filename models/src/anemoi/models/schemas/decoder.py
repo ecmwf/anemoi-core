@@ -22,6 +22,8 @@ from .common_components import (
     check_neighbourhood_attention,
 )
 
+ComputePrecision = Literal["autocast", "float64", "float32", "bfloat16", "float16"]
+
 
 class LinearDataExtractorSchema(BaseModel):
     """The default decoder head applies LayerNorm then Linear."""
@@ -55,6 +57,8 @@ class GNNDecoderSchema(GNNModelComponent):
     "Size of trainable parameters vector. Default to 0."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
+    data_extractor_precision: ComputePrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
 
 
 class GraphTransformerDecoderSchema(TransformerModelComponent):
@@ -72,6 +76,8 @@ class GraphTransformerDecoderSchema(TransformerModelComponent):
     "Initialise the data extractor with zeros. Default to False."
     data_extractor: DataExtractorSchemas = Field(default_factory=_default_data_extractor)
     "Layer that maps hidden channels to output variables. Default to LinearDataExtractor."
+    data_extractor_precision: ComputePrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
 
     @model_validator(mode="after")
     def check_valid_extras(self) -> Any:
@@ -115,6 +121,8 @@ class TransformerDecoderSchema(TransformerModelComponent):
     "Rotary position embeddings from the positions of the nodes on the sphere; off when None. Default to None."
     data_extractor: DataExtractorSchemas = Field(default_factory=_default_data_extractor)
     "Layer that maps hidden channels to output variables. Default to LinearDataExtractor."
+    data_extractor_precision: ComputePrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
 
     @model_validator(mode="after")
     def check_neighbourhood(self) -> Any:
@@ -130,3 +138,5 @@ class PointWiseBackwardMapperSchema(PointWiseMapperComponent):
     "Initialise the data extractor with zeros. Default to False."
     data_extractor: DataExtractorSchemas = Field(default_factory=_default_data_extractor)
     "Layer that maps hidden channels to output variables. Default to LinearDataExtractor."
+    data_extractor_precision: ComputePrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."

@@ -10,11 +10,13 @@
 from .aggregate import TimeAggregateLossWrapper
 from .bce import BinaryCrossEntropyLoss
 from .combined import CombinedLoss
+from .cross_entropy import CrossEntropyLoss
 from .energy_score import EnergyScoreLoss
 from .gradient_scaling import LossGradientScaler
 from .graph_edge_crps import GraphEdgeCRPSLoss
 from .graph_edge_energy_score import GraphEdgeEnergyScoreLoss
 from .graph_energy_score import GraphEnergyScoreLoss
+from .graph_laplacian_smoothness import GraphLaplacianSmoothnessLoss
 from .graph_variogram_score import GraphVariogramScoreLoss
 from .huber import HuberLoss
 from .kcrps import CRPS
@@ -38,11 +40,13 @@ __all__ = [
     "CRPS",
     "BinaryCrossEntropyLoss",
     "CombinedLoss",
+    "CrossEntropyLoss",
     "EnergyScoreLoss",
     "FourierCorrelationLoss",
     "GraphEdgeCRPSLoss",
     "GraphEdgeEnergyScoreLoss",
     "GraphEnergyScoreLoss",
+    "GraphLaplacianSmoothnessLoss",
     "GraphVariogramScoreLoss",
     "HuberLoss",
     "LogCoshLoss",

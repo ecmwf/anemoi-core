@@ -10,14 +10,18 @@
 
 import logging
 import math
+from itertools import chain
 from typing import Optional
 
+import torch
 from hydra.errors import InstantiationException
 from hydra.utils import instantiate
-from torch import nn
+from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
+from torch.func import functional_call
 from torch.utils.checkpoint import checkpoint
 
+from anemoi.models.schemas.decoder import ComputePrecision
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -83,6 +87,53 @@ def maybe_checkpoint(func, enabled: bool, *args, **kwargs):
     if enabled:
         return checkpoint(func, *args, **kwargs, use_reentrant=False)
     return func(*args, **kwargs)
+
+
+def run_in_precision(module: nn.Module, x: Tensor, precision: ComputePrecision) -> Tensor:
+    """Run a module on one input tensor in a chosen precision.
+
+    Parameters
+    ----------
+    module : nn.Module
+        The module to run.
+    x : Tensor
+        Its input.
+    precision : ComputePrecision
+        ``"autocast"`` runs the module as it is, so it follows any surrounding autocast.
+        Any other value names a floating-point torch dtype: autocast is switched off, and the
+        input and the module's floating-point weights and buffers are cast to that dtype for
+        this call. The stored weights keep their own dtype, and their gradients come back in it.
+
+    Returns
+    -------
+    Tensor
+        The module output, in the chosen dtype unless ``precision`` is ``"autocast"``.
+
+    Raises
+    ------
+    ValueError
+        If ``precision`` names no floating-point torch dtype.
+    """
+    if precision == "autocast":
+        # Follow the surrounding autocast settings.
+        return module(x)
+
+    dtype = getattr(torch, precision, None)
+    if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+        raise ValueError(f"Unknown precision {precision!r}; expected 'autocast' or a floating-point torch dtype name.")
+
+    # Cast floating-point parameters and buffers for this call. Reuse tensors
+    # already in the chosen dtype and leave non-floating buffers untouched.
+    tensors = {
+        name: tensor.to(dtype)
+        for name, tensor in chain(module.named_parameters(), module.named_buffers())
+        if tensor.is_floating_point()
+    }
+
+    # Disable autocast so it doesn't override the chosen dtype.
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        # The stored parameters stay unchanged and receive gradients in their own dtype.
+        return functional_call(module, tensors, (x.to(dtype),))
 
 
 def load_layer_kernels(kernel_config: Optional[DotDict] = None, instance: bool = True) -> DotDict["str" : nn.Module]:
