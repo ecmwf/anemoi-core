@@ -82,8 +82,6 @@ class OutputSchema(BaseModel):
     "Path to the plots directory."
     profiler: Path | None
     "Path to the profiler directory."
-    compile_cache: Path | None = None
-    "Directory that keeps the torch.compile cache between runs, one file for each model rank. None disables it."
 
 
 class SystemSchema(BaseModel):

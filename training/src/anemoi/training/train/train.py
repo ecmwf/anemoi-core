@@ -459,7 +459,6 @@ class AnemoiTrainer(ABC):
             mlflow_enabled=getattr(getattr(self.config.diagnostics.log, "mlflow", None), "enabled", False),
             weight_averaging_config=getattr(self.config.training, "weight_averaging", None),
             compile_enabled=getattr(self.config.model, "compile", None) is not None,
-            compile_cache_dir=getattr(self.config.system.output, "compile_cache", None),
         )
         return get_callbacks(callbacks_context)
 

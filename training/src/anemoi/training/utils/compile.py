@@ -8,8 +8,6 @@
 # nor does it submit to any jurisdiction.
 import logging
 import os
-import tempfile
-from pathlib import Path
 
 import torch
 from omegaconf import DictConfig
@@ -262,82 +260,3 @@ def prepare_compilation(
             torch._dynamo.config.accumulated_cache_size_limit,
         )
     return model
-
-
-def configure_compile_cache_environment() -> None:
-    """Set portable torch.compile cache settings before the model compiles.
-
-    If TORCHINDUCTOR_CACHE_DIR is not set, the inductor cache goes to '$TMPDIR/anemoi_compile_cache'
-    (a fast local file system on most clusters). If TMPDIR is not set, it goes to the system temporary directory.
-
-    Inductor writes the local-autotune setting into the Python code that it generates. The local autotune
-    cache path comes from the absolute path of that file. Thus, this path is not portable between ranks
-    which have different TMPDIR locations. This function disables the local autotune cache to prevent this problem.
-    """
-    if "TORCHINDUCTOR_CACHE_DIR" not in os.environ:
-        tmpdir = os.environ.get("TMPDIR") or tempfile.gettempdir()
-        os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(Path(tmpdir) / "anemoi_compile_cache")
-    torch._inductor.config.autotune_local_cache = False
-
-
-def compile_cache_file(cache_dir: Path, model_comm_group_rank: int, model_comm_group_size: int) -> Path:
-    """Return the torch.compile cache file of a rank in the model communication group.
-
-    With model sharding, each rank of a model communication group compiles different shapes (for example,
-    different edge counts). The ranks with the same position in all model communication groups compile the
-    same shapes. Thus, there is one file for each position. The group size is in the file name, because a
-    different group size gives different shapes.
-    """
-    return Path(cache_dir) / f"model_rank_{model_comm_group_rank}_of_{model_comm_group_size}.pt"
-
-
-def load_compile_cache(compile_cache_file: Path) -> None:
-    """Load the torch.compile cache from a file, if the file exists.
-
-    The file fills these caches:
-        FXGraphCache: graph-based IR components used during compilation.
-        TritonCache: Triton compilation results, for example cubin files.
-        InductorCache: a bundle of FXGraphCache and TritonCache.
-        AOTAutogradCache: joint forward and backward graphs.
-        PGO-cache: dynamic shape decisions, to decrease the number of recompilations.
-        AutotuningCache: benchmark results of different inductor-generated Triton kernels.
-
-    The caches are in '$TORCHINDUCTOR_CACHE_DIR', see configure_compile_cache_environment.
-    """
-    path = Path(compile_cache_file)
-    if not path.exists():
-        LOGGER.info("No torch.compile cache found at %s", path)
-        return
-    if not path.is_file():
-        LOGGER.warning("The torch.compile cache '%s' is not a file. Loading is skipped.", path)
-        return
-
-    LOGGER.info("Loading torch.compile cache from %s", path)
-    cache_info = torch.compiler.load_cache_artifacts(path.read_bytes())
-    if cache_info is not None:
-        LOGGER.debug("Loaded torch.compile cache info: %s", cache_info)
-
-
-def save_compile_cache(compile_cache_file: Path) -> None:
-    """Save the torch.compile cache of this process to one file.
-
-    Keep the file on a persistent file system (for example $SCRATCH), to use it again in other runs.
-    load_compile_cache then copies the contents into the fast local cache directory,
-    which prevents recompilation and makes startup faster.
-
-    The file is written to a temporary file first and then renamed. Thus, a run that reads the file
-    at the same time never reads a file that is not complete.
-    """
-    artifacts = torch.compiler.save_cache_artifacts()
-    if artifacts is None:
-        LOGGER.info("No torch.compile cache artifacts to save.")
-        return
-    artifact_bytes, cache_info = artifacts
-
-    path = Path(compile_cache_file)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as tmp_file:
-        tmp_file.write(artifact_bytes)
-    Path(tmp_file.name).replace(path)
-    LOGGER.info("Saved torch.compile cache to %s", path)
-    LOGGER.debug("Torch compile cache info: %s", cache_info)
