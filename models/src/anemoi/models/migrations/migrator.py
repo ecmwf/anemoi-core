@@ -22,7 +22,7 @@ from os import PathLike
 from pathlib import Path
 from pickle import Unpickler
 from types import ModuleType
-from typing import Any, Self, TypedDict
+from typing import Any, ClassVar, Self, TypedDict
 
 from anemoi.models import __version__
 from anemoi.models.migrations.setup_context import MigrationContext
@@ -229,11 +229,14 @@ def _load_ckpt(path: str | PathLike, replace_attrs: dict[str, list[str]] | bool 
 
 
 class CkptMigrator(Migrator[CkptMigration, CkptType]):
-    def __init__(
-        self,
-        migrations: Sequence[CkptMigration] | None = None,
-        obj_migration_key: str | None = None,
-    ) -> None:
+    _CKPT_MIGRATION_KEY: ClassVar[str] = _CKPT_MIGRATION_KEY
+
+    @classmethod
+    def _migration_type(cls) -> type[CkptMigration]:
+        """The migration type used by this migrator."""
+        return CkptMigration
+
+    def __init__(self, migrations: Sequence[CkptMigration] | None = None) -> None:
         """Create the migrator object.
 
         Parameters
@@ -245,9 +248,9 @@ class CkptMigrator(Migrator[CkptMigration, CkptType]):
         if migrations is None:
             # remove the ".migrator" at the end to get parent folder as migration package
             migration_pkg, _, _ = __name__.rpartition(".")
-            migrations = self._migrations_from_path(CkptMigration, MIGRATION_PATH, f"{migration_pkg}.scripts")
+            migrations = self._migrations_from_path(MIGRATION_PATH, f"{migration_pkg}.scripts")
 
-        super().__init__(migrations, obj_migration_key or _CKPT_MIGRATION_KEY)
+        super().__init__(migrations)
 
     def _migration_state(self, obj: CkptType) -> list[str] | None:
         """The migration state of the object.
@@ -265,9 +268,9 @@ class CkptMigrator(Migrator[CkptMigration, CkptType]):
             old to be migratable.
 
         """
-        if self._obj_migration_key not in obj:
+        if self._OBJ_MIGRATION_KEY not in obj:
             return None
-        return [state["name"] for state in obj[self._obj_migration_key]]
+        return [state["name"] for state in obj[self._OBJ_MIGRATION_KEY]]
 
     def _check_registered_script_changed(self, ckpt: CkptType) -> bool:
         """Checks whether the checkpoint has run a migration that was changed.
@@ -354,14 +357,8 @@ class CkptMigrator(Migrator[CkptMigration, CkptType]):
         old_ckpt = _load_ckpt(path, replace_attrs=True)
         ckpt = deepcopy(old_ckpt)
 
-        if not self.is_compatible(ckpt):
-            first_incompatible_migration = self.get_first_incompatible_migration(ckpt)
-            assert first_incompatible_migration is not None
-            first_incompatible_version = first_incompatible_migration.metadata.versions["anemoi-models"]
-            raise IncompatibleCheckpointError(
-                "No compatible migration available: the checkpoint is too old. "
-                f"Use a version of anemoi-models < {first_incompatible_version}."
-            )
+        self.fail_if_not_migratable(ckpt)
+
         self._check_registered_script_changed(ckpt)
         replace_attrs: dict[str, list[str]] = {}
         missing_migrations = self.missing_migrations(ckpt)
@@ -439,10 +436,10 @@ class CkptMigrator(Migrator[CkptMigration, CkptType]):
         CkptType
             Checkpoint with registered migrations.
         """
-        if self._obj_migration_key not in ckpt:
-            ckpt[self._obj_migration_key] = []
+        if self._OBJ_MIGRATION_KEY not in ckpt:
+            ckpt[self._OBJ_MIGRATION_KEY] = []
         for migration in self._compatibility_groups[-1]:
-            ckpt[self._obj_migration_key].append(migration.serialize())
+            ckpt[self._OBJ_MIGRATION_KEY].append(migration.serialize())
         return ckpt
 
 
