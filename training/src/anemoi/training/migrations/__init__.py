@@ -7,10 +7,13 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 from anemoi.training.migrations.config import Config
+from anemoi.training.migrations.migrator import ConfigMigration, ConfigMigrator
 from anemoi.training.migrations.nodes import Node, NodeContainer, NodeDict, NodeList
 
 __all__ = [
     "Config",
+    "ConfigMigration",
+    "ConfigMigrator",
     "Node",
     "NodeContainer",
     "NodeDict",
