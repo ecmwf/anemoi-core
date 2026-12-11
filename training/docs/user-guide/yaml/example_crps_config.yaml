@@ -44,10 +44,11 @@ training:
   training_loss:
     datasets:
       data:  # the dataset key under data.datasets
-        _target_: anemoi.training.losses.CRPS
-        scalers: ['pressure_level', 'general_variable', 'node_weights', 'time_steps']
-        ignore_nans: True
-        alpha: 0.95
+        per_scale_loss:
+          _target_: anemoi.training.losses.CRPS
+          scalers: ['pressure_level', 'general_variable', 'node_weights', 'time_steps']
+          ignore_nans: True
+          alpha: 0.95
 
   # Changes in validation metrics
   validation_metrics:
