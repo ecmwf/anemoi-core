@@ -39,6 +39,7 @@ from anemoi.training.losses.loss import get_metric_ranges
 from anemoi.training.losses.scalers import create_scalers
 from anemoi.training.losses.utils import check_loss_tree_variable_units, print_variable_scaling
 from anemoi.training.train.step_output import TrainingStepOutput
+from anemoi.training.utils.checkpoint import check_node_coordinates_match_checkpoint
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.index_space import IndexSpace
 from anemoi.training.utils.masks import BaseMask, create_output_masks
@@ -503,6 +504,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         if corrected is not checkpoint:
             checkpoint.clear()
             checkpoint.update(corrected)
+
+        check_node_coordinates_match_checkpoint(self, checkpoint)
 
         # Checkpoint conversion loads the module without creating a Trainer; only a
         # training run that continues from the checkpoint takes over its seed.

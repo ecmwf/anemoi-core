@@ -20,7 +20,6 @@ from anemoi.utils.schemas import BaseModel
 class ImplementedEdgeAttributeSchema(str, Enum):
     edge_length = "anemoi.graphs.edges.attributes.EdgeLength"
     azimuth = "anemoi.graphs.edges.attributes.Azimuth"
-    gaussian_weights = "anemoi.graphs.edges.attributes.GaussianDistanceWeights"
     radial_basis_features = "anemoi.graphs.edges.attributes.RadialBasisFeatures"
 
 
@@ -87,6 +86,14 @@ class TimedeltasSchema(BaseModel):
     "Torch floating-point output dtype."
 
 
+class GaussianDistanceWeightsSchema(BaseModel):
+    target_: Literal["anemoi.graphs.edges.attributes.GaussianDistanceWeights"] = Field(..., alias="_target_")
+    "Gaussian weights of the edge length, normalised per target node"
+    sigma: float = Field(default=1.0, gt=0, description="Standard deviation of the Gaussian function")
+    norm: ImplementedNormalisationSchema = Field(default="l1")
+    "Normalisation method applied to the edge attribute."
+
+
 EdgeAttributeSchema = (
     BaseEdgeAttributeSchema
     | EdgeAttributeFromNodeSchema
@@ -94,4 +101,5 @@ EdgeAttributeSchema = (
     | DirectionalHarmonicsSchema
     | RadialBasisFeaturesSchema
     | TimedeltasSchema
+    | GaussianDistanceWeightsSchema
 )

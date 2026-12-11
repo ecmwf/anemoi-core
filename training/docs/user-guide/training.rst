@@ -921,6 +921,21 @@ exact, and ``highest`` keeps them in full float32.
 normally 4096, stays unchanged. Native ring FFTs on reduced grids need one plan per ring length, direction and
 batch shape.
 
+The data extractor, the last layers of each decoder that turn the hidden features into the output
+variables, can run in its own precision:
+
+.. code:: yaml
+
+   model:
+      decoders:
+         "0":
+            mapper:
+               data_extractor_precision: float32
+
+``autocast``, the default, follows ``training.precision``. ``float64``, ``float32``, ``bfloat16`` and
+``float16`` switch autocast off for the data extractor and run its input, weights and buffers in that
+dtype; the stored weights keep their own dtype. Its output stays in the chosen dtype.
+
 ******************
  Weight Averaging
 ******************
