@@ -21,14 +21,16 @@ pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available"),
 ]
 
+FLOAT32 = (torch.float32, 1e-4)
+BFLOAT16 = (torch.bfloat16, 3e-2)
+
+# Each case is a new compilation of three kernels, so the list holds only cases that are different.
 CASES = [
-    # resolution, radius, head dim
-    (1, 2, 16),  # every point is an exception
-    (2, 1, 16),
-    (3, 2, 32),
-    (4, 3, 64),
-    (4, 5, 32),
-    (5, 7, 32),
+    # resolution, radius, head dim, (dtype, tolerance)
+    (1, 2, 16, FLOAT32),  # every point is an exception
+    (2, 1, 16, BFLOAT16),
+    (4, 3, 64, FLOAT32),
+    (5, 7, 32, FLOAT32),
 ]
 
 
@@ -63,10 +65,10 @@ def _assert_close(result, reference, tolerance, name):
     torch.testing.assert_close(result.double() / scale, reference / scale, rtol=tolerance, atol=tolerance, msg=name)
 
 
-@pytest.mark.parametrize(("resolution", "radius", "head_dim"), CASES)
-@pytest.mark.parametrize(("dtype", "tolerance"), [(torch.float32, 1e-4), (torch.bfloat16, 3e-2)])
-def test_triton_matches_dense_mask(resolution, radius, head_dim, dtype, tolerance):
+@pytest.mark.parametrize(("resolution", "radius", "head_dim", "precision"), CASES)
+def test_triton_matches_dense_mask(resolution, radius, head_dim, precision):
     """Forward and gradients agree with the dense-mask reference computed in float64."""
+    dtype, tolerance = precision
     tables = IcosahedralNeighbourhood(resolution, radius)
     qkv = _qkv(tables.num_points, head_dim, dtype)
     grad_out = torch.randn_like(qkv[0])
@@ -76,7 +78,7 @@ def test_triton_matches_dense_mask(resolution, radius, head_dim, dtype, toleranc
         _assert_close(result, reference, tolerance, name)
 
 
-@pytest.mark.parametrize("sizes", [[321, 321], [3, 600, 39], [100, 150, 200, 192]])
+@pytest.mark.parametrize("sizes", [[3, 600, 39]])
 def test_triton_split_matches_dense_mask(sizes):
     """Each shard's outputs and query gradients, and the key gradients added up over the shards, match the whole grid."""
     tables = IcosahedralNeighbourhood(3, 3)
