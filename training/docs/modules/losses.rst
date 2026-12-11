@@ -1223,6 +1223,15 @@ unintended bias in the training process.
    var_tendency:
      _target_: anemoi.training.losses.scalers.VarTendencyScaler
 
+A dataset that joins sources with and without tendency statistics, such
+as a forecast dataset joined with static orography fields, keeps the
+tendency statistics of the sources that have them. The variables of the
+other sources have none (NaN). That is expected for forcings and static
+fields. A prognostic variable without tendency statistics keeps a scaling
+of 1.0, and a warning names it. Tendency-based transport models stop with
+an error naming every variable they learn as a tendency that has no
+tendency statistics, because they need them to normalise its tendency.
+
 Variable Level Scalers
 ======================
 
