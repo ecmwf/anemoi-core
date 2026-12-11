@@ -16,7 +16,7 @@ import torch
 
 from anemoi.graphs.builders import build_node_to_node_projection_subgraph
 from anemoi.graphs.projection_helpers import DEFAULT_EDGE_WEIGHT_ATTRIBUTE
-from anemoi.graphs.utils import haversine_distance
+from anemoi.graphs.utils import FORCE_CPU_ENV_VAR, haversine_distance
 from anemoi.models.layers import gaussian_smoothing
 from anemoi.models.layers.gaussian_smoothing import gaussian_smooth, squared_neighbour_distances
 from anemoi.models.layers.graph_provider import NeighbourListProvider, ProjectionGraphProvider
@@ -36,6 +36,16 @@ def dense_smoothing_matrix(neighbours: torch.Tensor, unit_vectors: torch.Tensor,
     matrix = torch.zeros(num_points, num_points, dtype=torch.float64)
     matrix.scatter_add_(1, neighbours.long(), weights)
     return matrix
+
+
+@pytest.fixture
+def graphs_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build the comparison graphs with the CPU search, as the neighbour table is.
+
+    The octahedral grid has many points at exactly the same distance from a node. The CPU and GPU
+    searches pick different ones among those, so both sides of a comparison must use the same search.
+    """
+    monkeypatch.setenv(FORCE_CPU_ENV_VAR, "1")
 
 
 @pytest.fixture(scope="module")
@@ -64,7 +74,9 @@ def test_provider_tables(neighbour_list: NeighbourListProvider) -> None:
     torch.testing.assert_close(squared_distances.reshape(-1), expected, rtol=1e-5, atol=1e-10)
 
 
-def test_provider_has_the_neighbours_of_the_smoother_graph(neighbour_list: NeighbourListProvider) -> None:
+@pytest.mark.usefixtures("graphs_on_cpu")
+def test_provider_has_the_neighbours_of_the_smoother_graph() -> None:
+    neighbour_list = NeighbourListProvider(octahedral_graph(6), "data", num_neighbours=12)
     neighbours, _ = neighbour_list.get_neighbours(device=CPU)
     smoother = {"num_nearest_neighbours": 12, "sigma": 0.1}
     edges = build_node_to_node_projection_subgraph(octahedral_graph(6), "data", "data", smoother)[
@@ -149,6 +161,7 @@ def test_torch_smoothing_gives_the_same_result_in_bands(neighbour_list, monkeypa
     torch.testing.assert_close(grad_banded, grad_whole, rtol=1e-14, atol=1e-14)
 
 
+@pytest.mark.usefixtures("graphs_on_cpu")
 @pytest.mark.parametrize("sigma", [0.03, 0.08])
 def test_smoothing_matches_the_smoother_matrix(sigma: float) -> None:
     """Same result as the Gaussian smoothing matrix with the same neighbours and width."""
