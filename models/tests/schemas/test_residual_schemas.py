@@ -8,8 +8,9 @@
 # nor does it submit to any jurisdiction.
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
+from anemoi.models.schemas.models import BaseModelSchema
 from anemoi.models.schemas.residual import (
     TruncatedConnectionSchema,
     TruncationConfigDiskSchema,
@@ -70,3 +71,11 @@ def test_truncated_connection_mixed_mode_rejected() -> None:
                 },
             }
         )
+
+
+def test_residual_of_a_dataset_can_be_null() -> None:
+    residual = TypeAdapter(BaseModelSchema.model_fields["residual"].annotation).validate_python(
+        {"datasets": {"era5": {"_target_": "anemoi.models.layers.residual.SkipConnection"}, "cerra": None}}
+    )
+
+    assert residual["datasets"]["cerra"] is None
