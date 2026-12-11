@@ -75,8 +75,14 @@ autoregressive rollout training. It is constructed with:
   ``"6H"``).
 - ``rollout`` — optional dict configuring the rollout schedule (see
   :class:`~anemoi.training.tasks.forecaster.RolloutConfig`).
-- ``validation_rollout`` — number of rollout steps used during
-  validation (default ``1``).
+- ``validation_rollout`` — minimum number of rollout steps unrolled
+  during validation (default ``null``, i.e. follow the training
+  rollout). Validation always unrolls at least the current training
+  rollout. The validation losses ``val_<loss>_loss`` and
+  ``val_<dataset>_<loss>_loss`` are averaged over the current training
+  rollout (``rollout.step``) only, so that they are directly comparable
+  to ``train_<loss>_loss``. The validation metrics are logged for every
+  unrolled step (``val_.../1`` … ``val_.../N``).
 
 RolloutConfig
 =============
@@ -239,6 +245,30 @@ temporal downscaler.
 
 .. automodule:: anemoi.training.tasks.temporal_downscaler
    :members: TemporalDownscaler
+   :no-undoc-members:
+   :show-inheritance:
+
+*******************
+ SpatialDownscaler
+*******************
+
+:class:`~anemoi.training.tasks.spatial_downscaler.SpatialDownscaler`
+predicts the fields of a dataset at the times its inputs are valid, for
+example a high-resolution dataset from a low-resolution one projected
+onto its grid. It is constructed with:
+
+- ``offsets`` — the times of the snapshots (default ``["0H"]``). Inputs
+  and outputs share them, so output step i is valid at the time of input
+  step i. Several snapshots must be evenly spaced, e.g. ``["0H", "6H"]``.
+
+No output is fed back into the inputs. The metadata records the offsets
+and an empty advance map for inference. See ``spatial_downscaler.yaml``
+for a complete configuration, and :ref:`the tendency model
+<tendencies-against-another-dataset>` for the tendencies against the
+low-resolution dataset.
+
+.. automodule:: anemoi.training.tasks.spatial_downscaler
+   :members: SpatialDownscaler
    :no-undoc-members:
    :show-inheritance:
 

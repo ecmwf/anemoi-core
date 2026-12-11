@@ -101,11 +101,72 @@ This environment variable controls the number of chunks used in the
    :no-undoc-members:
    :show-inheritance:
 
+*************************
+ Neighbourhood Attention
+*************************
+
+.. automodule:: anemoi.models.layers.neighbourhood_attention
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Reduced grids
+=============
+
+.. automodule:: anemoi.models.layers.reduced_grid_neighbourhood
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+.. automodule:: anemoi.models.layers.reduced_grid
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+Refined icosahedron
+===================
+
+.. automodule:: anemoi.models.layers.icosahedral_neighbourhood
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+.. automodule:: anemoi.models.layers.icosahedral_grid
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+*******************
+ Rotary Embeddings
+*******************
+
+.. automodule:: anemoi.models.layers.spherical_rotary
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 ************************
  Multi-Layer Perceptron
 ************************
 
 .. automodule:: anemoi.models.layers.mlp
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+**********
+ Bounding
+**********
+
+Output boundings constrain the predictions of each dataset, in the order of the ``bounding`` config. See
+:ref:`usage-bounding` for how to configure them.
+
+.. automodule:: anemoi.models.layers.bounding
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+.. automodule:: anemoi.models.layers.forcing_functions
    :members:
    :no-undoc-members:
    :show-inheritance:

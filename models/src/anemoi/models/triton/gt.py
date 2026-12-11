@@ -7,20 +7,35 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import logging
 from typing import Optional
 
 import torch
 from torch import Tensor
 
-# check if triton is installed
-# If pytorch is installed on CPU then torch is not available
+LOGGER = logging.getLogger(__name__)
+
+
+class DummyModule:
+    """Dummy module to allow import of Triton modules when Triton is not available."""
+
+    def __getattribute__(self, name):
+        return DummyModule()
+
+    def __call__(self, *_, **__):
+        return DummyModule()
+
+    def __getitem__(self, key):
+        return DummyModule()
+
+
 try:
     import triton
     import triton.language as tl
-except ImportError:
-    raise ValueError(
-        "Error. The 'triton' backend was selected for the GraphTransformer but Triton is not installed. To use this backend please install Triton. Otherwise, select a different backend for the GraphTransformer in the models config."
-    )
+except ImportError as e:
+    LOGGER.warning("Triton failed to import, do NOT attempt to use Triton backend: %s", e)
+    triton = DummyModule()
+    tl = DummyModule()
 
 
 @triton.jit
@@ -156,7 +171,8 @@ def _gt_fwd(
     C per head, no bias, fp32), normalised in registers where each row is loaded; the edge
     features are added to the normalised keys.
     """
-    dst_idx = tl.program_id(0)
+    # The offset of a node's values reaches 2**31 on large graphs, so the node number is 64-bit.
+    dst_idx = tl.program_id(0).to(tl.int64)
     if dst_idx >= N_dst:
         return
 
@@ -295,7 +311,8 @@ def _gt_bwd_dst_pass(
     AS: tl.constexpr = 0,  # per-edge stride (elements) of the ALPHA / DS rows
 ):
     """Backward over each dst node's in-edges: dQ, dE and the per-edge (alpha, dS) handoff."""
-    dst_idx = tl.program_id(0)
+    # The offset of a node's values reaches 2**31 on large graphs, so the node number is 64-bit.
+    dst_idx = tl.program_id(0).to(tl.int64)
     if dst_idx >= N_dst:
         return
 
@@ -463,7 +480,8 @@ def _gt_bwd_src_pass(
     order. ``dE`` is written by the dst pass, where those stores are contiguous.
     With QK_NORM the k LayerNorm backward runs as an epilogue on the accumulated dK.
     """
-    src_idx = tl.program_id(0)
+    # The offset of a node's values reaches 2**31 on large graphs, so the node number is 64-bit.
+    src_idx = tl.program_id(0).to(tl.int64)
     if src_idx >= N_src:
         return
 
@@ -554,7 +572,7 @@ def _ln_k_prenorm(K_ptr, GK_ptr, KN_ptr, H: tl.constexpr, C: tl.constexpr, EPS: 
     H_pad: tl.constexpr = triton.next_power_of_2(H)
     C_pad: tl.constexpr = triton.next_power_of_2(C)
     _H_mask, H_C_mask, H_C_off = build_masks_and_offsets(H, C, H_pad, C_pad)
-    off = tl.program_id(0) * H * C + H_C_off
+    off = tl.program_id(0).to(tl.int64) * H * C + H_C_off
     k = tl.load(K_ptr + off, mask=H_C_mask, other=0.0).to(tl.float32).reshape((H_pad, C_pad))
     gk = tl.load(GK_ptr + tl.arange(0, C_pad), mask=_c_mask(C, C_pad), other=0.0)[None, :]
     k_n, _k_rstd = _ln_rows(k, C, C_pad, EPS)
@@ -567,7 +585,7 @@ def _ln_k_stats(K_ptr, KSTAT_ptr, H: tl.constexpr, C: tl.constexpr, EPS: tl.cons
     H_pad: tl.constexpr = triton.next_power_of_2(H)
     C_pad: tl.constexpr = triton.next_power_of_2(C)
     H_mask, H_C_mask, H_C_off = build_masks_and_offsets(H, C, H_pad, C_pad)
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     k = tl.load(K_ptr + row * H * C + H_C_off, mask=H_C_mask, other=0.0).to(tl.float32).reshape((H_pad, C_pad))
     mean = tl.sum(k, axis=-1) / C
     _k_n, rstd = _ln_rows(k, C, C_pad, EPS)

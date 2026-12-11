@@ -8,7 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 
-import importlib
+import copy
 import io
 import logging
 import pickle
@@ -16,20 +16,12 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn as nn
-from pytorch_lightning import Callback
-from pytorch_lightning import LightningModule
-from pytorch_lightning import Trainer
+from omegaconf import open_dict
+from pytorch_lightning import Callback, LightningModule, Trainer
 
 from anemoi.models.migrations import Migrator
 from anemoi.models.preprocessing.imputer import BaseImputer
-from anemoi.training.utils.variables_metadata import extract_variables_metadata_from_checkpoint
 from anemoi.utils.checkpoints import save_metadata
-
-chunking_fix_migration = importlib.import_module("anemoi.models.migrations.scripts.1762857428_chunking_fix").migrate
-trainable_edge_perm_fix_migration = importlib.import_module(
-    "anemoi.models.migrations.scripts.1779202136_trainable_edge_perm_fix",
-).migrate
 
 LOGGER = logging.getLogger(__name__)
 
@@ -42,36 +34,54 @@ def clear_imputer_runtime_state(model: torch.nn.Module) -> None:
             module.loss_mask_training = None
 
 
-def _filter_state_dict_size_mismatches(
-    state_dict: dict[str, torch.Tensor],
-    model_state_dict: dict[str, torch.Tensor],
-) -> None:
-    for key in list(state_dict):
-        if key in model_state_dict and state_dict[key].shape != model_state_dict[key].shape:
-            LOGGER.info("Skipping loading parameter: %s", key)
-            LOGGER.info("Checkpoint shape: %s", str(state_dict[key].shape))
-            LOGGER.info("Model shape: %s", str(model_state_dict[key].shape))
-
-            del state_dict[key]
-
-
-def load_and_prepare_model(lightning_checkpoint_path: str) -> tuple[torch.nn.Module, dict]:
+def load_and_prepare_model(
+    lightning_checkpoint_path: str,
+    graph_path: Path | str | None = None,
+) -> tuple[torch.nn.Module, dict]:
     """Load the lightning checkpoint and extract the pytorch model and its metadata.
 
     Parameters
     ----------
     lightning_checkpoint_path : str
-        path to lightning checkpoint
+        path to lightning checkpoint.
+    graph_path : Path | str | None, optional
+        path to a graph file. The model builds its graph from the training config; if given, it loads
+        this graph instead (``system.input.graph`` is set to it and ``graph.nodes`` cleared), e.g. when
+        the datasets the config builds the graph from are not available. Gridded datasets only. The
+        graph is not checked against the checkpoint beyond the presence of the required nodes.
 
     Returns
     -------
     tuple[torch.nn.Module, dict]
-        pytorch model, metadata
+        pytorch model, metadata.
 
     """
-    from anemoi.training.train.methods.base import BaseTrainingModule
+    from hydra.utils import get_class, instantiate
 
-    module = BaseTrainingModule.load_from_checkpoint(lightning_checkpoint_path, weights_only=False)
+    # memory-mapped: only the hyperparameters are needed here, not the weights
+    hyper_parameters = torch.load(
+        lightning_checkpoint_path,
+        map_location="cpu",
+        mmap=True,
+        weights_only=False,
+    )["hyper_parameters"]
+
+    config = hyper_parameters["config"]
+    overrides = {}
+    if graph_path is not None:
+        # Existing-graph mode: with no nodes in the graph config, the model loads system.input.graph
+        config = copy.deepcopy(config)
+        with open_dict(config):
+            config.system.input.graph = str(graph_path)
+            config.graph.nodes = None
+        overrides["config"] = config
+    # The task is not stored with the hyperparameters (it holds runtime objects): build it from the
+    # config, as the trainer does.
+    overrides["task"] = instantiate(config.task)
+
+    training_method_cls = get_class(config.training.method._target_)
+
+    module = training_method_cls.load_from_checkpoint(lightning_checkpoint_path, weights_only=False, **overrides)
     model = module.model
 
     metadata = dict(**model.metadata)
@@ -81,117 +91,35 @@ def load_and_prepare_model(lightning_checkpoint_path: str) -> tuple[torch.nn.Mod
     return model, metadata
 
 
-def save_inference_checkpoint(model: torch.nn.Module, metadata: dict, save_path: Path | str) -> Path:
+def save_inference_checkpoint(
+    model: torch.nn.Module,
+    metadata: dict,
+    save_path: Path | str,
+    supporting_arrays: dict | None = None,
+) -> Path:
     """Save a pytorch checkpoint for inference with the model metadata.
 
     Parameters
     ----------
     model : torch.nn.Module
-        Pytorch model
+        Pytorch model.
     metadata : dict
-        Anemoi Metadata to inject into checkpoint
+        Anemoi Metadata to inject into checkpoint.
     save_path : Path | str
-        Directory to save anemoi checkpoint
+        File path of the anemoi inference checkpoint to write.
+    supporting_arrays : dict | None, optional
+        Supporting arrays to inject into checkpoint.
 
     Returns
     -------
     Path
-        Path to saved checkpoint
+        Path to saved checkpoint.
     """
-    save_path = Path(save_path)
-    inference_filepath = save_path.parent / f"inference-{save_path.name}"
+    inference_filepath = Path(save_path)
 
-    clear_imputer_runtime_state(model)
     torch.save(model, inference_filepath)
-    save_metadata(inference_filepath, metadata)
+    save_metadata(inference_filepath, metadata, supporting_arrays=supporting_arrays)
     return inference_filepath
-
-
-def transfer_learning_loading(model: torch.nn.Module, ckpt_path: Path | str) -> nn.Module:
-    # Load the checkpoint
-    # Load to CPU explictly, to avoid loading entire model on GPU initially
-    # Modifications to the model occur on cpu,
-    # The model will be sent to GPU when trainer.fit() is called
-    LOGGER.debug("Loading checkpoint to device: cpu")
-    checkpoint = torch.load(ckpt_path, weights_only=False, map_location="cpu")
-
-    # apply chunking migration (fails silently otherwise leading to hard to debug issues)
-    # this is due to loading with strict=False, planning to make this more robust in the future
-    checkpoint = chunking_fix_migration(checkpoint)
-
-    # Refresh processor stats from the current dataset if configured.
-    model._update_checkpoint_state_dict_for_load(checkpoint)
-
-    # Filter out layers with size mismatch
-    state_dict = checkpoint["state_dict"]
-    _filter_state_dict_size_mismatches(state_dict, model.state_dict())
-
-    # Runtime migration: the graph-provider permutation depends on instantiated provider state.
-    checkpoint = trainable_edge_perm_fix_migration(checkpoint, model)
-    state_dict = checkpoint["state_dict"]
-
-    # Load the filtered state_dict into the model
-    model.load_state_dict(state_dict, strict=False)
-
-    ## Needed for data indices check
-    data_indices = checkpoint["hyper_parameters"]["data_indices"]
-
-    if isinstance(data_indices, dict):
-        # New format: data_indices is always a dict in new code (even for single-dataset)
-        LOGGER.info("Loading checkpoint with datasets: %s", list(data_indices.keys()))
-        model._ckpt_model_name_to_index = {
-            dataset_name: indices.name_to_index for dataset_name, indices in data_indices.items()
-        }
-    else:
-        # Old format: data_indices is a single IndexCollection object (not dict)
-        msg = (
-            f"Checkpoint at '{ckpt_path}' was created with an older version of anemoi-core "
-            "that does not support multi-dataset training. This checkpoint is incompatible "
-            "with transfer learning in the current version."
-        )
-        raise TypeError(msg)
-
-    # Extract variables_metadata for unit compatibility check
-    model._ckpt_variables_metadata = extract_variables_metadata_from_checkpoint(
-        checkpoint,
-        model._ckpt_model_name_to_index,
-    )
-
-    return model
-
-
-def freeze_submodule_by_name(module: nn.Module, target_name: str, base_target: str = "") -> bool:
-    """Recursively freezes the parameters of a submodule with the specified name.
-
-    Parameters
-    ----------
-    module : torch.nn.Module
-        Pytorch model
-    target_name : str
-        The name of the submodule to freeze. Examples: "encoder", "encoder.lam".
-    base_target : str
-        Used for logging to show the full path of the current module being checked. Should not be set by the user.
-
-    Returns
-    -------
-    bool
-        True if the target submodule was found and frozen, False otherwise.
-    """
-    are_submodules_found = False
-    for name, child in module.named_children():
-        # If this is the target submodule, freeze its parameters
-        if name == target_name:
-            for param in child.parameters():
-                LOGGER.info("Freezing parameter %s: %s", base_target + name, param.shape)
-                param.requires_grad = False
-            are_submodules_found = True
-        elif target_name.startswith(name + "."):
-            new_target = target_name.replace(name + ".", "", 1)
-            is_found = freeze_submodule_by_name(child, new_target, base_target=base_target + name + ".")
-            are_submodules_found = are_submodules_found or is_found
-        else:
-            LOGGER.debug("Skipping submodule (looking for %s): %s", base_target + target_name, name)
-    return are_submodules_found
 
 
 class LoggingUnpickler(pickle.Unpickler):
@@ -210,6 +138,102 @@ def check_classes(model: torch.nn.Module) -> None:
     pickle.dump(model, buffer)
     buffer.seek(0)
     _ = LoggingUnpickler(buffer).load()
+
+
+def _checkpoint_node_coordinates(graph_data: Any) -> dict[str, torch.Tensor]:
+    """Return the node coordinates of the graph stored in a checkpoint, by node set.
+
+    Checkpoints saved before anemoi-training 0.18.1 store the graph as the ``graph_data``
+    hyperparameter. It is one fused ``HeteroData``, or one ``HeteroData`` for each dataset.
+    In a graph for one dataset, the node set ``data`` is the grid of that dataset.
+    """
+    from torch_geometric.data import HeteroData
+
+    if isinstance(graph_data, HeteroData):
+        graphs = {None: graph_data}
+    elif isinstance(graph_data, dict) and graph_data and all(isinstance(g, HeteroData) for g in graph_data.values()):
+        graphs = graph_data
+    else:
+        return {}
+
+    coordinates = {}
+    for dataset_name, graph in graphs.items():
+        for node_name in graph.node_types:
+            x = getattr(graph[node_name], "x", None)
+            if not isinstance(x, torch.Tensor):
+                continue
+            name = dataset_name if dataset_name is not None and node_name == "data" else node_name
+            coordinates.setdefault(name, x)
+    return coordinates
+
+
+def check_node_coordinates_match_checkpoint(model: torch.nn.Module, checkpoint: dict[str, Any]) -> None:
+    """Raise if the model's graph has its nodes in a different order from the checkpoint's graph.
+
+    The trainable node and edge tensors load from the checkpoint, but the model builds
+    its graph again from the config. If the new graph has the same nodes in a different
+    order, the tensors load without an error and the model is incorrect. For example,
+    graphs built before anemoi-graphs used a stable sort have a different order of
+    icosahedral nodes.
+
+    Only checkpoints that store the graph (the ``graph_data`` hyperparameter, before
+    anemoi-training 0.18.1) can be checked. For other checkpoints, this function does
+    nothing.
+
+    A node set with a different number of nodes is a different mesh, not a different
+    order. This function ignores it. The load skips or rejects the tensors with a
+    different shape.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        The training module, built from the current graph.
+    checkpoint : dict[str, Any]
+        The checkpoint that loads into the model.
+
+    Raises
+    ------
+    CheckpointIncompatibleError
+        If the node coordinates of one or more node sets are different.
+    """
+    stored_coordinates = _checkpoint_node_coordinates(checkpoint.get("hyper_parameters", {}).get("graph_data"))
+    if not stored_coordinates:
+        return
+
+    geometry = next(
+        (m.static_graph_geometry for m in model.modules() if hasattr(m, "static_graph_geometry")),
+        None,
+    )
+    if geometry is None:
+        return
+
+    mismatched = []
+    for name, stored in stored_coordinates.items():
+        try:
+            current = geometry.coordinates(name)
+        except KeyError:
+            continue
+        if stored.shape != current.shape:
+            continue
+        stored_f64 = stored.detach().cpu().to(torch.float64)
+        current_f64 = current.detach().cpu().to(torch.float64)
+        n_rows = int((~torch.isclose(stored_f64, current_f64, atol=1e-6).all(dim=-1)).sum())
+        if n_rows:
+            mismatched.append(f"{name}: {n_rows}/{current.shape[0]} nodes differ")
+
+    if mismatched:
+        from anemoi.training.checkpoint.exceptions import CheckpointIncompatibleError
+
+        msg = (
+            "The nodes of the graph are different from the nodes of the graph stored in the checkpoint:\n  "
+            + "\n  ".join(mismatched)
+            + "\nThe graph was probably built again with a different node order. Set `system.input.graph` to "
+            "the graph file that the checkpoint was trained with, and do not set `graph.overwrite`. To get "
+            "the graph file from the checkpoint, do this:\n"
+            "    ckpt = torch.load(<checkpoint>, weights_only=False, map_location='cpu')\n"
+            "    torch.save(ckpt['hyper_parameters']['graph_data'], <graph file>)"
+        )
+        raise CheckpointIncompatibleError(msg, details={"mismatched_node_coordinates": mismatched})
 
 
 class RegisterMigrations(Callback):

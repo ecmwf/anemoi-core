@@ -7,9 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from dataclasses import asdict
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import asdict, dataclass, field
 
 import pytest
 import torch
@@ -18,9 +16,7 @@ from torch_geometric.data import HeteroData
 
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.layers.graph_provider import create_graph_provider
-from anemoi.models.layers.mapper import GNNBackwardMapper
-from anemoi.models.layers.mapper import GNNBaseMapper
-from anemoi.models.layers.mapper import GNNForwardMapper
+from anemoi.models.layers.mapper import GNNBackwardMapper, GNNBaseMapper, GNNForwardMapper
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.utils.config import DotDict
 
@@ -67,7 +63,7 @@ class TestGNNBaseMapper:
     def graph_provider(self, fake_graph, device):
         provider = create_graph_provider(
             graph=fake_graph[("nodes", "to", "nodes")],
-            edge_attributes=["edge_attr1", "edge_attr2"],
+            edge_attribute_names=["edge_attr1", "edge_attr2"],
             src_size=self.NUM_SRC_NODES,
             dst_size=self.NUM_DST_NODES,
             trainable_size=6,
@@ -115,12 +111,12 @@ class TestGNNBaseMapper:
         x = pair_tensor
 
         x_src, x_dst = mapper.pre_process(x)
-        assert x_src.shape == torch.Size(
-            x[0].shape
-        ), f"x_src.shape ({x_src.shape}) != torch.Size(x[0].shape) ({torch.Size(x[0].shape)})"
-        assert x_dst.shape == torch.Size(
-            x[1].shape
-        ), f"x_dst.shape ({x_dst.shape}) != torch.Size(x[1].shape) ({x[1].shape})"
+        assert x_src.shape == torch.Size(x[0].shape), (
+            f"x_src.shape ({x_src.shape}) != torch.Size(x[0].shape) ({torch.Size(x[0].shape)})"
+        )
+        assert x_dst.shape == torch.Size(x[1].shape), (
+            f"x_dst.shape ({x_dst.shape}) != torch.Size(x[1].shape) ({x[1].shape})"
+        )
 
     def test_post_process(self, mapper, pair_tensor):
         # Should be a no-op in the base class
@@ -191,9 +187,9 @@ class TestGNNForwardMapper(TestGNNBaseMapper):
 
         for param in mapper.parameters():
             assert param.grad is not None, f"param.grad is None for {param}"
-            assert (
-                param.grad.shape == param.shape
-            ), f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+            assert param.grad.shape == param.shape, (
+                f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+            )
 
     def test_unsorted_edge_flag_reaches_sharding(self, mapper_init, mapper, pair_tensor, graph_provider, monkeypatch):
         x = pair_tensor
@@ -233,6 +229,11 @@ class TestGNNBackwardMapper(TestGNNBaseMapper):
     """Test the GNNBackwardMapper class."""
 
     @pytest.fixture
+    def mapper_init(self):
+        # Latent destination features (``encoded_data``): ``in_channels_dst == num_channels``.
+        return MapperConfig(in_channels_dst=MapperConfig.num_channels)
+
+    @pytest.fixture
     def mapper(self, mapper_init, graph_provider, device):
         config = asdict(mapper_init)
         config["edge_dim"] = graph_provider.edge_dim
@@ -259,9 +260,9 @@ class TestGNNBackwardMapper(TestGNNBaseMapper):
         )
 
         result = mapper.post_process(x_dst)
-        assert (
-            torch.Size([self.NUM_DST_NODES, mapper_init.out_channels_dst]) == result.shape
-        ), f"[self.NUM_DST_NODES, out_channels_dst] ({[self.NUM_DST_NODES, mapper_init.out_channels_dst]}) != result.shape ({result.shape})"
+        assert torch.Size([self.NUM_DST_NODES, mapper_init.out_channels_dst]) == result.shape, (
+            f"[self.NUM_DST_NODES, out_channels_dst] ({[self.NUM_DST_NODES, mapper_init.out_channels_dst]}) != result.shape ({result.shape})"
+        )
 
     def test_forward_backward(self, mapper_init, mapper, pair_tensor, graph_provider):
         pair_tensor
@@ -297,9 +298,9 @@ class TestGNNBackwardMapper(TestGNNBaseMapper):
 
         for param in mapper.parameters():
             assert param.grad is not None, f"param.grad is None for {param}"
-            assert (
-                param.grad.shape == param.shape
-            ), f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+            assert param.grad.shape == param.shape, (
+                f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+            )
 
     def test_unsorted_edge_flag_reaches_sharding(self, mapper_init, mapper, graph_provider, device, monkeypatch):
         batch_size = 1
@@ -335,3 +336,33 @@ class TestGNNBackwardMapper(TestGNNBaseMapper):
 
         assert called["edges_are_dst_sorted"] is False
         assert result.shape == torch.Size([self.NUM_DST_NODES, mapper_init.out_channels_dst])
+
+    def test_forward_embeds_non_latent_destination_features(self, graph_provider, device):
+        # Destination features that are not latent (e.g. observation coordinates and forcings)
+        # are embedded to num_channels before message passing.
+        mapper_init = MapperConfig(in_channels_dst=5)
+        config = asdict(mapper_init)
+        config["edge_dim"] = graph_provider.edge_dim
+        mapper = GNNBackwardMapper(**config).to(device)
+        assert mapper.emb_nodes_dst is not None
+
+        x = (
+            torch.rand(self.NUM_SRC_NODES, mapper_init.num_channels, device=device),
+            torch.rand(self.NUM_DST_NODES, mapper_init.in_channels_dst, device=device),
+        )
+        assert mapper.pre_process(x)[1].shape == torch.Size([self.NUM_DST_NODES, mapper_init.num_channels])
+
+        batch_size = 1
+        shard_info = BipartiteGraphShardInfo(
+            src_nodes=[self.NUM_SRC_NODES], dst_nodes=[self.NUM_DST_NODES], edges=[self.NUM_EDGES]
+        )
+        edge_attr, edge_index, _ = graph_provider.get_edges(batch_size=batch_size)
+        result = mapper.forward(x, batch_size, shard_info, edge_attr, edge_index)
+        assert result.shape == torch.Size([self.NUM_DST_NODES, mapper_init.out_channels_dst])
+
+        result.sum().backward()
+        for name, param in mapper.named_parameters():
+            assert param.grad is not None, f"param.grad is None for {name}"
+
+    def test_no_destination_embedding_for_latent_features(self, mapper):
+        assert mapper.emb_nodes_dst is None

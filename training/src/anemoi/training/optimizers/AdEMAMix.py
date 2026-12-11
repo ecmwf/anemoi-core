@@ -25,8 +25,7 @@
 """
 
 import math
-from collections.abc import Callable
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
@@ -134,7 +133,6 @@ class AdEMAMix(Optimizer):
                 loss = closure()
 
         for group in self.param_groups:
-
             lr = group["lr"]
             lmbda = group["weight_decay"]
             eps = group["eps"]

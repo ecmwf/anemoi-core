@@ -11,9 +11,7 @@ from .base import BaseGraphModel
 from .encoder_processor_decoder import AnemoiModelEncProcDec
 from .ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
 from .hierarchical import AnemoiModelEncProcDecHierarchical
-
-from .transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec  # isort: skip
-from .transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec  # isort: skip
+from .transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec, AnemoiTransportTendModelEncProcDec
 
 __all__ = [
     "BaseGraphModel",

@@ -14,14 +14,12 @@ import os
 import re
 import sys
 import time
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Mapping
 from pathlib import Path
 from threading import Thread
-from typing import Any
-from typing import Literal
+from typing import Any, Literal
 from weakref import WeakValueDictionary
 
 import mlflow
@@ -29,19 +27,18 @@ from mlflow.exceptions import RestException
 from mlflow.tracking import MlflowClient
 from omegaconf import DictConfig
 from pytorch_lightning.callbacks import Checkpoint
-from pytorch_lightning.loggers.mlflow import MLFlowLogger
-from pytorch_lightning.loggers.mlflow import _convert_params
-from pytorch_lightning.loggers.mlflow import _flatten_dict
+from pytorch_lightning.loggers.mlflow import MLFlowLogger, _convert_params, _flatten_dict
 from pytorch_lightning.utilities.rank_zero import rank_zero_only
 from typing_extensions import override
 
-from anemoi.training.diagnostics.mlflow import LOG_MODEL
-from anemoi.training.diagnostics.mlflow import MAX_PARAMS_LENGTH
-from anemoi.training.diagnostics.mlflow.utils import FixedLengthSet
-from anemoi.training.diagnostics.mlflow.utils import clean_config_params
-from anemoi.training.diagnostics.mlflow.utils import expand_iterables
-from anemoi.utils.mlflow.auth import AuthBase
-from anemoi.utils.mlflow.auth import TokenAuth
+from anemoi.training.diagnostics.mlflow import LOG_MODEL, MAX_PARAMS_LENGTH
+from anemoi.training.diagnostics.mlflow.utils import (
+    FixedLengthSet,
+    check_params_length,
+    clean_config_params,
+    expand_iterables,
+)
+from anemoi.utils.mlflow.auth import AuthBase, TokenAuth
 from anemoi.utils.mlflow.utils import health_check
 
 LOGGER = logging.getLogger(__name__)
@@ -88,11 +85,11 @@ class LogsMonitor:
         artifact_save_dir : str | Path
             Directory for artifact saves.
         experiment : MLFlowLogger.experiment
-            Experiment from MLFlow
+            Experiment from MLFlow.
         run_id : str
-            Run ID
+            Run ID.
         log_time_interval : float, optional
-            Logging time interval in seconds, by default 30.0
+            Logging time interval in seconds, by default 30.0.
 
         """
         # active run
@@ -475,18 +472,11 @@ class BaseAnemoiMLflowLogger(MLFlowLogger, ABC):
                 self._check_dry_run(run)
                 mlflow_client.update_run(run_id=run_id, status="RUNNING")
                 tags["resumedRun"] = "True"
-            # This block is used when a run is forked and an existing run ID is specified
-            # Child run option is activated
-            elif config_run_id and fork_run_id:
-                parent_run_id = config_run_id  # parent_run_id which is the main run ID
-                parent_run = mlflow_client.get_run(parent_run_id)
-                run_name = parent_run.info.run_name
-                self._check_server2server_lineage(parent_run)
-                self._check_dry_run(parent_run)
-                tags["mlflow.parentRunId"] = config_run_id  # We want to be linked to the main run ID
-                tags["resumedRun"] = "True"  # We want to be linked to the main run ID
-                tags["forkedRun"] = "True"  # This is a forked run
-                tags["forkedRunId"] = fork_run_id  # This is a forked run
+            # A "fork run A into already-prepared run B" branch used to sit here, keyed
+            # on config_run_id and fork_run_id both being set. Run lineage now comes from
+            # a single ``training.checkpoint.source`` RunIdSource, which yields a resume
+            # id or a fork id but never both, so the branch became unreachable. Removed
+            # rather than left as dead code; see docs/user-guide/tracking.rst.
             # This block is used when a run is forked without no child runs
             else:
                 parent_run_id = fork_run_id
@@ -542,8 +532,7 @@ class BaseAnemoiMLflowLogger(MLFlowLogger, ABC):
         from mlflow.system_metrics.system_metrics_monitor import SystemMetricsMonitor
 
         from anemoi.training.diagnostics.mlflow.system_metrics.cpu_monitor import CPUMonitor
-        from anemoi.training.diagnostics.mlflow.system_metrics.gpu_monitor import GreenGPUMonitor
-        from anemoi.training.diagnostics.mlflow.system_metrics.gpu_monitor import RedGPUMonitor
+        from anemoi.training.diagnostics.mlflow.system_metrics.gpu_monitor import GreenGPUMonitor, RedGPUMonitor
 
         class CustomSystemMetricsMonitor(SystemMetricsMonitor):
             def __init__(self, run_id: str, resume_logging: bool = False):
@@ -606,7 +595,7 @@ class BaseAnemoiMLflowLogger(MLFlowLogger, ABC):
         Parameters
         ----------
         params : dict[str, Any] | Namespace
-            params to log
+            The hyperparameters to log.
         """
         if self._flag_log_hparams:
             params = _convert_params(params)
@@ -665,13 +654,18 @@ class BaseAnemoiMLflowLogger(MLFlowLogger, ABC):
         run_id : str
             Run ID.
         params : dict[str, Any] | Namespace
-            params to log.
+            The hyperparameters to log.
         expand_keys : list[str] | None, optional
             keys to expand within params. Any key being expanded will
             have lists converted according to `expand_iterables`,
             by default None.
-        max_params_length: int | None, optional
-            Maximum number of params to be logged to Mlflow
+        clean_params : bool, optional
+            Whether to drop redundant and irrelevant fields via
+            ``clean_config_params`` before logging, by default True. Set False to
+            log the parameters verbatim.
+        max_params_length : int | None, optional
+            Maximum number of params to be logged to MLflow. Exceeding it raises
+            ``ValueError`` rather than silently truncating.
         """
         import mlflow
         from mlflow.entities import Param
@@ -699,13 +693,7 @@ class BaseAnemoiMLflowLogger(MLFlowLogger, ABC):
             expanded_params = clean_config_params(expanded_params)
 
         LOGGER.info("Logging %s parameters", len(expanded_params))
-        if len(expanded_params) > max_params_length:
-            msg = (
-                f"Too many params: {len(expanded_params)} > {max_params_length}",
-                "Please revisit the fields being logged and add redundant or irrelevant "
-                "ones to the clean_config_params function.",
-            )
-            raise ValueError(msg)
+        check_params_length(len(expanded_params), max_params_length)
 
         # Truncate parameter values.
         params_list = [Param(key=k, value=str(v)[:truncation_length]) for k, v in expanded_params.items()]

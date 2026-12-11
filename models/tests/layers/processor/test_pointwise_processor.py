@@ -7,9 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from dataclasses import asdict
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import asdict, dataclass, field
 from unittest.mock import MagicMock
 
 import pytest
@@ -106,6 +104,6 @@ def test_pointwisemlp_processor_forward(pointwisemlp_processor, pointwisemlp_pro
     # Check gradients
     for param in pointwisemlp_processor.parameters():
         assert param.grad is not None, f"param.grad is None for {param}"
-        assert (
-            param.grad.shape == param.shape
-        ), f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+        assert param.grad.shape == param.shape, (
+            f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+        )

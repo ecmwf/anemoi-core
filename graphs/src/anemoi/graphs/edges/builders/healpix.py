@@ -13,12 +13,12 @@ from typing import Optional
 import torch
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
+from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
 
 LOGGER = logging.getLogger(__name__)
 
 
-class HEALPixMultiScaleEdges(BaseEdgeBuilder):
+class HEALPixMultiScaleEdges(BaseEdgeConnectionBuilder):
     """HEALPix Multi Scale Edges."""
 
     def __init__(
@@ -34,14 +34,26 @@ class HEALPixMultiScaleEdges(BaseEdgeBuilder):
             assert scale_resolutions > 0, "The scale_resolutions argument only supports positive integers."
             scale_resolutions = list(range(1, scale_resolutions + 1))
         assert not isinstance(scale_resolutions, str), "The scale_resolutions argument is not valid."
-        assert (
-            scale_resolutions is None or min(scale_resolutions) > 0
-        ), "The scale_resolutions argument only supports positive integers."
+        assert scale_resolutions is None or min(scale_resolutions) > 0, (
+            "The scale_resolutions argument only supports positive integers."
+        )
         self.scale_resolutions = scale_resolutions
+
+    def compute_edge_index_from_coords(self, source_coords: torch.Tensor, target_coords: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError(
+            f"{type(self).__name__} doesn't support computing edge index directly from its coordinates."
+        )
 
     def compute_edge_index(self, source_nodes: NodeStorage, target_nodes: NodeStorage) -> torch.Tensor:
         """Compute the edge index for HEALPix multi scale edges."""
         assert source_nodes.node_type == "HEALPixNodes", f"{self.__class__.__name__} only supports HEALPixNodes."
+        # The edges are built from NEST pixel numbers (multiplying by 4 gives the next finer
+        # level), so the nodes must be in NEST ordering.
+        if not source_nodes["_nest_ordering"]:
+            raise ValueError(
+                f"{self.__class__.__name__} needs HEALPixNodes in NEST ordering; "
+                f"'{self.source_name}' was built with nest_ordering=False."
+            )
 
         from anemoi.graphs.generate.healpix import get_healpix_edgeindex
 

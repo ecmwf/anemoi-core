@@ -10,13 +10,18 @@
 
 import logging
 import math
+from itertools import chain
 from typing import Optional
 
+import torch
 from hydra.errors import InstantiationException
 from hydra.utils import instantiate
-from torch import nn
+from torch import Tensor, nn
+from torch.distributed.distributed_c10d import ProcessGroup
+from torch.func import functional_call
 from torch.utils.checkpoint import checkpoint
 
+from anemoi.models.schemas.decoder import ComputePrecision
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -84,6 +89,53 @@ def maybe_checkpoint(func, enabled: bool, *args, **kwargs):
     return func(*args, **kwargs)
 
 
+def run_in_precision(module: nn.Module, x: Tensor, precision: ComputePrecision) -> Tensor:
+    """Run a module on one input tensor in a chosen precision.
+
+    Parameters
+    ----------
+    module : nn.Module
+        The module to run.
+    x : Tensor
+        Its input.
+    precision : ComputePrecision
+        ``"autocast"`` runs the module as it is, so it follows any surrounding autocast.
+        Any other value names a floating-point torch dtype: autocast is switched off, and the
+        input and the module's floating-point weights and buffers are cast to that dtype for
+        this call. The stored weights keep their own dtype, and their gradients come back in it.
+
+    Returns
+    -------
+    Tensor
+        The module output, in the chosen dtype unless ``precision`` is ``"autocast"``.
+
+    Raises
+    ------
+    ValueError
+        If ``precision`` names no floating-point torch dtype.
+    """
+    if precision == "autocast":
+        # Follow the surrounding autocast settings.
+        return module(x)
+
+    dtype = getattr(torch, precision, None)
+    if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+        raise ValueError(f"Unknown precision {precision!r}; expected 'autocast' or a floating-point torch dtype name.")
+
+    # Cast floating-point parameters and buffers for this call. Reuse tensors
+    # already in the chosen dtype and leave non-floating buffers untouched.
+    tensors = {
+        name: tensor.to(dtype)
+        for name, tensor in chain(module.named_parameters(), module.named_buffers())
+        if tensor.is_floating_point()
+    }
+
+    # Disable autocast so it doesn't override the chosen dtype.
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        # The stored parameters stay unchanged and receive gradients in their own dtype.
+        return functional_call(module, tensors, (x.to(dtype),))
+
+
 def load_layer_kernels(kernel_config: Optional[DotDict] = None, instance: bool = True) -> DotDict["str" : nn.Module]:
     """Load layer kernels from the config.
 
@@ -140,3 +192,54 @@ def load_layer_kernels(kernel_config: Optional[DotDict] = None, instance: bool =
         else:
             layer_kernels[name] = kernel_entry
     return layer_kernels
+
+
+# Every dropout layer torch ships (all subclasses of the private _DropoutNd).
+_DROPOUT_MODULES = (
+    nn.Dropout,
+    nn.Dropout1d,
+    nn.Dropout2d,
+    nn.Dropout3d,
+    nn.AlphaDropout,
+    nn.FeatureAlphaDropout,
+)
+
+
+def _uses_dropout(module: nn.Module) -> bool:
+    """Whether ``module`` drops anything: a dropout layer, or a ``dropout_p`` (attention), above zero."""
+    for submodule in module.modules():
+        if isinstance(submodule, _DROPOUT_MODULES) and submodule.p > 0:
+            return True
+        dropout_p = getattr(submodule, "dropout_p", None)
+        if isinstance(dropout_p, int | float) and dropout_p > 0:
+            return True
+    return False
+
+
+def refuse_dropout_when_sharded(module: nn.Module, model_comm_group: ProcessGroup | None) -> None:
+    """Refuse dropout when the model is sharded across GPUs.
+
+    Ranks in a model group share a random seed, so dropout on sharded data would draw
+    correlated masks rather than independent ones. Every processor and mapper
+    ``forward`` calls this first (a test checks that each one does). It counts dropout
+    layers and any ``dropout_p`` above zero, including dropout added after
+    construction, such as a LoRA adapter's. Only training is refused: dropout does
+    nothing in eval mode, so sharded inference keeps working.
+
+    Parameters
+    ----------
+    module : nn.Module
+        The processor or mapper about to run.
+    model_comm_group : ProcessGroup, optional
+        The model communication group; ``None`` or size 1 means not sharded.
+
+    Raises
+    ------
+    ValueError
+        If the module is training, the model is sharded, and the module uses dropout.
+    """
+    # The group is only asked for its size when there is dropout to refuse.
+    if not module.training or model_comm_group is None or not _uses_dropout(module):
+        return
+    if model_comm_group.size() > 1:
+        raise ValueError(f"Dropout is not supported when the model is sharded across {model_comm_group.size()} GPUs")

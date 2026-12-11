@@ -8,12 +8,9 @@
 # nor does it submit to any jurisdiction.
 
 from enum import Enum
-from typing import Annotated
-from typing import Literal
-from typing import Self
+from typing import Annotated, Literal, Self
 
-from pydantic import Field
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from anemoi.utils.schemas import BaseModel
 
@@ -22,10 +19,11 @@ class SkipConnectionSchema(BaseModel):
     """Schema for skip connection residuals."""
 
     target_: Literal["anemoi.models.layers.residual.SkipConnection"] = Field(..., alias="_target_")
-    step: int = Field(
+    step: int | Literal["matching"] = Field(
         -1,
         description="Timestep index to use for the skip connection. "
-        "Defaults to -1, which selects the most recent timestep.",
+        "Defaults to -1, which selects the most recent timestep. 'matching' uses input step i for "
+        "output step i and needs as many input steps as output steps.",
     )
 
 

@@ -7,9 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from dataclasses import asdict
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import asdict, dataclass, field
 from typing import Optional
 
 import pytest
@@ -18,8 +16,7 @@ import torch
 from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.layers.block import TransformerProcessorBlock
 from anemoi.models.layers.processor import TransformerProcessor
-from anemoi.models.layers.utils import compute_mlp_hidden_dim
-from anemoi.models.layers.utils import load_layer_kernels
+from anemoi.models.layers.utils import compute_mlp_hidden_dim, load_layer_kernels
 from anemoi.utils.config import DotDict
 
 
@@ -33,8 +30,6 @@ class TransformerProcessorConfig:
     attn_channels: Optional[int] = None
     dropout_p: float = 0.1
     attention_implementation: str = "scaled_dot_product_attention"
-    softcap: Optional[float] = None
-    use_alibi_slopes: bool = False
     window_size: Optional[int] = None
     qk_norm: bool = True
     cpu_offload: bool = False
@@ -102,9 +97,9 @@ def test_transformer_processor_forward(transformer_processor, transformer_proces
     # Check gradients
     for param in transformer_processor.parameters():
         assert param.grad is not None, f"param.grad is None for {param}"
-        assert (
-            param.grad.shape == param.shape
-        ), f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+        assert param.grad.shape == param.shape, (
+            f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+        )
 
 
 def test_transformer_processor_accepts_fractional_mlp_hidden_ratio(transformer_processor_init):

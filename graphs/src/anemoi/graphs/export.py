@@ -17,6 +17,7 @@ from omegaconf import DictConfig
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.create import GraphCreator
+from anemoi.graphs.utils import load_graph_from_file
 from anemoi.utils.config import DotDict
 
 
@@ -36,15 +37,17 @@ class GraphExporter:
         elif isinstance(graph, (Path, str)):
             graph_path = Path(graph)
             if graph_path.suffix == ".pt":
-                self.graph = torch.load(graph_path, weights_only=False, map_location="cpu")
+                self.graph = load_graph_from_file(graph_path)
             elif graph_path.suffix in (".yaml", ".yml"):
-                self.graph = GraphCreator(graph).create(save_path=None).to("cpu")
+                graph_creator = GraphCreator.initialize_from_config(graph_path)
+                self.graph = graph_creator.create_graph(save_path=None).to("cpu")
             else:
                 raise ValueError(
                     "The argument graph must be an actual graph (.pt) or a recipe to build one (.yaml / .yml)."
                 )
         else:
-            self.graph = GraphCreator(graph).create(save_path=None).to("cpu")
+            graph_creator = GraphCreator.initialize_from_config(graph)
+            self.graph = graph_creator.create_graph(save_path=None).to("cpu")
 
         self.edges_name = self.graph.edge_types if edges_name is None else edges_name
         self.edge_attribute_name = edge_attribute_name
@@ -57,9 +60,9 @@ class GraphExporter:
         if self.edge_attribute_name is None:
             edge_attribute = torch.ones(edge_index.shape[1])
         else:
-            assert (
-                self.edge_attribute_name in self.graph[(source_name, "to", target_name)]
-            ), f"Edge attribute {self.edge_attribute_name} not found in graph edges from {source_name} to {target_name}"
+            assert self.edge_attribute_name in self.graph[(source_name, "to", target_name)], (
+                f"Edge attribute {self.edge_attribute_name} not found in graph edges from {source_name} to {target_name}"
+            )
             edge_attribute = self.graph[(source_name, "to", target_name)][self.edge_attribute_name].squeeze()
 
         assert edge_attribute.ndim == 1, f"Edge attribute {self.edge_attribute_name} should be 1D."

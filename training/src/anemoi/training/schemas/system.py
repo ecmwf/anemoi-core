@@ -12,10 +12,8 @@ from functools import partial
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import AfterValidator
+from pydantic import AfterValidator, Field, NonNegativeInt
 from pydantic import BaseModel as PydanticBaseModel
-from pydantic import Field
-from pydantic import NonNegativeInt
 
 from anemoi.utils.schemas import BaseModel
 from anemoi.utils.schemas.errors import allowed_values
@@ -48,8 +46,6 @@ class InputSchema(PydanticBaseModel):
     "Path to the inverse truncation matrix file."
     loss_matrices_path: Path | None = None
     "Path to the directory containing smoothing matrices for the multiscale loss"
-    warm_start: Path | None = None
-    "Path of the checkpoint file to use for warm starting the training"
 
 
 class CheckpointsSchema(BaseModel):

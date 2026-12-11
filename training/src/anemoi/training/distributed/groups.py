@@ -7,8 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from typing import Any
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -170,8 +169,7 @@ def build_reader_layout(
 ) -> ReaderLayout:
     """Build reader rank layouts."""
     assert model_comm_group_size % read_group_size == 0, (
-        f"Number of GPUs per model ({model_comm_group_size}) must be divisible by read_group_size "
-        f"({read_group_size})."
+        f"Number of GPUs per model ({model_comm_group_size}) must be divisible by read_group_size ({read_group_size})."
     )
 
     reader_group_ranks = np.array(

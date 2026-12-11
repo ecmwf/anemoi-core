@@ -1,4 +1,4 @@
-# (C) Copyright 2024-2026 Anemoi contributors.
+# (C) Copyright 2026- Anemoi contributors.
 #
 # This software is licensed under the terms of the Apache Licence Version 2.0
 # which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
@@ -11,23 +11,19 @@
 import logging
 import sys
 from pathlib import Path
-from typing import Any
-from typing import Self
-from typing import Union
+from typing import Any, Self, Union
 
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import model_validator
-from pydantic_core import PydanticCustomError
-from pydantic_core import ValidationError
+from pydantic_core import PydanticCustomError, ValidationError
 
+from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
 from anemoi.graphs.schemas.base_graph import BaseGraphSchema
 from anemoi.models.schemas.decoder import GraphTransformerDecoderSchema
 from anemoi.models.schemas.models import ModelSchema
 from anemoi.utils.schemas import BaseModel
-from anemoi.utils.schemas.errors import CUSTOM_MESSAGES
-from anemoi.utils.schemas.errors import convert_errors
+from anemoi.utils.schemas.errors import CUSTOM_MESSAGES, convert_errors
 
 # to make these available at runtime for pydantic, bug should be resolved in
 # future versions (see https://github.com/astral-sh/ruff/issues/7866)
@@ -195,6 +191,62 @@ def _find_deprecated_target(data: Any, deprecated: dict[str, str]) -> tuple[str,
     return None
 
 
+# Removed config KEYS (by dotted path). Unlike _DEPRECATED_TARGETS (which keys on
+# _target_ values), these fire on the PRESENCE of the key — even when set to null —
+# because the field is gone from the schema and a leftover entry is a migration signal.
+_DEPRECATED_KEYS: dict[str, str] = {
+    "training.run_id": (
+        "training.run_id has been removed. To resume a run, set training.checkpoint.source to "
+        "{_target_: anemoi.training.checkpoint.sources.run.RunIdSource, run_id: <id>, fork: false} "
+        "(config group: training/checkpoint/source=run +training.checkpoint.source.run_id=<id>)."
+    ),
+    "training.fork_run_id": (
+        "training.fork_run_id has been removed. To fork a new run from an existing run, set "
+        "training.checkpoint.source to {_target_: anemoi.training.checkpoint.sources.run.RunIdSource, "
+        "run_id: <id>, fork: true}."
+    ),
+    "system.input.warm_start": (
+        "system.input.warm_start has been removed. To load an explicit checkpoint file, set "
+        "training.checkpoint.source to {_target_: anemoi.training.checkpoint.sources.local.LocalSource, "
+        "path: <path>}."
+    ),
+    "training.load_weights_only": (
+        "training.load_weights_only has been removed. Set training.checkpoint.source to the run or file to "
+        "load ({_target_: anemoi.training.checkpoint.sources.run.RunIdSource, run_id: <id>} or "
+        "{_target_: anemoi.training.checkpoint.sources.local.LocalSource, path: <path>}) and "
+        "training.checkpoint.loading to "
+        "{_target_: anemoi.training.checkpoint.loading.strategies.WeightsOnlyLoader}."
+    ),
+    "training.transfer_learning": (
+        "training.transfer_learning has been removed. Set training.checkpoint.source to the checkpoint to "
+        "load and training.checkpoint.loading to "
+        "{_target_: anemoi.training.checkpoint.loading.strategies.TransferLearningLoader, skip_mismatched: true}."
+    ),
+    "training.submodules_to_freeze": (
+        "training.submodules_to_freeze has been removed. Set training.checkpoint.modifiers to a list of "
+        "modifier stages, e.g. [{_target_: anemoi.training.checkpoint.modifiers.freezing.FreezingModifierStage, "
+        "submodules_to_freeze: [model.model.<submodule>, ...]}]. Paths start at the LightningModule, so "
+        "prefix the old names with model.model. to reach the same modules the removed key addressed: the "
+        "graph model that owns encoder/processor/decoder, two attribute hops below the LightningModule."
+    ),
+}
+
+
+def _find_deprecated_key(data: Any, deprecated: dict[str, str]) -> tuple[str, str] | None:
+    """Find a removed config key by dotted path; fires on key PRESENCE (any value)."""
+    for path, hint in deprecated.items():
+        node = data
+        for part in path.split("."):
+            if hasattr(node, "keys") and part in node:
+                node = node[part]
+            else:
+                node = None
+                break
+        else:
+            return path, hint
+    return None
+
+
 class SchemaCommonMixin:
     """Shared logic for schema objects."""
 
@@ -211,6 +263,16 @@ class SchemaCommonMixin:
             target, hint = result
             msg = f"'{target}' is deprecated and has been removed. {hint}"
             raise ValueError(msg)
+        return values
+
+    @model_validator(mode="before")
+    @classmethod
+    def _check_deprecated_keys(cls, values: Any) -> Any:
+        """Raise before validation if a removed config key is present (any value)."""
+        result = _find_deprecated_key(values, _DEPRECATED_KEYS)
+        if result:
+            _, hint = result
+            raise ValueError(hint)
         return values
 
     def model_post_init(self, _: Any) -> None:
@@ -247,7 +309,7 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
     @model_validator(mode="after")
     def check_frequency_null_for_trajectory_datasets(self) -> Self:
         """Assert data.frequency is null when any trajectory (forecast) dataset is configured."""
-        from anemoi.training.schemas.dataloader import TrajectoryDatasetSchema
+        from anemoi.training.schemas.dataloader import TrajectoryDataReaderSchema
 
         all_splits = [
             self.dataloader.training,
@@ -255,7 +317,7 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
             self.dataloader.test,
         ]
         uses_trajectory = any(
-            isinstance(dataset, TrajectoryDatasetSchema) and dataset.trajectory is not None
+            isinstance(dataset, TrajectoryDataReaderSchema) and dataset.trajectory is not None
             for split in all_splits
             for dataset in split.values()
         )
@@ -276,14 +338,75 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
         return self
 
     @model_validator(mode="after")
+    def check_training_condition_matches_transport_objective(self) -> Self:
+        """Check that the training distribution of the noise level or time suits the model's objective.
+
+        The objective is set in the model config and the distribution in the training config, so a model of one
+        objective can be combined with the training config of the other; this catches it before anything is built.
+        """
+        transport = getattr(self.training, "transport", None)
+        model_transport = getattr(self.model.model, "transport", None)
+        if transport is None or model_transport is None:
+            return self
+        # Imported here: the distribution registries live with the model code.
+        from anemoi.models.transport.schedules import SIGMA_TRAINING_DISTRIBUTIONS, TIME_TRAINING_DISTRIBUTIONS
+
+        registries = {"edm_diffusion": SIGMA_TRAINING_DISTRIBUTIONS, "flow_matching": TIME_TRAINING_DISTRIBUTIONS}
+        objective = model_transport.objective
+        distribution = transport.training_condition.get("distribution")
+        allowed = registries.get(objective, {})
+        if distribution not in allowed:
+            # The entry configs set the objective and the training distribution together.
+            msg = (
+                f"model.model.transport.objective is {objective!r}, but training.transport.training_condition."
+                f"distribution is {distribution!r}, which is not one of its distributions "
+                f"({', '.join(sorted(allowed))}). Set both as the entry configs do: transport.yaml and "
+                "multi_transport.yaml for edm_diffusion, transport_flow_matching.yaml for flow_matching."
+            )
+            error = "transport_training_condition_mismatch"
+            raise PydanticCustomError(error, msg)
+        return self
+
+    @model_validator(mode="after")
+    def check_tendency_reference(self) -> Self:
+        """Check model.tendency_reference against the training datasets of the dataloader."""
+        tendency_reference = getattr(self.model, "tendency_reference", None)
+        if not tendency_reference:
+            return self
+        from anemoi.training.data.tendency_statistics import check_tendency_reference
+        from anemoi.training.utils.inference_support import check_inference_support
+
+        datasets = self.data.datasets or {}
+        training = self.dataloader.training
+        readers = training["datasets"] if isinstance(training, dict) else {DEFAULT_DATASET_NAME: training}
+        try:
+            check_tendency_reference(
+                tendency_reference,
+                {name: reader.tendency_statistics_file for name, reader in readers.items()},
+            )
+            # Such a dataset has no prognostics (the model rejects them), so its forcings are its only inputs.
+            check_inference_support(tendency_reference, {name: dataset.forcing for name, dataset in datasets.items()})
+        except (ValueError, NotImplementedError) as error:
+            # The message goes in the context: braces in a message template would be read as placeholders.
+            error_type, template = "invalid_tendency_reference", "{message}"
+            raise PydanticCustomError(error_type, template, {"message": str(error)}) from error
+        return self
+
+    @model_validator(mode="after")
     def check_bounding_not_used_with_data_extractor_zero(self) -> Self:
         """Check that bounding is not used with zero data extractor."""
+        bounding = self.model.bounding
+        # A plain list of boundings belongs to the default dataset, as in the model.
+        if isinstance(bounding, dict) and "datasets" in bounding:
+            boundings = bounding["datasets"]
+        else:
+            boundings = {DEFAULT_DATASET_NAME: bounding}
         for decoder_name, decoder in self.model.decoders.items():
             mapper = decoder.mapper
             dataset_names = decoder.target_datasets
             if isinstance(mapper, GraphTransformerDecoderSchema) and mapper.initialise_data_extractor_zero:
                 for dataset_name in dataset_names:
-                    if self.model.bounding[dataset_name]:
+                    if boundings.get(dataset_name):
                         error = "bounding_conflict_with_data_extractor_zero"
                         msg = (
                             f"Boundings for dataset '{dataset_name}' cannot be used with zero initialized weights"

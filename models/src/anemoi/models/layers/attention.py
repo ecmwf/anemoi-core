@@ -10,26 +10,23 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 import math
 import os
-from typing import Optional
-from typing import Union
+from typing import Optional, Union
 
 import einops
-import torch
-from packaging import version
-from torch import Tensor
-from torch import nn
-from torch import where
+from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
+from torch.nn.attention.flex_attention import create_mask
 from torch_geometric.typing import PairTensor
 
 from anemoi.models.distributed.graph import all_to_all_transpose
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.distributed.shapes import ShardSizes
-from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo, ShardSizes, get_shard_sizes
+from anemoi.models.layers.attention_wrapper import AttentionWrapper
+from anemoi.models.layers.neighbourhood_attention import Neighbourhood, NeighbourhoodBand
+from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -41,23 +38,30 @@ ATTENTION_BACKEND = os.environ.get("ANEMOI_INFERENCE_TRANSFORMER_ATTENTION_BACKE
 class MultiHeadSelfAttention(nn.Module):
     """Multi Head Self Attention Pytorch Layer
 
-    allows for three different attention implementations:
+    allows for four different attention implementations:
     - scaled dot product attention, see https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html
-    - flash attention, see https://github.com/Dao-AILab/flash-attention
+    - Triton attention, the flash attention algorithm written in Triton, see :mod:`anemoi.models.triton.attention`
+    - flash-attn 4, 3 or 2, see https://github.com/Dao-AILab/flash-attention
+    - neighbourhood attention on a global grid, see :mod:`anemoi.models.layers.neighbourhood_attention`
 
     The config parameter "model.processor.attention_implementation" is used to control which attention implementation is used.
 
     "scaled_dot_product_attention" (SDPA)
-        SDPA is a pytorch function, so it is easiest to use but the least performant.
-        It runs on CPUs and GPUs.
+        PyTorch attention, on CPUs and GPUs. A sliding window becomes a dense mask.
+
+    "triton_attention"
+        Flash attention in Triton, for GPUs. Self and cross attention, sliding windows, no dropout.
 
     "flash_attention"
-        Flash attention is optimised for efficient usage of the GPUs memory hierarchy. It loads smaller chunks
-        into fast local memory, and fuses attention into a single kernel to reduce the passes through memory.
-        It runs on Nvidia Ampere (e.g. A100) GPUs or newer and AMD MI200 GPUs or newer. Check the GitHub for
-        the full requirements.
-        You have to install flash attention yourself. If you are running on an x86 system, there are prebuilt
-        wheels available on the GitHub repo. On an aarch64 system, you have to build flash attention from source.
+        The flash-attn package for GPUs, using the newest of versions 4, 3 and 2 that is installed.
+        Self and cross attention, sliding windows, no dropout.
+
+    For all three, a sliding window needs queries and keys of the same length.
+
+    "neighbourhood"
+        Each query attends to the keys around it on a grid (octahedral, HEALPix, icosahedral), set
+        by ``neighbourhood``. Not affected by ANEMOI_INFERENCE_TRANSFORMER_ATTENTION_BACKEND, since
+        the other implementations attend to different keys.
     """
 
     def __init__(
@@ -71,19 +75,11 @@ class MultiHeadSelfAttention(nn.Module):
         is_causal: bool = False,
         window_size: Optional[int] = None,
         dropout_p: float = 0.0,
-        attention_implementation: str = "flash_attention",
-        softcap: Optional[float] = None,
-        use_alibi_slopes: bool = False,
-        use_rotary_embeddings: bool = False,
+        attention_implementation: str = "scaled_dot_product_attention",
+        neighbourhood: Optional[Neighbourhood] = None,
+        rotary: Optional[SphericalRotaryEmbedding] = None,
     ):
         """Initialize MultiHeadSelfAttention.
-
-        For the flash attention implementation, two additional parameters are available: softcap, use_alibi_slopes
-
-        softcap: Softcapping prevents the logits from growing excessively large
-
-        use_alibi_slopes: Adds bias of `(-alibi_slope * |i + seqlen_k - seqlen_q - j|)` to the attention score of
-        query i and key j, where alibi_slope is calculated using get_alibi_slopes
 
         Parameters
         ----------
@@ -106,11 +102,11 @@ class MultiHeadSelfAttention(nn.Module):
             dropout probability, by default 0.0
         attention_implementation: str
             A predefined string which selects which underlying attention
-            implementation, by default "flash_attention"
-        softcap : float, optional
-            Anything > 0 activates softcapping attention, by default None
-        use_alibi_slopes : bool, optional
-            Adds bias
+            implementation, by default "scaled_dot_product_attention"
+        neighbourhood : Neighbourhood, optional
+            Grids and settings for the "neighbourhood" implementation.
+        rotary : SphericalRotaryEmbedding, optional
+            Rotary position embeddings, shared by the attention layers of a model component.
         """
         super().__init__()
 
@@ -122,7 +118,6 @@ class MultiHeadSelfAttention(nn.Module):
 
         self.attention_implementation = attention_implementation
         self._attention_backend_applied = False
-        self.use_alibi_slopes = use_alibi_slopes
 
         self.num_heads = num_heads
         self.head_dim = self.attn_channels // num_heads  # q k v
@@ -130,16 +125,10 @@ class MultiHeadSelfAttention(nn.Module):
         self.dropout_p = dropout_p
         self.is_causal = is_causal
         self.qk_norm = qk_norm
-        self.softcap = softcap
-        self.use_rotary_embeddings = use_rotary_embeddings
+        self.neighbourhood = neighbourhood
+        self.rotary = rotary
 
         self.set_attention_function()
-
-        if self.use_alibi_slopes:
-            self.alibi_slopes = get_alibi_slopes(num_heads)
-            assert self.alibi_slopes.shape[0] == num_heads, "Error: Number of alibi_slopes must match number of heads"
-        else:
-            self.alibi_slopes = None
 
         linear = layer_kernels.Linear
         self.lin_q = nn.Linear(embed_dim, self.attn_channels, bias=qkv_bias)
@@ -154,12 +143,13 @@ class MultiHeadSelfAttention(nn.Module):
 
     def set_attention_function(self):
         attn_funcs = {
-            "flash_attention": FlashAttentionWrapper,
             "scaled_dot_product_attention": SDPAAttentionWrapper,
+            "triton_attention": TritonAttentionWrapper,
+            "flash_attention": FlashAttentionWrapper,
         }
 
         # Check if 'ANEMOI_INFERENCE_TRANSFORMER_ATTENTION_BACKEND' env var has been set
-        if ATTENTION_BACKEND:
+        if ATTENTION_BACKEND and self.attention_implementation != "neighbourhood":
             if ATTENTION_BACKEND == self.attention_implementation:
                 # Attention backend has already been updated, return early
                 return
@@ -170,16 +160,23 @@ class MultiHeadSelfAttention(nn.Module):
             )
             self.attention_implementation = ATTENTION_BACKEND
 
-        assert self.attention_implementation in attn_funcs, f"backend '{self.attention_implementation}' not supported. \
-              Please change model.processor.attention_implementation to one of: {attn_funcs.keys()}"
+        implementations = [*attn_funcs, "neighbourhood"]
+        assert self.attention_implementation in implementations, (
+            f"backend '{self.attention_implementation}' not supported. \
+              Please change model.processor.attention_implementation to one of: {implementations}"
+        )
 
         # initalise the attn func here
-        if self.attention_implementation == "flash_attention":
-            self.attention = attn_funcs[self.attention_implementation](
-                use_rotary_embeddings=self.use_rotary_embeddings, head_dim=self.head_dim
-            )
+        if self.attention_implementation == "neighbourhood":
+            if self.neighbourhood is None:
+                raise ValueError(
+                    "The 'neighbourhood' attention implementation needs a neighbourhood, see build_grid_neighbourhood."
+                )
+            self.attention = self.neighbourhood.attention_module()
         else:
             self.attention = attn_funcs[self.attention_implementation]()
+        self.attention.check_supported(dropout_p=self.dropout_p > 0, window_size=self.window_size is not None)
+        self.attention.check_head_dim(self.head_dim)
 
     def attention_computation(
         self,
@@ -191,9 +188,9 @@ class MultiHeadSelfAttention(nn.Module):
         model_comm_group: Optional[ProcessGroup] = None,
     ) -> Tensor:
         if model_comm_group:
-            assert (
-                model_comm_group.size() == 1 or batch_size == 1
-            ), "Only batch size of 1 is supported when model is sharded accross GPUs"
+            assert model_comm_group.size() == 1 or batch_size == 1, (
+                "Only batch size of 1 is supported when model is sharded accross GPUs"
+            )
 
         query, key, value = (
             einops.rearrange(
@@ -221,6 +218,10 @@ class MultiHeadSelfAttention(nn.Module):
             query = self.q_norm(query)
             key = self.k_norm(key)
 
+        # All nodes are here in node order; across GPUs the heads are split, not the nodes.
+        if self.rotary is not None:
+            query, key = self.rotary(query, key)
+
         out = self.attention(
             query,
             key,
@@ -229,8 +230,6 @@ class MultiHeadSelfAttention(nn.Module):
             causal=False,
             window_size=self.window_size,
             dropout_p=dropout_p,
-            softcap=self.softcap,
-            alibi_slopes=self.alibi_slopes,
         )
 
         # Shard sequence: split along sequence/grid (dim -2), gather along heads (dim -3)
@@ -255,14 +254,88 @@ class MultiHeadSelfAttention(nn.Module):
         value = self.lin_v(x)
 
         # Check once at runtime if the Attention backend env var has been set, and update attention backend accordingly
-        if ATTENTION_BACKEND and not self._attention_backend_applied:
+        if (
+            ATTENTION_BACKEND
+            and not self._attention_backend_applied
+            and self.attention_implementation != "neighbourhood"
+        ):
             self.set_attention_function()
             self._attention_backend_applied = True
 
         return self.attention_computation(query, key, value, grid_shard_sizes.nodes, batch_size, model_comm_group)
 
+    def attend_band(self, query: Tensor, key: Tensor, value: Tensor, band: NeighbourhoodBand) -> Tensor:
+        """Neighbourhood attention and output projection for one band of queries.
 
-class SDPAAttentionWrapper(nn.Module):
+        Same as :meth:`attention_computation` on the whole grid, restricted to the band.
+
+        Parameters
+        ----------
+        query : Tensor
+            Projected queries of the band, ``(batch, band query points, channels)``.
+        key, value : Tensor
+            Projected keys and values of the band, ``(batch, band key points, channels)``.
+        band : NeighbourhoodBand
+            The band.
+
+        Returns
+        -------
+        Tensor
+            ``(batch, band query points, embed_dim)``.
+        """
+        query, key, value = (
+            einops.rearrange(t, "batch grid (heads vars) -> batch heads grid vars", heads=self.num_heads)
+            for t in (query, key, value)
+        )
+        if self.qk_norm:
+            query = self.q_norm(query)
+            key = self.k_norm(key)
+        if self.rotary is not None:
+            query = self.rotary.turn_queries(query, band.query_points)
+            key = self.rotary.turn_keys(key, band.key_points)
+
+        out = band.attention(
+            query,
+            key,
+            value,
+            query.shape[0],
+            window_size=self.window_size,
+            dropout_p=self.dropout_p if self.training else 0.0,
+        )
+        out = einops.rearrange(out, "batch heads grid vars -> batch grid (heads vars)")
+        return self.projection(out)
+
+    def forward_band(self, x: Tensor, band: NeighbourhoodBand) -> Tensor:
+        """Self attention for one band of points.
+
+        Parameters
+        ----------
+        x : Tensor
+            Input of the band's key points (which include its queries), ``(batch, band key points, embed_dim)``.
+        band : NeighbourhoodBand
+            The band.
+
+        Returns
+        -------
+        Tensor
+            ``(batch, band query points, embed_dim)``.
+        """
+        queries = x[:, band.queries_in_keys]
+        return self.attend_band(self.lin_q(queries), self.lin_k(x), self.lin_v(x), band)
+
+
+def check_window_lengths(query: Tensor, key: Tensor, window_size: Optional[int]) -> None:
+    """Raises if a sliding window is asked for between sequences of different lengths."""
+    if window_size is not None and query.shape[-2] != key.shape[-2]:
+        raise ValueError(
+            "A sliding window needs queries and keys of the same length, as position i of one is "
+            f"position i of the other; got {query.shape[-2]} queries and {key.shape[-2]} keys. Use "
+            "window_size: null for global cross attention, or neighbourhood attention for local "
+            "cross attention between two grids."
+        )
+
+
+class SDPAAttentionWrapper(AttentionWrapper):
     """Wrapper for Pytorch scaled dot product attention
     To use this attention implementation: model.processor.attention_implementation='scaled_dot_product_attention'
     """
@@ -276,45 +349,30 @@ class SDPAAttentionWrapper(nn.Module):
         LOGGER.info("Using scaled_dot_product_attention.")
 
         self.attn_mask = None
-        from torch.nn.attention.flex_attention import create_mask
 
-        self.create_mask = create_mask
-
-    def create_sliding_window_mask(self, B, H, Q_LEN, KV_LEN, window_size, device="cpu") -> Tensor:
-        """Create a mask for sliding window attention compatible with SDPA.
+    @staticmethod
+    def create_sliding_window_mask(num_queries: int, num_keys: int, window_size: int, device="cpu") -> Tensor:
+        """Mask of the keys within ``window_size`` positions of each query.
 
         Parameters
         ----------
-        B : int
-            Batch size
-        H : int
-            Number of heads
-        Q_LEN : int
-            Query sequence length
-        KV_LEN : int
-            Key/value sequence length
-        window_size : tuple
-            Tuple of (left_window, right_window). Use -1 for unlimited.
+        num_queries, num_keys : int
+            Number of queries and keys.
+        window_size : int
+            Positions a query reaches on each side.
         device : str
-            Device for the mask tensor
+            Device for the mask tensor.
 
         Returns
         -------
         Tensor
-            2D attention mask
+            Boolean ``(num_queries, num_keys)``, True where the query attends to the key.
         """
-        window_size_l = KV_LEN if window_size[0] == -1 else window_size[0]
-        window_size_r = KV_LEN if window_size[1] == -1 else window_size[1]
 
-        def sliding_window_mask(b, h, q_idx, kv_idx):
-            l_mask = where(kv_idx <= q_idx, abs(q_idx - kv_idx) <= window_size_l, False)
-            r_mask = where(q_idx <= kv_idx, abs(q_idx - kv_idx) <= window_size_r, False)
-            return l_mask | r_mask
+        def within_window(batch, head, query_idx, key_idx):
+            return (query_idx - key_idx).abs() <= window_size
 
-        # a mask for use with SDPA: tensor type, < 4D
-        mask = self.create_mask(sliding_window_mask, B, H, Q_LEN, KV_LEN, device=device)
-        mask = mask[0, 0, :, :]
-        return mask
+        return create_mask(within_window, 1, 1, num_queries, num_keys, device=device)[0, 0]
 
     def forward(
         self,
@@ -325,32 +383,24 @@ class SDPAAttentionWrapper(nn.Module):
         causal=False,
         window_size=None,
         dropout_p=0.0,
-        softcap=None,
-        alibi_slopes=None,
     ):
-        if softcap is not None and softcap > 0:
-            raise NotImplementedError(
-                "Softcap not supported by Pytorchs SDPA. please switch to flash attention or disable softcap."
-            )
-        if alibi_slopes is not None:
-            raise NotImplementedError(
-                "Alibi slopes not supported by Pytorchs SDPA. please switch to flash attention v2 or disable alibi slopes."
-            )
+        check_window_lengths(query, key, window_size)
         if window_size is not None and self.attn_mask is None:
-            # build the attention mask for sliding window attention. We build the mask once and reuse it,
-            # since it is the same for every forward pass (assuming the sequence length does not change).
-
-            if isinstance(window_size, int):
-                window_size = (window_size, window_size)
+            # Built once; assumes the sequence lengths do not change.
             self.attn_mask = self.create_sliding_window_mask(
-                1, query.shape[1], query.shape[2], key.shape[2], window_size, device=query.device
+                query.shape[2], key.shape[2], window_size, device=query.device
             )
+
+        # A length-1 head axis can carry any stride; after the heads are shared out across ranks it carries
+        # stride 1, which the memory-efficient kernel rejects at launch ("cutlassF: no kernel found to launch").
+        # Squeezing it out and adding it back gives it the usual stride, without copying.
+        query, key, value = (t.squeeze(1).unsqueeze(1) if t.shape[1] == 1 else t for t in (query, key, value))
 
         out = self.attention(
             query,
             key,
             value,
-            # self.attn_mask is None if global or causal attention is used, since SDPA will automatically apply a causal mask if causal=True. If window_size is used, we use the precomputed attn_mask.
+            # None for global attention.
             attn_mask=self.attn_mask,
             is_causal=False,
             dropout_p=dropout_p,
@@ -359,96 +409,89 @@ class SDPAAttentionWrapper(nn.Module):
         return out
 
 
-class FlashAttentionWrapper(nn.Module):
-    """Wrapper for Flash attention.
+class TritonAttentionWrapper(AttentionWrapper):
+    """Flash attention in Triton. Queries and keys may differ in number, as in the mappers."""
 
-    Either flash attn v2 or flash attn v3 (optimised for hoppers and newer), based on
-    what is installed.
-    flash attention v3 does not support rotary embeddings or alibi slopes. To use these
-    features, you should downgrade to flash attention v2.
+    unsupported = frozenset({"dropout_p"})
 
-    """
-
-    def __init__(self, use_rotary_embeddings: bool = False, head_dim: int = None):
+    def __init__(self):
         super().__init__()
 
-        flash_attn_func = self._import_flash_attn()
+        # Helper function to check if triton is available
+        # Prevents strange errors from importing triton functions on unsupported systems
+        from anemoi.models.triton.utils import is_triton_available
 
-        self._init_rotary_embeddings(use_rotary_embeddings, head_dim)
+        if not is_triton_available():
+            raise ImportError(
+                "Triton is not supported on your system. Either it is not installed or no GPUs are available"
+            )
 
-        self.attention = flash_attn_func
+        from anemoi.models.triton.attention import TritonAttention
 
-    def _init_rotary_embeddings(self, use_rotary_embeddings: bool, head_dim: int) -> None:
-        """Enables rotary embeddings if flash attention version is between 2.6.0 and 3."""
-        self.use_rotary_embeddings = False
-        if use_rotary_embeddings:
-            if self.use_flash_attn_v4 or self.use_flash_attn_v3:
-                raise RuntimeError(
-                    "Rotary Embeddings not supported with flash attention v3 and v4. Please switch to flash attention v2 to use rotary embeddings."
-                )
+        self.attention = TritonAttention
 
-            # import flash attn v2 to check the version
-            import flash_attn
+    def check_head_dim(self, head_dim: int) -> None:
+        if head_dim not in (16, 32, 64, 128, 256):
+            raise ValueError(f"{self.describe()} needs heads of 16, 32, 64, 128 or 256 channels, got {head_dim}.")
 
-            if flash_attn.__version__ <= version.parse("2.6"):
-                raise RuntimeError("Rotary Embeddings not supported with flash attention v2 < v2.6.0")
+    def forward(
+        self,
+        query,
+        key,
+        value,
+        batch_size: int,
+        causal: bool = False,
+        window_size: int = None,
+        dropout_p: float = 0.0,
+    ):
+        check_window_lengths(query, key, window_size)
+        softmax_scale = 1 / math.sqrt(query.size(-1))
 
-            from flash_attn.layers.rotary import RotaryEmbedding
+        out = self.attention.apply(query, key, value, causal, window_size, softmax_scale).to(query.dtype)
 
-            self.use_rotary_embeddings = True
-            self.rotary_emb = RotaryEmbedding(dim=head_dim)
+        return out
 
-    def _import_flash_attn(self) -> tuple:
-        """imports either flash attention v2, v3 or v4, based on what is installed. prioritising v4, then v3, then v2. if none are installed, raises an error.
 
-        returns:
-            flash attention function
-        """
-        # will be set to a valid version if either flash attention v2, v3 or v4 is successfully imported
-        flash_attn_func = None
+class FlashAttentionWrapper(AttentionWrapper):
+    """flash-attn for GPUs, using the newest of versions 4, 3 and 2 that is installed.
 
-        self.use_flash_attn_v3 = False
-        self.use_flash_attn_v4 = False
+    Self and cross attention, sliding windows, no dropout.
+    """
 
-        e_v4 = None
-        e_v3 = None
-        e_v2 = None
+    unsupported = frozenset({"dropout_p"})
 
-        try:
-            from flash_attn.cute import flash_attn_func
+    # Newest first
+    VERSIONS = (
+        (4, "flash_attn.cute"),
+        (3, "flash_attn_interface"),
+        (2, "flash_attn"),
+    )
 
-            LOGGER.info("Using flash attention v4")
-            self.use_flash_attn_v4 = True
-            return flash_attn_func
-        except ImportError as e:
-            e_v4 = e
-            LOGGER.debug(f"Flash attention v4 not available: {e_v4}")
+    def __init__(self):
+        super().__init__()
+        errors = []
+        for version, module in self.VERSIONS:
+            try:
+                self.attention = importlib.import_module(module).flash_attn_func
+            except ImportError as error:
+                errors.append(f"version {version} ({module}): {error}")
+                continue
+            self.version = version
+            LOGGER.info("Using flash-attn %d.", version)
+            return
+        raise ImportError("attention_implementation 'flash_attention' needs flash-attn 4, 3 or 2. " + "; ".join(errors))
 
-        try:
-            from flash_attn_interface import flash_attn_func
+    def describe(self) -> str:
+        return f"flash-attn {self.version}"
 
-            LOGGER.info("Using flash attention v3")
-            self.use_flash_attn_v3 = True
-            return flash_attn_func
-        except ImportError as e:
-            e_v3 = e
-            LOGGER.debug(f"Flash attention v3 not available: {e_v3}")
-        try:
-            from flash_attn import flash_attn_func
-
-            LOGGER.info("Using flash attention v2")
-            return flash_attn_func
-        except ImportError as e:
-            e_v2 = e
-            LOGGER.debug(f"Flash attention v2 not available: {e_v2}")
-
-        raise ImportError(
-            "Flash attention is not installed. Please install flash attention v4, v3 or v2 to use this attention implementation. "
-            f"Attempted imports resulted in the following errors: "
-            f"v4 import error: {e_v4} "
-            f"v3 import error: {e_v3} "
-            f"v2 import error: {e_v2} "
-        )
+    def check_head_dim(self, head_dim: int) -> None:
+        if self.version == 4:
+            # flash-attn 4 on Blackwell GPUs takes heads of up to 128 channels, or exactly 256.
+            fits, sizes = head_dim <= 128 or head_dim == 256, "at most 128 channels or exactly 256"
+        else:
+            fits, sizes = head_dim <= 256, "at most 256 channels"
+        if not fits or head_dim % 8:
+            raise ValueError(f"{self.describe()} needs heads of {sizes}, a multiple of 8, got {head_dim}.")
 
     def forward(
         self,
@@ -459,65 +502,16 @@ class FlashAttentionWrapper(nn.Module):
         causal: bool = False,
         window_size: Optional[int] = None,
         dropout_p: float = 0.0,
-        softcap: Optional[float] = None,
-        alibi_slopes: torch.Tensor = None,
     ):
-        query, key, value = (
-            einops.rearrange(t, "batch heads grid vars -> batch grid heads vars") for t in (query, key, value)
-        )
-
-        if alibi_slopes is not None and self.use_flash_attn_v3:
-            raise NotImplementedError(
-                "Alibi slopes is currently not supported by flash attention v3. please switch to flash attention v2 or disable alibi slopes."
-            )
-
-        alibi_slopes = alibi_slopes.repeat(batch_size, 1).to(query.device) if alibi_slopes is not None else None
-
-        if self.use_rotary_embeddings:
-            key = key.unsqueeze(-3)
-            value = value.unsqueeze(-3)
-            keyvalue = torch.cat((key, value), dim=-3)
-            query, keyvalue = self.rotary_emb(
-                query, keyvalue, max_seqlen=max(keyvalue.shape[1], query.shape[1])
-            )  # assumption seq const
-            key = keyvalue[:, :, 0, ...]
-            value = keyvalue[:, :, 1, ...]
-
-        if self.use_flash_attn_v4:
-            out = self.attention(
-                query,
-                key,
-                value,
-                softmax_scale=1.0 / math.sqrt(query.shape[-1]),
-                causal=False,
-                window_size=(window_size, window_size) if window_size is not None else (-1, -1),
-            )[0]
-        elif self.use_flash_attn_v3:
-            out = self.attention(
-                query,
-                key,
-                value,
-                causal=False,
-                window_size=(window_size, window_size) if window_size is not None else (-1, -1),
-                softcap=softcap,
-            )
-            if isinstance(out, tuple):
-                out = out[
-                    0
-                ]  # early versions of flash attention v3 returns a tuple with '(out, softmax_lse)'. here we drop to 'out'
-        else:
-            out = self.attention(
-                query,
-                key,
-                value,
-                causal=False,
-                window_size=(window_size, window_size) if window_size is not None else (-1, -1),
-                dropout_p=dropout_p,
-                softcap=softcap,
-                alibi_slopes=alibi_slopes,
-            )
-        out = einops.rearrange(out, "batch grid heads vars -> batch heads grid vars")
-        return out
+        check_window_lengths(query, key, window_size)
+        window = (-1, -1) if window_size is None else (window_size, window_size)
+        # flash-attn takes (batch, points, heads, channels).
+        query, key, value = (t.transpose(1, 2) for t in (query, key, value))
+        out = self.attention(query, key, value, causal=causal, window_size=window)
+        # flash-attn 4, and some builds of flash-attn 3, also return the log-sum-exp of the scores.
+        if isinstance(out, tuple):
+            out = out[0]
+        return out.transpose(1, 2)
 
 
 class MultiHeadCrossAttention(MultiHeadSelfAttention):
@@ -541,25 +535,75 @@ class MultiHeadCrossAttention(MultiHeadSelfAttention):
 
         return self.attention_computation(query, key, value, shard_sizes, batch_size, model_comm_group)
 
+    def forward_band(self, x: PairTensor, band: NeighbourhoodBand) -> Tensor:
+        """Cross attention for one band of queries.
 
-def get_alibi_slopes(num_heads: int) -> Tensor:
-    """Calculates linearly decreasing slopes for alibi attention.
+        Parameters
+        ----------
+        x : PairTensor
+            Inputs of the band's key points and query points, ``(batch, points, embed_dim)`` each.
+        band : NeighbourhoodBand
+            The band.
 
-    Parameters
-    ----------
-    num_heads : int
-        number of attention heads
+        Returns
+        -------
+        Tensor
+            ``(batch, band query points, embed_dim)``.
+        """
+        return self.attend_band(self.lin_q(x[1]), self.lin_k(x[0]), self.lin_v(x[0]), band)
 
-    Returns
-    -------
-    Tensor
-        aLiBi slopes
-    """
-    n = 2 ** math.floor(math.log2(num_heads))
-    slope_0 = 2 ** (-8 / n)
-    alibi_slopes = torch.pow(slope_0, torch.arange(1, 1 + n))
-    if n < num_heads:
-        slope_hat_0 = 2 ** (-4 / n)
-        alibi_slopes_hat = torch.pow(slope_hat_0, torch.arange(1, 1 + 2 * (num_heads - n), 2))
-        alibi_slopes = torch.cat([alibi_slopes, alibi_slopes_hat])
-    return alibi_slopes
+
+class PointwiseMultiHeadCrossAttention(nn.Module):
+    """Attend over source tokens independently at each hidden node."""
+
+    def __init__(
+        self,
+        num_heads: int,
+        embed_dim: int,
+        layer_kernels: DotDict,
+        attn_channels: Optional[int] = None,
+        qkv_bias: bool = False,
+        qk_norm: bool = False,
+        dropout_p: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.attn_channels = embed_dim if attn_channels is None else attn_channels
+        if self.attn_channels % num_heads != 0:
+            raise ValueError(
+                f"attn_channels ({self.attn_channels}) must be divisible by number of heads ({num_heads}).",
+            )
+
+        self.num_heads = num_heads
+        self.head_dim = self.attn_channels // num_heads
+        self.dropout_p = dropout_p
+        self.qk_norm = qk_norm
+
+        linear = layer_kernels.Linear
+        self.lin_q = linear(embed_dim, self.attn_channels, bias=qkv_bias)
+        self.lin_k = linear(embed_dim, self.attn_channels, bias=qkv_bias)
+        self.lin_v = linear(embed_dim, self.attn_channels, bias=qkv_bias)
+        self.projection = linear(self.attn_channels, embed_dim, bias=True)
+
+        if qk_norm:
+            self.q_norm = layer_kernels.QueryNorm(self.head_dim)
+            self.k_norm = layer_kernels.KeyNorm(self.head_dim)
+
+    def forward(self, query: Tensor, key: Tensor, value: Tensor) -> Tensor:
+        """Apply cross-attention over source tokens at each hidden node."""
+        query = einops.rearrange(self.lin_q(query), "grid (heads vars) -> grid heads vars", heads=self.num_heads)
+        key, value = (
+            einops.rearrange(tensor, "grid sources (heads vars) -> grid heads sources vars", heads=self.num_heads)
+            for tensor in (self.lin_k(key), self.lin_v(value))
+        )
+
+        if self.qk_norm:
+            query = self.q_norm(query)
+            key = self.k_norm(key)
+
+        # Score each source against the node's query: (g,h,s,v) @ (g,h,v,1) -> (g,h,s)
+        scores = (key @ query.unsqueeze(-1)).squeeze(-1) / math.sqrt(self.head_dim)
+        # Turn the scores into weights over the sources that sum to 1 at each node and head.
+        weights = nn.functional.dropout(scores.softmax(dim=-1), p=self.dropout_p, training=self.training)
+        # Weighted average of the source values: (g,h,1,s) @ (g,h,s,v) -> (g,h,v)
+        output = (weights.unsqueeze(-2) @ value).squeeze(-2)
+        return self.projection(einops.rearrange(output, "grid heads vars -> grid (heads vars)"))

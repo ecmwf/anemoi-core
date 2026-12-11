@@ -17,20 +17,24 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from anemoi.training.checkpoint.exceptions import CheckpointConfigError
-from anemoi.training.checkpoint.exceptions import CheckpointLoadError
-from anemoi.training.checkpoint.exceptions import CheckpointNotFoundError
-from anemoi.training.checkpoint.exceptions import CheckpointValidationError
-from anemoi.training.checkpoint.formats import convert_lightning_to_pytorch
-from anemoi.training.checkpoint.formats import detect_checkpoint_format
-from anemoi.training.checkpoint.formats import detect_format_from_data
-from anemoi.training.checkpoint.formats import extract_state_dict
-from anemoi.training.checkpoint.formats import is_format_available
-from anemoi.training.checkpoint.formats import load_checkpoint
-from anemoi.training.checkpoint.formats import save_checkpoint
+from anemoi.training.checkpoint.exceptions import (
+    CheckpointConfigError,
+    CheckpointLoadError,
+    CheckpointNotFoundError,
+    CheckpointValidationError,
+)
+from anemoi.training.checkpoint.formats import (
+    convert_lightning_to_pytorch,
+    detect_checkpoint_format,
+    detect_format_from_data,
+    extract_state_dict,
+    is_format_available,
+    load_checkpoint,
+    save_checkpoint,
+)
 
 if TYPE_CHECKING:
-    from conftest import SimpleModel
+    from tests.unit.checkpoint.conftest import SimpleModel
 
 
 class TestFormatDetection:
@@ -143,6 +147,16 @@ class TestFormatFromData:
     def test_detect_empty_dict_returns_pytorch(self) -> None:
         """Test that empty dict returns pytorch (no matching keys)."""
         assert detect_format_from_data({}) == "pytorch"
+
+    @pytest.mark.unit
+    def test_two_lightning_auxiliary_keys_without_version_detect_lightning(self) -> None:
+        """Two Lightning auxiliary keys are enough to classify as lightning, with no version key."""
+        assert detect_format_from_data({"callbacks": {}, "optimizer_states": [{}]}) == "lightning"
+
+    @pytest.mark.unit
+    def test_unrecognised_non_tensor_values_default_to_pytorch(self) -> None:
+        """A non-empty dict whose values are not tensors is neither lightning nor a raw state dict."""
+        assert detect_format_from_data({"foo": 1, "bar": "baz"}) == "pytorch"
 
 
 class TestFormatLoading:
@@ -376,6 +390,12 @@ class TestFormatAvailability:
     def test_state_dict_format_always_available(self) -> None:
         """Test that state dict format is always available."""
         assert is_format_available("state_dict") is True
+
+    @pytest.mark.unit
+    def test_unsupported_formats_are_not_available(self) -> None:
+        """Safetensors and unknown format names report as unavailable."""
+        assert is_format_available("safetensors") is False
+        assert is_format_available("unknown") is False
 
 
 class TestFormatIntegration:

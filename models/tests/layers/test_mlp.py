@@ -11,8 +11,7 @@
 import pytest
 import torch
 
-from anemoi.models.layers.mlp import MLP
-from anemoi.models.layers.mlp import GatedMLPLayer
+from anemoi.models.layers.mlp import MLP, GatedMLPLayer
 from anemoi.models.layers.utils import load_layer_kernels
 
 
@@ -149,6 +148,6 @@ class TestMLP:
 
         for param in mlp_1.parameters():
             assert param.grad is not None, f"param.grad is None for {param}"
-            assert (
-                param.grad.shape == param.shape
-            ), f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+            assert param.grad.shape == param.shape, (
+                f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
+            )

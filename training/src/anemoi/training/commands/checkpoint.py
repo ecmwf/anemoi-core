@@ -31,17 +31,23 @@ class Checkpoint(Command):
         )
         inference.add_argument("--input", "-i", required=True, metavar="training.ckpt")
         inference.add_argument("--output", "-o", required=True, metavar="inference.ckpt")
+        inference.add_argument(
+            "--graph",
+            metavar="graph.pt",
+            help="Graph file to load the model's graph from, instead of building it from the training config "
+            "(e.g. when the datasets the config builds the graph from are not available). Gridded datasets only.",
+        )
 
     @staticmethod
     def run(args: argparse.Namespace) -> None:
         if args.subcommand == "inference":
             LOG.info("Loading training checkpoint from %s, please wait...", args.input)
 
-            from anemoi.training.utils.checkpoint import load_and_prepare_model
-            from anemoi.training.utils.checkpoint import save_inference_checkpoint
+            from anemoi.training.utils.checkpoint import load_and_prepare_model, save_inference_checkpoint
 
-            module, metadata = load_and_prepare_model(args.input)
-            path = save_inference_checkpoint(module, metadata, args.output)
+            module, metadata = load_and_prepare_model(args.input, graph_path=args.graph)
+            supporting_arrays, module.supporting_arrays = module.supporting_arrays, None
+            path = save_inference_checkpoint(module, metadata, args.output, supporting_arrays=supporting_arrays)
 
             LOG.info("Inference checkpoint saved to %s", path)
             return

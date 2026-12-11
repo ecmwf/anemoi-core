@@ -12,8 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from anemoi.models.migrations import Migrator
-from anemoi.models.migrations import SaveCkpt
+from anemoi.models.migrations import Migrator, SaveCkpt
 
 
 @pytest.fixture(scope="module")
@@ -24,7 +23,7 @@ def migrator() -> Migrator:
     -------
     A Migrator instance
     """
-    return Migrator.from_path(Path(__file__).parent / "migrations", "migrations")
+    return Migrator.from_path(Path(__file__).parent / "migrations", "tests.migrations.migrations")
 
 
 @pytest.fixture(scope="module")

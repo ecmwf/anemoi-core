@@ -12,16 +12,13 @@ import logging
 
 import pytest
 import torch
-from hypothesis import given
-from hypothesis import settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 from torch import nn
 
 from anemoi.models.distributed.shapes import GraphShardInfo
 from anemoi.models.layers.attention import MultiHeadSelfAttention
-from anemoi.models.layers.block import MLP
-from anemoi.models.layers.block import GraphConvProcessorBlock
-from anemoi.models.layers.block import TransformerProcessorBlock
+from anemoi.models.layers.block import MLP, GraphConvProcessorBlock, TransformerProcessorBlock
 from anemoi.models.layers.conv import GraphConv
 from anemoi.models.layers.utils import load_layer_kernels
 
@@ -52,13 +49,10 @@ class TestTransformerProcessorBlock:
         ),
         window_size=st.integers(min_value=1, max_value=512),
         dropout_p=st.floats(min_value=0.0, max_value=1.0),
-        softcap=st.floats(min_value=0.0, max_value=1.0),
         qk_norm=st.booleans(),
     )
     @settings(max_examples=10)
-    def test_init(
-        self, factor_attention_heads, hidden_dim, num_heads, activation, window_size, dropout_p, softcap, qk_norm
-    ):
+    def test_init(self, factor_attention_heads, hidden_dim, num_heads, activation, window_size, dropout_p, qk_norm):
         num_channels = num_heads * factor_attention_heads
 
         layer_kernels = load_layer_kernels({"Activation": {"_target_": activation}})
@@ -71,7 +65,6 @@ class TestTransformerProcessorBlock:
             dropout_p=dropout_p,
             layer_kernels=layer_kernels,
             attention_implementation="scaled_dot_product_attention",
-            softcap=softcap,
             qk_norm=qk_norm,
         )
         assert isinstance(block, TransformerProcessorBlock)
@@ -117,7 +110,6 @@ class TestTransformerProcessorBlock:
             layer_kernels=layer_kernels,
             attention_implementation="scaled_dot_product_attention",
             mlp_implementation=mlp_implementation,
-            softcap=None,
             qk_norm=qk_norm,
         )
 
@@ -141,7 +133,6 @@ class TestTransformerProcessorBlock:
             dropout_p=0.0,
             layer_kernels=load_layer_kernels(),
             attention_implementation="scaled_dot_product_attention",
-            softcap=None,
             qk_norm=False,
         )
 
@@ -164,7 +155,6 @@ class TestTransformerProcessorBlock:
             dropout_p=0.0,
             layer_kernels=_conditional_layer_kernels(condition_shape),
             attention_implementation="scaled_dot_product_attention",
-            softcap=None,
             qk_norm=False,
         )
 
@@ -185,7 +175,6 @@ class TestTransformerProcessorBlock:
                 dropout_p=0.0,
                 layer_kernels=load_layer_kernels(),
                 attention_implementation="scaled_dot_product_attention",
-                softcap=None,
                 qk_norm=False,
             )
 

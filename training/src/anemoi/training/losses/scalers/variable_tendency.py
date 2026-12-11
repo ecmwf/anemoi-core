@@ -17,8 +17,7 @@ import torch
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.losses.scalers.base_scaler import BaseScaler
 from anemoi.training.utils.enums import TensorDim
-from anemoi.utils.dates import as_timedelta
-from anemoi.utils.dates import frequency_to_string
+from anemoi.utils.dates import as_timedelta, frequency_to_string
 
 LOGGER = logging.getLogger(__name__)
 
@@ -97,6 +96,10 @@ class BaseTendencyScaler(BaseScaler):
         # Without tendency statistics every prognostic keeps a scaling of one.
         has_tendencies = self.statistics_tendencies is not None
 
+        # The prognostic variables stand for the variables learned as tendencies, as in a forecaster. In a
+        # tendency transport model the two can differ: model.state_variables learns some prognostic variables
+        # as states, and a dataset with a tendency reference from another dataset also learns diagnostics as
+        # tendencies. Such variables are weighted wrongly here.
         for key, idx in self.data_indices.model.output.name_to_index.items():
             if idx in self.data_indices.model.output.prognostic:
                 prog_idx = self.data_indices.data.output.name_to_index[key]

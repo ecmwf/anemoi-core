@@ -12,14 +12,12 @@ import pytest
 import torch
 import torch.nn as nn
 from hydra.utils import instantiate
-from hypothesis import given
-from hypothesis import settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.layers.attention import MultiHeadCrossAttention
-from anemoi.models.layers.block import MLP
-from anemoi.models.layers.block import TransformerMapperBlock
+from anemoi.models.layers.block import MLP, TransformerMapperBlock
 from anemoi.models.layers.utils import load_layer_kernels
 
 
@@ -40,8 +38,8 @@ def init():
     hidden_dim: int = 256
     num_heads: int = 4
     window_size: int = None
-    dropout_p: float = (0.0,)
-    qk_norm: bool = (False,)
+    dropout_p: float = 0.0
+    qk_norm: bool = False
     attention_implementation: str = "scaled_dot_product_attention"
     layer_kernels = load_layer_kernels()
     return (
@@ -91,6 +89,19 @@ def test_TransformerMapperBlock_init(mapper_block):
     assert isinstance(block.attention, MultiHeadCrossAttention)
 
 
+def test_TransformerMapperBlock_all_parameters_receive_gradients(mapper_block):
+    num_src_nodes, num_dst_nodes = 3, 5
+    num_channels = mapper_block.layer_norm_mlp.normalized_shape[0]
+    x = (torch.randn(num_src_nodes, num_channels), torch.randn(num_dst_nodes, num_channels))
+    shard_info = BipartiteGraphShardInfo(src_nodes=[num_src_nodes], dst_nodes=[num_dst_nodes])
+
+    (_, x_dst), _ = mapper_block(x, shard_info, batch_size=1)
+    x_dst.sum().backward()
+
+    no_grad = [name for name, param in mapper_block.named_parameters() if param.grad is None]
+    assert not no_grad, f"parameters not used in the forward pass: {no_grad}"
+
+
 @given(
     factor_attention_heads=st.integers(min_value=1, max_value=10),
     hidden_dim=st.integers(min_value=1, max_value=100),
@@ -116,7 +127,6 @@ def test_forward_output(
         dropout_p=dropout_p,
         layer_kernels=layer_kernels,
         attention_implementation="scaled_dot_product_attention",
-        softcap=None,
     )
 
     x = torch.randn((batch_size, num_channels))  # .to(torch.float16, non_blocking=True)
@@ -142,7 +152,6 @@ def test_forward_output_with_conditioning():
         dropout_p=0.0,
         layer_kernels=_conditional_layer_kernels(condition_shape),
         attention_implementation="scaled_dot_product_attention",
-        softcap=None,
         qk_norm=False,
     )
 

@@ -13,14 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel as PydanticBaseModel
-from pydantic import ConfigDict
-from pydantic import Field
-from pydantic import NonNegativeInt
-from pydantic import PositiveInt
-from pydantic import RootModel
-from pydantic import computed_field
+from pydantic import ConfigDict, Field, NonNegativeInt, PositiveInt, RootModel, computed_field
 
 from anemoi.models.schemas.schema_utils import DatasetDict
+from anemoi.training.schemas.training import GenericSchema
 from anemoi.utils.dates import frequency_to_timedelta
 from anemoi.utils.schemas import BaseModel
 
@@ -90,6 +86,13 @@ class NativeDatasetSchema(BaseModel):
     "Starting datetime for sample of the dataset."
     end: str | int | None = Field(default=None)
     "Ending datetime [inclusive] for sample of the dataset."
+    tendency_statistics_file: str | None = Field(default=None)
+    (
+        "Path to an .npz file with the normalisation statistics (mean, minimum, maximum, stdev per variable) "
+        "of this dataset's tendencies against another dataset (model.tendency_reference), used for every output "
+        "step in place of the dataset's tendency statistics. Only the training readers' tendency statistics are "
+        "used, so it is set under dataloader.training."
+    )
 
 
 class TrajectorySamplingSchema(PydanticBaseModel):
@@ -106,7 +109,7 @@ class TrajectorySchema(PydanticBaseModel):
     "Anchor sampling config. stride=None → non-overlapping; stride=1 → all; stride=N → step N."
 
 
-class TrajectoryDatasetSchema(NativeDatasetSchema):
+class TrajectoryDataReaderSchema(NativeDatasetSchema):
     """Dataset configuration schema."""
 
     trajectory: TrajectorySchema | None = Field(default=None)
@@ -122,29 +125,37 @@ class LoaderSet(BaseModel):
     "Value for test dataset"
 
 
-class DataLoaderSchema(PydanticBaseModel):
+class DataLoadingPolicySchema(GenericSchema):
+    """Hydra instantiation config for the DataLoadingPolicy that builds the dataset and batch sampler for each stage."""
 
+    target_: str = Field(default="anemoi.training.data.loading.SynchronizedLoadingPolicy", alias="_target_")
+    """Hydra target class of the policy."""
+
+
+class DataLoaderSchema(PydanticBaseModel):
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
     prefetch_factor: int = Field(example=2, ge=0)
     "Number of batches loaded in advance by each worker."
     pin_memory: bool = Field(example=True)
     "If True, the data loader will copy Tensors into device/CUDA pinned memory before returning them."
-    persistent_workers: bool = Field(default=True)
-    "Keep dataloader workers alive between epochs. Automatically disabled when the rollout changes between epochs."
+    persistent_workers: bool = Field(default=False)
+    "Keep dataloader workers alive between epochs instead of starting new ones every epoch."
     fake_dataloading: bool = Field(default=False)
     "Load one real sample per worker and reuse it for subsequent accesses."
+    loading_policy: DataLoadingPolicySchema = Field(default_factory=DataLoadingPolicySchema)
+    "Hydra config for the DataLoadingPolicy that builds the dataset and batch sampler for each stage."
     num_workers: LoaderSet
     "Number of process per-GPU for batch distribution."
     batch_size: LoaderSet
     "Per-GPU batch size."
     limit_batches: LoaderSet = Field(example=None)
     "Limit number of batches to run. Default value null, will run on all the batches."
-    training: DatasetDict[NativeDatasetSchema | TrajectoryDatasetSchema]
+    training: DatasetDict[NativeDatasetSchema | TrajectoryDataReaderSchema]
     "Training DatasetSchema."
-    validation: DatasetDict[NativeDatasetSchema | TrajectoryDatasetSchema]
+    validation: DatasetDict[NativeDatasetSchema | TrajectoryDataReaderSchema]
     "Validation DatasetSchema."
-    test: DatasetDict[NativeDatasetSchema | TrajectoryDatasetSchema]
+    test: DatasetDict[NativeDatasetSchema | TrajectoryDataReaderSchema]
     "Test DatasetSchema."
     read_group_size: PositiveInt = Field(example=None)
     "Number of GPUs per reader group. Defaults to number of GPUs (see BaseSchema validators)."

@@ -10,17 +10,15 @@
 
 import logging
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from hydra.utils import get_class
-from hydra.utils import instantiate
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from hydra.utils import get_class, instantiate
+from omegaconf import DictConfig, OmegaConf
 
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.data_indices.tensor import OutputTensorIndex
-from anemoi.training.losses.base import BaseLoss
-from anemoi.training.losses.base import LossFactoryContextKey
+from anemoi.training.losses.base import BaseLoss, CheckpointedLoss, LossFactoryContextKey
 from anemoi.training.losses.scaler_tensor import TENSOR_SPEC
 from anemoi.training.losses.variable_mapper import LossVariableMapper
 from anemoi.training.utils.variables_metadata import ExtractVariableGroupAndLevel
@@ -121,16 +119,48 @@ def _propagate_combined_scalers(loss_config: dict, scalers_to_include: list) -> 
             sub_loss["scalers"] = list(scalers_to_include)
 
 
+def _wrap_inside_variable_mapper(
+    inner_loss: BaseLoss,
+    build_wrapper: Callable[[BaseLoss], BaseLoss],
+) -> BaseLoss:
+    """Build a loss wrapper and keep the variable filter of its inner loss on the outside.
+
+    With data indices, the inner loss comes out of the factory wrapped in a ``LossVariableMapper``.
+    The filter is moved outside the new wrapper, so the wrapper only smooths or aggregates the
+    selected variables, not the full target (e.g. DATA_FULL with forcings). Done at every wrapper,
+    this keeps the filter outermost however the wrappers are nested. The scalers are already
+    filtered and attached to the shared inner loss. A checkpoint around the filter moves inside
+    with it, so it still recomputes the inner loss.
+    """
+    checkpointed = isinstance(inner_loss, CheckpointedLoss) and isinstance(inner_loss.loss, LossVariableMapper)
+    mapper = inner_loss.loss if checkpointed else inner_loss
+    if not isinstance(mapper, LossVariableMapper):
+        return build_wrapper(inner_loss)
+
+    wrapper = build_wrapper(CheckpointedLoss(mapper.loss) if checkpointed else mapper.loss)
+    mapper.loss = wrapper
+    mapper.supports_sharding = wrapper.supports_sharding
+    return mapper
+
+
 def _build_wrapped_loss(
     loss_config: dict,
     scalers_to_include: list,
     scalers: dict[str, TENSOR_SPEC] | None,
     data_indices: "IndexCollection | None",
+    graph_data: object | None = None,
+    data_node_name: str | None = None,
 ) -> BaseLoss:
     """Instantiate a WRAPPED_LOSSES target (e.g. TimeAggregateLossWrapper)."""
     inner_loss_config = loss_config.pop("loss_fn")
-    inner_loss = get_loss_function(OmegaConf.create(inner_loss_config), scalers, data_indices)
-    wrapper = instantiate(loss_config, loss_fn=inner_loss)
+    inner_loss = get_loss_function(
+        OmegaConf.create(inner_loss_config),
+        scalers,
+        data_indices,
+        graph_data=graph_data,
+        data_node_name=data_node_name,
+    )
+    wrapper = _wrap_inside_variable_mapper(inner_loss, lambda inner: instantiate(loss_config, loss_fn=inner))
     # Apply any scalers specified on the wrapper itself (delegated to the inner loss).
     if scalers_to_include and scalers:
         resolved = (
@@ -140,6 +170,12 @@ def _build_wrapped_loss(
         )
         _apply_scalers(wrapper, resolved, scalers, data_indices)
     return wrapper
+
+
+def _check_subgrid_resolved(loss_config: dict) -> None:
+    if isinstance(loss_config.get("subgrid"), str):
+        msg = f"'subgrid' must be resolved to a tuple before instantiation, got {loss_config['subgrid']!r}"
+        raise TypeError(msg)
 
 
 # Future import breaks other type hints TODO Harrison Cook
@@ -159,6 +195,9 @@ def get_loss_function(
     ----------
     config : DictConfig
         Loss function configuration, should include `scalers` if scalers are to be added to the loss function.
+        With `gradient_checkpointing: true` the loss is wrapped in a `CheckpointedLoss`, which recomputes it in the
+        backward pass, variable selection included. Inside a multiscale or time-aggregate wrapper the selection
+        stays outside the wrapper and the checkpoint covers the loss inside it.
     scalers : TENSOR_SPEC, optional,
         Scalers which can be added to the loss function. Defaults to None., by default None
         If a scaler is to be added to the loss, ensure it is in `scalers` in the loss config.
@@ -186,6 +225,30 @@ def get_loss_function(
         If scaler is not found in valid scalers
     """
     loss_config = OmegaConf.to_container(config, resolve=True)
+    recompute_in_backward = loss_config.pop("gradient_checkpointing", False)
+    loss_function = _build_loss_function(
+        loss_config,
+        scalers,
+        data_indices,
+        graph_data=graph_data,
+        data_node_name=data_node_name,
+        **kwargs,
+    )
+    if recompute_in_backward:
+        loss_function = CheckpointedLoss(loss_function)
+    return loss_function
+
+
+def _build_loss_function(
+    loss_config: dict,
+    scalers: dict[str, TENSOR_SPEC] | None = None,
+    data_indices: IndexCollection | None = None,
+    graph_data: object | None = None,
+    data_node_name: str | None = None,
+    **kwargs,
+) -> BaseLoss:
+    """Build the loss described by ``loss_config``, a plain-dict loss config. See ``get_loss_function``."""
+    _check_subgrid_resolved(loss_config)
     has_scalers_config = "scalers" in loss_config
     scalers_to_include = loss_config.pop("scalers", [])
     target_cls = get_class(loss_config["_target_"])
@@ -209,15 +272,26 @@ def get_loss_function(
             data_node_name=data_node_name,
             **kwargs,
         )
-        return instantiate(
-            loss_config,
-            per_scale_loss=per_scale_loss,
-            **kwargs,
-            **_graph_data_kwargs(target_cls, graph_data, data_node_name),
+
+        return _wrap_inside_variable_mapper(
+            per_scale_loss,
+            lambda inner: instantiate(
+                loss_config,
+                per_scale_loss=inner,
+                **kwargs,
+                **_graph_data_kwargs(target_cls, graph_data, data_node_name),
+            ),
         )
 
     if target in WRAPPED_LOSSES:
-        return _build_wrapped_loss(loss_config, scalers_to_include, scalers, data_indices)
+        return _build_wrapped_loss(
+            loss_config,
+            scalers_to_include,
+            scalers,
+            data_indices,
+            graph_data=graph_data,
+            data_node_name=data_node_name,
+        )
 
     scalers = scalers or {}
 
