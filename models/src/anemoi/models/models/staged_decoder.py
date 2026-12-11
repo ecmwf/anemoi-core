@@ -11,22 +11,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from collections.abc import Collection
-from collections.abc import Iterable
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
 
-from anemoi.models.layers.graph_provider import BaseGraphProvider
-from anemoi.models.layers.graph_provider import DynamicGraphProvider
-from anemoi.models.layers.graph_provider import NoOpGraphProvider
-from anemoi.models.layers.graph_provider import build_graph_provider
-from anemoi.models.layers.graph_provider import check_layer_edges
-from anemoi.models.layers.stage_layout import DecoderStage
-from anemoi.models.layers.stage_layout import StageLayout
+from anemoi.models.layers.graph_provider import (
+    BaseGraphProvider,
+    DynamicGraphProvider,
+    NoOpGraphProvider,
+    build_graph_provider,
+    check_layer_edges,
+)
+from anemoi.models.layers.stage_layout import DecoderStage, StageLayout
 
 if TYPE_CHECKING:
     from torch.distributed.distributed_c10d import ProcessGroup

@@ -11,9 +11,7 @@ import pytest
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
-from anemoi.models.schemas.decoder import MapperStageSchema
-from anemoi.models.schemas.decoder import ProcessorStageSchema
-from anemoi.models.schemas.decoder import StagedBackwardMapperSchema
+from anemoi.models.schemas.decoder import MapperStageSchema, ProcessorStageSchema, StagedBackwardMapperSchema
 from anemoi.models.schemas.models import DecodersSchema
 
 MAPPER = {

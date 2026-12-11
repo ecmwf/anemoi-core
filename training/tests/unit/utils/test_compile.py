@@ -11,8 +11,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from anemoi.training.utils.compile import _check_gradient_checkpointing
-from anemoi.training.utils.compile import subset_tensor
+from anemoi.training.utils.compile import _check_gradient_checkpointing, subset_tensor
 
 
 def test_subset_tensor_none_returns_input() -> None:

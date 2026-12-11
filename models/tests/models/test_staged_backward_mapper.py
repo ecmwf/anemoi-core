@@ -18,22 +18,23 @@ from functools import partial
 import pytest
 import torch
 from hydra.errors import InstantiationException
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from torch_geometric.data import HeteroData
 
-from anemoi.models.layers.graph_provider import DynamicGraphProvider
-from anemoi.models.layers.graph_provider import NoOpGraphProvider
-from anemoi.models.layers.graph_provider import StaticGraphProvider
-from anemoi.models.layers.mapper import GNNBackwardMapper
-from anemoi.models.layers.mapper import GraphTransformerBackwardMapper
-from anemoi.models.layers.mapper import PointWiseBackwardMapper
-from anemoi.models.layers.mapper import StagedBackwardMapper
+from anemoi.models.layers.graph_provider import DynamicGraphProvider, NoOpGraphProvider, StaticGraphProvider
+from anemoi.models.layers.mapper import (
+    GNNBackwardMapper,
+    GraphTransformerBackwardMapper,
+    PointWiseBackwardMapper,
+    StagedBackwardMapper,
+)
 from anemoi.models.layers.normalization import ConditionalLayerNorm
-from anemoi.models.layers.processor import GNNProcessor
-from anemoi.models.layers.processor import GraphTransformerProcessor
-from anemoi.models.layers.processor import PointWiseMLPProcessor
-from anemoi.models.layers.processor import TransformerProcessor
+from anemoi.models.layers.processor import (
+    GNNProcessor,
+    GraphTransformerProcessor,
+    PointWiseMLPProcessor,
+    TransformerProcessor,
+)
 from anemoi.models.layers.stage_layout import StageLayout
 from anemoi.models.models.encoder_processor_decoder import AnemoiModelEncProcDec
 from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
@@ -42,16 +43,18 @@ from anemoi.models.utils.config import COORDS_DIM
 from anemoi.models.utils.graphs import build_graph
 from anemoi.utils.config import DotDict
 
-from ..distributed.test_model_sharding_gradients import DTYPE
-from ..distributed.test_model_sharding_gradients import NUM_GRID_POINTS
-from ..distributed.test_model_sharding_gradients import _data_indices
-from ..distributed.test_model_sharding_gradients import _flat_output
-from ..distributed.test_model_sharding_gradients import _forward
-from ..distributed.test_model_sharding_gradients import _graph_config
-from ..distributed.test_model_sharding_gradients import _model_config
-from ..distributed.test_model_sharding_gradients import _points_on_sphere
-from ..distributed.test_model_sharding_gradients import _statistics
-from ..distributed.test_model_sharding_gradients import _synthetic_batches
+from ..distributed.test_model_sharding_gradients import (
+    DTYPE,
+    NUM_GRID_POINTS,
+    _data_indices,
+    _flat_output,
+    _forward,
+    _graph_config,
+    _model_config,
+    _points_on_sphere,
+    _statistics,
+    _synthetic_batches,
+)
 
 NARROW_CHANNELS = 8  # Channels of the narrow stages shared with the sharding tests.
 LATENT_CHANNELS = 16
