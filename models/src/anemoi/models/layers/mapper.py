@@ -30,6 +30,7 @@ from anemoi.models.distributed.khop_edges import (
 )
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.layers.block import GraphConvMapperBlock, GraphTransformerMapperBlock, TransformerMapperBlock
+from anemoi.models.layers.data_extractor import build_data_extractor
 from anemoi.models.layers.mlp import MLP, MLPImplementation
 from anemoi.models.layers.neighbourhood_attention import LayerSplit, NeighbourhoodBand, build_grid_neighbourhood
 from anemoi.models.layers.spherical_rotary import build_spherical_rotary
@@ -634,6 +635,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         qk_norm: bool = False,
         mlp_implementation: MLPImplementation = "mlp",
         initialise_data_extractor_zero: bool = False,
+        data_extractor: Optional[DotDict] = None,
         data_extractor_precision: ComputePrecision = "autocast",
         cpu_offload: bool = False,
         layer_kernels: DotDict = None,
@@ -673,6 +675,8 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
             Implementation of feed-forward blocks in mapper layers.
         initialise_data_extractor_zero : bool, default False:
             Whether to initialise the data extractor to zero
+        data_extractor : DotDict, optional
+            Hydra config for the decoder's output layer. Defaults to LinearDataExtractor.
         data_extractor_precision : ComputePrecision, default "autocast"
             Precision the data extractor runs in. "autocast" follows the surrounding
             autocast; a dtype name runs it in that dtype with autocast switched off.
@@ -716,16 +720,13 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         else:
             self.emb_nodes_src = nn.Identity()
 
-        self.node_data_extractor = nn.Sequential(
-            nn.LayerNorm(self.hidden_dim), nn.Linear(self.hidden_dim, self.out_channels_dst)
+        self.node_data_extractor = build_data_extractor(
+            data_extractor,
+            in_channels=self.hidden_dim,
+            out_channels=self.out_channels_dst,
+            zero_init=initialise_data_extractor_zero,
         )
         self.data_extractor_precision = data_extractor_precision
-        if initialise_data_extractor_zero:
-            for module in self.node_data_extractor.modules():
-                if isinstance(module, nn.Linear):
-                    nn.init.constant_(module.weight, 0.0)
-                    if module.bias is not None:
-                        nn.init.constant_(module.bias, 0.0)
 
     def pre_process(self, x):
         x_src, x_dst = x
@@ -1280,6 +1281,7 @@ class PointWiseBackwardMapper(PointWiseMapper):
         num_channels: int,
         out_channels_dst: int,
         initialise_data_extractor_zero: bool = False,
+        data_extractor: dict | None = None,
         data_extractor_precision: ComputePrecision = "autocast",
         cpu_offload: bool = False,
         gradient_checkpointing: bool = True,
@@ -1296,19 +1298,14 @@ class PointWiseBackwardMapper(PointWiseMapper):
         )
         self.out_channels_dst = out_channels_dst
 
-        LayerNorm = self.layer_factory.LayerNorm
-        Linear = self.layer_factory.Linear
-        self.node_data_extractor = nn.Sequential(
-            LayerNorm(normalized_shape=self.hidden_dim),
-            Linear(self.hidden_dim, self.out_channels_dst),
+        self.node_data_extractor = build_data_extractor(
+            data_extractor,
+            in_channels=self.hidden_dim,
+            out_channels=self.out_channels_dst,
+            zero_init=initialise_data_extractor_zero,
+            layer_kernels=layer_kernels or None,
         )
         self.data_extractor_precision = data_extractor_precision
-        if initialise_data_extractor_zero:
-            for module in self.node_data_extractor.modules():
-                if isinstance(module, nn.Linear):
-                    nn.init.constant_(module.weight, 0.0)
-                    if module.bias is not None:
-                        nn.init.constant_(module.bias, 0.0)
 
     def pre_process(self, x):
         x_src, x_dst = x
@@ -1710,6 +1707,7 @@ class TransformerBackwardMapper(TransformerBaseMapper):
         window_size: Optional[int] = None,
         data_extractor_precision: ComputePrecision = "autocast",
         layer_kernels: DotDict,
+        data_extractor: Optional[DotDict] = None,
         **kwargs,  # accept not needed extra arguments like subgraph etc.
     ) -> None:
         """Initialize TransformerBackwardMapper.
@@ -1750,6 +1748,8 @@ class TransformerBackwardMapper(TransformerBaseMapper):
         layer_kernels : DotDict
             A dict of layer implementations e.g. layer_kernels.Linear = "torch.nn.Linear"
             Defined in config/models/<model>.yaml
+        data_extractor : DotDict, optional
+            Hydra config for the decoder's output layer. Defaults to LinearDataExtractor.
         """
         super().__init__(
             in_channels_src=in_channels_src,
@@ -1770,8 +1770,8 @@ class TransformerBackwardMapper(TransformerBaseMapper):
             **kwargs,
         )
 
-        self.node_data_extractor = nn.Sequential(
-            nn.LayerNorm(self.hidden_dim), nn.Linear(self.hidden_dim, self.out_channels_dst)
+        self.node_data_extractor = build_data_extractor(
+            data_extractor, in_channels=self.hidden_dim, out_channels=self.out_channels_dst
         )
         self.data_extractor_precision = data_extractor_precision
 

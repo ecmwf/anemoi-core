@@ -116,6 +116,8 @@ decoders:
       cpu_offload: ${model.cpu_offload}
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}
+      data_extractor:
+        _target_: anemoi.models.layers.data_extractor.LinearDataExtractor # options: LinearDataExtractor, GainDataExtractor (learned output gain, max_log_gain defaults to 2.0)
       rotary_embeddings: # null to switch off
         max_frequency: 10000 # shortest wavelength ~ 40,000 km / max_frequency = 4 km
         backend: triton # triton (GPU kernel) or torch (PyTorch, any device)
