@@ -17,17 +17,17 @@ from copy import deepcopy
 from functools import cached_property
 from inspect import getsource
 from pathlib import Path
-from typing import TYPE_CHECKING
-from typing import Self
-from typing import TypedDict
+from typing import TYPE_CHECKING, Self, TypedDict
 
 from anemoi.training import __version__
 from anemoi.training.migrations.config import Config
-from anemoi.utils.migrations import IncompatibleObjectError
-from anemoi.utils.migrations import IncompleteMigrationScriptError
-from anemoi.utils.migrations import Migration
-from anemoi.utils.migrations import MigrationMetadata
-from anemoi.utils.migrations import Migrator
+from anemoi.utils.migrations import (
+    IncompatibleObjectError,
+    IncompleteMigrationScriptError,
+    Migration,
+    MigrationMetadata,
+    Migrator,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

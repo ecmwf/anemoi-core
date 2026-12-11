@@ -7,15 +7,12 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from collections.abc import Callable
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import pytest
 
-from anemoi.training.migrations.migrator import _CONFIG_MIGRATION_KEY
-from anemoi.training.migrations.migrator import ConfigMigration
-from anemoi.training.migrations.migrator import ConfigMigrator
+from anemoi.training.migrations.migrator import _CONFIG_MIGRATION_KEY, ConfigMigration, ConfigMigrator
 
 
 @pytest.fixture
