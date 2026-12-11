@@ -114,9 +114,7 @@ arguments:
 Both overrides are needed. ``training.checkpoint.source`` is an optional config
 group that defaults to unset, so ``training/checkpoint/source=run`` is what
 selects it and supplies the ``_target_`` (and ``fork: false``); the ``run_id``
-override then fills in the one value you have to provide. The selected
-``run`` preset already defines ``run_id`` (as ``null``), so it is set without
-Hydra's ``+`` prefix. Setting ``run_id``
+override then fills in the one value you have to provide. Setting ``run_id``
 alone leaves the source without a ``_target_`` and fails config validation.
 
 You can also override individual keys without a dedicated config file:
