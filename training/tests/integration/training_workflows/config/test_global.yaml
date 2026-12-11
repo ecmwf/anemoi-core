@@ -20,8 +20,8 @@ diagnostics:
   callbacks: []
   log:
     mlflow:
-      authentication: True
-      experiment_name: 'ci_hpc_mlflow'
+      authentication: False  # no authentication in CI, access token is set in the workflow
+      experiment_name: 'anemoi-core integration test'
   #! adding section here to overwrite plotting settings - deactivate PlotSpectrum callback until fix for
   plot:
     settings:
