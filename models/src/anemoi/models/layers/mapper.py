@@ -38,7 +38,9 @@ from anemoi.models.layers.utils import (
     load_layer_kernels,
     maybe_checkpoint,
     refuse_dropout_when_sharded,
+    run_in_precision,
 )
+from anemoi.models.schemas.decoder import ComputePrecision
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -615,6 +617,8 @@ class GraphTransformerForwardMapper(GraphTransformerBaseMapper):
 class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
     """Graph Transformer Mapper from hidden -> data."""
 
+    data_extractor_precision: ComputePrecision = "autocast"
+
     def __init__(
         self,
         *,
@@ -630,6 +634,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         qk_norm: bool = False,
         mlp_implementation: MLPImplementation = "mlp",
         initialise_data_extractor_zero: bool = False,
+        data_extractor_precision: ComputePrecision = "autocast",
         cpu_offload: bool = False,
         layer_kernels: DotDict = None,
         shard_strategy: str = "edges",
@@ -668,6 +673,9 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
             Implementation of feed-forward blocks in mapper layers.
         initialise_data_extractor_zero : bool, default False:
             Whether to initialise the data extractor to zero
+        data_extractor_precision : ComputePrecision, default "autocast"
+            Precision the data extractor runs in. "autocast" follows the surrounding
+            autocast; a dtype name runs it in that dtype with autocast switched off.
         cpu_offload : bool, optional
             Whether to offload processing to CPU, by default False
         layer_kernels : DotDict, optional
@@ -711,6 +719,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         self.node_data_extractor = nn.Sequential(
             nn.LayerNorm(self.hidden_dim), nn.Linear(self.hidden_dim, self.out_channels_dst)
         )
+        self.data_extractor_precision = data_extractor_precision
         if initialise_data_extractor_zero:
             for module in self.node_data_extractor.modules():
                 if isinstance(module, nn.Linear):
@@ -725,7 +734,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         return x_src, x_dst
 
     def post_process(self, x_dst):
-        return self.node_data_extractor(x_dst)
+        return run_in_precision(self.node_data_extractor, x_dst, self.data_extractor_precision)
 
 
 class GNNBaseMapper(BaseMapper, ABC):
@@ -995,6 +1004,8 @@ class GNNForwardMapper(GNNBaseMapper):
 class GNNBackwardMapper(GNNBaseMapper):
     """Graph Neural Network Mapper from hidden -> data."""
 
+    data_extractor_precision: ComputePrecision = "autocast"
+
     def __init__(
         self,
         *,
@@ -1007,6 +1018,7 @@ class GNNBackwardMapper(GNNBaseMapper):
         edge_dim: int,
         mlp_hidden_ratio: float = 1.0,
         mlp_implementation: MLPImplementation = "mlp",
+        data_extractor_precision: ComputePrecision = "autocast",
         cpu_offload: bool = False,
         layer_kernels: DotDict,
         **kwargs,
@@ -1033,6 +1045,9 @@ class GNNBackwardMapper(GNNBaseMapper):
             Ratio of MLP hidden dimension to hidden_dim. Default 1.0 preserves existing behaviour.
         mlp_implementation: MLPImplementation
             Implementation of feed-forward blocks in mapper layers.
+        data_extractor_precision : ComputePrecision, default "autocast"
+            Precision the data extractor runs in. "autocast" follows the surrounding
+            autocast; a dtype name runs it in that dtype with autocast switched off.
         cpu_offload : bool
             Whether to offload processing to CPU, by default False
         layer_kernels : DotDict
@@ -1079,6 +1094,7 @@ class GNNBackwardMapper(GNNBaseMapper):
             final_activation=False,
             mlp_implementation=mlp_implementation,
         )
+        self.data_extractor_precision = data_extractor_precision
 
         self.emb_nodes_dst = None
         if in_channels_dst != num_channels:
@@ -1098,7 +1114,7 @@ class GNNBackwardMapper(GNNBaseMapper):
         return x_src, x_dst
 
     def post_process(self, x_dst):
-        return self.node_data_extractor(x_dst)
+        return run_in_precision(self.node_data_extractor, x_dst, self.data_extractor_precision)
 
     def forward(
         self,
@@ -1254,6 +1270,8 @@ class PointWiseForwardMapper(PointWiseMapper):
 class PointWiseBackwardMapper(PointWiseMapper):
     """PointWise Mapper from hidden -> data."""
 
+    data_extractor_precision: ComputePrecision = "autocast"
+
     def __init__(
         self,
         *,
@@ -1262,6 +1280,7 @@ class PointWiseBackwardMapper(PointWiseMapper):
         num_channels: int,
         out_channels_dst: int,
         initialise_data_extractor_zero: bool = False,
+        data_extractor_precision: ComputePrecision = "autocast",
         cpu_offload: bool = False,
         gradient_checkpointing: bool = True,
         layer_kernels: dict | None = None,
@@ -1283,6 +1302,7 @@ class PointWiseBackwardMapper(PointWiseMapper):
             LayerNorm(normalized_shape=self.hidden_dim),
             Linear(self.hidden_dim, self.out_channels_dst),
         )
+        self.data_extractor_precision = data_extractor_precision
         if initialise_data_extractor_zero:
             for module in self.node_data_extractor.modules():
                 if isinstance(module, nn.Linear):
@@ -1295,7 +1315,7 @@ class PointWiseBackwardMapper(PointWiseMapper):
         return x_src
 
     def post_process(self, x_dst):
-        return self.node_data_extractor(x_dst)
+        return run_in_precision(self.node_data_extractor, x_dst, self.data_extractor_precision)
 
 
 class TransformerBaseMapper(BaseMapper, ABC):
@@ -1669,6 +1689,8 @@ class TransformerForwardMapper(TransformerBaseMapper):
 class TransformerBackwardMapper(TransformerBaseMapper):
     """Graph Transformer Mapper from hidden -> data."""
 
+    data_extractor_precision: ComputePrecision = "autocast"
+
     def __init__(
         self,
         *,
@@ -1686,6 +1708,7 @@ class TransformerBackwardMapper(TransformerBaseMapper):
         attention_implementation: str = "scaled_dot_product_attention",
         cpu_offload: bool = False,
         window_size: Optional[int] = None,
+        data_extractor_precision: ComputePrecision = "autocast",
         layer_kernels: DotDict,
         **kwargs,  # accept not needed extra arguments like subgraph etc.
     ) -> None:
@@ -1721,6 +1744,9 @@ class TransformerBackwardMapper(TransformerBaseMapper):
             1/2 size of shifted window for attention computation, by default None
         cpu_offload : bool
             Whether to offload processing to CPU, by default False
+        data_extractor_precision : ComputePrecision, default "autocast"
+            Precision the data extractor runs in. "autocast" follows the surrounding
+            autocast; a dtype name runs it in that dtype with autocast switched off.
         layer_kernels : DotDict
             A dict of layer implementations e.g. layer_kernels.Linear = "torch.nn.Linear"
             Defined in config/models/<model>.yaml
@@ -1747,6 +1773,7 @@ class TransformerBackwardMapper(TransformerBaseMapper):
         self.node_data_extractor = nn.Sequential(
             nn.LayerNorm(self.hidden_dim), nn.Linear(self.hidden_dim, self.out_channels_dst)
         )
+        self.data_extractor_precision = data_extractor_precision
 
     def pre_process(self, x):
         x_src, x_dst = x
@@ -1754,4 +1781,4 @@ class TransformerBackwardMapper(TransformerBaseMapper):
         return x_src, x_dst
 
     def post_process(self, x_dst):
-        return self.node_data_extractor(x_dst)
+        return run_in_precision(self.node_data_extractor, x_dst, self.data_extractor_precision)

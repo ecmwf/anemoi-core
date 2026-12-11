@@ -50,6 +50,7 @@ from anemoi.models.triton.reduced_grid_attention import (
     _rows_info,
     _shift_table,
     _spread,
+    _test_configs,
     _tile_points,
     _tile_start,
     _union,
@@ -189,7 +190,7 @@ def _query_tile_keys(
     return q_centre, k_first_row, num_k_rows, idx, k_starts, k_lengths, k_shifts, first, length, blocks
 
 
-@triton.autotune(configs=_configs(), key=_AUTOTUNE_KEY)
+@triton.autotune(configs=_test_configs(_configs()), key=_AUTOTUNE_KEY)
 @triton.jit(do_not_specialize=["Q_ROWS", "Q_POINTS", "K_ROWS", "K_POINTS", "SIZE_CLASS"])
 def _xg_fwd(
     Q,
@@ -331,7 +332,7 @@ def _xg_fwd(
     tl.store(INV_L + bh * Q_POINTS + q_tok, inv_l, mask=q_valid)
 
 
-@triton.autotune(configs=_backward_configs(), key=_AUTOTUNE_KEY)
+@triton.autotune(configs=_test_configs(_backward_configs()), key=_AUTOTUNE_KEY)
 @triton.jit(do_not_specialize=["Q_ROWS", "Q_POINTS", "K_ROWS", "K_POINTS", "SIZE_CLASS"])
 def _xg_bwd_dq(
     Q,
@@ -497,7 +498,7 @@ def _xg_bwd_dq(
     tl.store(DQ + o_offs, dq.to(DQ.dtype.element_ty), mask=q_valid[:, None])
 
 
-@triton.autotune(configs=_backward_configs(), key=_AUTOTUNE_KEY)
+@triton.autotune(configs=_test_configs(_backward_configs()), key=_AUTOTUNE_KEY)
 @triton.jit(do_not_specialize=["Q_ROWS", "Q_POINTS", "K_ROWS", "K_POINTS", "SIZE_CLASS"])
 def _xg_bwd_dkdv(
     Q,
