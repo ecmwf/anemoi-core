@@ -143,10 +143,11 @@ metrics must be aggregated online.
 
 ``SingleDeviceStrategy`` wraps PyTorch Lightning's single-device strategy
 for runs on one device (for example a CPU or a single GPU while
-debugging). It accepts and ignores the arguments of the distributed
-strategies (``num_gpus_per_model``, ``num_gpus_per_ensemble``,
-``read_group_size`` and a few DDP keyword arguments), so a configuration
-can switch between the strategies by changing only ``_target_``.
+debugging). It accepts the distributed strategies' arguments, but requires
+``num_gpus_per_model``, ``num_gpus_per_ensemble`` and ``read_group_size``
+to all equal 1. It ignores the supported DDP keyword arguments. When
+switching from a sharded configuration, reset the group sizes as well as
+changing ``_target_``.
 
 .. autoclass:: anemoi.training.distributed.single.SingleDeviceStrategy
    :members:
