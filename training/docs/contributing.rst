@@ -270,8 +270,8 @@ available, then from the top-level directory of anemoi-core run, e.g.:
 
    pytest training/tests/integration/training_workflows --slow
 
-The accuracy test additionally requires ``--mlflow
---mlflow-server=<url>`` and the benchmarks require ``--multigpu``.
+The accuracy test and the benchmarks additionally require ``--mlflow
+--mlflow-server=<url>``. The benchmarks also require ``--multigpu``.
 
 *********************************************
  Configuration handling in integration tests
@@ -381,39 +381,15 @@ are two cases:
    ``training/tests/integration/CHANGELOG.md`` with a short note
    explaining the rationale behind your change.
 
-In addition to the MLflow-based comparison, the accuracy test pushes a scalar
-summary of each run (currently the final training loss, under the metric name
-``accuracyFinalLoss``) to the anemoi integration-test data server -- the same
-server used by the performance benchmarks in ``benchmark/test_benchmark.py``. The push
-happens only when the test is run from the ``main`` branch and is guarded by
-``track_accuracy_final_loss`` (a ``track_accuracy_result`` helper) in
+The accuracy test also logs a scalar summary to its MLflow run. This
+summary is the final epoch-averaged training loss, with the metric name
+``benchmark/accuracyFinalLoss``. The test also tags the run with
+``anemoi.git.commit``, ``anemoi.git.branch`` and
+``anemoi.benchmark.test_case``, the same as the performance benchmarks. To
+see the final loss of main over time, filter the runs in MLflow with
+``tags.`anemoi.git.branch` = 'main'``. The helper is
+``track_accuracy_final_loss`` in
 ``src/anemoi/training/diagnostics/benchmark_server.py``.
 
-Accuracy results are written under a separate ``accuracy`` tree on the
-server, so they do not mix with the performance benchmarks. The remote
-location is resolved by ``get_benchmark_store(kind)`` which reads
-``~/.config/anemoi/anemoi-benchmark.yaml``:
-
-.. code:: yaml
-
-   user: ...
-   hostname: ...
-   path: /home/data/public/anemoi-integration-tests/training   # base directory
-
-By default, results for a given kind land under ``<path>/<kind>/<test_case>/``
--- so the current global accuracy test writes to
-``.../training/accuracy/global/`` while the performance benchmarks write to
-``.../training/benchmarks/<test_case>/``. If you need to override the location
-for a specific kind, add a ``paths`` mapping which takes precedence:
-
-.. code:: yaml
-
-   paths:
-     benchmarks: /home/data/public/anemoi-integration-tests/training/benchmarks
-     accuracy:   /home/data/public/anemoi-integration-tests/training/accuracy
-
-Additional accuracy test cases (for example a limited-area variant) should
-reuse the same helper and pass their own ``test_case`` string so their
-results land in a sibling directory (e.g. ``.../training/accuracy/lam/``).
-See the "Local Benchmarking" section of the benchmarking user guide for
-more details on the config file layout.
+Additional accuracy test cases (for example a limited-area variant) must use
+the same helper with a different ``test_case`` string, for example ``lam``.
