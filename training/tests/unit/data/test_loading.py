@@ -7,16 +7,23 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import numpy as np
 import pytest
 import torch
+from hydra.utils import instantiate
+from omegaconf import OmegaConf
+from pytest_mock import MockFixture
 from torch.utils.data import ConcatDataset, TensorDataset
 
 from anemoi.training.data.loading import (
     DataLoadingPolicy,
+    GroupedDatasetLoadingPolicy,
     MultiDomainBatchSampler,
     MultiDomainLoadingPolicy,
     SynchronizedLoadingPolicy,
 )
+from anemoi.training.data.usable_indices import ReaderAnchors
+from anemoi.training.schemas.dataloader import DataLoadingPolicySchema
 
 
 def make_sampler(
@@ -38,6 +45,303 @@ def make_sampler(
         batch_size=batch_size,
         drop_last=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("target", "extra_fields", "expected_type"),
+    [
+        (SynchronizedLoadingPolicy, {}, SynchronizedLoadingPolicy),
+        (MultiDomainLoadingPolicy, {}, MultiDomainLoadingPolicy),
+        (
+            GroupedDatasetLoadingPolicy,
+            {"dataset_groups": [["dataset_a", "dataset_b"], ["dataset_c"]]},
+            GroupedDatasetLoadingPolicy,
+        ),
+    ],
+)
+def test_loading_policy_schema_instantiates_each_policy_target(
+    target: type,
+    extra_fields: dict,
+    expected_type: type,
+) -> None:
+    schema = DataLoadingPolicySchema(target_=f"{target.__module__}.{target.__name__}", **extra_fields)
+
+    config = OmegaConf.create(schema.model_dump(by_alias=True))
+    policy = instantiate(config)
+
+    assert isinstance(policy, expected_type)
+    for key, value in extra_fields.items():
+        assert getattr(policy, key) == value
+
+
+def test_grouped_policy_stores_groups_and_combinations() -> None:
+    dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]
+
+    policy = GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups))
+    assert policy.dataset_groups == dataset_groups
+    assert policy.combinations == [
+        ("dataset_a", "dataset_c"),
+        ("dataset_a", "dataset_d"),
+        ("dataset_b", "dataset_c"),
+        ("dataset_b", "dataset_d"),
+    ]
+
+
+def test_grouped_policy_zip_pairs_datasets_by_position() -> None:
+    dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]
+
+    policy = GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups), combination="zip")
+    assert policy.dataset_groups == dataset_groups
+    assert policy.combinations == [("dataset_a", "dataset_c"), ("dataset_b", "dataset_d")]
+
+
+def test_grouped_policy_zip_rejects_groups_of_different_lengths() -> None:
+    with pytest.raises(ValueError, match="must have the same length for combination='zip'"):
+        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_c"]]), combination="zip")
+
+
+def test_grouped_policy_rejects_unknown_combination() -> None:
+    with pytest.raises(ValueError, match="Unknown combination type: cross"):
+        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a"], ["dataset_b"]]), combination="cross")
+
+
+@pytest.mark.parametrize("dataset_groups", [[[]], [["dataset_a"], []]])
+def test_grouped_policy_rejects_empty_groups(dataset_groups: list[list[str]]) -> None:
+    with pytest.raises(ValueError, match="must not contain an empty group"):
+        GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups))
+
+
+def test_grouped_policy_rejects_datasets_in_multiple_groups() -> None:
+    with pytest.raises(ValueError, match="must belong to a single group"):
+        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_b"]]))
+
+
+@pytest.mark.parametrize("combination", ["product", "zip"])
+def test_grouped_policy_rejects_datasets_across_groups(combination: str) -> None:
+    with pytest.raises(ValueError, match="must belong to a single group"):
+        GroupedDatasetLoadingPolicy(
+            OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_a", "dataset_c"]]),
+            combination=combination,
+        )
+
+
+def test_grouped_policy_product_rejects_repeated_dataset_within_a_group() -> None:
+    with pytest.raises(ValueError, match="must not repeat within a group"):
+        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_a"], ["dataset_b"]]))
+
+
+def test_grouped_policy_zip_allows_repeated_dataset_within_a_group() -> None:
+    policy = GroupedDatasetLoadingPolicy(
+        OmegaConf.create([["dataset_a", "dataset_a"], ["dataset_b", "dataset_c"]]),
+        combination="zip",
+    )
+    assert policy.combinations == [("dataset_a", "dataset_b"), ("dataset_a", "dataset_c")]
+
+
+def test_grouped_policy_error_lists_every_dataset_shared_across_groups() -> None:
+    with pytest.raises(ValueError, match=r"\['dataset_a', 'dataset_b'\] appear in more than one group"):
+        GroupedDatasetLoadingPolicy(
+            OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_a", "dataset_b", "dataset_c"]]),
+        )
+
+
+def test_grouped_policy_builds_one_dataset_per_group_combination(mocker: MockFixture) -> None:
+    dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]
+    policy = GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups))
+    data_readers = {name: mocker.MagicMock() for group in dataset_groups for name in group}
+    relative_date_indices = {name: [0, 2, 6] for name in data_readers}
+    mock_multi_dataset = mocker.patch(
+        "anemoi.training.data.loading.MultiDataset",
+        side_effect=lambda readers, _relative_date_indices, **_kwargs: mocker.MagicMock(data_readers=readers),
+    )
+
+    dataset = policy.build_dataset(data_readers, relative_date_indices, fake_dataloading=True)
+
+    expected_combinations = [
+        ("dataset_a", "dataset_c"),
+        ("dataset_a", "dataset_d"),
+        ("dataset_b", "dataset_c"),
+        ("dataset_b", "dataset_d"),
+    ]
+    assert [tuple(domain.data_readers) for domain in dataset.datasets] == expected_combinations
+    assert set(dataset.data_readers) == set(data_readers)
+    assert [call.args[1] for call in mock_multi_dataset.call_args_list] == [
+        {name: relative_date_indices[name] for name in combination} for combination in expected_combinations
+    ]
+    assert all(call.kwargs["fake_dataloading"] is True for call in mock_multi_dataset.call_args_list)
+
+
+def test_grouped_policy_requires_exactly_the_configured_datasets(mocker: MockFixture) -> None:
+    policy = GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a"], ["dataset_b"]]))
+    data_readers = {"dataset_a": mocker.MagicMock()}
+
+    with pytest.raises(ValueError, match="must contain exactly the configured datasets"):
+        policy.build_dataset(data_readers, {"dataset_a": [0]})
+
+
+def test_grouped_policy_check_dataset_compatibility_rejects_datasets_with_different_variable_orders(
+    mocker: MockFixture,
+) -> None:
+    policy = GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"]]))
+    dataset = mocker.MagicMock(
+        name_to_index={
+            "dataset_a": {"temperature": 0, "pressure": 1},
+            "dataset_b": {"pressure": 0, "temperature": 1},
+        },
+    )
+
+    with pytest.raises(ValueError, match="must have the same variables in the same order"):
+        policy.check_dataset_compatibility(dataset)
+
+
+def test_grouped_policy_check_dataset_compatibility_accepts_datasets_with_same_variable_order(
+    mocker: MockFixture,
+) -> None:
+    policy = GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"]]))
+    dataset = mocker.MagicMock(
+        name_to_index={
+            "dataset_a": {"temperature": 0, "pressure": 1},
+            "dataset_b": {"temperature": 0, "pressure": 1},
+        },
+        data={
+            "dataset_a": mocker.MagicMock(typed_variables={}),
+            "dataset_b": mocker.MagicMock(typed_variables={}),
+        },
+    )
+
+    policy.check_dataset_compatibility(dataset)
+
+
+def build_grouped_dataset(
+    mocker: MockFixture,
+    sizes: tuple[int, ...],
+    combination: str = "product",
+) -> tuple[GroupedDatasetLoadingPolicy, ConcatDataset]:
+    policy = GroupedDatasetLoadingPolicy(
+        OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]),
+        combination=combination,
+    )
+    sizes_by_combination = dict(zip(policy.combinations, sizes, strict=True))
+    data_readers = {name: mocker.MagicMock() for group in policy.dataset_groups for name in group}
+    relative_date_indices = {name: [0] for name in data_readers}
+
+    def make_domain(readers: dict, _indices: dict, **_kwargs: object) -> TensorDataset:
+        domain = TensorDataset(torch.arange(sizes_by_combination[tuple(readers)]))
+        domain.data_readers = readers
+        return domain
+
+    mocker.patch("anemoi.training.data.loading.MultiDataset", side_effect=make_domain)
+    return policy, policy.build_dataset(data_readers, relative_date_indices)
+
+
+def test_grouped_policy_batch_sampler_batches_each_combination_in_order(mocker: MockFixture) -> None:
+    policy, dataset = build_grouped_dataset(mocker, (8, 4, 6, 2))
+
+    sampler = policy.build_batch_sampler(
+        dataset,
+        num_replicas=1,
+        rank=0,
+        shuffle=False,
+        seed=0,
+        batch_size=2,
+        drop_last=False,
+    )
+
+    assert isinstance(sampler, MultiDomainBatchSampler)
+    assert list(sampler) == [
+        [0, 1],
+        [2, 3],
+        [4, 5],
+        [6, 7],
+        [8, 9],
+        [10, 11],
+        [12, 13],
+        [14, 15],
+        [16, 17],
+        [18, 19],
+    ]
+
+
+def test_grouped_policy_zip_builds_one_dataset_per_position(mocker: MockFixture) -> None:
+    _, dataset = build_grouped_dataset(mocker, (8, 4), combination="zip")
+
+    assert [tuple(domain.data_readers) for domain in dataset.datasets] == [
+        ("dataset_a", "dataset_c"),
+        ("dataset_b", "dataset_d"),
+    ]
+    assert set(dataset.data_readers) == {"dataset_a", "dataset_b", "dataset_c", "dataset_d"}
+
+
+def test_grouped_policy_zip_batch_sampler_batches_each_position_in_order(mocker: MockFixture) -> None:
+    policy, dataset = build_grouped_dataset(mocker, (8, 4), combination="zip")
+
+    sampler = policy.build_batch_sampler(
+        dataset,
+        num_replicas=1,
+        rank=0,
+        shuffle=False,
+        seed=0,
+        batch_size=2,
+        drop_last=False,
+    )
+
+    assert list(sampler) == [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9], [10, 11]]
+
+
+def test_grouped_policy_zip_loads_samples_from_every_group_of_each_combination(mocker: MockFixture) -> None:
+    dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"], ["dataset_e", "dataset_f"]]
+    policy = GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups), combination="zip")
+    # Each combination has its own anchor positions, so the two combinations hold different numbers of samples.
+    positions_by_combination = {
+        ("dataset_a", "dataset_c", "dataset_e"): [3, 5, 9],
+        ("dataset_b", "dataset_d", "dataset_f"): [4, 6],
+    }
+    reader_ids = {name: index for index, name in enumerate(name for group in dataset_groups for name in group)}
+
+    data_readers = {}
+    for combination, positions in positions_by_combination.items():
+        rows = np.array([[0, position] for position in positions], dtype=np.int64)
+        for name in combination:
+            reader = mocker.MagicMock()
+            reader.sampling = None
+            reader.valid_anchors.return_value = ReaderAnchors(
+                rows[:, 1].astype("datetime64[s]"),
+                rows[:, 0],
+                rows[:, 1],
+            )
+            # The sample holds the reader's id and the anchor position it was read at.
+            reader.get_sample.side_effect = lambda _sequence, time_steps, name=name: torch.tensor(
+                [reader_ids[name], time_steps.start],
+            )
+            reader.measure_from_reference.side_effect = lambda sample, *_args: sample
+            data_readers[name] = reader
+
+    dataset = policy.build_dataset(data_readers, {name: [0] for name in data_readers})
+
+    expected = [
+        (("dataset_a", "dataset_c", "dataset_e"), 3),
+        (("dataset_a", "dataset_c", "dataset_e"), 5),
+        (("dataset_a", "dataset_c", "dataset_e"), 9),
+        (("dataset_b", "dataset_d", "dataset_f"), 4),
+        (("dataset_b", "dataset_d", "dataset_f"), 6),
+    ]
+    assert len(dataset) == len(expected)
+    for index, (combination, position) in enumerate(expected):
+        sample = dataset[index]
+        assert set(sample) == set(combination)
+        for name in combination:
+            assert torch.equal(sample[name], torch.tensor([reader_ids[name], position]))
+
+    sampler = policy.build_batch_sampler(
+        dataset,
+        num_replicas=1,
+        rank=0,
+        shuffle=False,
+        seed=0,
+        batch_size=1,
+        drop_last=False,
+    )
+    assert sorted(index for batch in sampler for index in batch) == list(range(len(expected)))
 
 
 def test_multi_domain_sampler_preserves_domain_order_across_sample_groups() -> None:
