@@ -7,14 +7,19 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import importlib.util
+from pathlib import Path
 from typing import Any
 
 import pytest
-from omegaconf import DictConfig, open_dict
+import pytorch_lightning as pl
+from omegaconf import DictConfig, OmegaConf, open_dict
 
 from anemoi.training.train.train import AnemoiTrainer
 from anemoi.utils.testing import GetTestArchive, GetTestData, skip_if_offline
 from tests.integration.helpers import assert_keys_exist
+
+requires_zmq = pytest.mark.skipif(importlib.util.find_spec("zmq") is None, reason="the dataset cache needs pyzmq")
 
 
 @skip_if_offline
@@ -359,3 +364,133 @@ def test_training_cycle_offset_forecaster_tendency_transport(
     assert trainer.metadata["metadata_inference"]["data"]["timesteps"]["input_offsets"] == ["-12h", "0h"]
     assert trainer.metadata["metadata_inference"]["data"]["timesteps"]["output_offsets"] == ["6h", "12h"]
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
+
+
+class _CacheRecorder(pl.Callback):
+    """Record the cache counters of each training epoch.
+
+    The datamodule stops the cache at the end of ``fit``, so the counters must be read during training.
+    """
+
+    def __init__(self) -> None:
+        self.epochs: list[dict[str, int]] = []
+        self._before: dict[str, int] | None = None
+
+    @staticmethod
+    def _counters(trainer: pl.Trainer) -> dict[str, int]:
+        cache = trainer.datamodule.cache
+        assert cache is not None, "the dataset cache is not active"
+        return {
+            "hits": cache.cache_hits_local.value,
+            "misses": cache.cache_misses.value,
+            "full": int(cache.cache_full.value),
+        }
+
+    def on_train_epoch_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        del pl_module
+        self._before = self._counters(trainer)
+
+    def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        del pl_module
+        after = self._counters(trainer)
+        self.epochs.append(
+            {
+                "hits": after["hits"] - self._before["hits"],
+                "misses": after["misses"] - self._before["misses"],
+                "full": after["full"],
+            },
+        )
+
+
+class _CachedTrainer(AnemoiTrainer):
+    """Trainer that adds a cache recorder callback."""
+
+    def __init__(self, config: DictConfig, recorder: _CacheRecorder) -> None:
+        self._recorder = recorder
+        super().__init__(config)
+
+    @property
+    def callbacks(self) -> list[pl.Callback]:
+        return [*super().callbacks, self._recorder]
+
+
+def _enable_cache(cfg: DictConfig, cache_dir: Path) -> DictConfig:
+    """Set the cache under ``cache_dir``.
+
+    The cache needs torch distributed, so the single device strategy is replaced by DDP.
+    Training shuffles are disabled so that each epoch reads the same records.
+    """
+    with open_dict(cfg):
+        cfg.system.hardware.cache_dir = str(cache_dir)
+        cfg.system.hardware.accelerator = "cpu"
+        cfg.dataloader.multiprocessing_context = "fork"
+        cfg.training.max_epochs = 2
+        cfg.diagnostics.plot.callbacks = []
+        cfg.diagnostics.callbacks = []
+        cfg.training.strategy = OmegaConf.create(
+            {
+                "_target_": "anemoi.training.distributed.strategy.DDPGroupStrategy",
+                "num_gpus_per_model": cfg.system.hardware.num_gpus_per_model,
+                "read_group_size": 1,
+                "use_local_synchronization": False,
+                "broadcast_buffers": False,
+                "static_graph": False,
+                "find_unused_parameters": False,
+            },
+        )
+    return cfg
+
+
+@skip_if_offline
+@pytest.mark.slow
+@requires_zmq
+def test_training_cycle_dataset_cache(
+    gnn_config: tuple[DictConfig, str],
+    get_test_archive: GetTestArchive,
+    tmp_path: Path,
+) -> None:
+    """The cache fills in the first epoch and serves the records in the second."""
+    cfg, url = gnn_config
+    get_test_archive(url)
+    cache_dir = tmp_path / "dataset_cache"
+    cfg = _enable_cache(cfg, cache_dir)
+
+    recorder = _CacheRecorder()
+    trainer = _CachedTrainer(cfg, recorder)
+    trainer.datamodule.ds_train.shuffle = False
+    trainer.train()
+
+    assert len(recorder.epochs) == 2
+    first, second = recorder.epochs
+    assert first["misses"] > 0, "the first epoch did not read from the dataset"
+    # Samples that overlap in time share records, so the first epoch can also have some hits
+    assert second["hits"] > 0, "the second epoch did not read from the cache"
+    # A few samples can differ between epochs (for example in validation), so some misses are possible
+    assert second["misses"] < first["misses"], "the second epoch did not read less from the dataset"
+    assert second["hits"] > second["misses"], "the second epoch did not mostly read from the cache"
+    assert not second["full"]
+
+    # The cache files are on the temporary directory, and nowhere else
+    cache_files = [path for path in cache_dir.rglob("*") if path.is_file()]
+    assert cache_files, "the cache did not write files under cache_dir"
+    assert trainer.datamodule.cache is None, "the datamodule did not stop the cache"
+
+
+@skip_if_offline
+@pytest.mark.slow
+def test_training_cycle_without_dataset_cache(
+    gnn_config: tuple[DictConfig, str],
+    get_test_archive: GetTestArchive,
+    tmp_path: Path,
+) -> None:
+    """With ``cache_dir`` null, training does not make a cache."""
+    cfg, url = gnn_config
+    get_test_archive(url)
+    cfg.system.hardware.cache_dir = None
+    cfg.training.max_epochs = 1
+
+    trainer = AnemoiTrainer(cfg)
+    trainer.train()
+
+    assert trainer.datamodule.cache is None
+    assert not list(tmp_path.glob("**/cache-*"))
