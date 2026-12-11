@@ -17,22 +17,20 @@ import copy
 
 import pytest
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from torch_geometric.data import HeteroData
 
-from anemoi.models.data import Batch
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Batch, TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.attention import MultiHeadSelfAttention
 from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
-from anemoi.models.models import AnemoiEnsModelEncProcDec
-from anemoi.models.models import AnemoiModelEncProcDec
-from anemoi.models.models import AnemoiModelEncProcDecHierarchical
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
+from anemoi.models.models import AnemoiEnsModelEncProcDec, AnemoiModelEncProcDec, AnemoiModelEncProcDecHierarchical
+from anemoi.models.models.transport_encoder_processor_decoder import (
+    AnemoiTransportModelEncProcDec,
+    AnemoiTransportTendModelEncProcDec,
+)
 
 DATA = ReducedGrid.octahedral(8)
 HIDDEN = [ReducedGrid.octahedral(4), ReducedGrid.octahedral(2), ReducedGrid.octahedral(1)]

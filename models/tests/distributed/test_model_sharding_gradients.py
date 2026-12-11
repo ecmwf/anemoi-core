@@ -42,19 +42,18 @@ from functools import partial
 import numpy as np
 import pytest
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
-from anemoi.models.data import Batch
-from anemoi.models.data import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data import Batch, TensorLayout
+from anemoi.models.data.sources import GriddedSource, TabularSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
 from anemoi.models.models.encoder_processor_decoder import AnemoiModelEncProcDec
 from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
+from anemoi.models.models.transport_encoder_processor_decoder import (
+    AnemoiTransportModelEncProcDec,
+    AnemoiTransportTendModelEncProcDec,
+)
 from anemoi.models.utils.graphs import build_graph
 from anemoi.utils.config import DotDict
 

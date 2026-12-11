@@ -167,6 +167,23 @@ Refined icosahedron
    :no-undoc-members:
    :show-inheritance:
 
+**********
+ Bounding
+**********
+
+Output boundings constrain the predictions of each dataset, in the order of the ``bounding`` config. See
+:ref:`usage-bounding` for how to configure them.
+
+.. automodule:: anemoi.models.layers.bounding
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+.. automodule:: anemoi.models.layers.forcing_functions
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
 *******
  Utils
 *******

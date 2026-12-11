@@ -11,10 +11,7 @@ import pytest
 import torch
 
 from anemoi.training.diagnostics.callbacks.plot_adapter import EnsemblePlotAdapterWrapper
-from anemoi.training.tasks import Autoencoder
-from anemoi.training.tasks import Forecaster
-from anemoi.training.tasks import SpatialDownscaler
-from anemoi.training.tasks import TemporalDownscaler
+from anemoi.training.tasks import Autoencoder, Forecaster, SpatialDownscaler, TemporalDownscaler
 
 
 @pytest.mark.parametrize("rollout_steps", [1, 6, 12])

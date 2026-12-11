@@ -11,8 +11,7 @@
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import einops
 import torch
@@ -22,34 +21,33 @@ from torch.distributed.distributed_c10d import ProcessGroup
 
 from anemoi.graphs.create import HeteroData
 from anemoi.models.data.batch import Batch
-from anemoi.models.distributed.graph import ensure_sharded
-from anemoi.models.distributed.graph import gather_tensor
-from anemoi.models.distributed.graph import shard_tensor
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import DatasetShardSizes
-from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.distributed.shapes import ShardSizes
-from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.distributed.graph import ensure_sharded, gather_tensor, shard_tensor
+from anemoi.models.distributed.shapes import (
+    BipartiteGraphShardInfo,
+    DatasetShardSizes,
+    GraphShardInfo,
+    ShardSizes,
+    get_shard_sizes,
+)
 from anemoi.models.distributed.utils import model_is_distributed
-from anemoi.models.layers.graph_provider import BaseGraphProvider
-from anemoi.models.layers.graph_provider import NoOpGraphProvider
-from anemoi.models.layers.graph_provider import build_graph_provider
-from anemoi.models.layers.graph_provider import check_layer_edges
-from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET
-from anemoi.models.layers.node_embedder import NoOpNodeEmbedder
-from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
+from anemoi.models.layers.bounding import apply_boundings
+from anemoi.models.layers.graph_provider import (
+    BaseGraphProvider,
+    NoOpGraphProvider,
+    build_graph_provider,
+    check_layer_edges,
+)
+from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET, NoOpNodeEmbedder, is_noop_node_embedder_config
 from anemoi.models.layers.processor import NoOpProcessor
 from anemoi.models.models import BaseGraphModel
 from anemoi.models.models.base import DatasetFusingStrategy
-from anemoi.models.models.staged_decoder import StagedDecoderEdges
-from anemoi.models.models.staged_decoder import staged_decoder_layouts
+from anemoi.models.models.staged_decoder import StagedDecoderEdges, staged_decoder_layouts
 from anemoi.models.utils.config import COORDS_DIM
 from anemoi.utils.config import DotDict
 
 if TYPE_CHECKING:
     from anemoi.models.data.flat import FlatSource
-    from anemoi.models.data.sources.base import BaseTemplate
-    from anemoi.models.data.sources.base import Source
+    from anemoi.models.data.sources.base import BaseTemplate, Source
 
 LOGGER = logging.getLogger(__name__)
 
@@ -790,6 +788,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         template: "BaseTemplate",
         dtype: torch.dtype,
         dataset_name: str,
+        target_forcings: "Source | None" = None,
     ) -> "Source":
         # residual connection (just for the prognostic variables)
         assert dataset_name is not None, "dataset_name must be provided for multi-dataset case"
@@ -797,9 +796,8 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         # The decoder output becomes a source shaped and named like the template.
         pred = template.unflatten(x_out.to(torch.promote_types(dtype, torch.float32)))
         pred = self._add_residual(pred, x_skip, dataset_name)
-        pred = self.boundings[dataset_name](pred)
-
-        return pred
+        # boundings that depend on forcings (e.g. ForcingMaskBounding) receive the output-time forcings
+        return apply_boundings(self.boundings[dataset_name], pred, target_forcings)
 
     def _add_residual(self, pred: "Source", x_skip: torch.Tensor | None, dataset_name: str) -> "Source":
         """Add the residual connection to the prognostic variables of ``pred``; the diagnostics stay as they are."""
@@ -1412,6 +1410,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
                 target_dataset_template,
                 dtype=x_out.dtype,
                 dataset_name=dataset_name,
+                target_forcings=target_forcings.get(dataset_name, None) if target_forcings is not None else None,
             )
 
         return Batch(x_out_dict)

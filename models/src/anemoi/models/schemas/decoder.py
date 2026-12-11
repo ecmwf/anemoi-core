@@ -8,33 +8,29 @@
 #
 
 from collections.abc import Mapping
-from typing import Annotated
-from typing import Any
-from typing import Literal
-from typing import Optional
-from typing import Union
+from typing import Annotated, Any, Literal, Optional, Union
 
-from pydantic import ConfigDict
-from pydantic import Discriminator
-from pydantic import Field
-from pydantic import NonNegativeFloat
-from pydantic import NonNegativeInt
-from pydantic import Tag
-from pydantic import model_validator
+from pydantic import ConfigDict, Discriminator, Field, NonNegativeFloat, NonNegativeInt, Tag, model_validator
 
 from anemoi.models.layers.stage_layout import StageLayout
 from anemoi.utils.schemas import BaseModel
 
-from .common_components import GNNModelComponent
-from .common_components import NeighbourhoodSchema
-from .common_components import PointWiseMapperComponent
-from .common_components import RotaryEmbeddingsSchema
-from .common_components import TransformerModelComponent
-from .common_components import check_neighbourhood_attention
-from .processor import GNNProcessorSchema
-from .processor import GraphTransformerProcessorSchema
-from .processor import PointWiseMLPProcessorSchema
-from .processor import TransformerProcessorSchema
+from .common_components import (
+    GNNModelComponent,
+    NeighbourhoodSchema,
+    PointWiseMapperComponent,
+    RotaryEmbeddingsSchema,
+    TransformerModelComponent,
+    check_neighbourhood_attention,
+)
+from .processor import (
+    GNNProcessorSchema,
+    GraphTransformerProcessorSchema,
+    PointWiseMLPProcessorSchema,
+    TransformerProcessorSchema,
+)
+
+ComputePrecision = Literal["autocast", "float64", "float32", "bfloat16", "float16"]
 
 
 class GNNDecoderSchema(GNNModelComponent):
@@ -46,6 +42,8 @@ class GNNDecoderSchema(GNNModelComponent):
     "Size of trainable parameters vector. Default to 0."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
+    data_extractor_precision: ComputePrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
 
 
 class GraphTransformerDecoderSchema(TransformerModelComponent):
@@ -61,6 +59,8 @@ class GraphTransformerDecoderSchema(TransformerModelComponent):
     "Normalize the query and key vectors. Default to False."
     initialise_data_extractor_zero: bool = Field(example=False)
     "Initialise the data extractor with zeros. Default to False."
+    data_extractor_precision: ComputePrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
 
     @model_validator(mode="after")
     def check_valid_extras(self) -> Any:
@@ -102,6 +102,8 @@ class TransformerDecoderSchema(TransformerModelComponent):
     "Grid and neighbourhood size for attention_implementation 'neighbourhood'. Default to None."
     rotary_embeddings: Optional[RotaryEmbeddingsSchema] = Field(default=None)
     "Rotary position embeddings from the positions of the nodes on the sphere; off when None. Default to None."
+    data_extractor_precision: ComputePrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
 
     @model_validator(mode="after")
     def check_neighbourhood(self) -> Any:
@@ -115,6 +117,8 @@ class PointWiseBackwardMapperSchema(PointWiseMapperComponent):
     "Hidden dimension of the Point-wise decoder. Default to 512."
     initialise_data_extractor_zero: bool = Field(default=False)
     "Initialise the data extractor with zeros. Default to False."
+    data_extractor_precision: ComputePrecision = Field(default="autocast")
+    "Precision the data extractor runs in. 'autocast' follows the training precision; a dtype name runs it in that dtype with autocast switched off. Default to 'autocast'."
 
 
 DecoderProcessorSchemas = Annotated[

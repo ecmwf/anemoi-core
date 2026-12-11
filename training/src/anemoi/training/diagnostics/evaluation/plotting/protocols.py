@@ -40,9 +40,7 @@ from __future__ import annotations
 
 import functools
 import inspect
-from typing import TYPE_CHECKING
-from typing import Any
-from typing import runtime_checkable
+from typing import TYPE_CHECKING, Any, runtime_checkable
 
 from typing_extensions import Protocol
 

@@ -22,8 +22,7 @@ from torch_geometric.data import HeteroData
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.sources import BaseTemplate
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.distributed.shapes import balanced_shard_sizes
+from anemoi.models.distributed.shapes import GraphShardInfo, balanced_shard_sizes
 from anemoi.models.layers.ensemble import NoiseConditioning
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
@@ -335,6 +334,7 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                 target_dataset_template,
                 dtype=x_out.dtype,
                 dataset_name=dataset_name,
+                target_forcings=target_forcings.get(dataset_name, None) if target_forcings is not None else None,
             )
 
         return Batch(x_out_dict)

@@ -16,8 +16,7 @@ import torch
 from sklearn.cluster import MiniBatchKMeans
 from torch_geometric.data import HeteroData
 
-from anemoi.graphs.generate.transforms import cartesian_to_latlon_rad
-from anemoi.graphs.generate.transforms import latlon_rad_to_cartesian_np
+from anemoi.graphs.generate.transforms import cartesian_to_latlon_rad, latlon_rad_to_cartesian_np
 
 LOGGER = logging.getLogger(__name__)
 

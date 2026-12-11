@@ -10,13 +10,9 @@
 
 import functools
 import logging
-from collections.abc import Callable
-from collections.abc import Mapping
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING
-from typing import ClassVar
-from typing import Optional
+from typing import TYPE_CHECKING, ClassVar, Optional
 
 import einops
 import numpy as np
@@ -29,18 +25,14 @@ from torch_geometric.data import HeteroData
 
 from anemoi.models.data import Batch
 from anemoi.models.data.flat import FlatSource
-from anemoi.models.distributed.graph import gather_tensor
-from anemoi.models.distributed.graph import shard_tensor
-from anemoi.models.distributed.shapes import DatasetShardSizes
-from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.distributed.shapes import ShardSizes
-from anemoi.models.distributed.shapes import get_shard_sizes
-from anemoi.models.models.encoder_processor_decoder import AnemoiModelEncProcDec
-from anemoi.models.models.encoder_processor_decoder import gathered_batch_sizes
-from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
-from anemoi.models.transport import EdmSettings
-from anemoi.models.transport import NoiseConditioningSettings
-from anemoi.models.transport import get_transport_model_objective
+from anemoi.models.distributed.graph import gather_tensor, shard_tensor
+from anemoi.models.distributed.shapes import DatasetShardSizes, GraphShardInfo, ShardSizes, get_shard_sizes
+from anemoi.models.models.encoder_processor_decoder import (
+    AnemoiModelEncProcDec,
+    gathered_batch_sizes,
+    latlons_to_sincos,
+)
+from anemoi.models.transport import EdmSettings, NoiseConditioningSettings, get_transport_model_objective
 from anemoi.models.transport.objectives import condition_batch_shape
 from anemoi.utils.config import DotDict
 

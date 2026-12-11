@@ -16,10 +16,8 @@ import numpy as np
 import pytest
 
 from anemoi.training.data.multidataset import MultiDataset
-from anemoi.training.data.readers import GriddedDataReader
-from anemoi.training.data.readers import TrajectoryDataReader
-from anemoi.training.data.usable_indices import Anchors
-from anemoi.training.data.usable_indices import compute_valid_anchors
+from anemoi.training.data.readers import GriddedDataReader, TrajectoryDataReader
+from anemoi.training.data.usable_indices import Anchors, compute_valid_anchors
 
 T0 = np.datetime64("2020-01-01T00:00:00", "s")
 HOUR = datetime.timedelta(hours=1)

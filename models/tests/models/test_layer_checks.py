@@ -11,19 +11,20 @@
 
 import pytest
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from anemoi.models.models.encoder_processor_decoder import AnemoiModelEncProcDec
 from anemoi.models.utils.graphs import build_graph
 from anemoi.utils.config import DotDict
 
-from ..distributed.test_model_sharding_gradients import NUM_GRID_POINTS
-from ..distributed.test_model_sharding_gradients import _data_indices
-from ..distributed.test_model_sharding_gradients import _graph_config
-from ..distributed.test_model_sharding_gradients import _model_config
-from ..distributed.test_model_sharding_gradients import _points_on_sphere
-from ..distributed.test_model_sharding_gradients import _statistics
+from ..distributed.test_model_sharding_gradients import (
+    NUM_GRID_POINTS,
+    _data_indices,
+    _graph_config,
+    _model_config,
+    _points_on_sphere,
+    _statistics,
+)
 
 TRANSFORMER_CHANNELS = 16
 

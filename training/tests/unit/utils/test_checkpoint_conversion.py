@@ -11,8 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.utils.checkpoint import load_and_prepare_model

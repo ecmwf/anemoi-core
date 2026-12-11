@@ -27,16 +27,19 @@ import triton
 import triton.language as tl
 
 from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.triton.neighbourhood_common import _MASKED
-from anemoi.models.triton.neighbourhood_common import _RCP_LN2
-from anemoi.models.triton.neighbourhood_common import _base
-from anemoi.models.triton.neighbourhood_common import _check_dtype
-from anemoi.models.triton.neighbourhood_common import _dot_precision
-from anemoi.models.triton.neighbourhood_common import _needs_wide
-from anemoi.models.triton.neighbourhood_common import _point_major
-from anemoi.models.triton.neighbourhood_common import _rows
-from anemoi.models.triton.neighbourhood_common import _rows_readable
-from anemoi.models.triton.neighbourhood_common import _strides
+from anemoi.models.triton.neighbourhood_common import (
+    _MASKED,
+    _RCP_LN2,
+    _base,
+    _check_dtype,
+    _dot_precision,
+    _needs_wide,
+    _point_major,
+    _rows,
+    _rows_readable,
+    _strides,
+)
+from anemoi.models.triton.utils import single_config_under_pytest
 
 # Larger than any position in any row, for taking minima and maxima over rows.
 _FAR = tl.constexpr(1 << 30)
@@ -67,6 +70,14 @@ def _backward_configs() -> list[triton.Config]:
         for bi in (16, 32)
         for s in (2, 3)
     ]
+
+
+def _test_configs(configs: list[triton.Config]) -> list[triton.Config]:
+    """All of ``configs``, or under pytest only the 2 x 16 tile with BLOCK_ITER 16.
+
+    test_triton_neighbourhood_kernel_variants.py runs each configuration on its own.
+    """
+    return single_config_under_pytest(configs, TILE_H=2, TILE_W=16, BLOCK_ITER=16)
 
 
 # Grid sizes are runtime arguments, so one compiled kernel serves grids and bands of every size. Autotuning is keyed
@@ -285,7 +296,7 @@ def _key_rows(
     return k_first_row, num_k_rows, idx, k_starts, k_lengths, k_shifts, first, length, blocks
 
 
-@triton.autotune(configs=_configs(), key=_AUTOTUNE_KEY)
+@triton.autotune(configs=_test_configs(_configs()), key=_AUTOTUNE_KEY)
 @triton.jit(do_not_specialize=["NUM_ROWS", "NUM_POINTS", "SIZE_CLASS"])
 def _rg_fwd(
     Q,
@@ -419,7 +430,7 @@ def _rg_fwd(
     tl.store(INV_L + bh * NUM_POINTS + q_tok, inv_l, mask=q_valid)
 
 
-@triton.autotune(configs=_backward_configs(), key=_AUTOTUNE_KEY)
+@triton.autotune(configs=_test_configs(_backward_configs()), key=_AUTOTUNE_KEY)
 @triton.jit(do_not_specialize=["NUM_ROWS", "NUM_POINTS", "SIZE_CLASS"])
 def _rg_bwd_dq(
     Q,
@@ -577,7 +588,7 @@ def _rg_bwd_dq(
     tl.store(DQ + o_offs, dq.to(DQ.dtype.element_ty), mask=q_valid[:, None])
 
 
-@triton.autotune(configs=_backward_configs(), key=_AUTOTUNE_KEY)
+@triton.autotune(configs=_test_configs(_backward_configs()), key=_AUTOTUNE_KEY)
 @triton.jit(do_not_specialize=["NUM_ROWS", "NUM_POINTS", "SIZE_CLASS"])
 def _rg_bwd_dkdv(
     Q,
