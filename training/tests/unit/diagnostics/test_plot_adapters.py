@@ -89,7 +89,7 @@ def test_spatial_downscaler_adapter(reference_steps: int | None) -> None:
     pred = adapter.prepare_plot_output_tensor(torch.randn(1, 2, 1, grid_size, num_vars))  # (step, time, ens, ...)
     reference = None if reference_steps is None else torch.randn(reference_steps, 1, grid_size, num_vars)
 
-    samples = list(adapter.iter_plot_samples(batch, pred, input_data=reference))
+    samples = list(adapter.iter_plot_samples(batch, pred, input_data=reference, dataset_name="data"))
 
     assert [suffix for *_, suffix in samples] == ["out00", "out01"]
     for step, (x, y_true, y_pred, _) in enumerate(samples):

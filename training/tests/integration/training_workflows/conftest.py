@@ -164,13 +164,14 @@ def stretched_config(
 def multidatasets_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
+    request: pytest.FixtureRequest,
 ) -> tuple[DictConfig, list[str]]:
     with initialize_config_module(
         version_base=None,
         config_module="anemoi.training.config",
         job_name="test_multidatasets",
     ):
-        template = compose(config_name="multi")
+        template = compose(config_name=getattr(request, "param", "multi"))
 
     use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_multidatasets.yaml")
     assert isinstance(use_case_modifications, DictConfig)

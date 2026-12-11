@@ -1146,7 +1146,7 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
 
         The figures are tagged like the gridded figures of the same task.
         """
-        for plot_step in pl_module.plot_adapter.plot_steps():
+        for plot_step in pl_module.plot_adapter.plot_steps(dataset_name=dataset_name):
             input_latlons, output_latlons, x, y_true, y_pred, auxiliary = self._sparse_sample(
                 pl_module,
                 dataset_name,
@@ -1267,6 +1267,7 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
                         data,
                         auxiliary_tensor,
                         input_data=input_tensor,
+                        dataset_name=dataset_name,
                     )
                 }
 
@@ -1274,6 +1275,7 @@ class BatchOutputPlot(BasePlotAdditionalMetrics):
                 data,
                 output_tensor,
                 input_data=input_tensor,
+                dataset_name=dataset_name,
             ):
                 fig = self.plot_fn(
                     **spatial_inputs,
