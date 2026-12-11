@@ -8,6 +8,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Please add your functional changes to the appropriate section in the PR.
 Keep it human-readable, your future self will thank you!
 
+## [0.19.0](https://github.com/ecmwf/anemoi-core/compare/training-0.18.1...training-0.19.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **graphs, training:** The order of icosahedral nodes changes. Graphs that you build with this release have a different node order from graphs that you built with an earlier release, also on the same machine. To continue from a checkpoint of an earlier release, set `system.input.graph` to the graph file that the checkpoint was trained with. The error message tells you how to get this file from a checkpoint that stores the graph.
+* **models:** neighbourhood attention kernels for octahedral, HEALPix and icosahedral grids ([#1569](https://github.com/ecmwf/anemoi-core/issues/1569))
+* **models:** attention interface for neighbourhood attention and rotary embeddings ([#1568](https://github.com/ecmwf/anemoi-core/issues/1568))
+
+### Features
+
+* **models:** Attention interface for neighbourhood attention and rotary embeddings ([#1568](https://github.com/ecmwf/anemoi-core/issues/1568)) ([7e8b822](https://github.com/ecmwf/anemoi-core/commit/7e8b822dadb37b11e1bc59684f7ede499e32f89f))
+* **models:** Configurable precision for the decoder data extractor ([#1641](https://github.com/ecmwf/anemoi-core/issues/1641)) ([ac3faee](https://github.com/ecmwf/anemoi-core/commit/ac3faee4363c3b53ece4653599276a0b78422683))
+* **models:** Neighbourhood attention kernels for octahedral, HEALPix and icosahedral grids ([#1569](https://github.com/ecmwf/anemoi-core/issues/1569)) ([6357246](https://github.com/ecmwf/anemoi-core/commit/63572464b9c94feac21b3a33a004f0dfa5df8755))
+* **models:** Triton kernels for the conditional layer norm ([#1649](https://github.com/ecmwf/anemoi-core/issues/1649)) ([c05ec83](https://github.com/ecmwf/anemoi-core/commit/c05ec8390ac028f319893b7c07400f372f664855))
+* Spatial downscaler ([#1588](https://github.com/ecmwf/anemoi-core/issues/1588)) ([2e23e5d](https://github.com/ecmwf/anemoi-core/commit/2e23e5d7aa02869464852eca00bb797ffdac6144))
+* **training:** Add binary cross-entropy loss with optional focal term ([#1614](https://github.com/ecmwf/anemoi-core/issues/1614)) ([6e9b50a](https://github.com/ecmwf/anemoi-core/commit/6e9b50a8d22b51853216d9af659eb5482945e58d))
+* **training:** Add CrossEntropyLoss and SoftmaxBounding for categorical variables ([#1637](https://github.com/ecmwf/anemoi-core/issues/1637)) ([b0d7c43](https://github.com/ecmwf/anemoi-core/commit/b0d7c431065765f26e426b9fe6dc48cab2d2b9f2))
+* **training:** Add graph Laplacian smoothness loss ([#1662](https://github.com/ecmwf/anemoi-core/issues/1662)) ([25bff78](https://github.com/ecmwf/anemoi-core/commit/25bff78b5c1c3901a2e3691900784850884c1e87))
+* **training:** Loss gradient rescaling ([#1625](https://github.com/ecmwf/anemoi-core/issues/1625)) ([f92fefb](https://github.com/ecmwf/anemoi-core/commit/f92fefb8d6679532855d4ee3096ba93257b4aa69))
+* **training:** Make float32 matmul precision configurable ([#1598](https://github.com/ecmwf/anemoi-core/issues/1598)) ([11db7e1](https://github.com/ecmwf/anemoi-core/commit/11db7e11764a8def9d1c0485d9fc97f6640edba8))
+* Update AICON CI Test ([#1472](https://github.com/ecmwf/anemoi-core/issues/1472)) ([3285c80](https://github.com/ecmwf/anemoi-core/commit/3285c80db8169aa47f623652caf029c2eafcfd8f))
+
+
+### Bug Fixes
+
+* **graphs, training:** Reuse checkpoint graph ([#1516](https://github.com/ecmwf/anemoi-core/issues/1516)) ([a203af9](https://github.com/ecmwf/anemoi-core/commit/a203af9b7635b2277fab0ef3c0c364a9f0a2c86b))
+* **training:** Only rank0 writes graph ([#1622](https://github.com/ecmwf/anemoi-core/issues/1622)) ([f522396](https://github.com/ecmwf/anemoi-core/commit/f5223964f7d86a5a19329e86f78505d935f186b8))
+
+
+### Performance Improvements
+
+* Introduce chunking for crps loss ([#1636](https://github.com/ecmwf/anemoi-core/issues/1636)) ([ddf3fce](https://github.com/ecmwf/anemoi-core/commit/ddf3fce9d23383a6d72af7e1d1eba13145bfa489))
+* **training:** Make loss gradient checkpointing configurable ([#1644](https://github.com/ecmwf/anemoi-core/issues/1644)) ([78eaaad](https://github.com/ecmwf/anemoi-core/commit/78eaaad7144dfef509ca1455e573438d6d233b91))
+* **training:** Remove unnecessary syncs due to logging ([#1640](https://github.com/ecmwf/anemoi-core/issues/1640)) ([6a42f76](https://github.com/ecmwf/anemoi-core/commit/6a42f766bf67f83e1cb5c20bceb4694ee9ade04c))
+
+
+### Documentation
+
+* Neighbourhood attention and rotary embeddings ([#1647](https://github.com/ecmwf/anemoi-core/issues/1647)) ([c6f3006](https://github.com/ecmwf/anemoi-core/commit/c6f30064ed3aece722426feec53dd41ed24a0a78))
+
 ## [0.18.1](https://github.com/ecmwf/anemoi-core/compare/training-0.18.0...training-0.18.1) (2026-11-27)
 
 
