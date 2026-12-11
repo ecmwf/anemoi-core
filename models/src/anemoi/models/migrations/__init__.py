@@ -29,7 +29,6 @@ __all__ = [
     "IncompatibleCheckpointError",
     "MigrationContext",
     "MigrationMetadata",
-    "MigrationOp",
     "MigrationVersions",
     "MissingAttribute",
     "SaveCkpt",
