@@ -66,6 +66,6 @@ diagnostics:
       _target_: anemoi.training.diagnostics.mlflow.logger.AnemoiMLflowLogger
       enabled: true
       offline: False
-      authentication: True
+      authentication: False
       experiment_name: 'anemoi-core benchmark test'
     interval: 1
