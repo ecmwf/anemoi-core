@@ -12,8 +12,7 @@ import functools
 import logging
 import math
 import weakref
-from collections.abc import Callable
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,16 +24,12 @@ from torch_geometric.data import HeteroData
 
 from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
 from anemoi.models.distributed.graph import all_to_all_transpose
-from anemoi.models.distributed.shapes import ShardSizes
-from anemoi.models.distributed.shapes import get_shard_sizes
-from anemoi.models.layers.gaussian_smoothing import CompiledGaussianSmoothing
-from anemoi.models.layers.gaussian_smoothing import gaussian_smooth
-from anemoi.models.layers.graph_provider import NeighbourListProvider
-from anemoi.models.layers.graph_provider import ProjectionGraphProvider
+from anemoi.models.distributed.shapes import ShardSizes, get_shard_sizes
+from anemoi.models.layers.gaussian_smoothing import CompiledGaussianSmoothing, gaussian_smooth
+from anemoi.models.layers.graph_provider import NeighbourListProvider, ProjectionGraphProvider
 from anemoi.models.layers.projection_backend import ProjectionBackend
 from anemoi.models.layers.sparse_projector import SparseProjector
-from anemoi.training.losses.base import BaseLoss
-from anemoi.training.losses.base import BaseLossWrapper
+from anemoi.training.losses.base import BaseLoss, BaseLossWrapper
 
 if TYPE_CHECKING:
     from anemoi.models.data.sources.gridded import GriddedSource

@@ -12,57 +12,44 @@ from __future__ import annotations
 
 import dataclasses
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
-from typing import Any
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
 import pytorch_lightning as pl
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from torch_geometric.data import HeteroData
 
 from anemoi.models.data import Source
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import BaseTemplate
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import BaseTemplate, GriddedSource, TabularSource
 from anemoi.models.data.utils import apply_pairwise
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.interface import AnemoiModelInterface
 from anemoi.models.layers.graph import StaticGraphGeometry
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
+from anemoi.models.models.transport_encoder_processor_decoder import (
+    AnemoiTransportModelEncProcDec,
+    AnemoiTransportTendModelEncProcDec,
+)
 from anemoi.models.preprocessing import Processors
 from anemoi.models.preprocessing.imputer import InputImputer
 from anemoi.models.preprocessing.normalizer import InputNormalizer
 from anemoi.models.transport import EdmSettings
-from anemoi.models.transport.objectives import EDMDiffusionModelObjective
-from anemoi.models.transport.objectives import FlowMatchingModelObjective
-from anemoi.training.losses import CombinedLoss
-from anemoi.training.losses import LossGradientScaler
-from anemoi.training.losses import MAELoss
-from anemoi.training.losses import MSELoss
-from anemoi.training.losses import RMSELoss
+from anemoi.models.transport.objectives import EDMDiffusionModelObjective, FlowMatchingModelObjective
+from anemoi.training.losses import CombinedLoss, LossGradientScaler, MAELoss, MSELoss, RMSELoss
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.multiscale import MultiscaleLossWrapper
 from anemoi.training.losses.scalers.base_scaler import BaseUpdatingScaler
-from anemoi.training.tasks import Autoencoder
-from anemoi.training.tasks import Forecaster
-from anemoi.training.tasks import TemporalDownscaler
+from anemoi.training.tasks import Autoencoder, Forecaster, TemporalDownscaler
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.methods.edm_diffusion import EDMDiffusionTransportObjective
 from anemoi.training.train.methods.ensemble import EnsembleTraining
 from anemoi.training.train.methods.flow_matching import FlowMatchingTransportObjective
 from anemoi.training.train.methods.single import SingleTraining
-from anemoi.training.train.methods.transport import StatePredictionMode
-from anemoi.training.train.methods.transport import TendencyPredictionMode
-from anemoi.training.train.methods.transport import TransportTraining
-from anemoi.training.train.methods.transport_base import PreparedPredictionTarget
-from anemoi.training.train.methods.transport_base import PreparedTransportObjective
+from anemoi.training.train.methods.transport import StatePredictionMode, TendencyPredictionMode, TransportTraining
+from anemoi.training.train.methods.transport_base import PreparedPredictionTarget, PreparedTransportObjective
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.index_space import IndexSpace
 from anemoi.training.utils.masks import NoOutputMask

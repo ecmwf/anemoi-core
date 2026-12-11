@@ -12,8 +12,7 @@
 ``"triton"`` runs our GPU kernels, ``"torch"`` plain PyTorch on any device.
 """
 
-from typing import Literal
-from typing import get_args
+from typing import Literal, get_args
 
 import torch
 

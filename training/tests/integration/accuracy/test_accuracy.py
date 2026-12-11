@@ -22,15 +22,16 @@ os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 import pandas as pd
 import pytest
 import torch
-from hydra import compose
-from hydra import initialize_config_module
+from hydra import compose, initialize_config_module
 from omegaconf import OmegaConf
 from torch.testing import assert_close
 
-from anemoi.training.diagnostics.benchmark_server import _is_repo_on_branch
-from anemoi.training.diagnostics.benchmark_server import mark_mlflow_run_used
-from anemoi.training.diagnostics.benchmark_server import prune_mlflow_runs
-from anemoi.training.diagnostics.benchmark_server import track_accuracy_final_loss
+from anemoi.training.diagnostics.benchmark_server import (
+    _is_repo_on_branch,
+    mark_mlflow_run_used,
+    prune_mlflow_runs,
+    track_accuracy_final_loss,
+)
 from anemoi.training.train.train import AnemoiTrainer
 from anemoi.utils.mlflow.client import AnemoiMlflowClient
 
@@ -76,10 +77,10 @@ def test_accuracy(tmp_path: Path, mlflow_server: str, pytestconfig: pytest.Confi
     trainer = AnemoiTrainer(config)
     trainer.train()
 
-    client = AnemoiMlflowClient(mlflow_server, authentication=True)
+    client = AnemoiMlflowClient(mlflow_server, authentication=config.diagnostics.log.mlflow.authentication)
 
     # Record every change of reference_id in integration/CHANGELOG.md.
-    reference_id: Final = "92c0ba2d85114d00bff1dd0f7d37bb11"
+    reference_id: Final = "a756197d53f04f069ef9346001634413"
     metric: Final = "train_multi_dataset_loss_step"
     # Optional override (e.g. from workflow_dispatch) to try out a candidate reference.
     compare_id: Final = pytestconfig.getoption("accuracy_reference_id") or reference_id

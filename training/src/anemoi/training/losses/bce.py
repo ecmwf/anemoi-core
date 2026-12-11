@@ -8,16 +8,13 @@
 
 
 import logging
-from typing import TYPE_CHECKING
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.distributed.distributed_c10d import ProcessGroup
 
 from anemoi.models.data import TensorLayout
-from anemoi.training.losses.base import FunctionalLoss
-from anemoi.training.losses.base import Squash_mode
-from anemoi.training.losses.base import _tabular_shard_group
+from anemoi.training.losses.base import FunctionalLoss, Squash_mode, _tabular_shard_group
 
 if TYPE_CHECKING:
     from anemoi.models.data import Source
@@ -36,6 +33,7 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
         alpha: float | None = None,
         pos_weight: float = 1.0,
         eps: float = 1e-6,
+        ensemble_mean: bool = False,
         ignore_nans: bool = False,
         **kwargs,
     ) -> None:
@@ -77,12 +75,18 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
         they can exceed the maximum representable value (65504) and overflow, so float16 is not supported
         near saturation: train with bfloat16 or float32 mixed precision.
 
+        With an ensemble, each member is scored on its own by default and the members' losses are averaged, so
+        the loss does not reward the members for spread. With ``ensemble_mean=True`` the mean of the members'
+        probabilities is scored instead. This scores the ensemble as a whole, and only the mean over the members
+        is then a calibrated probability, not each member on its own. With a single member, both are the same.
+
         Points where the target is NaN are always excluded, whatever ``ignore_nans``, because the BCE of a
         zero-filled point is not zero. Excluded points contribute nothing to the loss and are also removed from
         its normalisation: the scaled loss is divided by the fraction of scaler weight that belongs to valid
         points, so the result is the weighted mean over the valid points only.
         With ``ignore_nans=True``, points where the prediction is NaN are excluded as well, otherwise a NaN
-        prediction propagates to the loss.
+        prediction propagates to the loss. With ``ensemble_mean=True`` a point is excluded if the prediction of
+        any member is NaN.
 
         The targets must be in [0, 1] in normalised space, which the loss cannot guarantee as it does not see the
         normaliser. On its first forward call only (all its samples), the loss checks the valid targets and raises
@@ -103,6 +107,9 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
             exact for logits within about :math:`\pm\log(1/\epsilon)` (about :math:`\pm 13.8` at the default).
             Beyond that it keeps the right sign but shrinks roughly as :math:`p / \epsilon` in the lower tail
             and :math:`(1 - p) / \epsilon` in the upper tail, until the sigmoid itself saturates (see above).
+        ensemble_mean : bool, optional
+            Score the mean of the ensemble members' probabilities instead of each member on its own,
+            by default False.
         ignore_nans : bool, optional
             Also exclude points where the prediction is NaN, by default False.
         """
@@ -123,6 +130,7 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
         self.alpha = None if alpha is None else float(alpha)
         self.pos_weight = float(pos_weight)
         self.eps = float(eps)
+        self.ensemble_mean = bool(ensemble_mean)
         # Plain attributes, not buffers: they must not appear in the state_dict.
         self._target_range_checked = False
         self._target_range_stats: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -277,14 +285,20 @@ class BinaryCrossEntropyLoss(FunctionalLoss):
             raise ValueError(msg)
 
         group = group if grid_shard_slice is not None else None
+        ensemble = layout.axis("ensemble", ndim=pred.ndim) if layout.has_axis("ensemble") else None
 
         with torch.autocast(device_type=pred.device.type, enabled=False):
             # The mask must be taken before values are replaced: a zero-filled point is not neutral for BCE.
             valid = ~torch.isnan(target)
             if self.ignore_nans:
-                valid &= ~torch.isnan(pred)
+                # Not in place: with an ensemble the prediction has more members than the target.
+                valid = valid & ~torch.isnan(pred)
             if not self._target_range_checked:
                 self._accumulate_target_range(target, valid)
+            if ensemble is not None and self.ensemble_mean:
+                # Score the members' mean probability; a point is valid only if it is valid for every member.
+                valid = valid.all(dim=ensemble, keepdim=True)
+                pred = pred.mean(dim=ensemble, keepdim=True)
             pred = pred.float().masked_fill(~valid, 0.5)
             target = target.float().masked_fill(~valid, 0.0)
 

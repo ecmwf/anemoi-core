@@ -9,8 +9,7 @@
 
 import datetime
 import logging
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from functools import cached_property
 from typing import ClassVar
 
@@ -23,8 +22,7 @@ from anemoi.models.data import TensorLayout
 from anemoi.models.data.sample import BaseSample
 from anemoi.training.data.readers.utils import _normalize_dataset_config
 from anemoi.training.data.tendency_statistics import load_tendency_statistics
-from anemoi.training.data.usable_indices import ReaderAnchors
-from anemoi.training.data.usable_indices import get_usable_indices
+from anemoi.training.data.usable_indices import ReaderAnchors, get_usable_indices
 from anemoi.training.utils.time_indices import TimeIndices
 
 LOGGER = logging.getLogger(__name__)

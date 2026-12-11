@@ -26,9 +26,7 @@ import math
 import torch
 from torch import Tensor
 
-from anemoi.models.layers.projection_backend import PROJECTION_BACKENDS
-from anemoi.models.layers.projection_backend import ProjectionBackend
-from anemoi.models.layers.projection_backend import accumulation_dtype
+from anemoi.models.layers.projection_backend import PROJECTION_BACKENDS, ProjectionBackend, accumulation_dtype
 
 # Neighbour values gathered at once by the eager torch backend; bounds its extra memory.
 _TORCH_GATHER_ELEMENTS = 2**26

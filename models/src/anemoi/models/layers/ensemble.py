@@ -8,22 +8,19 @@
 # nor does it submit to any jurisdiction.
 
 import logging
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from typing import Optional
 
 import einops
 import torch
-from torch import Tensor
-from torch import nn
+from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch.utils.checkpoint import checkpoint
 from torch_geometric.data import HeteroData
 
 from anemoi.models.distributed.graph import all_to_all_transpose
 from anemoi.models.distributed.noise import draw_noise
-from anemoi.models.distributed.shapes import ShardSizes
-from anemoi.models.distributed.shapes import balanced_shard_sizes
+from anemoi.models.distributed.shapes import ShardSizes, balanced_shard_sizes
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
 from anemoi.models.layers.mlp import MLP
 from anemoi.models.layers.projection_backend import ProjectionBackend

@@ -11,12 +11,10 @@ from pathlib import Path
 
 import pytest
 import torch
-from scipy.sparse import csr_matrix
-from scipy.sparse import save_npz
+from scipy.sparse import csr_matrix, save_npz
 from torch_geometric.data import HeteroData
 
-from anemoi.models.layers.ensemble import NoiseConditioning
-from anemoi.models.layers.ensemble import NoiseInjector
+from anemoi.models.layers.ensemble import NoiseConditioning, NoiseInjector
 
 
 def _build_noise_graph(

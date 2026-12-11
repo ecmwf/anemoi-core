@@ -16,8 +16,7 @@ from pathlib import Path
 import pytest
 import torch
 from pydantic import ValidationError
-from scipy.sparse import csr_matrix
-from scipy.sparse import save_npz
+from scipy.sparse import csr_matrix, save_npz
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.builders import build_node_to_node_projection_subgraph
@@ -28,9 +27,7 @@ from anemoi.models.data.sources.gridded import GriddedSource
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
 from anemoi.training.losses import CRPS
 from anemoi.training.losses.base import BaseLoss
-from anemoi.training.losses.multiscale import _NEIGHBOUR_LISTS
-from anemoi.training.losses.multiscale import MultiscaleLossWrapper
-from anemoi.training.losses.multiscale import NeighbourSmoothingScale
+from anemoi.training.losses.multiscale import _NEIGHBOUR_LISTS, MultiscaleLossWrapper, NeighbourSmoothingScale
 from anemoi.training.schemas.training import MultiscaleConfigNeighbourListSchema
 from tests.unit.grids import octahedral_graph
 

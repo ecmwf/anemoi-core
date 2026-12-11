@@ -9,17 +9,17 @@
 
 import pytest
 import torch
-from scipy.sparse import csr_matrix
-from scipy.sparse import save_npz
+from scipy.sparse import csr_matrix, save_npz
 from torch_geometric.data import HeteroData
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.attributes import EdgeLength
-from anemoi.graphs.edges.attributes import Timedeltas
-from anemoi.models.layers.graph_provider import DynamicGraphProvider
-from anemoi.models.layers.graph_provider import ProjectionGraphProvider
-from anemoi.models.layers.graph_provider import StaticGraphProvider
-from anemoi.models.layers.graph_provider import use_torch_projections
+from anemoi.graphs.edges.attributes import EdgeLength, Timedeltas
+from anemoi.models.layers.graph_provider import (
+    DynamicGraphProvider,
+    ProjectionGraphProvider,
+    StaticGraphProvider,
+    use_torch_projections,
+)
 from anemoi.models.layers.sparse_projector import SparseProjector
 
 

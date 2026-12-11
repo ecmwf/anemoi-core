@@ -13,8 +13,7 @@ import pytest
 import torch
 
 from anemoi.models.layers import gaussian_smoothing
-from anemoi.models.layers.gaussian_smoothing import CompiledGaussianSmoothing
-from anemoi.models.layers.gaussian_smoothing import gaussian_smooth
+from anemoi.models.layers.gaussian_smoothing import CompiledGaussianSmoothing, gaussian_smooth
 from anemoi.models.layers.graph_provider import NeighbourListProvider
 from anemoi.models.triton.utils import is_triton_available
 from tests.grids import octahedral_graph

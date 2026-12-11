@@ -13,8 +13,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from anemoi.training.losses.base import BaseLossWrapper
-from anemoi.training.losses.base import CheckpointedLoss
+from anemoi.training.losses.base import BaseLossWrapper, CheckpointedLoss
 from anemoi.training.losses.combined import CombinedLoss
 from anemoi.training.losses.scaler_tensor import as_dimension_tuple
 from anemoi.training.losses.variable_mapper import LossVariableMapper

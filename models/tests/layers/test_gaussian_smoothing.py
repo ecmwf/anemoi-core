@@ -18,10 +18,8 @@ from anemoi.graphs.builders import build_node_to_node_projection_subgraph
 from anemoi.graphs.projection_helpers import DEFAULT_EDGE_WEIGHT_ATTRIBUTE
 from anemoi.graphs.utils import haversine_distance
 from anemoi.models.layers import gaussian_smoothing
-from anemoi.models.layers.gaussian_smoothing import gaussian_smooth
-from anemoi.models.layers.gaussian_smoothing import squared_neighbour_distances
-from anemoi.models.layers.graph_provider import NeighbourListProvider
-from anemoi.models.layers.graph_provider import ProjectionGraphProvider
+from anemoi.models.layers.gaussian_smoothing import gaussian_smooth, squared_neighbour_distances
+from anemoi.models.layers.graph_provider import NeighbourListProvider, ProjectionGraphProvider
 from anemoi.models.layers.sparse_projector import SparseProjector
 from tests.grids import octahedral_graph
 

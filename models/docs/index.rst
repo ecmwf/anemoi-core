@@ -36,6 +36,7 @@ weather forecasting.
 
    usage/create_model.rst
    usage/multi_dataset_models.rst
+   usage/bounding.rst
 
 .. toctree::
    :maxdepth: 1
