@@ -89,7 +89,9 @@ is therefore cheap: the mapper before it (its output layer is a
 LayerNorm and Linear, or an MLP for the GNN mapper) projects onto the
 processor's width. ``initialise_data_extractor_zero`` may only be set
 on the last mapper, where it sets the layer that makes the predictions
-to zero.
+to zero. The last mapper's ``data_extractor_precision`` sets the
+precision of that layer too: ``autocast`` follows the training
+precision, and a dtype name such as ``float32`` runs it in that dtype.
 
 A mapper onto a node set without data gives its nodes the sine and
 cosine of their coordinates and their ``node_trainable_parameters`` as

@@ -189,7 +189,8 @@ class StagedBackwardMapperSchema(BaseModel):
     stays on the target nodes from then on. A mapper produces the width of the processor after it, or its own
     ``num_channels`` when a mapper follows. If the last stage is a processor, a LayerNorm and a linear layer turn
     its features into predictions. ``initialise_data_extractor_zero`` may only be set on the last mapper, where it
-    sets the layer that makes the predictions to zero."""
+    sets the layer that makes the predictions to zero. The last mapper's ``data_extractor_precision`` also sets the
+    precision that layer runs in."""
 
     def layout(self) -> StageLayout:
         """The stages as the layer reads them."""

@@ -1827,8 +1827,10 @@ class StagedBackwardMapper(nn.Module):
     A processor keeps the width it is given, so its ``num_channels`` must match the features it receives. A mapper
     produces the width of the processor after it, or its own ``num_channels`` when a mapper follows; it projects the
     features it receives onto its own ``num_channels`` when their width differs. If the last stage is a processor,
-    a LayerNorm and a linear layer turn its features into predictions; otherwise the last mapper makes them. ``initialise_data_extractor_zero`` on the last mapper sets the layer that makes the
-    predictions to zero.
+    a LayerNorm and a linear layer turn its features into predictions; otherwise the last mapper makes them. The
+    last mapper's settings for its data extractor also apply to the layer that makes the predictions:
+    ``initialise_data_extractor_zero`` sets it to zero, and ``data_extractor_precision`` chooses the precision it
+    runs in.
     """
 
     def __init__(
@@ -1871,9 +1873,11 @@ class StagedBackwardMapper(nn.Module):
         self.stage_nodes = nodes
         self.target_stage = layout.target_stage
 
-        # The layer that makes the predictions: the head after a final processor, or else the last mapper.
+        # The layer that makes the predictions: the head after a final processor, or else the last mapper. The head
+        # takes its zero start and its precision from the last mapper's settings.
         final_mapper = layout.mapper_indices[-1]
         zero_init = layout.configs[final_mapper].get("initialise_data_extractor_zero", False)
+        self.head_precision = layout.configs[final_mapper].get("data_extractor_precision", "autocast")
 
         self.stages = nn.ModuleList()
         width = in_channels_src
@@ -2026,7 +2030,7 @@ class StagedBackwardMapper(nn.Module):
 
         if self.head is not None:
             # Run the head on local rows so each rank contributes their gradients to the head.
-            x_cur = maybe_checkpoint(self.head, self.training, x_cur)
+            x_cur = maybe_checkpoint(run_in_precision, self.training, self.head, x_cur, self.head_precision)
         if not keep_x_dst_sharded:
             x_cur = gather_tensor(x_cur, 0, target_shard_sizes, model_comm_group)
         return x_cur

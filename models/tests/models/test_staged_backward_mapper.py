@@ -174,6 +174,20 @@ def test_zero_initialised_extractor_zeroes_the_head_and_keeps_the_projection() -
     assert model.decoder["grid"].stages[1].node_data_extractor[-1].weight.any()
 
 
+@pytest.mark.parametrize(("precision", "head_dtype"), [("autocast", torch.float64), ("float32", torch.float32)])
+def test_head_runs_in_the_precision_of_the_last_mapper(precision: str, head_dtype: torch.dtype) -> None:
+    # The model runs in float64 without autocast, so the head keeps that dtype unless the setting names another.
+    config = _config("processors")
+    _stages(config, "grid")[1].mapper.data_extractor_precision = precision
+    model = _build(config, "processors")
+    head_dtypes = []
+    model.decoder["grid"].head.register_forward_hook(lambda module, args, out: head_dtypes.append(out.dtype))
+
+    _forward(model, _synthetic_batches(model), transport=False, group=None)
+
+    assert head_dtypes == [head_dtype]
+
+
 def test_decoder_through_a_mesh_without_data() -> None:
     model = _build(_config("mesh"), "mesh")
 
