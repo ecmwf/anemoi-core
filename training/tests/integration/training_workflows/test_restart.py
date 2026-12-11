@@ -178,10 +178,37 @@ def test_restart_training(gnn_config: tuple[DictConfig, str], get_test_archive: 
     assert len(list(checkpoint_dir.glob("anemoi-by_epoch-*.ckpt"))) == 3, "Expected 3 checkpoints after second run"
 
 
+class _RecordWeights(pl.Callback):
+    """Keep a copy of the latest training weights and any averaged weights."""
+
+    def __init__(self) -> None:
+        self.training: dict[str, torch.Tensor] = {}
+        self.averaged: dict[str, torch.Tensor] = {}
+
+    def on_train_batch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule, *args: Any) -> None:
+        del args
+        self.training = {name: value.detach().cpu().clone() for name, value in pl_module.state_dict().items()}
+        averaging = [cb for cb in trainer.callbacks if isinstance(cb, pl.callbacks.WeightAveraging)]
+        if averaging:
+            (callback,) = averaging
+            averaged = callback._average_model.module.state_dict()
+            self.averaged = {name: value.detach().cpu().clone() for name, value in averaged.items()}
+
+
+EMA = {"_target_": "anemoi.training.diagnostics.callbacks.weight_averaging.EMAWeightAveraging", "decay": 0.9}
+
+
 @skip_if_offline
 @pytest.mark.slow
+@pytest.mark.parametrize(
+    ("config_fixture", "weight_averaging"),
+    [("gnn_config", None), ("graphtransformer_config", EMA)],
+    ids=["gnn", "graphtransformer-ema"],
+)
 def test_resumed_run_is_bitwise_identical(
-    gnn_config: tuple[DictConfig, str],
+    config_fixture: str,
+    weight_averaging: dict | None,
+    request: pytest.FixtureRequest,
     get_test_archive: GetTestArchive,
 ) -> None:
     """A run resumed from a mid-epoch checkpoint has the losses and weights of the uninterrupted run.
@@ -189,9 +216,12 @@ def test_resumed_run_is_bitwise_identical(
     A resumed run must not use state that is not in the checkpoint. The test uses the
     default DDP strategy settings and deterministic GPU kernels. With one GPU, the test
     does not examine the order in which DDP sums the gradients of different GPUs.
+    With weight averaging enabled, the final averaged weights must also match bit for bit.
     """
-    cfg, url = gnn_config
+    cfg, url = request.getfixturevalue(config_fixture)
     get_test_archive(url)
+    with open_dict(cfg):
+        cfg.training.weight_averaging = weight_averaging
     cfg.training.strategy._target_ = "anemoi.training.distributed.strategy.DDPGroupStrategy"
     cfg.training.deterministic = True
     cfg.dataloader.limit_batches.validation = 1
@@ -206,13 +236,14 @@ def test_resumed_run_is_bitwise_identical(
     cfg.diagnostics.checkpoint.every_n_train_steps.num_models_saved = -1
     checkpoints_dir = Path(cfg.system.output.root + "/" + cfg.system.output.checkpoints.root)
 
-    def train(run_cfg: DictConfig) -> tuple[dict[int, float], dict[str, torch.Tensor]]:
+    def train(run_cfg: DictConfig) -> tuple[dict[int, float], _RecordWeights]:
         trainer = AnemoiTrainer(run_cfg)
+        weights = _RecordWeights()
+        trainer.callbacks.append(weights)
         trainer.train()
         logger = trainer.mlflow_logger
         history = logger.experiment.get_metric_history(logger.run_id, "train_multi_dataset_loss_step")
         losses = {metric.step: metric.value for metric in history}
-        weights = {name: param.detach().cpu().clone() for name, param in trainer.model.state_dict().items()}
         return losses, weights
 
     uninterrupted_cfg = deepcopy(cfg)
@@ -239,9 +270,17 @@ def test_resumed_run_is_bitwise_identical(
 
     assert len(resumed_losses) == total_steps - checkpoint_step
     assert resumed_losses == {step: uninterrupted_losses[step] for step in resumed_losses}
-    assert resumed_weights.keys() == uninterrupted_weights.keys()
-    for name in resumed_weights:
-        assert torch.equal(resumed_weights[name], uninterrupted_weights[name]), f"weights of {name} differ"
+    assert resumed_weights.training.keys() == uninterrupted_weights.training.keys()
+    for name in resumed_weights.training:
+        assert torch.equal(resumed_weights.training[name], uninterrupted_weights.training[name]), (
+            f"weights of {name} differ"
+        )
+    assert bool(resumed_weights.averaged) == (weight_averaging is not None)
+    assert resumed_weights.averaged.keys() == uninterrupted_weights.averaged.keys()
+    for name in resumed_weights.averaged:
+        assert torch.equal(resumed_weights.averaged[name], uninterrupted_weights.averaged[name]), (
+            f"averaged weights of {name} differ"
+        )
 
 
 @skip_if_offline

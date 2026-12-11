@@ -425,10 +425,14 @@ def autoencoder_config(
     return cfg, [url_dataset]
 
 
-@pytest.fixture
-def gnn_config(testing_modifications_with_temp_dir: DictConfig, get_tmp_path: GetTmpPath) -> tuple[DictConfig, str]:
+def _single_dataset_config(
+    overrides: list[str],
+    testing_modifications_with_temp_dir: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str]:
+    """Build a test config for one dataset using the given Hydra overrides."""
     with initialize_config_module(version_base=None, config_module="anemoi.training.config", job_name="test_config"):
-        template = compose(config_name="config")
+        template = compose(config_name="config", overrides=overrides)
 
     use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_global.yaml")
     assert isinstance(use_case_modifications, DictConfig)
@@ -442,6 +446,19 @@ def gnn_config(testing_modifications_with_temp_dir: DictConfig, get_tmp_path: Ge
     cfg.diagnostics.plot.callbacks = []  # remove plotting callbacks as they are tested in global training cycle test
     cfg.diagnostics.callbacks = []  # no extra callbacks
     return cfg, url_dataset
+
+
+@pytest.fixture
+def gnn_config(testing_modifications_with_temp_dir: DictConfig, get_tmp_path: GetTmpPath) -> tuple[DictConfig, str]:
+    return _single_dataset_config([], testing_modifications_with_temp_dir, get_tmp_path)
+
+
+@pytest.fixture
+def graphtransformer_config(
+    testing_modifications_with_temp_dir: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str]:
+    return _single_dataset_config(["model=graphtransformer"], testing_modifications_with_temp_dir, get_tmp_path)
 
 
 @pytest.fixture(scope="session")
