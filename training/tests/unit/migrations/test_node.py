@@ -12,9 +12,7 @@ from textwrap import dedent
 import pytest
 
 from anemoi.training.migrations.config import Config
-from anemoi.training.migrations.nodes import Node
-from anemoi.training.migrations.nodes import NodeContainer
-from anemoi.training.migrations.nodes import NodeList
+from anemoi.training.migrations.nodes import Node, NodeContainer, NodeList
 
 
 def test_node() -> None:

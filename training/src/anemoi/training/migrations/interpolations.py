@@ -12,16 +12,12 @@ from __future__ import annotations
 import logging
 import re
 from collections import defaultdict
-from typing import TYPE_CHECKING
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from omegaconf.grammar_parser import parse
 from omegaconf.grammar_visitor import GrammarVisitor
 
-from anemoi.training.migrations.nodes import Node
-from anemoi.training.migrations.nodes import NodeContainer
-from anemoi.training.migrations.nodes import NodeDict
-from anemoi.training.migrations.nodes import NodeList
+from anemoi.training.migrations.nodes import Node, NodeContainer, NodeDict, NodeList
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
