@@ -156,22 +156,12 @@ PyTorch Lightning's ``DDPStrategy``:
 
 Because each replica processes ``batch_size.training`` samples per
 step, adding more data-parallel replicas increases the *effective*
-batch size linearly. The shipped learning rates are tuned for
-``B_eff = 16`` — the default ``batch_size.training=2`` across 8
-data-parallel replicas, not the single-GPU defaults in the table above.
-If you change either ``batch_size.training`` or the number of replicas
-the per-step learning-rate scale changes with it. Anemoi rescales the
-base learning rate as
-
-.. math::
-
-   \texttt{global\_lr} = \texttt{local\_lr} \times
-       \frac{\texttt{num\_nodes} \times \texttt{num\_gpus\_per\_node}}
-            {\texttt{num\_gpus\_per\_model}}
-
-so if you want to keep the *global* learning rate fixed while changing
-the number of GPUs, adjust ``local_lr`` accordingly. See
-``config/training/single.yaml`` for the reference values.
+batch size linearly. The learning rate stays as configured. To scale it
+with the number of replicas, set
+``training.optimization.learning_rate_per_replica`` and set
+``training.optimization.learning_rate`` to ``null``. The per-replica
+value is multiplied by the number of data-parallel replicas (see
+:doc:`../modules/optimization`).
 
 Trade-offs and tips
 ===================
