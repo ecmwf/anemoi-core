@@ -18,12 +18,10 @@ import torch
 from pydantic import ValidationError
 
 from anemoi.models.data.sample import GriddedSample
-from anemoi.training.data.readers import GriddedDataReader
-from anemoi.training.data.readers import create_reader
+from anemoi.training.data.readers import GriddedDataReader, create_reader
 from anemoi.training.data.tendency_statistics import TENDENCY_STATISTICS_KEYS
 from anemoi.training.schemas.dataloader import NativeDatasetSchema
-from anemoi.utils.testing import GetTestArchive
-from anemoi.utils.testing import skip_if_offline
+from anemoi.utils.testing import GetTestArchive, skip_if_offline
 
 
 @pytest.fixture

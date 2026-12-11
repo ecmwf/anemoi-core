@@ -12,17 +12,12 @@
 import pytest
 import torch
 from omegaconf import DictConfig
-from torch.utils.checkpoint import checkpoint
-from torch.utils.checkpoint import set_checkpoint_early_stop
+from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-from anemoi.models.data import Source
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Source, TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.training.losses import CombinedLoss
-from anemoi.training.losses import MAELoss
-from anemoi.training.losses import MSELoss
-from anemoi.training.losses import get_loss_function
+from anemoi.training.losses import CombinedLoss, MAELoss, MSELoss, get_loss_function
 from anemoi.training.losses.base import CheckpointedLoss
 from anemoi.training.losses.utils import check_loss_tree_variable_units
 from anemoi.training.losses.variable_mapper import LossVariableMapper

@@ -14,11 +14,9 @@ import torch
 
 from anemoi.models.data import TensorLayout
 from anemoi.models.transport import objectives
-from anemoi.models.transport.objectives import EDMDiffusionModelObjective
-from anemoi.models.transport.objectives import FlowMatchingModelObjective
+from anemoi.models.transport.objectives import EDMDiffusionModelObjective, FlowMatchingModelObjective
 from anemoi.models.transport.paths import edm_loss_weight
-from anemoi.models.transport.schedules import SIGMA_SCHEDULES
-from anemoi.models.transport.schedules import TIME_SCHEDULES
+from anemoi.models.transport.schedules import SIGMA_SCHEDULES, TIME_SCHEDULES
 from tests.batch_builders import build_batch
 
 

@@ -15,8 +15,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from anemoi.models.data import Batch
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Batch, TensorLayout
 from anemoi.training.diagnostics.callbacks.per_timestep_metrics import PerTimestepMetrics
 from anemoi.training.losses import MSELoss
 from anemoi.training.train.methods.base import BaseTrainingModule

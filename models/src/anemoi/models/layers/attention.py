@@ -14,24 +14,18 @@ import importlib
 import logging
 import math
 import os
-from typing import Optional
-from typing import Union
+from typing import Optional, Union
 
 import einops
-from torch import Tensor
-from torch import nn
+from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch.nn.attention.flex_attention import create_mask
 from torch_geometric.typing import PairTensor
 
 from anemoi.models.distributed.graph import all_to_all_transpose
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.distributed.shapes import ShardSizes
-from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo, ShardSizes, get_shard_sizes
 from anemoi.models.layers.attention_wrapper import AttentionWrapper
-from anemoi.models.layers.neighbourhood_attention import Neighbourhood
-from anemoi.models.layers.neighbourhood_attention import NeighbourhoodBand
+from anemoi.models.layers.neighbourhood_attention import Neighbourhood, NeighbourhoodBand
 from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
 from anemoi.utils.config import DotDict
 
