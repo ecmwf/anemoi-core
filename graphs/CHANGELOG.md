@@ -8,6 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Please add your functional changes to the appropriate section in the PR.
 Keep it human-readable, your future self will thank you!
 
+## [0.10.0](https://github.com/ecmwf/anemoi-core/compare/graphs-0.9.10...graphs-0.10.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **graphs, training:** The order of icosahedral nodes changes. Graphs that you build with this release have a different node order from graphs that you built with an earlier release, also on the same machine. To continue from a checkpoint of an earlier release, set `system.input.graph` to the graph file that the checkpoint was trained with. The error message tells you how to get this file from a checkpoint that stores the graph.
+* **models:** neighbourhood attention kernels for octahedral, HEALPix and icosahedral grids ([#1569](https://github.com/ecmwf/anemoi-core/issues/1569))
+
+### Features
+
+* **graphs:** Add legacy switch for edge direction frame ([#1645](https://github.com/ecmwf/anemoi-core/issues/1645)) ([413e0d0](https://github.com/ecmwf/anemoi-core/commit/413e0d01812468737c32a376a2720a6c76aeddb4))
+* **graphs:** New node & edge builders for Kmeans clusters and post-processors ([#1470](https://github.com/ecmwf/anemoi-core/issues/1470)) ([bb1c89f](https://github.com/ecmwf/anemoi-core/commit/bb1c89fbd014e480811651c534cd98d40faeb577))
+* **models:** Neighbourhood attention kernels for octahedral, HEALPix and icosahedral grids ([#1569](https://github.com/ecmwf/anemoi-core/issues/1569)) ([6357246](https://github.com/ecmwf/anemoi-core/commit/63572464b9c94feac21b3a33a004f0dfa5df8755))
+
+
+### Bug Fixes
+
+* **graphs, training:** Reuse checkpoint graph ([#1516](https://github.com/ecmwf/anemoi-core/issues/1516)) ([a203af9](https://github.com/ecmwf/anemoi-core/commit/a203af9b7635b2277fab0ef3c0c364a9f0a2c86b))
+* **graphs:** Accept sigma in the GaussianDistanceWeights schema ([#1655](https://github.com/ecmwf/anemoi-core/issues/1655)) ([1699ddb](https://github.com/ecmwf/anemoi-core/commit/1699ddb8d2ee8ef9dcd0e137d262cbd05679df27))
+
+
+### Performance Improvements
+
+* **graphs:** Fast k-nn on regular grids ([#1519](https://github.com/ecmwf/anemoi-core/issues/1519)) ([844fc78](https://github.com/ecmwf/anemoi-core/commit/844fc780a8aa9b5ee7a4f15938a2b289ccb122fb))
+
 ## [0.9.10](https://github.com/ecmwf/anemoi-core/compare/graphs-0.9.9...graphs-0.9.10) (2026-11-27)
 
 

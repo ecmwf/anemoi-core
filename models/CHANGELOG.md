@@ -8,6 +8,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Please add your functional changes to the appropriate section in the PR.
 Keep it human-readable, your future self will thank you!
 
+## [0.22.0](https://github.com/ecmwf/anemoi-core/compare/models-0.21.1...models-0.22.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **models:** share the forward pass with the hierarchical model ([#1623](https://github.com/ecmwf/anemoi-core/issues/1623))
+* **models:** neighbourhood attention kernels for octahedral, HEALPix and icosahedral grids ([#1569](https://github.com/ecmwf/anemoi-core/issues/1569))
+* **models:** attention interface for neighbourhood attention and rotary embeddings ([#1568](https://github.com/ecmwf/anemoi-core/issues/1568))
+
+### Features
+
+* **models:** Add SigmoidBounding ([#1613](https://github.com/ecmwf/anemoi-core/issues/1613)) ([0487fd6](https://github.com/ecmwf/anemoi-core/commit/0487fd64e1bc84f3a3ae4a6412c8cabf6c1ead32))
+* **models:** Attention interface for neighbourhood attention and rotary embeddings ([#1568](https://github.com/ecmwf/anemoi-core/issues/1568)) ([7e8b822](https://github.com/ecmwf/anemoi-core/commit/7e8b822dadb37b11e1bc59684f7ede499e32f89f))
+* **models:** Configurable precision for the decoder data extractor ([#1641](https://github.com/ecmwf/anemoi-core/issues/1641)) ([ac3faee](https://github.com/ecmwf/anemoi-core/commit/ac3faee4363c3b53ece4653599276a0b78422683))
+* **models:** Log-normal EDM training noise, with an optional second component ([#1653](https://github.com/ecmwf/anemoi-core/issues/1653)) ([d522f03](https://github.com/ecmwf/anemoi-core/commit/d522f03c8724fcf7b70a675b91f79fc1ec3fca72))
+* **models:** Neighbourhood attention kernels for octahedral, HEALPix and icosahedral grids ([#1569](https://github.com/ecmwf/anemoi-core/issues/1569)) ([6357246](https://github.com/ecmwf/anemoi-core/commit/63572464b9c94feac21b3a33a004f0dfa5df8755))
+* **models:** Night mask ([#1586](https://github.com/ecmwf/anemoi-core/issues/1586)) ([c18e4d0](https://github.com/ecmwf/anemoi-core/commit/c18e4d008733af330d14e2ddba0be1423b0f9170))
+* **models:** Triton kernels for the conditional layer norm ([#1649](https://github.com/ecmwf/anemoi-core/issues/1649)) ([c05ec83](https://github.com/ecmwf/anemoi-core/commit/c05ec8390ac028f319893b7c07400f372f664855))
+* Spatial downscaler ([#1588](https://github.com/ecmwf/anemoi-core/issues/1588)) ([2e23e5d](https://github.com/ecmwf/anemoi-core/commit/2e23e5d7aa02869464852eca00bb797ffdac6144))
+* **training:** Add CrossEntropyLoss and SoftmaxBounding for categorical variables ([#1637](https://github.com/ecmwf/anemoi-core/issues/1637)) ([b0d7c43](https://github.com/ecmwf/anemoi-core/commit/b0d7c431065765f26e426b9fe6dc48cab2d2b9f2))
+* **transport:** Add experimental piecewise sigma schedule (for diffusion downscaling) ([#1239](https://github.com/ecmwf/anemoi-core/issues/1239)) ([baa6094](https://github.com/ecmwf/anemoi-core/commit/baa60941a0e71574bc795129a9141a1e08b52d46))
+
+
+### Bug Fixes
+
+* Add checkpoint migration script for [#1516](https://github.com/ecmwf/anemoi-core/issues/1516) ([#1666](https://github.com/ecmwf/anemoi-core/issues/1666)) ([de2b8ad](https://github.com/ecmwf/anemoi-core/commit/de2b8ad2984a147b7193691eae5cd685be0339ee))
+* **models:** 64-bit node offsets in the Triton graph transformer kernels ([#1634](https://github.com/ecmwf/anemoi-core/issues/1634)) ([8beb823](https://github.com/ecmwf/anemoi-core/commit/8beb823440ccd7f773e2b32cf5c9b26d2dd267af))
+* **models:** Bit-reproducible option for sparse projector ([#1579](https://github.com/ecmwf/anemoi-core/issues/1579)) ([a4cc691](https://github.com/ecmwf/anemoi-core/commit/a4cc691fe4aaa646625c46c658a7e0b5b43d78fd))
+* **models:** Remapper schema allows method lists and method_kwargs ([#1571](https://github.com/ecmwf/anemoi-core/issues/1571)) ([9cded39](https://github.com/ecmwf/anemoi-core/commit/9cded39950a92411b42b99ef99ff259d04acaac8))
+* **models:** Tidy up sharded SpectralOrnsteinConnection ([#1652](https://github.com/ecmwf/anemoi-core/issues/1652)) ([13312db](https://github.com/ecmwf/anemoi-core/commit/13312dbd9aad7663c4fa6cfbc38817c7ae28390e))
+* Sharding for learnable residual connections.  ([#1099](https://github.com/ecmwf/anemoi-core/issues/1099)) ([dad7def](https://github.com/ecmwf/anemoi-core/commit/dad7deffa4cba166a630433ca8bae5ff08ecf590))
+* **training:** Only rank0 writes graph ([#1622](https://github.com/ecmwf/anemoi-core/issues/1622)) ([f522396](https://github.com/ecmwf/anemoi-core/commit/f5223964f7d86a5a19329e86f78505d935f186b8))
+
+
+### Documentation
+
+* Neighbourhood attention and rotary embeddings ([#1647](https://github.com/ecmwf/anemoi-core/issues/1647)) ([c6f3006](https://github.com/ecmwf/anemoi-core/commit/c6f30064ed3aece722426feec53dd41ed24a0a78))
+
+
+### Code Refactoring
+
+* **models:** Share the forward pass with the hierarchical model ([#1623](https://github.com/ecmwf/anemoi-core/issues/1623)) ([7d720f2](https://github.com/ecmwf/anemoi-core/commit/7d720f24b88cda5bc4f9420967b8b44f73a17af9))
+
 ## [0.21.1](https://github.com/ecmwf/anemoi-core/compare/models-0.21.0...models-0.21.1) (2026-11-27)
 
 
