@@ -24,7 +24,7 @@ LOGGER = logging.getLogger(__name__)
 metadata = MigrationMetadata(
     versions={
         "migration": "1.0.0",
-        "anemoi-models": "%NEXT_ANEMOI_MODELS_VERSION%",
+        "anemoi-models": "0.22.0",
     },
 )
 # <-- END DO NOT CHANGE
