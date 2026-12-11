@@ -10,8 +10,7 @@
 
 import logging
 from abc import ABC
-from typing import Optional
-from typing import Union
+from typing import Optional, Union
 
 from torch import Tensor, nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import offload_wrapper

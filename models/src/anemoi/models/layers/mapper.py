@@ -11,8 +11,7 @@
 import logging
 import os
 from abc import ABC, abstractmethod
-from typing import Optional
-from typing import Union
+from typing import Optional, Union
 
 import torch
 from torch import Tensor, nn
