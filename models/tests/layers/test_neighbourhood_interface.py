@@ -301,9 +301,9 @@ def test_processor_in_bands_matches_the_whole_grid(gradient_checkpointing, condi
 def test_encoder_and_decoder_in_bands_match_the_whole_grid(gradient_checkpointing, conditional):
     data, hidden, batch = 48, 16, 2
 
-    def mapper_kwargs(num_bands):
+    def mapper_kwargs(num_bands, in_channels_src):
         return dict(
-            in_channels_src=5,
+            in_channels_src=in_channels_src,
             in_channels_dst=6,
             num_channels=NUM_CHANNELS,
             num_chunks=1,
@@ -318,12 +318,12 @@ def test_encoder_and_decoder_in_bands_match_the_whole_grid(gradient_checkpointin
 
     def make_encoder(num_bands):
         return TransformerForwardMapper(
-            **mapper_kwargs(num_bands), src_node_coords=line_coords(data), dst_node_coords=line_coords(hidden)
+            **mapper_kwargs(num_bands, 5), src_node_coords=line_coords(data), dst_node_coords=line_coords(hidden)
         )
 
     def make_decoder(num_bands):
         return TransformerBackwardMapper(
-            **mapper_kwargs(num_bands),
+            **mapper_kwargs(num_bands, NUM_CHANNELS),
             out_channels_dst=4,
             src_node_coords=line_coords(hidden),
             dst_node_coords=line_coords(data),

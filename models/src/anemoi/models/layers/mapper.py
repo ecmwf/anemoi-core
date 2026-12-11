@@ -61,6 +61,10 @@ class BaseMapper(nn.Module, ABC):
     # than passing the source input through. It sets the width of the ``encoded_data`` decoder
     # target feature.
     returns_src_latent: bool = False
+    # Whether the mapper reads edges between its source and destination nodes.
+    uses_edges: bool = False
+    # Whether every sample must have the same number of rows, which rules out observation nodes.
+    needs_equal_rows_per_sample: bool = False
 
     def __init__(
         self,
@@ -89,6 +93,21 @@ class BaseMapper(nn.Module, ABC):
     def offload_layers(self, cpu_offload):
         if cpu_offload:
             self.proc = nn.ModuleList([offload_wrapper(x) for x in self.proc])
+
+    def __setstate__(self, state: dict) -> None:
+        """To ensure compatibility with older checkpoints, we set ``emb_nodes_src`` to an identity when missing."""
+        super().__setstate__(state)
+        if "emb_nodes_src" not in self._modules:
+            self.emb_nodes_src = nn.Identity()
+
+    def _source_projection(self) -> nn.Module:
+        """Linear projection of the source features onto the mapper's width; nothing when they already match."""
+        if self.in_channels_src == self.hidden_dim:
+            return nn.Identity()
+        LOGGER.info(
+            f"The source features are linearly projected from {self.in_channels_src} to {self.hidden_dim} channels."
+        )
+        return self.layer_factory.Linear(self.in_channels_src, self.hidden_dim)
 
     @abstractmethod
     def pre_process(self, x):
@@ -151,6 +170,8 @@ class BaseMapper(nn.Module, ABC):
 
 class GraphTransformerBaseMapper(BaseMapper, ABC):
     """Graph Transformer Base Mapper from hidden -> data or data -> hidden."""
+
+    uses_edges = True
 
     def __init__(
         self,
@@ -708,13 +729,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
             **kwargs,
         )
 
-        if self.in_channels_src != self.hidden_dim:
-            LOGGER.info(
-                f"The processor latents are linearly projected from {self.in_channels_src} to {self.hidden_dim} channels."
-            )
-            self.emb_nodes_src = self.layer_factory.Linear(self.in_channels_src, self.hidden_dim)
-        else:
-            self.emb_nodes_src = nn.Identity()
+        self.emb_nodes_src = self._source_projection()
 
         self.node_data_extractor = nn.Sequential(
             nn.LayerNorm(self.hidden_dim), nn.Linear(self.hidden_dim, self.out_channels_dst)
@@ -739,6 +754,8 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
 
 class GNNBaseMapper(BaseMapper, ABC):
     """Base for Graph Neural Network Mapper from hidden -> data or data -> hidden."""
+
+    uses_edges = True
 
     def __init__(
         self,
@@ -1106,9 +1123,11 @@ class GNNBackwardMapper(GNNBaseMapper):
                 n_extra_layers=mlp_extra_layers + 1,
                 mlp_implementation=mlp_implementation,
             )
+        self.emb_nodes_src = self._source_projection()
 
     def pre_process(self, x):
         x_src, x_dst = x
+        x_src = self.emb_nodes_src(x_src)
         if self.emb_nodes_dst is not None:
             x_dst = self.emb_nodes_dst(x_dst)
         return x_src, x_dst
@@ -1309,10 +1328,11 @@ class PointWiseBackwardMapper(PointWiseMapper):
                     nn.init.constant_(module.weight, 0.0)
                     if module.bias is not None:
                         nn.init.constant_(module.bias, 0.0)
+        self.emb_nodes_src = self._source_projection()
 
     def pre_process(self, x):
         x_src, x_dst = x
-        return x_src
+        return self.emb_nodes_src(x_src)
 
     def post_process(self, x_dst):
         return run_in_precision(self.node_data_extractor, x_dst, self.data_extractor_precision)
@@ -1320,6 +1340,9 @@ class PointWiseBackwardMapper(PointWiseMapper):
 
 class TransformerBaseMapper(BaseMapper, ABC):
     """Transformer Base Mapper from hidden -> data or data -> hidden."""
+
+    # Attention groups the rows by sample, so every sample must have the same number of rows.
+    needs_equal_rows_per_sample = True
 
     def __init__(
         self,
@@ -1773,10 +1796,12 @@ class TransformerBackwardMapper(TransformerBaseMapper):
         self.node_data_extractor = nn.Sequential(
             nn.LayerNorm(self.hidden_dim), nn.Linear(self.hidden_dim, self.out_channels_dst)
         )
+        self.emb_nodes_src = self._source_projection()
         self.data_extractor_precision = data_extractor_precision
 
     def pre_process(self, x):
         x_src, x_dst = x
+        x_src = self.emb_nodes_src(x_src)
         x_dst = self.emb_nodes_dst(x_dst)
         return x_src, x_dst
 

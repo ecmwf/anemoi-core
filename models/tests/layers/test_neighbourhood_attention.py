@@ -316,9 +316,9 @@ def test_processor_only_mixes_neighbouring_nodes():
     assert torch.equal(touched[grid.num_points :], allowed)
 
 
-def _mapper_kwargs(**kwargs):
+def _mapper_kwargs(in_channels_src=5, **kwargs):
     return dict(
-        in_channels_src=5,
+        in_channels_src=in_channels_src,
         in_channels_dst=6,
         num_channels=16,
         num_chunks=1,
@@ -344,7 +344,9 @@ def test_encoder_and_decoder_attend_between_grids():
     assert latent.shape == (hidden.num_points, 16)
 
     decoder = TransformerBackwardMapper(
-        **_mapper_kwargs(out_channels_dst=4, src_node_coords=hidden_coords, dst_node_coords=data_coords)
+        **_mapper_kwargs(
+            in_channels_src=16, out_channels_dst=4, src_node_coords=hidden_coords, dst_node_coords=data_coords
+        )
     )
     shard_info = BipartiteGraphShardInfo(src_nodes=[hidden.num_points], dst_nodes=[data.num_points])
     out = decoder((latent, torch.randn(data.num_points, 6)), 1, shard_info)

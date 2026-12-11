@@ -269,8 +269,12 @@ def plot_graph_node_features(
 
         lat, lon = latlons[:, 0], latlons[:, 1]
 
+        # Node sets can carry different numbers of learned features; spare panels in a row stay empty.
         for i in range(ncols):
             ax_ = ax[row, i] if ncols > 1 else ax[row]
+            if i >= node_features.shape[-1]:
+                ax_.set_axis_off()
+                continue
             single_plot(
                 fig,
                 ax_,
@@ -324,8 +328,12 @@ def plot_graph_edge_features(
         edge_index = graph_mapper.edge_index_base.cpu().numpy()
         edge_features = graph_mapper.trainable.trainable.cpu().detach().numpy()
 
+        # Edge sets can carry different numbers of learned features; spare panels in a row stay empty.
         for i in range(ncols):
             ax_ = ax[row, i] if ncols > 1 else ax[row]
+            if i >= edge_features.shape[-1]:
+                ax_.set_axis_off()
+                continue
             feature = edge_features[..., i]
 
             top_perc = np.quantile(feature, 1 - q_extreme_limit)
