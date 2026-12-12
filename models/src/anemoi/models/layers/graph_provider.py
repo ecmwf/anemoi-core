@@ -1184,6 +1184,15 @@ def use_torch_projections(model: nn.Module) -> None:
             module.use_torch_backend()
 
 
+def evenly_spaced_indices(num_nodes: int, count: int, device: Optional[torch.device] = None) -> Tensor:
+    """``count`` node indices spread evenly from the first node to the last.
+
+    Worked out in integers: float32 cannot hold every index above 2**24 nodes, and would round the
+    last one past the end of the grid.
+    """
+    return torch.arange(count, device=device) * (num_nodes - 1) // max(1, count - 1)
+
+
 class NeighbourListProvider:
     """K nearest neighbours of every node of one node set, plus the nodes' unit vectors.
 
@@ -1250,6 +1259,6 @@ class NeighbourListProvider:
         from anemoi.models.layers.gaussian_smoothing import squared_neighbour_distances
 
         num_nodes = self.neighbours.shape[0]
-        sample = torch.linspace(0, num_nodes - 1, min(num_samples, num_nodes), device=self.neighbours.device).long()
+        sample = evenly_spaced_indices(num_nodes, min(num_samples, num_nodes), device=self.neighbours.device)
         farthest = squared_neighbour_distances(self.unit_vectors, self.neighbours, sample, torch.float64).amax(dim=1)
         return float(farthest.median().sqrt())

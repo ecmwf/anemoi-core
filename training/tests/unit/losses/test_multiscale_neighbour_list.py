@@ -25,7 +25,7 @@ from anemoi.graphs.utils import FORCE_CPU_ENV_VAR
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources.gridded import GriddedSource
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
-from anemoi.training.losses import CRPS
+from anemoi.training.losses import CRPS, multiscale
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.multiscale import _NEIGHBOUR_LISTS, MultiscaleLossWrapper, NeighbourSmoothingScale
 from anemoi.training.schemas.training import MultiscaleConfigNeighbourListSchema
@@ -176,6 +176,44 @@ def test_neighbour_list_ignores_nan_targets_as_the_smoothing_matrices_do(tmp_pat
     torch.testing.assert_close(loss_neighbours, loss_matrices, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(grad_neighbours, grad_matrices, rtol=1e-5, atol=1e-6)
     assert torch.all(grad_neighbours[missing.expand_as(pred)] == 0)
+
+
+def test_checkpointed_scales_inside_a_checkpointed_loss_rerun_only_the_scales(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Training checkpoints the whole loss; inside it, the backward pass recomputes only the scales."""
+    graph = octahedral_graph(4)
+    wrapper = _wrapper(graph, NEIGHBOUR_LIST_CONFIG, checkpoint_scales=True)
+    calls = []
+    smooth = multiscale.gaussian_smooth
+    monkeypatch.setattr(
+        multiscale,
+        "gaussian_smooth",
+        lambda *args, **kwargs: calls.append(1) or smooth(*args, **kwargs),
+    )
+    generator = torch.Generator().manual_seed(0)
+    num_points = graph["data"].num_nodes
+    pred = torch.randn(1, 1, 2, num_points, 3, generator=generator)
+    target = torch.randn(1, 1, 1, num_points, 3, generator=generator)
+
+    results = []
+    for in_checkpoint in (False, True):
+        leaf = pred.clone().requires_grad_()
+        if in_checkpoint:
+            loss = torch.utils.checkpoint.checkpoint(
+                lambda p, t: wrapper(_view(p), _view(t)),
+                leaf,
+                target,
+                use_reentrant=False,
+            )
+        else:
+            loss = wrapper(_view(leaf), _view(target))
+        calls.clear()
+        loss.backward()
+        results.append((loss.detach(), leaf.grad, len(calls)))
+
+    (loss_alone, grad_alone, calls_alone), (loss_nested, grad_nested, calls_nested) = results
+    assert calls_nested == calls_alone > 0
+    torch.testing.assert_close(loss_nested, loss_alone)
+    torch.testing.assert_close(grad_nested, grad_alone)
 
 
 @pytest.mark.parametrize("backend", ["triton", "torch"])

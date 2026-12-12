@@ -371,7 +371,7 @@ one width per scale:
            weights: [0.5, 0.25, 0.15, 0.1]
            multiscale_config:
              num_nearest_neighbours: 128
-             sigmas: [0.0157, 0.0078, 0.0039]   # widest first; 3 smoothed + 1 full-res = 4 scales
+             sigmas: [0.015, 0.0078, 0.0039]   # widest first; 3 smoothed + 1 full-res = 4 scales
            per_scale_loss:
              _target_: anemoi.training.losses.CRPS
              alpha: 0.95           # 1.0 = fair CRPS, 0.0 = standard, in between = almost fair

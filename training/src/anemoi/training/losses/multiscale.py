@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 import einops
 import torch
 import torch.utils.checkpoint
+from torch.autograd.graph import saved_tensors_hooks
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch_geometric.data import HeteroData
 
@@ -29,7 +30,7 @@ from anemoi.models.layers.gaussian_smoothing import CompiledGaussianSmoothing, g
 from anemoi.models.layers.graph_provider import NeighbourListProvider, ProjectionGraphProvider
 from anemoi.models.layers.projection_backend import ProjectionBackend
 from anemoi.models.layers.sparse_projector import SparseProjector
-from anemoi.training.losses.base import BaseLoss, BaseLossWrapper
+from anemoi.training.losses.base import BaseLoss, BaseLossWrapper, _keep_as_is
 
 if TYPE_CHECKING:
     from anemoi.models.data.sources.gridded import GriddedSource
@@ -119,7 +120,7 @@ class MultiscaleLossWrapper(BaseLossWrapper):
 
                 multiscale_config:
                   num_nearest_neighbours: 128
-                  sigmas: [0.0157, 0.0078, 0.0039]
+                  sigmas: [0.015, 0.0078, 0.0039]
 
         graph_data : HeteroData | None
             Main graph; needed in neighbour-list mode for the node positions.
@@ -529,12 +530,16 @@ class MultiscaleLossWrapper(BaseLossWrapper):
                 )
 
             if checkpointed:
-                scale_loss = torch.utils.checkpoint.checkpoint(
-                    functools.partial(self._scale_loss, i, layout, score),
-                    y_pred_ens_for_smooth,
-                    y_for_smooth,
-                    use_reentrant=False,
-                )
+                # Inside a checkpointed parent (the training module checkpoints the whole loss), the parent
+                # would drop the fields this checkpoint keeps for its rerun, and rebuild them in the backward
+                # pass by running the whole loss again. Kept as they are, only the scale is recomputed.
+                with saved_tensors_hooks(_keep_as_is, _keep_as_is):
+                    scale_loss = torch.utils.checkpoint.checkpoint(
+                        functools.partial(self._scale_loss, i, layout, score),
+                        y_pred_ens_for_smooth,
+                        y_for_smooth,
+                        use_reentrant=False,
+                    )
             else:
                 # smooth the predictions and the truth for loss computation
                 current_y_pred_ens, current_y = self._scale_fields(y_pred_ens_for_smooth, y_for_smooth, i, layout)

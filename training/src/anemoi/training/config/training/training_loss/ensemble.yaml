@@ -6,7 +6,7 @@ datasets:
     _target_: anemoi.training.losses.MultiscaleLossWrapper
     ignore_nans: True
     # Disk mode:   multiscale_config: {loss_matrices_path: /path, loss_matrices: ["file.npz", null]}
-    # Neighbour list: multiscale_config: {num_nearest_neighbours: 128, sigmas: [0.0157, 0.0078, 0.0039]}
+    # Neighbour list: multiscale_config: {num_nearest_neighbours: 128, sigmas: [0.015, 0.0078, 0.0039]}
     multiscale_config: null  # null = single scale, no smoothing
     weights: [1.0]
     # recompute each scale (smoothing and per-scale loss) on its own in the backward pass;

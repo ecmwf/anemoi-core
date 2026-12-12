@@ -498,7 +498,7 @@ Neighbour-list mode:
             weights: [1.0, 1.0, 1.0, 1.0]   # one more than sigmas
             multiscale_config:
                num_nearest_neighbours: 128
-               sigmas: [0.0157, 0.0078, 0.0039]   # widest first: 100, 50 and 25 km
+               sigmas: [0.015, 0.0078, 0.0039]    # widest first: about 96, 50 and 25 km
             sparse_projector_backend: triton      # or torch
             per_scale_loss:
                _target_: anemoi.training.losses.CRPS
@@ -539,8 +539,8 @@ same graph and ``num_nearest_neighbours``. File-based mode instead keeps one
 matrix per scale and loss.
 
 The Gaussian is cut off at the edge of the neighbourhood. On N320, 128
-neighbours reach about 200 km, twice the widest ``sigma`` above, where the
-weight is down to about 14%. A warning is logged if the neighbours reach less
+neighbours reach about 195 km, just over twice the widest ``sigma`` above, where
+the weight is down to about 12%. A warning is logged if the neighbours reach less
 than twice the widest ``sigma``.
 
 ``sparse_projector_backend`` is ``triton`` (default, GPU) or ``torch`` (any
@@ -758,7 +758,7 @@ Any ensemble score supported as ``per_scale_loss`` can be used within
            weights: [1.0, 1.0, 1.0, 1.0]
            multiscale_config:
              num_nearest_neighbours: 128
-             sigmas: [0.0157, 0.0078, 0.0039]
+             sigmas: [0.015, 0.0078, 0.0039]
            per_scale_loss:
              _target_: anemoi.training.losses.EnergyScoreLoss
              fair: true
@@ -785,7 +785,7 @@ CRPS only for ``tp``:
                weights: [1.0, 1.0, 1.0, 1.0]
                multiscale_config:
                  num_nearest_neighbours: 128
-                 sigmas: [0.0157, 0.0078, 0.0039]
+                 sigmas: [0.015, 0.0078, 0.0039]
                per_scale_loss:
                  _target_: anemoi.training.losses.CRPS
                  alpha: 0.95
@@ -794,7 +794,7 @@ CRPS only for ``tp``:
                weights: [1.0, 1.0, 1.0, 1.0]
                multiscale_config:
                  num_nearest_neighbours: 128
-                 sigmas: [0.0157, 0.0078, 0.0039]
+                 sigmas: [0.015, 0.0078, 0.0039]
                per_scale_loss:
                  _target_: anemoi.training.losses.GraphEdgeCRPSLoss
                  alpha: 1.0

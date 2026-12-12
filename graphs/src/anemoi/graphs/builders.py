@@ -9,9 +9,8 @@
 
 """Helpers for building projection subgraphs and neighbour tables from compact configs.
 
-TruncatedConnection builds its own projection subgraphs with these, and
-MultiscaleLossWrapper its neighbour table, rather than relying on projection
-edges merged into the main graph.
+TruncatedConnection uses these helpers to build its projection subgraphs.
+MultiscaleLossWrapper uses them to build its neighbour table.
 """
 
 from __future__ import annotations
@@ -66,8 +65,8 @@ def build_neighbour_table(
 ) -> torch.Tensor:
     """Table of the K nearest data nodes of every data node, the node itself included.
 
-    Uses the search of :class:`~anemoi.graphs.edges.KNNEdges` on the CPU, block by block, into an
-    ``(N, K)`` table in place of a full edge index. The table holds the same neighbours as the edges
+    Runs the :class:`~anemoi.graphs.edges.KNNEdges` search block by block on the CPU
+    to fill an ``(N, K)`` table. The table holds the same neighbours as the edges
     ``KNNEdges`` builds on the CPU. On a GPU, ``KNNEdges`` may pick other nodes among those at exactly
     the same distance as the K-th neighbour.
 

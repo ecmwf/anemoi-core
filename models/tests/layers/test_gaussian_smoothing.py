@@ -19,7 +19,7 @@ from anemoi.graphs.projection_helpers import DEFAULT_EDGE_WEIGHT_ATTRIBUTE
 from anemoi.graphs.utils import FORCE_CPU_ENV_VAR, haversine_distance
 from anemoi.models.layers import gaussian_smoothing
 from anemoi.models.layers.gaussian_smoothing import gaussian_smooth, squared_neighbour_distances
-from anemoi.models.layers.graph_provider import NeighbourListProvider, ProjectionGraphProvider
+from anemoi.models.layers.graph_provider import NeighbourListProvider, ProjectionGraphProvider, evenly_spaced_indices
 from anemoi.models.layers.sparse_projector import SparseProjector
 from tests.grids import octahedral_graph
 
@@ -101,6 +101,17 @@ def test_provider_reach_is_the_median_distance_to_the_farthest_neighbour(
     expected = float(squared_distances.amax(dim=1).sqrt().median())
 
     assert neighbour_list.typical_reach(num_samples=neighbours.shape[0]) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(("num_nodes", "count"), [(26_306_560, 10_000), (2**24 + 3, 9_999), (5, 1), (5, 5)])
+def test_evenly_spaced_indices_stay_on_the_grid(num_nodes: int, count: int) -> None:
+    """Exact on grids beyond 2**24 points, such as O2560, where float32 cannot hold every index."""
+    indices = evenly_spaced_indices(num_nodes, count)
+
+    assert indices.shape == (count,) and indices.dtype == torch.int64
+    assert int(indices[0]) == 0
+    assert int(indices[-1]) == (num_nodes - 1 if count > 1 else 0)
+    assert bool((indices[1:] > indices[:-1]).all())
 
 
 def test_provider_needs_enough_nodes() -> None:
