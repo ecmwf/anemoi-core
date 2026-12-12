@@ -38,6 +38,7 @@ from anemoi.training.losses.gradient_scaling import LossGradientScaler
 from anemoi.training.losses.loss import get_metric_ranges
 from anemoi.training.losses.scalers import create_scalers
 from anemoi.training.losses.utils import check_loss_tree_variable_units, print_variable_scaling
+from anemoi.training.optimizers.parameter_groups import create_grouped_optimizer
 from anemoi.training.train.step_output import TrainingStepOutput
 from anemoi.training.utils.checkpoint import check_node_coordinates_match_checkpoint
 from anemoi.training.utils.enums import TensorDim
@@ -1558,8 +1559,11 @@ class BaseTrainingModule(pl.LightningModule, ABC):
     ) -> OptimizerLRScheduler:
         """Create optimizer and LR scheduler based on Hydra config."""
         optimization_config = self.config.training.optimization
-        params = filter(lambda p: p.requires_grad, self.parameters())
-        optimizer = instantiate(optimization_config.optimizer, params=params, lr=self.effective_lr)
+        if getattr(optimization_config, "parameter_groups", None):
+            optimizer = create_grouped_optimizer(self, optimization_config, self.effective_lr)
+        else:
+            params = filter(lambda p: p.requires_grad, self.parameters())
+            optimizer = instantiate(optimization_config.optimizer, params=params, lr=self.effective_lr)
         self.log_optimizer(optimizer)
 
         if not getattr(optimization_config, "lr_scheduler", None):
@@ -1574,6 +1578,15 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         defaults_to_log = {k: v for k, v in optimizer.defaults.items() if k != "params"}
         LOGGER.info("Optimizer initialized: %s", type(optimizer).__name__)
         LOGGER.info("Optimizer settings: %s", defaults_to_log)
+        for group in optimizer.param_groups:
+            if "param_names" in group:
+                LOGGER.info(
+                    "Parameter group '%s': %d tensors, %d parameters, %s",
+                    group["name"],
+                    len(group["params"]),
+                    sum(p.numel() for p in group["params"]),
+                    {k: v for k, v in group.items() if k not in ("name", "params", "param_names")},
+                )
 
     def _validate_spatial_processor_target_grid(self, graph_data: HeteroData) -> None:
         """Check each spatial projector's target grid against its dataset's graph nodes."""

@@ -15,6 +15,7 @@ from pytorch_lightning.utilities.types import LRSchedulerConfig
 from timm.scheduler import CosineLRScheduler
 
 from anemoi.training.optimizers.AdEMAMix import AdEMAMix
+from anemoi.training.schemas.training import OptimizationSchema
 from anemoi.training.train.methods.base import BaseTrainingModule
 
 _ADAM_CFG = OmegaConf.create({"_target_": "torch.optim.Adam", "betas": [0.9, 0.95], "weight_decay": 0.1})
@@ -31,6 +32,7 @@ def mocked_module(mocker: MockerFixture) -> BaseTrainingModule:
     # Default config: no scheduler
     module.config = mocker.MagicMock()
     module.config.training.optimization.lr_scheduler = None
+    module.config.training.optimization.parameter_groups = []
 
     # Bind real methods from the class so they work on this mock
     module.configure_optimizers = BaseTrainingModule.configure_optimizers.__get__(module)
@@ -82,6 +84,110 @@ def test_create_optimizer_from_config_invalid(mocked_module: BaseTrainingModule)
     )
     with pytest.raises(Exception, match="Error locating target"):
         mocked_module.configure_optimizers()
+
+
+_COMPOSITE_CFG = {
+    "_target_": "anemoi.training.optimizers.CompositeOptimizer",
+    "default": "adam",
+    "optimizers": {
+        "adam": {"_target_": "torch.optim.Adam", "_partial_": True, "betas": [0.9, 0.95]},
+        "sgd": {"_target_": "torch.optim.SGD", "_partial_": True, "momentum": 0.9},
+        "unused": {"_target_": "torch.optim.Adagrad", "_partial_": True},
+    },
+}
+
+
+def _configure(module: BaseTrainingModule, optimizer: dict, groups: list[dict]) -> tuple:
+    """Configure the optimizer and a timm scheduler for a new network."""
+    torch.manual_seed(0)
+    net = torch.nn.ModuleDict({name: torch.nn.Linear(3, 3) for name in ("enc", "dec")})
+    net["norm"] = torch.nn.LayerNorm(3)
+    net["dec"].bias.requires_grad_(False)
+    module.parameters.side_effect = net.parameters
+    module.named_parameters.side_effect = net.named_parameters
+    scheduler = {"_target_": "timm.scheduler.CosineLRScheduler", "lr_min": 0.0, "t_initial": 10, "t_in_epochs": False}
+    schema = OptimizationSchema(lr=1.0, optimizer=optimizer, parameter_groups=groups, lr_scheduler=scheduler)
+    module.config.training.optimization = OmegaConf.create(schema.model_dump(by_alias=True))
+    (optimizer,), (scheduler,) = module.configure_optimizers()
+    return net, optimizer, scheduler["scheduler"]
+
+
+def _train(net: torch.nn.Module, optimizer: torch.optim.Optimizer, scheduler: CosineLRScheduler, steps: range) -> None:
+    for step in steps:
+        optimizer.zero_grad()
+        net["dec"](net["norm"](net["enc"](torch.arange(6.0).reshape(2, 3)))).square().sum().backward()
+        optimizer.step()
+        scheduler.step_update(step + 1)
+
+
+def test_parameter_groups(mocked_module: BaseTrainingModule) -> None:
+    """All matching rules apply in order, frozen parameters are left out and a useless rule is an error."""
+    rules = [
+        {"name": "encoder", "match": ["enc.*"], "lr_scale": 0.1, "weight_decay": 0.3, "betas": [0.5, 0.6]},
+        {"name": "vectors", "ndim": [1], "weight_decay": 0.0},
+        {"name": "frozen", "match": ["dec.bias"]},
+    ]
+    _, optimizer, _ = _configure(mocked_module, _ADAM_CFG, rules)
+
+    groups = {g["name"]: (g["param_names"], g["lr"], g["weight_decay"]) for g in optimizer.param_groups}
+    assert groups == {
+        "encoder": (["enc.weight"], pytest.approx(1e-4), 0.3),
+        "encoder+vectors": (["enc.bias"], pytest.approx(1e-4), 0.0),
+        "vectors": (["norm.weight", "norm.bias"], 1e-3, 0.0),
+        "default": (["dec.weight"], 1e-3, 0.1),
+    }
+    assert type(optimizer.param_groups[0]["betas"]) is list
+
+    for bad_rule, message in (
+        ({"name": "typo", "match": ["encoder.*"]}, "matches no parameter"),
+        ({"name": "default", "ndim": [1]}, "must be unique"),
+        ({"name": "matrices", "ndim": [2], "optimizer": "sgd"}, "needs .*CompositeOptimizer"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            _configure(mocked_module, _ADAM_CFG, [*rules, bad_rule])
+
+
+def test_composite_optimizer_resume(mocked_module: BaseTrainingModule) -> None:
+    """Groups of different child optimizers can alternate, and a resumed run continues exactly."""
+    rules = [
+        {"name": "encoder", "match": ["enc.weight"], "optimizer": "sgd", "lr_scale": 0.1},
+        {"name": "norm", "match": ["norm.weight"]},
+        {"name": "decoder", "match": ["dec.*"], "optimizer": "sgd"},
+    ]
+    reference = _configure(mocked_module, _COMPOSITE_CFG, rules)
+    _train(*reference, range(6))
+    half = _configure(mocked_module, _COMPOSITE_CFG, rules)
+    _train(*half, range(3))
+    resumed = _configure(mocked_module, _COMPOSITE_CFG, rules)
+    for new, old in zip(resumed, half, strict=True):
+        new.load_state_dict(old.state_dict())
+    _train(*resumed, range(3, 6))
+
+    net, optimizer, _ = resumed
+    assert {name: type(child) for name, child in optimizer.children.items()} == {
+        "sgd": torch.optim.SGD,
+        "adam": torch.optim.Adam,
+    }
+    assert [g["optimizer"] for g in optimizer.param_groups] == ["sgd", "adam", "sgd", "adam"]
+    assert "momentum_buffer" in optimizer.state[net["dec"].weight]
+    assert "exp_avg" in optimizer.state[net["norm"].weight]
+    for param, expected in zip(net.parameters(), reference[0].parameters(), strict=True):
+        assert torch.equal(param, expected)
+
+    # The same names and sizes of groups, but other parameters or another child optimizer.
+    for i, changed in ((1, {"match": ["norm.bias"]}), (0, {"optimizer": "adam"})):
+        new_rules = [rule | changed if i == j else rule for j, rule in enumerate(rules)]
+        _, optimizer, _ = _configure(mocked_module, _COMPOSITE_CFG, new_rules)
+        with pytest.raises(ValueError, match="load only the weights"):
+            optimizer.load_state_dict(half[1].state_dict())
+
+
+def test_composite_optimizer_rejects_unknown_or_missing_child(mocked_module: BaseTrainingModule) -> None:
+    rule = {"name": "matrices", "ndim": [2], "optimizer": "muon"}
+    with pytest.raises(Exception, match="uses the optimizer 'muon'"):
+        _configure(mocked_module, _COMPOSITE_CFG, [rule])
+    with pytest.raises(Exception, match="has no default"):
+        _configure(mocked_module, {**_COMPOSITE_CFG, "default": None}, [{**rule, "optimizer": "sgd"}])
 
 
 def test_create_scheduler(mocked_module: BaseTrainingModule) -> None:

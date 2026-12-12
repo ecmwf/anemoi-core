@@ -20,6 +20,7 @@ from anemoi.training.schemas.training import (
     MultiscaleConfigOnTheFlySchema,
     MultiScaleLossSchema,
     OptimizerSchema,
+    ParameterGroupSchema,
     TimeAggregateLossWrapperSchema,
 )
 
@@ -123,6 +124,16 @@ def test_optimizer_schema_allows_extra_keys() -> None:
     assert model_dump["lr"] == 0.001
     assert model_dump["weight_decay"] == 0.01
     assert model_dump["extra_key"] == "extra_value"
+
+
+def test_parameter_group_schema() -> None:
+    """Options are allowed, but a rule needs a selector and sets its learning rate through ``lr_scale``."""
+    rule = ParameterGroupSchema(name="no_decay", ndim=[0, 1], weight_decay=0.0)
+    assert rule.options == {"weight_decay": 0.0}
+
+    for bad in ({}, {"ndim": [1], "lr": 0.1}, {"ndim": [1], "lr_scale": 0.0}, {"match": "enc.*"}):
+        with pytest.raises(ValidationError):
+            ParameterGroupSchema(name="bad", **bad)
 
 
 _MULTISCALE_BASE = {
