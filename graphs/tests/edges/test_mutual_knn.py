@@ -13,7 +13,9 @@ import torch
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.edges import KNNEdges, MutualKNNEdges, ReversedKNNEdges
-from anemoi.graphs.utils import DISABLE_PYG_LIB_ENV_VAR
+from anemoi.graphs.utils import DISABLE_PYG_LIB_ENV_VAR, is_pyg_lib_available
+
+needs_pyg_lib = pytest.mark.skipif(not is_pyg_lib_available(), reason="pyg-lib is not installed")
 
 
 def _edge_set(edge_index: torch.Tensor) -> set:
@@ -99,12 +101,14 @@ def test_mutual_knn_masking(graph_with_nodes):
     assert mask2[edge_index[1].cpu()].all()
 
 
-def test_mutual_knn_sklearn_fallback(graph_with_nodes):
+@needs_pyg_lib
+def test_mutual_knn_sklearn_fallback(graph_with_nodes, monkeypatch):
     """The scikit-learn fallback yields the same mutual edges as the PyG path."""
     nodes = graph_with_nodes["test_nodes"]
     builder = MutualKNNEdges("test_nodes", "test_nodes", 3)
     primary_edges = builder.compute_edge_index(nodes, nodes)
 
+    monkeypatch.setenv(DISABLE_PYG_LIB_ENV_VAR, "1")
     fallback_edges = builder.compute_edge_index(nodes, nodes)
 
     assert _edge_set(primary_edges) == _edge_set(fallback_edges)
@@ -149,16 +153,37 @@ def test_mutual_equals_intersection_heterogeneous(graph_with_two_node_sets):
     assert _edge_set(mutual) == _edge_set(forward) & _edge_set(reversed_)
 
 
-def test_mutual_knn_sklearn_fallback_heterogeneous(graph_with_two_node_sets):
+@needs_pyg_lib
+def test_mutual_knn_sklearn_fallback_heterogeneous(graph_with_two_node_sets, monkeypatch):
     """The scikit-learn fallback agrees with the PyG path for distinct node sets and asymmetric k."""
     k_fwd, k_rev = 3, 2
     src = graph_with_two_node_sets["src_nodes"]
     tgt = graph_with_two_node_sets["tgt_nodes"]
     builder = MutualKNNEdges("src_nodes", "tgt_nodes", k_fwd, reversed_num_nearest_neighbours=k_rev)
     primary = builder.compute_edge_index(src, tgt)
+
+    monkeypatch.setenv(DISABLE_PYG_LIB_ENV_VAR, "1")
     fallback = builder.compute_edge_index(src, tgt)
 
     assert _edge_set(primary) == _edge_set(fallback)
+
+
+@needs_pyg_lib
+@pytest.mark.parametrize("reversed_search", [False, True])
+def test_mutual_knn_edge_order_agrees_with_the_sklearn_fallback(graph_with_two_node_sets, reversed_search):
+    """pyg-lib and scikit-learn give the same edges, with the search run from either node set."""
+    pyg_builder = MutualKNNEdges("src_nodes", "tgt_nodes", 3, reversed_num_nearest_neighbours=2)
+    sklearn_builder = MutualKNNEdges("src_nodes", "tgt_nodes", 3, reversed_num_nearest_neighbours=2, backend="sklearn")
+    pyg_builder.reversed_search = reversed_search
+    sklearn_builder.reversed_search = reversed_search
+    src, tgt = pyg_builder.get_cartesian_node_coordinates(
+        graph_with_two_node_sets["src_nodes"], graph_with_two_node_sets["tgt_nodes"]
+    )
+
+    primary = pyg_builder.compute_edge_index_from_coords(src, tgt)
+    fallback = sklearn_builder.compute_edge_index_from_coords(src, tgt)
+
+    assert _edge_set(primary.cpu()) == _edge_set(fallback.cpu())
 
 
 def test_schema_validates_mutual_knn():

@@ -7,17 +7,33 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from __future__ import annotations
+
 import math
+from typing import TYPE_CHECKING
 
 import torch
 
+if TYPE_CHECKING:
+    from anemoi.models.layers.graph_provider import ProjectionGraphProvider
+
 
 class SparseProjector(torch.nn.Module):
-    """Applies a sparse projection matrix to input tensors.
+    """Applies the projection of a :class:`ProjectionGraphProvider`.
 
-    The projection matrix is provided by the GraphProvider in CSR format.
+    The provider's backend picks the implementation:
 
-    Stateless: the matrix is passed to :meth:`forward`, not stored.
+    - ``"torch"``: CSR matrix and ``torch.sparse.mm``, on any device.
+    - ``"triton"``: padded table and the kernels in :mod:`anemoi.models.triton.sparse_projection`.
+      Uses less memory. The forward kernel adds up each output in a fixed order, so it gives the
+      same result on every run. The backward pass uses atomic adds, so gradients can differ in the
+      last bits between runs, also with deterministic algorithms switched on.
+
+    With deterministic algorithms switched on (``torch.use_deterministic_algorithms``), the torch
+    backend multiplies with a dense copy of the matrix, as ``torch.sparse.mm`` has no deterministic
+    implementation. Its results and gradients then repeat exactly.
+
+    The provider is passed to :meth:`forward`; the projector holds no state.
     """
 
     def __init__(self, autocast: bool = False, num_chunks: int = 1) -> None:
@@ -26,9 +42,9 @@ class SparseProjector(torch.nn.Module):
         Parameters
         ----------
         autocast : bool
-            Use automatic mixed precision
+            Use autocast for the torch backend's sparse matmul.
         num_chunks : int
-            Default number of chunks to project with sparse matmul.
+            Default number of chunks for the leading dimensions.
         """
         super().__init__()
         self.autocast = autocast
@@ -37,21 +53,25 @@ class SparseProjector(torch.nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        projection_matrix: torch.Tensor,
+        provider: ProjectionGraphProvider,
         num_chunks: int | None = None,
+        matrix_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
-        """Apply sparse projection.
+        """Apply the projection.
 
         Parameters
         ----------
         x : torch.Tensor
             Input tensor with shape ``[..., input_nodes, channels]``.
-        projection_matrix : torch.Tensor
-            Sparse projection matrix (assumed to be on the correct device)
+        provider : ProjectionGraphProvider
+            The projection, with ``input_nodes`` columns.
         num_chunks : int, optional
-            Number of chunks to project with sparse matmul. ``1``
-            projects all in one matmul. Defaults to the value configured
+            Number of chunks to project the leading dimensions in. ``1``
+            projects all at once. Defaults to the value configured
             when constructing the projector.
+        matrix_dtype : torch.dtype, optional
+            Dtype to cast the matrix to for this call; the provider keeps its own copy unchanged.
+            The triton kernels always use float32 weights.
 
         Returns
         -------
@@ -59,50 +79,62 @@ class SparseProjector(torch.nn.Module):
             Projected tensor
         """
         num_chunks = self.num_chunks if num_chunks is None else num_chunks
+        num_targets, num_sources = provider.shape
+        if x.shape[-2] != num_sources:
+            raise ValueError(
+                f"The projection reads {num_sources} source nodes, but the input has {x.shape[-2]} "
+                f"(shape {tuple(x.shape)})."
+            )
+
+        if provider.backend == "triton":
+            from anemoi.models.triton.sparse_projection import project_triton
+
+            neighbours, weights, row_lengths = provider.get_table(device=x.device)
+
+            def project(flat: torch.Tensor) -> torch.Tensor:
+                return project_triton(flat, neighbours, weights, row_lengths)
+
+        else:
+            matrix = provider.get_edges(device=x.device)
+            if matrix_dtype is not None:
+                matrix = matrix.to(dtype=matrix_dtype)
+            if torch.are_deterministic_algorithms_enabled():
+                # The sparse matmul in torch has no deterministic implementation.
+                # When determinism is necessary, use a dense matmul. Make the matrix dense
+                # one time here, not one time for each chunk.
+                # See https://github.com/pytorch/pytorch/issues/202030
+                matrix = matrix.to_dense()
+
+            def project(flat: torch.Tensor) -> torch.Tensor:
+                return self._project_flattened(flat, matrix)
+
         input_shape = x.shape
         # Explicit sizes keep the reshapes valid when a dimension is empty, for example on a
         # rank that holds no variables after the variables are shared out across ranks.
         x = x.reshape(math.prod(input_shape[:-2]), *input_shape[-2:])
 
-        if torch.are_deterministic_algorithms_enabled() and projection_matrix.layout != torch.strided:
-            # The sparse matmul in torch has no deterministic implementation.
-            # When determinism is necessary, use a dense matmul. Make the matrix dense
-            # one time here, not one time for each chunk.
-            # See https://github.com/pytorch/pytorch/issues/202030
-            projection_matrix = projection_matrix.to_dense()
-
         try:
             if num_chunks == 1:
-                out = self._project_flattened(x, projection_matrix)
+                out = project(x)
             else:
-                out = torch.cat(
-                    [self._project_flattened(chunk, projection_matrix) for chunk in torch.chunk(x, num_chunks, dim=0)],
-                    dim=0,
-                )
+                out = torch.cat([project(chunk) for chunk in torch.chunk(x, num_chunks, dim=0)], dim=0)
         except torch.cuda.OutOfMemoryError as e:
             raise torch.cuda.OutOfMemoryError(
                 f"Out of memory during sparse projection. Consider doubling the number of chunks (currently {num_chunks}). This will reduce memory usage at the cost of additional kernel launches, which can increase runtime. Original error: {e}"
             ) from e
 
-        return out.reshape(*input_shape[:-2], *out.shape[-2:])
+        return out.reshape(*input_shape[:-2], num_targets, input_shape[-1])
 
     def _project_flattened(self, x: torch.Tensor, projection_matrix: torch.Tensor) -> torch.Tensor:
-        """Project an input whose leading dimensions have already been flattened.
+        """Torch backend: project ``[flat_batch, input_nodes, channels]`` with ``projection_matrix``.
 
-        Expected x shape: [flat_batch, input_nodes, channels]
-        projection_matrix shape: [output_nodes, input_nodes]
+        The matrix is a CSR matrix, or a dense one in deterministic mode.
         """
-        batch_size = x.shape[0]
-        input_nodes = x.shape[1]
-        trailing_shape = x.shape[2:]
-
-        # [B, N, ...] -> [B, N, C]
-        channels = math.prod(trailing_shape)
-        x_flat = x.reshape(batch_size, input_nodes, channels)
+        batch_size, input_nodes, channels = x.shape
 
         # Move batch/features into the dense RHS columns:
         # [B, N, C] -> [N, B, C] -> [N, B*C]
-        x_rhs = x_flat.permute(1, 0, 2).reshape(input_nodes, batch_size * channels)
+        x_rhs = x.permute(1, 0, 2).reshape(input_nodes, batch_size * channels)
 
         with torch.amp.autocast(device_type=x.device.type, enabled=self.autocast):
             # One matmul instead of B matmuls: [M, N] @ [N, B*C] -> [M, B*C]
@@ -112,6 +144,5 @@ class SparseProjector(torch.nn.Module):
 
         output_nodes = out.shape[0]
 
-        # [M, B*C] -> [M, B, C] -> [B, M, C] -> [B, M, ...]
-        out = out.reshape(output_nodes, batch_size, channels).permute(1, 0, 2)
-        return out.reshape(batch_size, output_nodes, *trailing_shape)
+        # [M, B*C] -> [M, B, C] -> [B, M, C]
+        return out.reshape(output_nodes, batch_size, channels).permute(1, 0, 2)

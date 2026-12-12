@@ -7,11 +7,10 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Helpers for building small projection subgraphs from compact configs.
+"""Helpers for building projection subgraphs and neighbour tables from compact configs.
 
-These are used by model/loss components (TruncatedConnection,
-MultiscaleLossWrapper) that own their own subgraphs rather than relying on
-projection edges merged into the main graph.
+TruncatedConnection uses these helpers to build its projection subgraphs.
+MultiscaleLossWrapper uses them to build its neighbour table.
 """
 
 from __future__ import annotations
@@ -20,12 +19,17 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+import torch
 from omegaconf import OmegaConf
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.projection_helpers import DEFAULT_EDGE_WEIGHT_ATTRIBUTE, DEFAULT_GAUSSIAN_NORM
 
 LOGGER = logging.getLogger(__name__)
+
+# Nodes per KNN search in build_neighbour_table. A block of 2**20 nodes with K=128 needs a few GB;
+# the blocks are kept large because tree-based searches rebuild their tree per block.
+NEIGHBOUR_TABLE_BLOCK_SIZE = 2**20
 
 
 def _knn_edge_cfg(
@@ -53,36 +57,61 @@ def _knn_edge_cfg(
     }
 
 
-def _expand_smoother_config(cfg: dict | Any) -> dict[str, dict]:
-    """Return an explicit ``{name: spec}`` smoothers dict from cfg.
+def build_neighbour_table(
+    graph_data: HeteroData,
+    data_node_name: str,
+    num_nearest_neighbours: int,
+    block_size: int = NEIGHBOUR_TABLE_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Table of the K nearest data nodes of every data node, the node itself included.
 
-    Accepts either an already-explicit ``smoothers`` mapping or a compact
-    geometric-progression spec (``num_scales``, ``base_num_nearest_neighbours``,
-    ``base_sigma``, …).
+    Runs the :class:`~anemoi.graphs.edges.KNNEdges` search block by block on the CPU
+    to fill an ``(N, K)`` table. The table holds the same neighbours as the edges
+    ``KNNEdges`` builds on the CPU. On a GPU, ``KNNEdges`` may pick other nodes among those at exactly
+    the same distance as the K-th neighbour.
+
+    Parameters
+    ----------
+    graph_data:
+        Main graph; data-node coordinates are read from here.
+    data_node_name:
+        Node type in *graph_data* that holds the data-grid coordinates.
+    num_nearest_neighbours:
+        Neighbours per node, the node itself included.
+    block_size:
+        Nodes per search.
+
+    Returns
+    -------
+    torch.Tensor
+        ``int32`` table of shape ``(num_nodes, num_nearest_neighbours)``.
     """
-    if OmegaConf.is_config(cfg):
-        cfg = OmegaConf.to_container(cfg, resolve=True)
+    from anemoi.graphs.edges import KNNEdges
 
-    smoothers = cfg.get("smoothers")
-    if smoothers:
-        return dict(smoothers)
+    builder = KNNEdges(data_node_name, data_node_name, num_nearest_neighbours)
+    nodes = graph_data[data_node_name]
+    coords, _ = builder.get_cartesian_node_coordinates(nodes, nodes)
+    # The search runs on the CPU, where pyg-lib uses a tree and checks only nearby nodes; on a GPU it
+    # compares every pair of nodes, which takes over half an hour on an O1280 grid. The table itself
+    # goes to the builder's device.
+    coords = coords.cpu()
 
-    num_scales = cfg.get("num_scales")
-    if num_scales is None:
-        return {}
-
-    base_neighbours = cfg["base_num_nearest_neighbours"]
-    base_sigma = cfg["base_sigma"]
-    scale_factor = cfg.get("scale_factor", 2)
-
-    smoothers = {}
-    for i in range(num_scales):
-        factor = scale_factor**i
-        smoothers[f"smooth_{factor}x"] = {
-            "num_nearest_neighbours": base_neighbours * factor,
-            "sigma": round(base_sigma * factor, 5),
-        }
-    return smoothers
+    num_nodes = coords.shape[0]
+    table = torch.empty(num_nodes, num_nearest_neighbours, dtype=torch.int32, device=builder.device)
+    for start in range(0, num_nodes, block_size):
+        block = coords[start : start + block_size]
+        sources, targets = builder.compute_edge_index_from_coords(coords, block)
+        counts = torch.bincount(targets, minlength=block.shape[0])
+        if not bool((counts == num_nearest_neighbours).all()):
+            raise ValueError(
+                f"Every node of '{data_node_name}' needs exactly {num_nearest_neighbours} neighbours, "
+                f"found between {int(counts.min())} and {int(counts.max())}."
+            )
+        # Group the edges by target node if the search did not.
+        if not bool((targets[1:] >= targets[:-1]).all()):
+            sources = sources[torch.argsort(targets, stable=True)]
+        table[start : start + block.shape[0]] = sources.reshape(-1, num_nearest_neighbours).to(table.device)
+    return table
 
 
 def build_node_to_node_projection_subgraph(
@@ -205,58 +234,5 @@ def build_truncation_subgraph(
             ],
         }
     )
-    GraphCreator.initialize_from_config(config).update_graph(subgraph)
-    return subgraph
-
-
-def build_smoother_subgraph(
-    graph_data: HeteroData,
-    data_node_name: str,
-    smoother_config: Mapping | Any,
-) -> HeteroData:
-    """Build a ``HeteroData`` with self-loop smoother edges over data nodes.
-
-    Creates a fresh subgraph that shares data-node coordinates by reference
-    (no copy/clone) with *graph_data* and adds KNN self-loop edges.
-    Edge name is ``(data_node_name, "to", data_node_name)``.
-
-    Parameters
-    ----------
-    graph_data:
-        Main graph; data-node coordinates are read from here by reference.
-    data_node_name:
-        Node type in *graph_data* that holds the data-grid coordinates.
-    smoother_config:
-        Single-smoother mapping with keys: ``num_nearest_neighbours`` and
-        ``sigma``. Edge weights use ``gauss_weight`` with ``l1``-normalised
-        Gaussian distances.
-
-    Returns
-    -------
-    HeteroData
-        Subgraph with self-loop KNN smoother edges over *data_node_name*.
-    """
-    from anemoi.graphs.create import GraphCreator
-
-    if OmegaConf.is_config(smoother_config):
-        smoother_config = OmegaConf.to_container(smoother_config, resolve=True)
-
-    num_nearest_neighbours = smoother_config["num_nearest_neighbours"]
-    sigma = smoother_config["sigma"]
-
-    subgraph = HeteroData()
-    # Share tensors by reference — no copy of the underlying coordinate data.
-    subgraph[data_node_name].x = graph_data[data_node_name].x
-    subgraph[data_node_name].num_nodes = graph_data[data_node_name].num_nodes
-
-    config = OmegaConf.create(
-        {
-            "nodes": {},
-            "edges": [
-                _knn_edge_cfg(data_node_name, data_node_name, num_nearest_neighbours, sigma),
-            ],
-        }
-    )
-
     GraphCreator.initialize_from_config(config).update_graph(subgraph)
     return subgraph

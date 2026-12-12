@@ -201,6 +201,9 @@ control this:
    of a ``CombinedLoss`` and the ``per_scale_loss`` of a
    ``MultiscaleLossWrapper``.
 
+-  ``checkpoint_scales: True`` on a ``MultiscaleLossWrapper`` recomputes
+   each scale on its own, the smoothing included.
+
 .. code:: yaml
 
    training:
@@ -212,22 +215,31 @@ control this:
            losses:
              - _target_: anemoi.training.losses.MultiscaleLossWrapper
                # ... scales and weights
+               checkpoint_scales: True
                per_scale_loss:
                  _target_: anemoi.training.losses.CRPS
-                 gradient_checkpointing: True
              - _target_: anemoi.training.losses.EnergyScoreLoss
                gradient_checkpointing: True
 
-Which combination keeps the least in memory depends on the losses, their
-sizes and the rollout, and is hard to predict. Try a few combinations
-and measure the peak memory, for example with the `memory profiler`_.
-Good starting points:
+Several options exist for activation checkpointing in the loss. Each
+one saves memory at the cost of extra compute time, and how much of
+each depends on the losses, their sizes, the grid and the rollout. Some
+tuning may be needed to find the combination that works best for a
+given problem, in terms of both speed and memory. Try a few
+combinations and measure the time per step and the peak memory, for
+example with the `memory profiler`_. Good starting points:
 
 -  The top-level setting alone does not lower the peak of a single
    step. It helps with rollout, where it stops the intermediate results
    of every step's loss from piling up.
 
--  For a multiscale loss, set it on ``per_scale_loss``.
+-  For a multiscale loss, ``checkpoint_scales: True`` recomputes the
+   smoothing as well and can save the most memory, at the largest cost
+   in time. Turning on both ``checkpoint_scales`` and
+   ``gradient_checkpointing`` on ``per_scale_loss`` is not recommended:
+   the checkpoint on ``per_scale_loss`` keeps the smoothed fields of
+   every scale in memory, which undoes most of what
+   ``checkpoint_scales`` saves.
 
 -  With the top-level setting on, recompute either every sub-loss or
    none.

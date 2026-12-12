@@ -7,11 +7,14 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from pathlib import Path
+
 import pytest
 import torch
+from scipy.sparse import csr_matrix, save_npz
 from torch_geometric.data import HeteroData
 
-from anemoi.models.layers.ensemble import NoiseConditioning
+from anemoi.models.layers.ensemble import NoiseConditioning, NoiseInjector
 
 
 def _build_noise_graph(
@@ -42,6 +45,7 @@ def test_noise_conditioning_graph_projection_shape() -> None:
         edge_weight_attribute="gauss_weight",
         row_normalize_noise_matrix=False,
         graph_data=graph,
+        sparse_projector_backend="torch",
     )
 
     batch_size = 2
@@ -134,6 +138,7 @@ def test_noise_conditioning_with_a_noise_graph_projects_one_randn_field() -> Non
         noise_edges_name=noise_edges_name,
         edge_weight_attribute="gauss_weight",
         graph_data=graph,
+        sparse_projector_backend="torch",
     )
     seen = _capture_mlp_input(injector)
     batch_size, ensemble_size, hidden_nodes = 2, 3, graph[noise_edges_name[2]].num_nodes
@@ -149,6 +154,44 @@ def test_noise_conditioning_with_a_noise_graph_projects_one_randn_field() -> Non
     )
     torch.manual_seed(0)
     drawn = torch.randn(batch_size, ensemble_size, noise_nodes, 2).reshape(batch_size * ensemble_size, noise_nodes, 2)
-    projected = injector._sparse_projector(drawn, injector.noise_graph_provider.get_edges(device=drawn.device))
+    projected = injector._sparse_projector(drawn, injector.noise_graph_provider)
 
     torch.testing.assert_close(seen[0], projected.reshape(-1, 2), rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("backend", ["triton", "torch"])
+def test_noise_conditioning_passes_its_backend_to_the_projection(backend: str) -> None:
+    graph, noise_edges_name = _build_noise_graph()
+    injector = NoiseConditioning(
+        noise_std=1,
+        noise_channels_dim=2,
+        noise_mlp_hidden_dim=4,
+        layer_kernels={},
+        noise_edges_name=noise_edges_name,
+        edge_weight_attribute="gauss_weight",
+        row_normalize_noise_matrix=False,
+        graph_data=graph,
+        sparse_projector_backend=backend,
+    )
+
+    assert injector.noise_graph_provider.backend == backend
+
+
+@pytest.mark.parametrize("backend", ["triton", "torch"])
+def test_noise_injector_passes_the_sparse_projector_settings_on(tmp_path: Path, backend: str) -> None:
+    noise_matrix = tmp_path / "noise.npz"
+    save_npz(noise_matrix, csr_matrix([[0.3, 0.7], [0.3, 0.7], [0.3, 0.7], [0.3, 0.7]]))
+    # The ensemble model passes these settings to every noise injector it builds.
+    injector = NoiseInjector(
+        noise_std=1,
+        noise_channels_dim=2,
+        noise_mlp_hidden_dim=4,
+        num_channels=8,
+        layer_kernels={},
+        noise_matrix=str(noise_matrix),
+        sparse_projector_num_chunks=2,
+        sparse_projector_backend=backend,
+    )
+
+    assert injector._noise_conditioning.noise_graph_provider.backend == backend
+    assert injector._noise_conditioning._sparse_projector.num_chunks == 2
