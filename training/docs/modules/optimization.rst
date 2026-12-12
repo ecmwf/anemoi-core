@@ -17,7 +17,7 @@ parts:
 .. code:: text
 
    optimization/
-   ├── default.yaml          # top-level defaults list + lr + pl_lr_scheduler
+   ├── default.yaml          # top-level defaults list + lr + parameter_groups + pl_lr_scheduler
    ├── optimizer/
    │   ├── adamw.yaml        # default optimizer
    │   ├── ademamix.yaml     # AdEMAMix preset
@@ -83,6 +83,95 @@ Or inline in a training config override:
          _target_: torch.optim.AdamW
          betas: [0.9, 0.95]
          weight_decay: 0.1
+
+******************
+ Parameter Groups
+******************
+
+``optimization.parameter_groups`` gives parts of the model their own
+optimizer options. It is a list of rules, empty by default:
+
+.. code:: yaml
+
+   training:
+     optimization:
+       parameter_groups:
+         - name: no_decay
+           ndim: [0, 1]        # normalisation weights and biases
+           weight_decay: 0.0
+         - name: encoder
+           match: ["model.model.encoder.*"]
+           lr_scale: 0.1
+
+A rule selects parameters with ``match``, a list of name patterns with
+the wildcards of :py:mod:`fnmatch`, and with ``ndim``, a list of numbers
+of dimensions. With both, both must hold. The names are those of
+``LightningModule.named_parameters()``, so they start with
+``model.model.`` like the paths of the freezing stage.
+
+``lr_scale`` is a factor on the learning rate of the run. Any other key
+is an option of the optimizer, and PyTorch ignores an option that the
+optimizer does not have, so check the parameter groups in the log.
+
+Every matching rule applies, in the order of the list, and a later rule
+overrides the keys of an earlier one. In the example, the biases of the
+encoder get both ``weight_decay: 0.0`` and ``lr_scale: 0.1``. Parameters
+that match the same rules form one group, named after them
+(``no_decay+encoder``); the others form the group ``default``. The
+learning rate monitor logs one series per group.
+
+A rule that matches no parameter is an error. Frozen parameters are left
+out, so a rule that matches only frozen parameters has no effect.
+
+The learning rate schedulers keep the ratio between the groups, but
+``lr_min`` (``eta_min`` in PyTorch) is one absolute value for all of
+them: every group ends at this value, also one that started below it.
+
+Several Optimizers
+==================
+
+``CompositeOptimizer`` uses different optimizers for different groups.
+The ``optimizer`` key of a rule names one of them, and the other
+parameters use ``default``. This example uses Muon (PyTorch 2.9 or
+later) for the matrices of the processor, and AdamW for the rest:
+
+.. code:: yaml
+
+   training:
+     optimization:
+       optimizer:
+         _target_: anemoi.training.optimizers.CompositeOptimizer
+         default: adamw
+         optimizers:
+           adamw:
+             _target_: torch.optim.AdamW
+             _partial_: true
+             betas: [0.9, 0.95]
+           muon:
+             _target_: torch.optim.Muon
+             _partial_: true
+       parameter_groups:
+         - name: processor
+           match: ["model.model.processor.*"]
+           ndim: [2]           # Muon only takes matrices
+           optimizer: muon
+           lr_scale: 10        # to be tuned, Muon needs another rate than AdamW
+
+The learning rate of every optimizer comes from ``optimization.lr`` and
+``lr_scale``, not from an ``lr`` in its own config.
+``ZeroRedundancyOptimizer`` works with ``parameter_groups``, but not
+inside ``CompositeOptimizer``.
+
+Changing the Groups of a Run
+============================
+
+A warm start restores the optimizer state, which belongs to the
+parameter groups of the checkpoint. It stops with an error if the groups
+hold other parameters or use another entry of ``optimizers``, for
+example after a change of ``parameter_groups`` or of the frozen
+parameters. Load only the weights to change them. If the groups hold the
+same parameters, their options, such as ``lr_scale`` and
+``weight_decay``, come from the checkpoint and not from the config.
 
 **************************
  Learning Rate Schedulers
@@ -217,6 +306,10 @@ Or inline:
 **************************
  Implementation Reference
 **************************
+
+.. autoclass:: anemoi.training.optimizers.CompositeOptimizer
+   :no-undoc-members:
+   :show-inheritance:
 
 .. automodule:: anemoi.training.optimizers.AdEMAMix
    :members:
