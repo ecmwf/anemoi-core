@@ -92,7 +92,8 @@ _COMPOSITE_CFG = {
     "optimizers": {
         "adam": {"_target_": "torch.optim.Adam", "_partial_": True, "betas": [0.9, 0.95]},
         "sgd": {"_target_": "torch.optim.SGD", "_partial_": True, "momentum": 0.9},
-        "unused": {"_target_": "torch.optim.Adagrad", "_partial_": True},
+        "adagrad": {"_target_": "torch.optim.Adagrad", "_partial_": True},
+        "unused": {"_target_": "torch.optim.RMSprop", "_partial_": True},
     },
 }
 
@@ -113,19 +114,24 @@ def _configure(module: BaseTrainingModule, optimizer: dict, groups: list[dict]) 
 
 
 def _train(net: torch.nn.Module, optimizer: torch.optim.Optimizer, scheduler: CosineLRScheduler, steps: range) -> None:
-    for step in steps:
+    def closure() -> torch.Tensor:
         optimizer.zero_grad()
-        net["dec"](net["norm"](net["enc"](torch.arange(6.0).reshape(2, 3)))).square().sum().backward()
-        optimizer.step()
+        loss = net["dec"](net["norm"](net["enc"](torch.arange(6.0).reshape(2, 3)))).square().sum()
+        loss.backward()
+        return loss
+
+    for step in steps:
+        assert optimizer.step(closure) > 0
         scheduler.step_update(step + 1)
 
 
-def test_parameter_groups(mocked_module: BaseTrainingModule) -> None:
+def test_parameter_groups(mocked_module: BaseTrainingModule, caplog: pytest.LogCaptureFixture) -> None:
     """All matching rules apply in order, frozen parameters are left out and a useless rule is an error."""
     rules = [
         {"name": "encoder", "match": ["enc.*"], "lr_scale": 0.1, "weight_decay": 0.3, "betas": [0.5, 0.6]},
         {"name": "vectors", "ndim": [1], "weight_decay": 0.0},
         {"name": "frozen", "match": ["dec.bias"]},
+        {"name": "norm", "match": ["norm.*"], "weight_deacy": 0.0},
     ]
     _, optimizer, _ = _configure(mocked_module, _ADAM_CFG, rules)
 
@@ -133,10 +139,12 @@ def test_parameter_groups(mocked_module: BaseTrainingModule) -> None:
     assert groups == {
         "encoder": (["enc.weight"], pytest.approx(1e-4), 0.3),
         "encoder+vectors": (["enc.bias"], pytest.approx(1e-4), 0.0),
-        "vectors": (["norm.weight", "norm.bias"], 1e-3, 0.0),
+        "vectors+norm": (["norm.weight", "norm.bias"], 1e-3, 0.0),
         "default": (["dec.weight"], 1e-3, 0.1),
     }
-    assert type(optimizer.param_groups[0]["betas"]) is list
+    assert all(type(group["betas"]) in (list, tuple) for group in optimizer.param_groups)
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings == ["Parameter group 'vectors+norm' sets ['weight_deacy'], which Adam may ignore."]
 
     for bad_rule, message in (
         ({"name": "typo", "match": ["encoder.*"]}, "matches no parameter"),
@@ -152,7 +160,7 @@ def test_composite_optimizer_resume(mocked_module: BaseTrainingModule) -> None:
     rules = [
         {"name": "encoder", "match": ["enc.weight"], "optimizer": "sgd", "lr_scale": 0.1},
         {"name": "norm", "match": ["norm.weight"]},
-        {"name": "decoder", "match": ["dec.*"], "optimizer": "sgd"},
+        {"name": "decoder", "match": ["dec.*"], "optimizer": "adagrad"},
     ]
     reference = _configure(mocked_module, _COMPOSITE_CFG, rules)
     _train(*reference, range(6))
@@ -167,9 +175,11 @@ def test_composite_optimizer_resume(mocked_module: BaseTrainingModule) -> None:
     assert {name: type(child) for name, child in optimizer.children.items()} == {
         "sgd": torch.optim.SGD,
         "adam": torch.optim.Adam,
+        "adagrad": torch.optim.Adagrad,
     }
-    assert [g["optimizer"] for g in optimizer.param_groups] == ["sgd", "adam", "sgd", "adam"]
-    assert "momentum_buffer" in optimizer.state[net["dec"].weight]
+    assert [g["optimizer"] for g in optimizer.param_groups] == ["sgd", "adam", "adagrad", "adam"]
+    assert "momentum_buffer" in optimizer.state[net["enc"].weight]
+    assert "sum" in optimizer.state[net["dec"].weight]
     assert "exp_avg" in optimizer.state[net["norm"].weight]
     for param, expected in zip(net.parameters(), reference[0].parameters(), strict=True):
         assert torch.equal(param, expected)

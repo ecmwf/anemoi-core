@@ -62,7 +62,7 @@ class CompositeOptimizer(Optimizer):
     def _share_with_children(self) -> None:
         for name, child in self.children.items():
             groups = [group for group in self.param_groups if group["optimizer"] == name]
-            child.__setstate__({"state": self.state, "param_groups": groups})
+            child.state, child.param_groups = self.state, groups
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:

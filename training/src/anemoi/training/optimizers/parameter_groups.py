@@ -36,6 +36,18 @@ def create_grouped_optimizer(module: torch.nn.Module, config: DictConfig, lr: fl
         )
         raise ValueError(msg)
 
+    for group in optimizer.param_groups:
+        child = optimizer.children[group["optimizer"]] if isinstance(optimizer, CompositeOptimizer) else optimizer
+        child = getattr(child, "optim", child)  # ZeroRedundancyOptimizer wraps the optimizer that has the options
+        known = {"params", "param_names", "name", "lr", "optimizer", *child.defaults}
+        if unknown := group.keys() - known:
+            LOGGER.warning(
+                "Parameter group '%s' sets %s, which %s may ignore.",
+                group["name"],
+                sorted(unknown),
+                type(child).__name__,
+            )
+
     optimizer.register_load_state_dict_pre_hook(_check_same_groups)
     return optimizer
 
@@ -51,7 +63,7 @@ def build_parameter_groups(
     no rule form the group ``default``.
     """
     names = [rule.name for rule in rules]
-    if len({*names, "default"}) <= len(names):
+    if "default" in names or len(set(names)) < len(names):
         msg = f"The names of the parameter groups must be unique and not 'default', got {names}."
         raise ValueError(msg)
 
@@ -98,16 +110,18 @@ def _matches(rule: ParameterGroupSchema, name: str, param: torch.nn.Parameter) -
 
 def _check_same_groups(optimizer: torch.optim.Optimizer, state_dict: dict[str, Any]) -> None:
     """Refuse a state whose groups hold other parameters: torch only compares the sizes of the groups."""
-    saved = [group.get("param_names") for group in state_dict["param_groups"]]
+    saved = [group.get("param_names", []) for group in state_dict["param_groups"]]
     current = [group["param_names"] for group in optimizer.param_groups]
     if saved != current:
+        saved, current = _members(state_dict["param_groups"]), _members(optimizer.param_groups)
         msg = (
-            "The parameter groups of the checkpoint hold other parameters than those of the config: "
-            f"{_describe(state_dict['param_groups'])} instead of {_describe(optimizer.param_groups)}. To change "
-            "training.optimization.parameter_groups or the frozen parameters, load only the weights of the checkpoint."
+            "The parameter groups of the checkpoint hold other parameters than those of the config. "
+            f"Only in the checkpoint: {sorted(saved - current)[:3]}, only in the config: {sorted(current - saved)[:3]} "
+            "(first three of each). To change training.optimization.parameter_groups or the frozen parameters, "
+            "load only the weights of the checkpoint."
         )
         raise ValueError(msg)
 
 
-def _describe(groups: list[dict[str, Any]]) -> str:
-    return ", ".join(f"{group.get('name', 'unnamed')} ({len(group['params'])} tensors)" for group in groups)
+def _members(groups: list[dict[str, Any]]) -> set[str]:
+    return {f"{name} in {group['name']}" for group in groups for name in group.get("param_names", [])}
