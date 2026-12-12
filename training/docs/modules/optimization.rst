@@ -21,6 +21,7 @@ parts:
    ├── optimizer/
    │   ├── adamw.yaml        # default optimizer
    │   ├── ademamix.yaml     # AdEMAMix preset
+   │   ├── adamw_muon.yaml   # AdamW and Muon for different parameter groups
    │   └── zero.yaml         # ZeroRedundancyOptimizer preset
    └── lr_scheduler/
        └── cosine_scheduler.yaml  # default scheduler (timm CosineLRScheduler)
@@ -110,8 +111,8 @@ of dimensions. With both, both must hold. The names are those of
 ``model.model.`` like the paths of the freezing stage.
 
 ``lr_scale`` is a factor on the learning rate of the run. Any other key
-is an option of the optimizer, and PyTorch ignores an option that the
-optimizer does not have, so check the parameter groups in the log.
+is an option of the optimizer. PyTorch ignores an option that the
+optimizer does not have, so the log warns about it.
 
 Every matching rule applies, in the order of the list, and a later rule
 overrides the keys of an earlier one. In the example, the biases of the
@@ -132,30 +133,53 @@ Several Optimizers
 
 ``CompositeOptimizer`` uses different optimizers for different groups.
 The ``optimizer`` key of a rule names one of them, and the other
-parameters use ``default``. This example uses Muon (PyTorch 2.9 or
-later) for the matrices of the processor, and AdamW for the rest:
+parameters use ``default``. The ``adamw_muon`` preset holds AdamW and
+Muon (PyTorch 2.9 or later):
 
 .. code:: yaml
 
+   # optimization/optimizer/adamw_muon.yaml
+   _target_: anemoi.training.optimizers.CompositeOptimizer
+   default: adamw
+   optimizers:
+     adamw:
+       _target_: torch.optim.AdamW
+       _partial_: true
+       betas: [0.9, 0.95]
+     muon:
+       _target_: torch.optim.Muon
+       _partial_: true
+
+This config uses Muon for the matrices of the processor, and AdamW for
+the rest:
+
+.. code:: yaml
+
+   defaults:
+     # ... the other entries of the config
+     - override /training/optimization/optimizer: adamw_muon
+     - _self_
+
    training:
      optimization:
-       optimizer:
-         _target_: anemoi.training.optimizers.CompositeOptimizer
-         default: adamw
-         optimizers:
-           adamw:
-             _target_: torch.optim.AdamW
-             _partial_: true
-             betas: [0.9, 0.95]
-           muon:
-             _target_: torch.optim.Muon
-             _partial_: true
        parameter_groups:
          - name: processor
            match: ["model.model.processor.*"]
            ndim: [2]           # Muon only takes matrices
            optimizer: muon
            lr_scale: 10        # to be tuned, Muon needs another rate than AdamW
+
+For other optimizers, write a preset of your own and select it in the
+same way. A block under ``training.optimization.optimizer`` does not
+replace the selected preset but is merged into it, so keys such as
+``betas`` stay and ``CompositeOptimizer`` refuses them. The transport
+configs set the optimizer themselves, after the preset. There, set the
+whole block and remove their keys on the command line, for example with
+``~training.optimization.optimizer.weight_decay``.
+
+Options that no rule sets come from the entry in ``optimizers`` or from
+the defaults of that optimizer: the default ``weight_decay`` is 0.01 for
+AdamW and 0.1 for Muon.
 
 The learning rate of every optimizer comes from ``optimization.lr`` and
 ``lr_scale``, not from an ``lr`` in its own config.
@@ -169,7 +193,9 @@ A warm start restores the optimizer state, which belongs to the
 parameter groups of the checkpoint. It stops with an error if the groups
 hold other parameters or use another entry of ``optimizers``, for
 example after a change of ``parameter_groups`` or of the frozen
-parameters. Load only the weights to change them. If the groups hold the
+parameters. Load only the weights to change them. The check compares the
+names of the parameters, so it also refuses a checkpoint after a change
+in the model code that renames them. If the groups hold the
 same parameters, their options, such as ``lr_scale`` and
 ``weight_decay``, come from the checkpoint and not from the config.
 
@@ -261,6 +287,11 @@ Optimizer Presets
 ``optimization/optimizer: zero``
    ``ZeroRedundancyOptimizer`` wrapping AdamW for memory-efficient
    distributed training. Parameters: ``betas``.
+
+``optimization/optimizer: adamw_muon``
+   ``CompositeOptimizer`` with AdamW for all parameters and Muon for the
+   parameter groups that ask for it. Parameters: ``optimizers``,
+   ``default``.
 
 LR Scheduler Presets
 ====================
