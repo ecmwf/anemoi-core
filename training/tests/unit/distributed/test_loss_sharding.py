@@ -29,6 +29,7 @@ from anemoi.training.losses import (
     GraphEdgeCRPSLoss,
     GraphEdgeEnergyScoreLoss,
     GraphEnergyScoreLoss,
+    GraphLaplacianSmoothnessLoss,
     GraphVariogramScoreLoss,
     MultiscaleLossWrapper,
 )
@@ -111,6 +112,11 @@ def _loss_builders(graph: HeteroData) -> dict[str, Callable[[bool], BaseLoss]]:
             ignore_nans=ignore_nans,
         ),
         "graph variogram": lambda ignore_nans: GraphVariogramScoreLoss(
+            loss_graph=LOSS_GRAPH,
+            graph_data=graph,
+            ignore_nans=ignore_nans,
+        ),
+        "graph Laplacian smoothness": lambda ignore_nans: GraphLaplacianSmoothnessLoss(
             loss_graph=LOSS_GRAPH,
             graph_data=graph,
             ignore_nans=ignore_nans,

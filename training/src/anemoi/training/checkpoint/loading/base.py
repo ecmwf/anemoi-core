@@ -184,6 +184,31 @@ class LoadingStrategy(PipelineStage):
             return
         context.checkpoint_data = apply_checkpoint_corrections(context.checkpoint_data, context.model)
 
+    @staticmethod
+    def _check_node_coordinates(context: CheckpointContext) -> None:
+        """Raise if the model's graph has its nodes in a different order from the checkpoint's graph.
+
+        A loading strategy builds the graph again from the config. If the new graph has the
+        same nodes in a different order, the trainable node and edge tensors load without
+        an error and the model is incorrect. See
+        :func:`~anemoi.training.utils.checkpoint.check_node_coordinates_match_checkpoint`.
+
+        Parameters
+        ----------
+        context : CheckpointContext
+            Pipeline context with ``checkpoint_data`` and ``model`` set.
+
+        Raises
+        ------
+        CheckpointIncompatibleError
+            If the node coordinates of one or more node sets are different.
+        """
+        from anemoi.training.utils.checkpoint import check_node_coordinates_match_checkpoint
+
+        if context.checkpoint_data is None or context.model is None:
+            return
+        check_node_coordinates_match_checkpoint(context.model, context.checkpoint_data)
+
     def _mark_weights_loaded(self, model: nn.Module) -> None:
         """Set ``model.weights_initialized = True``.
 

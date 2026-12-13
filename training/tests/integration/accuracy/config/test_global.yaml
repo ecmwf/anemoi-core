@@ -4,8 +4,8 @@ diagnostics:
     callbacks: []
   log:
     mlflow:
-      authentication: True
-      experiment_name: 'aifs-convergence'
+      authentication: False  # no authentication in CI, access token is set in the workflow
+      experiment_name: 'anemoi-core accuracy test'
       run_name: "accuracy test"
       enabled: True
       offline: False

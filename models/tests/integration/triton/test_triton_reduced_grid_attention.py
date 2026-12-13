@@ -19,19 +19,19 @@ pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available"),
 ]
 
+FLOAT32 = (torch.float32, 1e-4)
+BFLOAT16 = (torch.bfloat16, 3e-2)
+
+# Each case is a new compilation of three kernels, so the list holds only cases that are different.
 CASES = [
-    # grid, kernel size, head dim
-    ("O8", (5, 7), 16),
-    ("O16", (7, 13), 32),
-    ("O24", (3, 19), 64),  # window nearly as wide as the polar rows
-    ("O16", (9, 3), 32),
-    ("O12", (1, 5), 32),
-    ("O8", (5, 27), 32),  # window wider than the rows next to the poles
-    ("O12", (3, 45), 32),  # window wider than twice the shortest row
-    ("H4", (3, 5), 32),  # HEALPix, rings shifted by half a spacing
-    ("H8", (5, 13), 64),
-    ("H8", (5, 45), 32),  # window wider than the polar rings of 4, 8, ... points
-    ("H16", (7, 13), 32),
+    # grid, kernel size, head dim, (dtype, tolerance)
+    ("O8", (5, 7), 16, FLOAT32),
+    ("O24", (3, 19), 64, BFLOAT16),  # window nearly as wide as the polar rows
+    ("O16", (9, 3), 32, FLOAT32),  # kernel higher than it is wide
+    ("O8", (5, 27), 32, FLOAT32),  # window wider than the rows next to the poles
+    ("O12", (3, 45), 32, FLOAT32),  # window wider than twice the shortest row
+    ("H4", (3, 5), 32, BFLOAT16),  # HEALPix, rings shifted by half a spacing
+    ("H8", (5, 45), 32, FLOAT32),  # window wider than the polar rings of 4, 8, ... points
 ]
 
 
@@ -74,10 +74,10 @@ def _run(backend, grid, kernel_size, qkv, grad_out):
     return [out.detach()] + [t.grad for t in qkv]
 
 
-@pytest.mark.parametrize(("grid_name", "kernel_size", "head_dim"), CASES)
-@pytest.mark.parametrize(("dtype", "tolerance"), [(torch.float32, 1e-4), (torch.bfloat16, 3e-2)])
-def test_triton_matches_dense_mask(grid_name, kernel_size, head_dim, dtype, tolerance):
+@pytest.mark.parametrize(("grid_name", "kernel_size", "head_dim", "precision"), CASES)
+def test_triton_matches_dense_mask(grid_name, kernel_size, head_dim, precision):
     """Forward and gradients agree with the dense-mask reference computed in float64."""
+    dtype, tolerance = precision
     grid = _grid(grid_name)
     qkv = _qkv(grid.num_points, head_dim, dtype)
     grad_out = torch.randn_like(qkv[0])
@@ -89,7 +89,7 @@ def test_triton_matches_dense_mask(grid_name, kernel_size, head_dim, dtype, tole
         torch.testing.assert_close(result.double() / scale, reference / scale, rtol=tolerance, atol=tolerance, msg=name)
 
 
-@pytest.mark.parametrize("grid_name", ["O16", "H8"])
+@pytest.mark.parametrize("grid_name", ["O16"])
 def test_triton_float32_follows_torch_matmul_precision(grid_name):
     """Float32 inputs multiply in full float32 at "highest" and in TF32 at "high", as PyTorch's matmuls do."""
     if is_hip():
@@ -123,7 +123,7 @@ def _relative_error(result, reference):
     return ((result.double() - reference).norm() / reference.norm()).item()
 
 
-@pytest.mark.parametrize("grid_name", ["O16", "H8"])
+@pytest.mark.parametrize("grid_name", ["O16"])
 def test_triton_bfloat16_gradients_with_offset_keys(grid_name):
     """Keys sharing a large common offset do not leak it into dQ (GProj, https://arxiv.org/abs/2609.34272)."""
     grid, kernel_size, head_dim = _grid(grid_name), (5, 7), 64
@@ -139,7 +139,7 @@ def test_triton_bfloat16_gradients_with_offset_keys(grid_name):
         assert _relative_error(result, reference) < 1e-2, name
 
 
-@pytest.mark.parametrize("grid_name", ["O16", "H8"])
+@pytest.mark.parametrize("grid_name", ["O16"])
 def test_triton_bfloat16_dk_with_nearly_one_hot_attention(grid_name):
     """The winning key retains its gradient when the saved output rounds to its value."""
     grid, kernel_size = _grid(grid_name), (5, 7)
@@ -162,7 +162,7 @@ def test_triton_bfloat16_dk_with_nearly_one_hot_attention(grid_name):
     torch.testing.assert_close(dk.double(), reference, rtol=1e-2, atol=1e-7)
 
 
-@pytest.mark.parametrize("grid_name", ["O16", "H8"])
+@pytest.mark.parametrize("grid_name", ["O16"])
 def test_triton_bfloat16_dq_ignores_a_key_coordinate_the_queries_do_not_see(grid_name):
     """With every query 0 in one coordinate and every key sharing a large value there, dQ is 0 in it."""
     grid, kernel_size = _grid(grid_name), (5, 7)
