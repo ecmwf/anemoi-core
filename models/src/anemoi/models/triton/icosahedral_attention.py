@@ -39,6 +39,7 @@ from anemoi.models.triton.neighbourhood_common import (
     _rows_readable,
     _strides,
 )
+from anemoi.models.triton.utils import single_config_under_pytest
 
 # (TILE_I, TILE_J) shapes the autotuner chooses from; the kernels read their part of the packed tables.
 _TILE_SHAPES = ((4, 4), (2, 8), (4, 8), (8, 4), (8, 8))
@@ -51,6 +52,14 @@ def _configs() -> list[triton.Config]:
         for bi in (16, 32, 64)
         for s in (2, 3)
     ]
+
+
+def _test_configs(configs: list[triton.Config]) -> list[triton.Config]:
+    """All of ``configs``, or under pytest only the 4 x 8 tile with BLOCK_ITER 32.
+
+    test_triton_neighbourhood_kernel_variants.py runs each configuration on its own.
+    """
+    return single_config_under_pytest(configs, TILE_I=4, TILE_J=8, BLOCK_ITER=32)
 
 
 _AUTOTUNE_KEY = ["N", "RADIUS", "NUM_QUERIES", "NUM_KEYS", "HEAD_DIM", "DOT_PRECISION", "WIDE"]
@@ -303,7 +312,7 @@ def _near(rows_a, cols_a, rows_b, cols_b, RADIUS: tl.constexpr):
     return (tl.abs(di) <= RADIUS) & (tl.abs(dj) <= RADIUS) & (tl.abs(di + dj) <= RADIUS)
 
 
-@triton.autotune(configs=_configs(), key=_AUTOTUNE_KEY)
+@triton.autotune(configs=_test_configs(_configs()), key=_AUTOTUNE_KEY)
 @triton.jit
 def _ico_fwd(
     Q,
@@ -391,7 +400,7 @@ def _ico_fwd(
     tl.store(INV_L + bh * NUM_QUERIES + q_tok, inv_l, mask=q_valid)
 
 
-@triton.autotune(configs=_configs(), key=_AUTOTUNE_KEY)
+@triton.autotune(configs=_test_configs(_configs()), key=_AUTOTUNE_KEY)
 @triton.jit
 def _ico_bwd_dq(
     Q,
@@ -498,7 +507,7 @@ def _ico_bwd_dq(
     tl.store(DQ + o_offs, dq.to(DQ.dtype.element_ty), mask=q_valid[:, None])
 
 
-@triton.autotune(configs=_configs(), key=_AUTOTUNE_KEY)
+@triton.autotune(configs=_test_configs(_configs()), key=_AUTOTUNE_KEY)
 @triton.jit
 def _ico_bwd_dkdv(
     Q,

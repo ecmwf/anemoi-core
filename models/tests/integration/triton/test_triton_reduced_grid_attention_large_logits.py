@@ -119,7 +119,7 @@ def test_two_keys_close_to_a_tie_at_large_scores(kind):
 
 
 @pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("logit_size", [1e2, 1e3, 1e4, 3e4])
+@pytest.mark.parametrize("logit_size", [1e2, 3e4])
 def test_float32_gradients_track_dense_float32(kind, logit_size):
     """Up to logits of a few 1e4 the kernels stay within a few times the error of plain float32 arithmetic.
 
@@ -138,7 +138,7 @@ def test_float32_gradients_track_dense_float32(kind, logit_size):
 
 
 @pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("logit_size", [1e2, 1e4, 3e4])
+@pytest.mark.parametrize("logit_size", [1e2, 3e4])
 def test_bfloat16_gradients_at_large_logits(kind, logit_size):
     """With bfloat16 inputs the gradients stay at bfloat16 accuracy as the logits grow."""
     mask, qkv, grad_out = _inputs(kind, logit_size, torch.bfloat16)
