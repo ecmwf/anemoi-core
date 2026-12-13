@@ -13,8 +13,10 @@ import functools
 from collections import Counter
 from types import SimpleNamespace
 
+import pytest
 import torch
 
+from anemoi.models.preprocessing.structured_dropout import StructuredObsDropout
 from anemoi.training.train.methods.latent_da import LatentDATraining
 
 _TIMES = 4
@@ -84,3 +86,74 @@ def test_cold_start_time_is_skipped() -> None:
     torch.manual_seed(0)
     stub = _stub_with_task("random", skip_cold_start=True)
     assert set().union(*(pick(stub, [0, 1], steps) for _ in range(300))) == {1, 2, 3}
+
+
+def test_full_batch_target_scores_every_cell_in_output_columns() -> None:
+    """analysis_cells: all with no dropout: the target is the batch itself, in DATA_OUTPUT columns."""
+    batch = torch.randn(2, _TIMES, 1, 5, 4)
+    out_idx = torch.tensor([0, 2, 3])
+    stub = SimpleNamespace(_withheld={"data": (batch, None)}, analysis_times="last")
+    stub._loss_target_idx = lambda *_: out_idx
+    stub._analysis_target = functools.partial(LatentDATraining._analysis_target, stub)
+    target = stub._analysis_target("data", 1)
+    assert torch.equal(target, batch[:, 1:2].index_select(-1, out_idx))
+    assert LatentDATraining._select_analysis_times(stub, [0, 1]) == {1}
+
+
+class _FakeDropout(StructuredObsDropout):
+    """Withholds a fixed set of grid cells over the first ``multi_step`` times."""
+
+    def __init__(self) -> None:
+        torch.nn.Module.__init__(self)
+        self.multi_step = 2
+
+    def __call__(self, x: torch.Tensor, **_: object) -> torch.Tensor:
+        x[:, : self.multi_step, :, :2] = float("nan")
+        return x
+
+
+def _normalize(cells: str | None, with_dropout: bool) -> tuple[SimpleNamespace, torch.Tensor]:
+    """Run LatentDATraining._normalize_batch on a stub; returns the stub and the raw batch."""
+    latent_cfg = {"analysis_loss_weight": 0.2} | ({"analysis_cells": cells} if cells else {})
+    processors = {"dropout": _FakeDropout()} if with_dropout else {}
+    stub = SimpleNamespace(
+        training=True,
+        analysis_loss_weight=0.2,
+        analysis_cells=LatentDATraining.analysis_cells.fget(SimpleNamespace(_latent_training_config=latent_cfg)),
+        model=SimpleNamespace(pre_processors={"data": SimpleNamespace(processors=processors)}),
+    )
+    stub._loss_target_idx = lambda *_: torch.tensor([0, 2])
+    x = torch.randn(2, 3, 1, 5, 3)
+    x[0, :, 0, 4, 0] = float("nan")  # a cell with no observation
+    LatentDATraining._normalize_batch(stub, {"data": x.clone()})
+    return stub, x
+
+
+def test_withheld_mode_marks_only_dropped_observed_cells() -> None:
+    for cells in (None, "withheld"):  # the default is unchanged
+        stub, x = _normalize(cells, with_dropout=True)
+        clean, scored = stub._withheld["data"]
+        assert torch.equal(clean.nan_to_num(-9), x[:, :2][..., [0, 2]].nan_to_num(-9))
+        expected = torch.zeros_like(scored)
+        expected[:, :, :, :2] = True
+        assert torch.equal(scored, expected)
+
+
+def test_all_mode_with_dropout_marks_every_observed_cell() -> None:
+    stub, x = _normalize("all", with_dropout=True)
+    _, scored = stub._withheld["data"]
+    assert torch.equal(scored, ~torch.isnan(x[:, :2][..., [0, 2]]))
+
+
+def test_no_dropout_scores_nothing_unless_all() -> None:
+    stub, _ = _normalize("withheld", with_dropout=False)
+    assert stub._withheld == {}
+    stub, x = _normalize("all", with_dropout=False)
+    batch, scored = stub._withheld["data"]
+    assert scored is None
+    assert torch.equal(batch.nan_to_num(-9), x.nan_to_num(-9))
+
+
+def test_invalid_analysis_cells_raises() -> None:
+    with pytest.raises(ValueError, match="analysis_cells"):
+        LatentDATraining.analysis_cells.fget(SimpleNamespace(_latent_training_config={"analysis_cells": "some"}))

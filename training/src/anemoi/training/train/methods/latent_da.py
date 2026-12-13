@@ -35,6 +35,10 @@ with withheld cells: the same loss in expectation at a fraction of the decode co
 the candidates: its analysis is the learned ``init_state`` plus one local update, with no
 background, so withheld cells away from observations are unconstrained there and only add noise.
 The loss is averaged over the forecast steps, as in the data-space DA methods.
+``training.latent_da.analysis_cells`` (default ``withheld``) set to ``all`` scores the analysis on
+every observed cell instead: the pre-dropout targets when a dropout is configured, else the
+normalised batch itself (complete inputs such as ERA5, where nothing is withheld). It ties the
+analysis latent to the decoder's state space, so the decode of an analysis is a trained map.
 
 ``training.corrector`` must be unset: the model's satellite decoder heads replace it.
 """
@@ -84,6 +88,14 @@ class LatentDATraining(SingleTraining):
     def analysis_skip_cold_start(self) -> bool:
         return bool(self._latent_training_config.get("analysis_skip_cold_start", True))
 
+    @property
+    def analysis_cells(self) -> str:
+        mode = str(self._latent_training_config.get("analysis_cells", "withheld"))
+        if mode not in {"withheld", "all"}:
+            msg = f"training.latent_da.analysis_cells must be 'withheld' or 'all', got '{mode}'."
+            raise ValueError(msg)
+        return mode
+
     def _select_analysis_times(self, assimilated: list[int]) -> set[int]:
         """Assimilated batch times whose analysis is decoded and scored this step."""
         names = list(getattr(self, "_withheld", {}))
@@ -125,34 +137,44 @@ class LatentDATraining(SingleTraining):
     def _normalize_batch(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Run the pre-processors, keeping the pre-dropout targets and the dropout mask (training only).
 
-        Stores ``self._withheld[name] = (clean, dropped)`` for the first ``multi_step`` times
+        Stores ``self._withheld[name] = (clean, scored)`` for the first ``multi_step`` times
         in DATA_OUTPUT columns: ``clean`` is the normalised value before dropout (NaN where no
-        observation exists), ``dropped`` marks the cells the dropout removed.
+        observation exists), ``scored`` marks the cells the dropout removed (``analysis_cells:
+        withheld``) or every observed cell (``all``). With ``all`` and no dropout it stores
+        ``(x, None)``: the normalised batch in DATA_FULL columns, scored on every cell.
         """
         withheld = {}
+        active = self.training and self.analysis_loss_weight > 0
+        all_cells = self.analysis_cells == "all"
         for dataset_name in batch:
             x = batch[dataset_name]
             clean = None
             for processor in self.model.pre_processors[dataset_name].processors.values():
                 is_dropout = isinstance(processor, StructuredObsDropout)
-                if is_dropout and self.training and self.analysis_loss_weight > 0:
+                if is_dropout and active:
                     n_times = min(processor.multi_step, x.shape[1])
                     idx = self._loss_target_idx(dataset_name, x.device)
                     clean = x[:, :n_times].index_select(-1, idx).clone()
                 x = processor(x, in_place=True, inverse=False)
                 if clean is not None and is_dropout:
-                    after = x[:, : clean.shape[1]].index_select(-1, idx)
-                    withheld[dataset_name] = (clean, torch.isnan(after) & ~torch.isnan(clean))
+                    observed = ~torch.isnan(clean)
+                    if not all_cells:
+                        observed &= torch.isnan(x[:, : clean.shape[1]].index_select(-1, idx))
+                    withheld[dataset_name] = (clean, observed)
+            if active and all_cells and dataset_name not in withheld:
+                withheld[dataset_name] = (x, None)
             batch[dataset_name] = x
         self._withheld = withheld
         return batch
 
     def _analysis_target(self, dataset_name: str, t: int) -> torch.Tensor | None:
-        """DATA_OUTPUT target at batch time ``t`` with only the withheld cells kept, or None."""
+        """DATA_OUTPUT target at batch time ``t`` with only the scored cells kept, or None."""
         entry = getattr(self, "_withheld", {}).get(dataset_name)
         if entry is None:
             return None
         clean, dropped = entry
+        if dropped is None:  # full batch (analysis_cells: all, no dropout)
+            return clean[:, t : t + 1].index_select(-1, self._loss_target_idx(dataset_name, clean.device))
         if t >= clean.shape[1]:
             return None
         mask = dropped[:, t : t + 1]
