@@ -31,6 +31,7 @@ from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.layers.neighbourhood_attention import GridNeighbourhood
 from anemoi.models.layers.neighbourhood_attention import NeighbourhoodAttentionWrapper
 from anemoi.models.layers.neighbourhood_attention import NeighbourhoodBand
+from anemoi.models.layers.pickle_compat import fill_missing_attributes
 from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
 from anemoi.utils.config import DotDict
 
@@ -153,6 +154,11 @@ class MultiHeadSelfAttention(nn.Module):
         if self.qk_norm:
             self.q_norm = layer_kernels["QueryNorm"](self.head_dim)
             self.k_norm = layer_kernels["KeyNorm"](self.head_dim)
+
+    def __setstate__(self, state: dict) -> None:
+        super().__setstate__(state)
+        # Pickled before neighbourhood attention and spherical rotary embeddings existed.
+        fill_missing_attributes(self, neighbourhood=None, rotary=None)
 
     def set_attention_function(self):
         attn_funcs = {

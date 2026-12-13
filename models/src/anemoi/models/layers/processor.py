@@ -32,6 +32,7 @@ from anemoi.models.layers.mlp import MLPImplementation
 from anemoi.models.layers.neighbourhood_attention import NeighbourhoodBands
 from anemoi.models.layers.neighbourhood_attention import build_grid_neighbourhood
 from anemoi.models.layers.neighbourhood_attention import write_own_points
+from anemoi.models.layers.pickle_compat import fill_missing_attributes
 from anemoi.models.layers.spherical_rotary import build_spherical_rotary
 from anemoi.models.layers.utils import compute_mlp_hidden_dim
 from anemoi.models.layers.utils import load_layer_kernels
@@ -292,6 +293,12 @@ class TransformerProcessor(BaseProcessor):
             **kwargs,
         )
 
+        # Removed options: still accepted as false (existing configs set them), refused when on
+        # rather than silently ignored.
+        for removed in ("use_alibi_slopes", "use_rotary_embeddings"):
+            if kwargs.get(removed):
+                raise ValueError(f"{removed} is no longer supported; use rotary_embeddings for position embeddings.")
+
         grid_neighbourhood = build_grid_neighbourhood(attention_implementation, neighbourhood, node_coords)
         self.build_layers(
             TransformerProcessorBlock,
@@ -321,6 +328,10 @@ class TransformerProcessor(BaseProcessor):
                 self.bands = NeighbourhoodBands(grid_neighbourhood)
 
         self.offload_layers(cpu_offload)
+
+    def __setstate__(self, state: dict) -> None:
+        super().__setstate__(state)
+        fill_missing_attributes(self, bands=None)  # pickled before neighbourhood attention existed
 
     def forward(
         self,

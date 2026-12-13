@@ -42,6 +42,7 @@ from anemoi.models.layers.neighbourhood_attention import NeighbourhoodBand
 from anemoi.models.layers.neighbourhood_attention import NeighbourhoodBands
 from anemoi.models.layers.neighbourhood_attention import build_grid_neighbourhood
 from anemoi.models.layers.neighbourhood_attention import write_own_points
+from anemoi.models.layers.pickle_compat import fill_missing_attributes
 from anemoi.models.layers.spherical_rotary import build_spherical_rotary
 from anemoi.models.layers.utils import compute_mlp_hidden_dim
 from anemoi.models.layers.utils import load_layer_kernels
@@ -1387,6 +1388,10 @@ class TransformerBaseMapper(BaseMapper, ABC):
         self.offload_layers(cpu_offload)
 
         self.emb_nodes_dst = nn.Linear(self.in_channels_dst, self.hidden_dim)
+
+    def __setstate__(self, state: dict) -> None:
+        super().__setstate__(state)
+        fill_missing_attributes(self, bands=None)  # pickled before neighbourhood attention existed
 
     def mapper_forward(
         self,
