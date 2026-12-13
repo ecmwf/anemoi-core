@@ -62,6 +62,7 @@ def _build(
     update_processor: dict | None = None,
     graph: HeteroData | None = None,
     processor: dict | None = None,
+    variable_mask: bool = False,
 ) -> AnemoiLatentDAModel:
     block = {
         "trainable_size": 0,
@@ -82,7 +83,9 @@ def _build(
         "decoder": {"_target_": "anemoi.models.layers.mapper.GNNBackwardMapper", **block},
         "residual": {"_target_": "anemoi.models.layers.residual.SkipConnection", "step": -1},
         "bounding": [],
-        "input_groups": {"data": {"embed_dim": 4, "groups": {"obs": ["a", "b"], "sat": ["geom"]}}},
+        "input_groups": {
+            "data": {"embed_dim": 4, "variable_mask": variable_mask, "groups": {"obs": ["a", "b"], "sat": ["geom"]}}
+        },
         "latent_da": {
             "noise_std": noise_std,
             "checkpoint": ckpt if ckpt is not None else [],
@@ -376,3 +379,35 @@ def test_sliding_window_processor_gets_no_coordinates() -> None:
     )
     assert all(layer.attention.rotary is None for layer in model.processor.proc)
     assert model.processor.bands is None
+
+
+def test_variable_mask_reads_missing_from_nans() -> None:
+    """With variable_mask a NaN and an observed 0.0 assimilate differently; without, identically."""
+    for variable_mask in (False, True):
+        torch.manual_seed(3)
+        model = _build(variable_mask=variable_mask).eval()
+        torch.nn.init.normal_(model.update_mlp[-1].weight, std=0.1)
+        x_nan = _x(1)
+        x_nan["data"][..., :3, 0] = float("nan")  # obs a missing on cells 0-2
+        x_zero = {"data": torch.nan_to_num(x_nan["data"], nan=0.0)}
+        z_b = model.init_state(1)
+        same = torch.equal(model.assimilate(z_b, x_nan), model.assimilate(z_b, x_zero))
+        assert same != variable_mask
+
+
+def test_variable_mask_cycle_with_nans() -> None:
+    """init / assimilate / step / decode with NaNs in the input window and in a DA-cycle time."""
+    model = _build(variable_mask=True)
+    assert model.input_group_embeddings["data"].variable_mask
+    torch.nn.init.normal_(model.update_mlp[-1].weight, std=0.1)  # zero-init U passes no gradient upstream
+    xs = []
+    for _ in range(3):
+        x = _x()
+        x["data"][torch.rand(x["data"].shape) < 0.3] = float("nan")
+        xs.append(x)
+    z = model.assimilate(model.init_state(2), xs[0])
+    z = model.assimilate(model.step(z, xs[1]), xs[1])
+    y = model.decode(model.step(z, xs[2]), xs[2])["data"]
+    assert torch.isfinite(y).all()
+    y.sum().backward()
+    assert model.input_group_embeddings["data"].w1.grad.abs().sum() > 0

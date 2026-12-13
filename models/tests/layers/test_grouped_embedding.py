@@ -193,3 +193,96 @@ def test_checkpoint_matches_plain_forward_and_grads() -> None:
 def test_shared_columns_rejected() -> None:
     with pytest.raises(ValueError, match="shares columns"):
         GroupedInputEmbedding({"a": [0, 1], "b": [1, 2]}, {}, 1, 4)
+
+
+def _masked(n_step: int = 2, embed: int = 8, hidden: int = 6) -> GroupedInputEmbedding:
+    torch.manual_seed(0)
+    return GroupedInputEmbedding(_GROUPS, _PRESENCE, n_step, embed, hidden, use_checkpoint=False, variable_mask=True)
+
+
+def test_variable_mask_off_is_bit_identical_and_ignores_valid() -> None:
+    fused, ref = _pair()
+    x = _input()
+    valid = torch.rand(x.shape) > 0.5
+    assert fused.w1.shape[1] == 2 * (len(fused.columns) + fused.n_groups)
+    assert torch.equal(fused(x), fused(x, valid))
+    torch.testing.assert_close(fused(x), ref(x))
+
+
+def test_variable_mask_layout_and_init() -> None:
+    """Each group sees its own columns, the validity of its own presence columns and its own flag."""
+    emb = _masked()
+    n_cols, n_valid, n_groups = 8, 4, 3
+    step = n_cols + n_valid + n_groups
+    assert emb.w1.shape[1] == 2 * step
+    own_valid = {"conv": [0, 1], "amsua": [2, 3], "static": []}
+    for g, name in enumerate(emb.group_names):
+        rows = emb.w1_mask[g * emb.hidden_dim]
+        cols = emb.group_offsets[g].item(), emb.group_offsets[g + 1].item()
+        expected = []
+        for t in range(2):
+            expected += [t * step + c for c in range(*cols)]
+            expected += [t * step + n_cols + v for v in own_valid[name]]
+            expected += [t * step + n_cols + n_valid + g]
+        assert rows.nonzero().flatten().tolist() == sorted(expected)
+        fan_in = 2 * (len(_GROUPS[name]) + len(_PRESENCE[name]) + 1)
+        block = emb.w1[g * emb.hidden_dim : (g + 1) * emb.hidden_dim][
+            emb.w1_mask[g * emb.hidden_dim :][: emb.hidden_dim].bool()
+        ]
+        assert block.abs().max() <= 1 / math.sqrt(fan_in)
+
+
+def test_variable_mask_tells_filled_from_observed() -> None:
+    """Inputs that differ only in validity give different outputs with the mask, identical without."""
+    emb = _masked()
+    fused, _ = _pair()
+    x = _input()
+    valid = x != 0
+    valid_b = valid.clone()
+    valid_b[:, :, :, 3:, 0] = False  # same values, conv variable 0 now flagged missing on some cells
+    assert not torch.allclose(emb(x, valid), emb(x, valid_b))
+    assert torch.equal(fused(x, valid), fused(x, valid_b))
+    # Without valid the mask falls back to x != 0.
+    assert torch.equal(emb(x), emb(x, valid))
+
+
+def test_variable_mask_real_zero_counts_as_observed() -> None:
+    """With valid given, an observed exact zero (e.g. no rain) still makes its group present."""
+    emb = _masked()
+    x = _input()
+    valid = torch.ones_like(x, dtype=torch.bool)
+    present = emb.presence(x, valid.index_select(-1, emb.presence_cols))
+    assert present.all()  # sample 2 has amsua all zero but observed
+
+
+def test_variable_mask_group_without_valid_variable_contributes_zero() -> None:
+    emb = _masked()
+    x = _input()
+    valid = torch.ones_like(x, dtype=torch.bool)
+    valid[0, :, :, :3, 0:2] = False  # conv missing at every step on cells 0-2 of sample 0
+    x2 = x.clone()
+    x2[0, :, :, :3, 0:2] = 5.0  # whatever the filled values are
+    out, out2 = emb(x, valid), emb(x2, valid)
+    assert torch.equal(out, out2)
+    # ... and equals the output with conv's whole block switched off.
+    with torch.no_grad():
+        emb.w2[:, : emb.hidden_dim] = 0.0
+        emb.b2[0] = 0.0
+    torch.testing.assert_close(emb(x, valid)[0, :, :3], out[0, :, :3])
+
+
+def test_variable_mask_checkpoint_matches_plain() -> None:
+    emb = _masked()
+    x = _input()
+    valid = torch.rand(x.shape) > 0.3
+    emb.train()
+    out_plain = emb(x, valid)
+    emb.use_checkpoint = True
+    torch.testing.assert_close(emb(x, valid), out_plain)
+
+
+def test_variable_mask_rejects_misshaped_valid() -> None:
+    emb = _masked()
+    x = _input()
+    with pytest.raises(ValueError, match="valid must have the shape"):
+        emb(x, torch.ones(x.shape[:-1], dtype=torch.bool))

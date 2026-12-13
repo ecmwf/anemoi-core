@@ -329,6 +329,8 @@ class InputGroupsSchema(BaseModel):
     "Hidden width of each group MLP; defaults to embed_dim."
     checkpoint: bool = True
     "Recompute the group MLPs in backward instead of storing their activations."
+    variable_mask: bool = False
+    "Give each group MLP a validity flag per continuous variable and time step (1 observed, 0 missing)."
     groups: dict[str, list[str]] = Field(min_length=1)
     "Group name -> glob patterns over model-input variable names. Groups must not overlap."
 

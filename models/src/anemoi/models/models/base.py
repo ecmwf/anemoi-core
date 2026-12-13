@@ -279,12 +279,34 @@ class BaseGraphModel(nn.Module):
             )
             self.input_group_embeddings[dataset_name] = embedding
 
-    def _flatten_encoder_input(self, x: Tensor, dataset_name: str) -> Tensor:
+    def _uses_variable_mask(self, dataset_name: str) -> bool:
+        """Whether the dataset's input group embedding takes per-variable validity flags."""
+        groups = getattr(self, "input_group_embeddings", {})
+        return dataset_name in groups and groups[dataset_name].variable_mask
+
+    def _encoder_input_validity(self, valid: Tensor, dataset_name: str) -> Tensor:
+        """Map ``valid`` (..., model-input vars) to the encoder-input layout after categorical embedding.
+
+        Each categorical variable's flag is repeated over its embedding columns.
+        """
+        if dataset_name not in getattr(self, "categorical_embeddings", {}):
+            return valid
+        continuous_idx = getattr(self, f"_continuous_idx_{dataset_name}")
+        categorical_idx = getattr(self, f"_categorical_idx_{dataset_name}")
+        parts = [valid.index_select(-1, continuous_idx)]
+        for i, embedding in enumerate(self.categorical_embeddings[dataset_name].values()):
+            flag = valid[..., categorical_idx[i]].unsqueeze(-1)
+            parts.append(flag.expand(*flag.shape[:-1], embedding.embedding_dim))
+        return torch.cat(parts, dim=-1)
+
+    def _flatten_encoder_input(self, x: Tensor, dataset_name: str, valid: Tensor | None = None) -> Tensor:
         """Turn ``x`` (batch, time, ensemble, grid, vars) into encoder features ``(batch*ensemble*grid, features)``.
 
         Applies the categorical embeddings, then, when ``model.input_groups`` covers the
         dataset, replaces the grouped columns by their fused embedding. Node attributes
-        and model-specific extras are appended by the caller.
+        and model-specific extras are appended by the caller. ``valid`` (boolean, shaped
+        like ``x``) marks observed values for an embedding with ``variable_mask``; without
+        it the embedding treats non-zero values as observed.
         """
         # getattr: models pickled before these features existed lack the attributes.
         if dataset_name in getattr(self, "categorical_embeddings", {}):
@@ -292,7 +314,10 @@ class BaseGraphModel(nn.Module):
         groups = getattr(self, "input_group_embeddings", {})
         if dataset_name not in groups:
             return einops.rearrange(x, "batch time ensemble grid vars -> (batch ensemble grid) (time vars)")
-        fused = groups[dataset_name](x)
+        if valid is not None and groups[dataset_name].variable_mask:
+            fused = groups[dataset_name](x, self._encoder_input_validity(valid, dataset_name))
+        else:
+            fused = groups[dataset_name](x)
         ungrouped = x.index_select(-1, getattr(self, f"_ungrouped_idx_{dataset_name}"))
         return torch.cat(
             (

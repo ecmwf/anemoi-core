@@ -169,3 +169,28 @@ def test_unsupported_models_refuse_the_key() -> None:
 def test_invalid_config(groups: dict, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         _build(groups)
+
+
+def test_variable_mask_validity_follows_categorical_layout() -> None:
+    """valid in model-input order is mapped to the post-categorical columns; rt gets no presence flag."""
+    groups = {"data": {"embed_dim": _EMB, "variable_mask": True, "groups": {"sat": ["rt", "geom"], "obs": ["a", "b"]}}}
+    model = _build(groups, _CAT)
+    valid = torch.zeros(1, _STEPS, 1, _GRID, 5, dtype=torch.bool)
+    valid[..., 1] = True  # rt
+    valid[..., 4] = True  # b
+    mapped = model._encoder_input_validity(valid, "data")
+    # Post-categorical layout: a, f, geom, b (0-3), rt embedding (4-7).
+    assert mapped.shape[-1] == 8
+    assert mapped[0, 0, 0, 0].tolist() == [False, False, False, True, True, True, True, True]
+    embedding = model.input_group_embeddings["data"]
+    assert embedding.presence_cols.tolist() == [2, 0, 3]  # geom (sat), then a, b (obs)
+
+
+def test_variable_mask_in_encoder_processor_decoder_falls_back_to_nonzero() -> None:
+    """The base model passes no validity: the embedding reads non-zero values as observed."""
+    groups = {"data": {"embed_dim": _EMB, "variable_mask": True, "groups": {"obs": ["a", "b"], "sat": ["geom"]}}}
+    model = _build(groups)
+    attr = model.node_attributes.attr_ndims["data"]
+    assert model.input_dim["data"] == _STEPS * 2 + _EMB + attr
+    out = model({"data": torch.randn(1, _STEPS, 1, _GRID, 5)})
+    assert out["data"].shape == (1, 1, 1, _GRID, 2)

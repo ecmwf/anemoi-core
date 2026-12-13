@@ -377,9 +377,12 @@ class AnemoiLatentDAModel(AnemoiModelEncProcDec):
             if x_ds.shape[1] != 1:
                 msg = f"encode expects a single time step, got {x_ds.shape[1]} for '{dataset_name}'."
                 raise ValueError(msg)
+            # With variable_mask the group embedding is told which values were observed, before
+            # the fill; the input pre-processors must leave missing values as NaN (no imputer).
+            valid = ~torch.isnan(x_ds) if self._uses_variable_mask(dataset_name) else None
             x_data = torch.cat(
                 (
-                    self._flatten_encoder_input(torch.nan_to_num(x_ds, nan=0.0), dataset_name),
+                    self._flatten_encoder_input(torch.nan_to_num(x_ds, nan=0.0), dataset_name, valid=valid),
                     self.node_attributes(dataset_name, batch_size=bse),
                 ),
                 dim=-1,
