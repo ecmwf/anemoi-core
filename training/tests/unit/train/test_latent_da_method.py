@@ -123,6 +123,7 @@ def _normalize(cells: str | None, with_dropout: bool) -> tuple[SimpleNamespace, 
         model=SimpleNamespace(pre_processors={"data": SimpleNamespace(processors=processors)}),
     )
     stub._loss_target_idx = lambda *_: torch.tensor([0, 2])
+    stub._check_variable_mask_inputs = lambda *_: None
     x = torch.randn(2, 3, 1, 5, 3)
     x[0, :, 0, 4, 0] = float("nan")  # a cell with no observation
     LatentDATraining._normalize_batch(stub, {"data": x.clone()})
@@ -157,3 +158,24 @@ def test_no_dropout_scores_nothing_unless_all() -> None:
 def test_invalid_analysis_cells_raises() -> None:
     with pytest.raises(ValueError, match="analysis_cells"):
         LatentDATraining.analysis_cells.fget(SimpleNamespace(_latent_training_config={"analysis_cells": "some"}))
+
+
+def _guard_stub(variable_mask: bool, processors: dict) -> SimpleNamespace:
+    model = SimpleNamespace(
+        model=SimpleNamespace(_uses_variable_mask=lambda _: variable_mask),
+        pre_processors={"data": SimpleNamespace(processors=processors)},
+    )
+    stub = SimpleNamespace(model=model)
+    stub._check_variable_mask_inputs = functools.partial(LatentDATraining._check_variable_mask_inputs, stub)
+    return stub
+
+
+def test_variable_mask_refuses_an_imputer() -> None:
+    from anemoi.models.preprocessing.imputer import InputOnlyImputer
+
+    imputer = InputOnlyImputer.__new__(InputOnlyImputer)
+    _guard_stub(variable_mask=False, processors={"imputer": imputer})._check_variable_mask_inputs("data")
+    _guard_stub(variable_mask=True, processors={"dropout": _FakeDropout()})._check_variable_mask_inputs("data")
+    stub = _guard_stub(variable_mask=True, processors={"imputer": imputer})
+    with pytest.raises(ValueError, match="Remove the imputer"):
+        stub._check_variable_mask_inputs("data")

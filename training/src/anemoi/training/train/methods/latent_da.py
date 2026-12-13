@@ -50,6 +50,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from anemoi.models.preprocessing.imputer import BaseImputer
+from anemoi.models.preprocessing.imputer import InputOnlyImputer
 from anemoi.models.preprocessing.structured_dropout import StructuredObsDropout
 from anemoi.training.train.methods.single import SingleTraining
 from anemoi.training.train.step_output import TrainingStepOutput
@@ -149,6 +151,7 @@ class LatentDATraining(SingleTraining):
         for dataset_name in batch:
             x = batch[dataset_name]
             clean = None
+            self._check_variable_mask_inputs(dataset_name)
             for processor in self.model.pre_processors[dataset_name].processors.values():
                 is_dropout = isinstance(processor, StructuredObsDropout)
                 if is_dropout and active:
@@ -166,6 +169,28 @@ class LatentDATraining(SingleTraining):
             batch[dataset_name] = x
         self._withheld = withheld
         return batch
+
+    def _check_variable_mask_inputs(self, dataset_name: str) -> None:
+        """Refuse an imputer in front of an input group embedding with ``variable_mask`` (checked once).
+
+        The model reads validity from the NaNs of its inputs; an imputer fills them first, so every
+        value would look observed.
+        """
+        checked = self.__dict__.setdefault("_variable_mask_checked", set())
+        if dataset_name in checked:
+            return
+        checked.add(dataset_name)
+        uses_mask = getattr(self.model.model, "_uses_variable_mask", None)
+        if uses_mask is None or not uses_mask(dataset_name):
+            return
+        processors = self.model.pre_processors[dataset_name].processors
+        imputers = [name for name, p in processors.items() if isinstance(p, (BaseImputer, InputOnlyImputer))]
+        if imputers:
+            msg = (
+                f"model.input_groups.{dataset_name}.variable_mask reads missing inputs from their NaNs, but the "
+                f"pre-processors {imputers} fill them first. Remove the imputer: the latent DA model fills NaNs itself."
+            )
+            raise ValueError(msg)
 
     def _analysis_target(self, dataset_name: str, t: int) -> torch.Tensor | None:
         """DATA_OUTPUT target at batch time ``t`` with only the scored cells kept, or None."""
