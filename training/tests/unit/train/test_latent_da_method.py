@@ -112,17 +112,26 @@ class _FakeDropout(StructuredObsDropout):
         return x
 
 
-def _normalize(cells: str | None, with_dropout: bool) -> tuple[SimpleNamespace, torch.Tensor]:
-    """Run LatentDATraining._normalize_batch on a stub; returns the stub and the raw batch."""
+def _normalize(
+    cells: str | None,
+    with_dropout: bool,
+    score_diagnostics: bool = False,
+) -> tuple[SimpleNamespace, torch.Tensor]:
+    """Run LatentDATraining._normalize_batch on a stub; returns the stub and the raw batch.
+
+    DATA_OUTPUT columns are DATA_FULL 0 and 2; column 2 is a diagnostic.
+    """
     latent_cfg = {"analysis_loss_weight": 0.2} | ({"analysis_cells": cells} if cells else {})
     processors = {"dropout": _FakeDropout()} if with_dropout else {}
     stub = SimpleNamespace(
         training=True,
         analysis_loss_weight=0.2,
         analysis_cells=LatentDATraining.analysis_cells.fget(SimpleNamespace(_latent_training_config=latent_cfg)),
+        analysis_score_diagnostics=score_diagnostics,
         model=SimpleNamespace(pre_processors={"data": SimpleNamespace(processors=processors)}),
     )
     stub._loss_target_idx = lambda *_: torch.tensor([0, 2])
+    stub._diagnostic_output_columns = lambda *_: torch.tensor([False, True])
     stub._check_variable_mask_inputs = lambda *_: None
     x = torch.randn(2, 3, 1, 5, 3)
     x[0, :, 0, 4, 0] = float("nan")  # a cell with no observation
@@ -179,3 +188,30 @@ def test_variable_mask_refuses_an_imputer() -> None:
     stub = _guard_stub(variable_mask=True, processors={"imputer": imputer})
     with pytest.raises(ValueError, match="Remove the imputer"):
         stub._check_variable_mask_inputs("data")
+
+
+def test_score_diagnostics_adds_every_observed_diagnostic_cell() -> None:
+    stub, x = _normalize("withheld", with_dropout=True, score_diagnostics=True)
+    _, scored = stub._withheld["data"]
+    clean = x[:, :2][..., [0, 2]]
+    expected = torch.zeros_like(scored)
+    expected[:, :, :, :2, 0] = True  # the prognostic only where dropped
+    expected[..., 1] = ~torch.isnan(clean[..., 1])  # the diagnostic wherever observed
+    assert torch.equal(scored, expected)
+    stub_off, _ = _normalize("withheld", with_dropout=True, score_diagnostics=False)
+    assert not torch.equal(stub_off._withheld["data"][1], scored)
+
+
+def test_diagnostic_output_columns() -> None:
+    from omegaconf import OmegaConf
+
+    from anemoi.models.data_indices.collection import IndexCollection
+
+    indices = IndexCollection(
+        OmegaConf.create({"forcing": ["f"], "diagnostic": ["d"], "target": ["t"]}),
+        {"a": 0, "d": 1, "f": 2, "t": 3, "b": 4},
+    )
+    stub = SimpleNamespace(data_indices={"data": indices})
+    stub._loss_target_idx = functools.partial(LatentDATraining._loss_target_idx, stub)
+    cols = LatentDATraining._diagnostic_output_columns(stub, "data", torch.device("cpu"))
+    assert cols.tolist() == [False, True, False, False]  # DATA_OUTPUT: a, d, t, b

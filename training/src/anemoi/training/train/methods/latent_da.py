@@ -39,6 +39,9 @@ The loss is averaged over the forecast steps, as in the data-space DA methods.
 every observed cell instead: the pre-dropout targets when a dropout is configured, else the
 normalised batch itself (complete inputs such as ERA5, where nothing is withheld). It ties the
 analysis latent to the decoder's state space, so the decode of an analysis is a trained map.
+``training.latent_da.analysis_score_diagnostics`` (default false) adds, with ``withheld``, every
+observed cell of the diagnostic variables: they are never inputs, so the dropout cannot withhold
+them and they would otherwise be trained by the forecast loss alone.
 
 ``training.corrector`` must be unset: the model's satellite decoder heads replace it.
 """
@@ -98,6 +101,17 @@ class LatentDATraining(SingleTraining):
             raise ValueError(msg)
         return mode
 
+    @property
+    def analysis_score_diagnostics(self) -> bool:
+        return bool(self._latent_training_config.get("analysis_score_diagnostics", False))
+
+    def _diagnostic_output_columns(self, dataset_name: str, device: torch.device) -> torch.Tensor:
+        """Boolean over the DATA_OUTPUT columns: True for the diagnostic variables."""
+        indices = self.data_indices[dataset_name]
+        full = self._loss_target_idx(dataset_name, device)
+        diagnostic = torch.as_tensor(indices.data.output.diagnostic, dtype=torch.long, device=device)
+        return torch.isin(full, diagnostic)
+
     def _select_analysis_times(self, assimilated: list[int]) -> set[int]:
         """Assimilated batch times whose analysis is decoded and scored this step."""
         names = list(getattr(self, "_withheld", {}))
@@ -142,8 +156,9 @@ class LatentDATraining(SingleTraining):
         Stores ``self._withheld[name] = (clean, scored)`` for the first ``multi_step`` times
         in DATA_OUTPUT columns: ``clean`` is the normalised value before dropout (NaN where no
         observation exists), ``scored`` marks the cells the dropout removed (``analysis_cells:
-        withheld``) or every observed cell (``all``). With ``all`` and no dropout it stores
-        ``(x, None)``: the normalised batch in DATA_FULL columns, scored on every cell.
+        withheld``, plus every observed diagnostic cell with ``analysis_score_diagnostics``) or
+        every observed cell (``all``). With ``all`` and no dropout it stores ``(x, None)``: the
+        normalised batch in DATA_FULL columns, scored on every cell.
         """
         withheld = {}
         active = self.training and self.analysis_loss_weight > 0
@@ -162,7 +177,10 @@ class LatentDATraining(SingleTraining):
                 if clean is not None and is_dropout:
                     observed = ~torch.isnan(clean)
                     if not all_cells:
-                        observed &= torch.isnan(x[:, : clean.shape[1]].index_select(-1, idx))
+                        dropped = torch.isnan(x[:, : clean.shape[1]].index_select(-1, idx))
+                        if self.analysis_score_diagnostics:
+                            dropped |= self._diagnostic_output_columns(dataset_name, x.device)
+                        observed &= dropped
                     withheld[dataset_name] = (clean, observed)
             if active and all_cells and dataset_name not in withheld:
                 withheld[dataset_name] = (x, None)
