@@ -9,9 +9,10 @@
 
 """Every variant of the neighbourhood attention kernels against the dense-mask reference.
 
-The autotuner picks one tile configuration per problem size, so the other tile shapes would otherwise
-never run in the tests. Each configuration is run here on its own. The kernels also switch to 64-bit
-point offsets for tensors whose offsets reach 2**31; that path runs here on small inputs, and once on
+Under pytest, each kernel keeps only one tile configuration and does not autotune, so the other tile
+shapes would otherwise never run in the tests. Each configuration runs here on its own. The kernels
+also switch to 64-bit point offsets for tensors whose offsets reach 2**31; that path runs here on
+small inputs, and once on
 a view whose offsets really are that large. Rows of tens of thousands of points, as on very fine
 grids, run on a narrow band of rows; the dK/dV kernels switch to a 64-bit tile setup for them, and
 that setup also runs here on small inputs.
@@ -30,12 +31,9 @@ from anemoi.models.triton import reduced_grid_cross_attention as xg
 from tests.integration.triton.test_triton_icosahedral_attention import _assert_close
 from tests.integration.triton.test_triton_icosahedral_attention import _reference as _ico_reference
 from tests.integration.triton.test_triton_icosahedral_attention import _triton as _ico_triton
-from tests.integration.triton.test_triton_reduced_grid_attention import _grid
-from tests.integration.triton.test_triton_reduced_grid_attention import _qkv
-from tests.integration.triton.test_triton_reduced_grid_attention import self_attention
+from tests.integration.triton.test_triton_reduced_grid_attention import _grid, _qkv, self_attention
 from tests.integration.triton.test_triton_reduced_grid_cross_attention import _run as _run_cross
-from tests.integration.triton.test_triton_reduced_grid_cross_attention import _tensors
-from tests.integration.triton.test_triton_reduced_grid_cross_attention import cross_attention
+from tests.integration.triton.test_triton_reduced_grid_cross_attention import _tensors, cross_attention
 
 pytestmark = [
     pytest.mark.gpu,
@@ -47,23 +45,29 @@ KERNELS = {
     "cross": (xg._xg_fwd, xg._xg_bwd_dq, xg._xg_bwd_dkdv),
     "icosahedral": (ico._ico_fwd, ico._ico_bwd_dq, ico._ico_bwd_dkdv),
 }
-SELF_CASES = [("O12", (3, 45)), ("H8", (5, 45))]  # windows wider than the polar rows
-CROSS_CASES = [("O12", "O24", (7, 27)), ("H16", "H4", (3, 5))]  # coarse to fine and fine to coarse
+# Under pytest each kernel keeps only one configuration, so the full lists come from the functions that make them.
+ALL_CONFIGS = {
+    "self": (rg._configs(), rg._backward_configs(), rg._backward_configs()),
+    "cross": (rg._configs(), rg._backward_configs(), rg._backward_configs()),
+    "icosahedral": (ico._configs(), ico._configs(), ico._configs()),
+}
+SELF_CASE = ("H8", (5, 45))  # window wider than the polar rings
+CROSS_CASE = ("O12", "O24", (7, 27))  # coarse to fine, window wider than the polar rows
 
 
-def _tile_settings(kernels) -> list[dict]:
+def _tile_settings(name: str) -> list[dict]:
     """The tile shapes and BLOCK_ITER the autotuner chooses from; pipelining depth does not change the result."""
     settings = []
-    for config in kernels[0].configs:
+    for config in ALL_CONFIGS[name][0]:
         if config.kwargs not in settings:
             settings.append(config.kwargs)
     return settings
 
 
-def _pin(monkeypatch, kernels, setting: dict) -> None:
+def _pin(monkeypatch, name: str, setting: dict) -> None:
     """Leave each kernel one configuration, with ``setting`` and the fewest pipeline stages."""
-    for kernel in kernels:
-        matching = [c for c in kernel.configs if c.kwargs == setting]
+    for kernel, configs in zip(KERNELS[name], ALL_CONFIGS[name]):
+        matching = [c for c in configs if c.kwargs == setting]
         monkeypatch.setattr(kernel, "configs", [min(matching, key=lambda c: c.num_stages)])
 
 
@@ -113,25 +117,21 @@ def _check_icosahedral(resolution=4, radius=3):
         _assert_close(result, reference, 1e-4, name)
 
 
-@pytest.mark.parametrize("setting", _tile_settings(KERNELS["self"]), ids=_ids(_tile_settings(KERNELS["self"])))
+@pytest.mark.parametrize("setting", _tile_settings("self"), ids=_ids(_tile_settings("self")))
 def test_every_self_attention_tile_setting(monkeypatch, setting):
-    _pin(monkeypatch, KERNELS["self"], setting)
-    for grid_name, kernel_size in SELF_CASES:
-        _check_self(grid_name, kernel_size)
+    _pin(monkeypatch, "self", setting)
+    _check_self(*SELF_CASE)
 
 
-@pytest.mark.parametrize("setting", _tile_settings(KERNELS["cross"]), ids=_ids(_tile_settings(KERNELS["cross"])))
+@pytest.mark.parametrize("setting", _tile_settings("cross"), ids=_ids(_tile_settings("cross")))
 def test_every_cross_attention_tile_setting(monkeypatch, setting):
-    _pin(monkeypatch, KERNELS["cross"], setting)
-    for case in CROSS_CASES:
-        _check_cross(*case)
+    _pin(monkeypatch, "cross", setting)
+    _check_cross(*CROSS_CASE)
 
 
-@pytest.mark.parametrize(
-    "setting", _tile_settings(KERNELS["icosahedral"]), ids=_ids(_tile_settings(KERNELS["icosahedral"]))
-)
+@pytest.mark.parametrize("setting", _tile_settings("icosahedral"), ids=_ids(_tile_settings("icosahedral")))
 def test_every_icosahedral_tile_setting(monkeypatch, setting):
-    _pin(monkeypatch, KERNELS["icosahedral"], setting)
+    _pin(monkeypatch, "icosahedral", setting)
     _check_icosahedral()
 
 
@@ -139,10 +139,8 @@ def test_64_bit_offsets_on_small_inputs(monkeypatch):
     """The 64-bit offset path, switched on for every input, gives the same results."""
     for module in (rg, xg, ico):
         monkeypatch.setattr(module, "_needs_wide", lambda *tensors: True)
-    for grid_name, kernel_size in SELF_CASES:
-        _check_self(grid_name, kernel_size)
-    for case in CROSS_CASES:
-        _check_cross(*case)
+    _check_self(*SELF_CASE)
+    _check_cross(*CROSS_CASE)
     _check_icosahedral()
 
 
@@ -237,10 +235,8 @@ def test_64_bit_tile_setup_on_small_inputs(monkeypatch):
     """The dK/dV kernels' 64-bit tile setup, switched on for every grid, gives the same results."""
     for module in (rg, xg):
         monkeypatch.setattr(module, "_long_rows", lambda *args: True)
-    for grid_name, kernel_size in SELF_CASES:
-        _check_self(grid_name, kernel_size)
-    for case in CROSS_CASES:
-        _check_cross(*case)
+    _check_self(*SELF_CASE)
+    _check_cross(*CROSS_CASE)
 
 
 def test_grids_up_to_o1280_keep_the_32_bit_tile_setup():

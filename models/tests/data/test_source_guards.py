@@ -16,10 +16,8 @@ import numpy as np
 import pytest
 import torch
 
-from anemoi.models.data import FlatSource
-from anemoi.models.data import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data import FlatSource, TensorLayout
+from anemoi.models.data.sources import GriddedSource, TabularSource
 
 GRID = 4
 GRIDDED_LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)

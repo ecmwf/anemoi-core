@@ -203,6 +203,13 @@ In order to condition the latent space on the noise, we need to use a
 different layer norm in the processor, here the
 :class:`anemoi.models.layers.normalization.ConditionalLayerNorm`.
 
+On GPUs,
+:class:`anemoi.models.layers.normalization.TritonConditionalLayerNorm`
+computes the same in fused Triton kernels, which are faster than the
+compiled PyTorch version and need no entry under ``compile``. Both
+classes have the same parameters, so a model trained with one can be
+loaded with the other.
+
 Changes in training config
 ==========================
 

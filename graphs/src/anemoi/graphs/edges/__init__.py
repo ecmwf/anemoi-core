@@ -12,19 +12,13 @@ import time
 
 from torch_geometric.data import HeteroData
 
-from .attributes import BaseEdgeAttributeBuilder
-from .attributes import Timedeltas
+from .attributes import BaseEdgeAttributeBuilder, Timedeltas
 from .builders.base import BaseEdgeConnectionBuilder
 from .builders.delaunay import SphericalDelaunayEdges
-from .builders.euclidean.cutoff import CutOffEdges
-from .builders.euclidean.cutoff import ReversedCutOffEdges
-from .builders.euclidean.knn import KNNEdges
-from .builders.euclidean.knn import MutualKNNEdges
-from .builders.euclidean.knn import ReversedKNNEdges
+from .builders.euclidean.cutoff import CutOffEdges, ReversedCutOffEdges
+from .builders.euclidean.knn import KNNEdges, MutualKNNEdges, ReversedKNNEdges
 from .builders.healpix import HEALPixMultiScaleEdges
-from .builders.icon import ICONTopologicalDecoderEdges
-from .builders.icon import ICONTopologicalEncoderEdges
-from .builders.icon import ICONTopologicalProcessorEdges
+from .builders.icon import ICONTopologicalDecoderEdges, ICONTopologicalEncoderEdges, ICONTopologicalProcessorEdges
 from .builders.multi_scale import MultiScaleEdges
 
 LOGGER = logging.getLogger(__name__)

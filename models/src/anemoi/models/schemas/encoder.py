@@ -7,23 +7,18 @@
 # nor does it submit to any jurisdiction.
 #
 
-from typing import Any
-from typing import Literal
-from typing import Optional
-from typing import Union
+from typing import Any, Literal, Optional, Union
 
-from pydantic import ConfigDict
-from pydantic import Field
-from pydantic import NonNegativeFloat
-from pydantic import NonNegativeInt
-from pydantic import model_validator
+from pydantic import ConfigDict, Field, NonNegativeFloat, NonNegativeInt, model_validator
 
-from .common_components import GNNModelComponent
-from .common_components import NeighbourhoodSchema
-from .common_components import PointWiseMapperComponent
-from .common_components import RotaryEmbeddingsSchema
-from .common_components import TransformerModelComponent
-from .common_components import check_neighbourhood_attention
+from .common_components import (
+    GNNModelComponent,
+    NeighbourhoodSchema,
+    PointWiseMapperComponent,
+    RotaryEmbeddingsSchema,
+    TransformerModelComponent,
+    check_neighbourhood_attention,
+)
 
 
 class GNNEncoderSchema(GNNModelComponent):

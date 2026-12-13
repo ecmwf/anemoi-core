@@ -28,10 +28,8 @@ with two binary searches over the occupied cells.
 
 import torch
 
-from anemoi.graphs.triton._compat import tl
-from anemoi.graphs.triton._compat import triton
-from anemoi.graphs.triton.topk import topk_init
-from anemoi.graphs.triton.topk import topk_insert
+from anemoi.graphs.triton._compat import tl, triton
+from anemoi.graphs.triton.topk import topk_init, topk_insert
 
 
 # The sizes change from call to call: not specialised (on divisibility by 16, or == 1), so that new sizes do not

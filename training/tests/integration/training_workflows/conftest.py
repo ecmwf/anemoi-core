@@ -14,16 +14,12 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
-from hydra import compose
-from hydra import initialize_config_module
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
-from omegaconf import open_dict
+from hydra import compose, initialize_config_module
+from omegaconf import DictConfig, OmegaConf, open_dict
 
 from anemoi.models.migrations import Migrator
 from anemoi.training.testing import GetTmpPath
-from anemoi.utils.testing import GetTestData
-from anemoi.utils.testing import TemporaryDirectoryForTestData
+from anemoi.utils.testing import GetTestData, TemporaryDirectoryForTestData
 from tests.integration.helpers import handle_truncation_matrices
 
 CONFIG_DIR = Path(__file__).parent / "config"
@@ -406,6 +402,31 @@ def hierarchical_config(
     OmegaConf.resolve(cfg)
     assert isinstance(cfg, DictConfig)
     return cfg, [url_dataset]
+
+
+@pytest.fixture
+def point_wise_config(
+    testing_modifications_with_temp_dir: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str]:
+    with initialize_config_module(
+        version_base=None,
+        config_module="anemoi.training.config",
+        job_name="test_point_wise",
+    ):
+        template = compose(config_name="point_wise")
+
+    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_global.yaml")
+    assert isinstance(use_case_modifications, DictConfig)
+
+    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
+    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
+
+    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
+    cfg.diagnostics.plot.callbacks = []
+    OmegaConf.resolve(cfg)
+    assert isinstance(cfg, DictConfig)
+    return cfg, url_dataset
 
 
 @pytest.fixture

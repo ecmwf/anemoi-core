@@ -17,22 +17,23 @@ import pytest
 import torch
 
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.models.encoder_processor_decoder import EncoderSource
-from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
+from anemoi.models.models.encoder_processor_decoder import EncoderSource, latlons_to_sincos
 from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
 from anemoi.models.utils.config import COORDS_DIM
 from anemoi.models.utils.graphs import build_graph
 from anemoi.utils.config import DotDict
 from tests.models.test_transport_input_only_datasets import _points_on_sphere
-from tests.models.test_transport_tendency_reference import NUM_GRID_POINTS
-from tests.models.test_transport_tendency_reference import STATISTICS
-from tests.models.test_transport_tendency_reference import TENDENCY_STATISTICS
-from tests.models.test_transport_tendency_reference import _build_model
-from tests.models.test_transport_tendency_reference import _data_indices
-from tests.models.test_transport_tendency_reference import _graph_config
-from tests.models.test_transport_tendency_reference import _model_config
-from tests.models.test_transport_tendency_reference import _processors
-from tests.models.test_transport_tendency_reference import _synthetic_batches
+from tests.models.test_transport_tendency_reference import (
+    NUM_GRID_POINTS,
+    STATISTICS,
+    TENDENCY_STATISTICS,
+    _build_model,
+    _data_indices,
+    _graph_config,
+    _model_config,
+    _processors,
+    _synthetic_batches,
+)
 
 
 @pytest.fixture(autouse=True)

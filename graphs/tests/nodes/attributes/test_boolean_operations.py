@@ -13,9 +13,7 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf
 from torch_geometric.data import HeteroData
 
-from anemoi.graphs.nodes.attributes import BooleanAndMask
-from anemoi.graphs.nodes.attributes import BooleanNot
-from anemoi.graphs.nodes.attributes import BooleanOrMask
+from anemoi.graphs.nodes.attributes import BooleanAndMask, BooleanNot, BooleanOrMask
 
 
 def test_boolean_operation_can_instantiate_anonymous_mask_builder():

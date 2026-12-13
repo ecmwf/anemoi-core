@@ -25,8 +25,7 @@ import torch.distributed as dist
 
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import TabularSource
-from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
-from anemoi.models.distributed.balanced_partition import get_partition_range
+from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes, get_partition_range
 
 from ._distributed_runner import _run_distributed_test
 

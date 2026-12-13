@@ -12,16 +12,17 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 import torch
 
 from anemoi.training.checkpoint.exceptions import CheckpointLoadError
-from anemoi.training.checkpoint.loading.base import LoadingStrategy
-from anemoi.training.checkpoint.loading.base import extract_checkpoint_variables_metadata
-from anemoi.training.checkpoint.loading.base import preserve_anemoi_metadata
-from anemoi.training.checkpoint.loading.base import warn_on_hparams_divergence
+from anemoi.training.checkpoint.loading.base import (
+    LoadingStrategy,
+    extract_checkpoint_variables_metadata,
+    preserve_anemoi_metadata,
+    warn_on_hparams_divergence,
+)
 
 if TYPE_CHECKING:
     from typing import Any
@@ -93,6 +94,7 @@ class WeightsOnlyLoader(LoadingStrategy):
             Context with weights loaded.
         """
         self._apply_corrections(context)
+        self._check_node_coordinates(context)
 
         state_dict = self._extract_state_dict(context)
 
@@ -255,6 +257,7 @@ class TransferLearningLoader(LoadingStrategy):
         from anemoi.training.checkpoint.loading.utils import filter_state_dict
 
         self._apply_corrections(context)
+        self._check_node_coordinates(context)
 
         source_state = self._extract_state_dict(context)
         target_state = context.model.state_dict()

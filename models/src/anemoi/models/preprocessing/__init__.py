@@ -9,10 +9,8 @@
 
 import logging
 import warnings
-from abc import ABC
-from abc import abstractmethod
-from collections.abc import Mapping
-from collections.abc import Sequence
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from typing import Optional
 
 import torch

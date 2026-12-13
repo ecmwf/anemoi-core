@@ -12,9 +12,7 @@ import logging
 import pytest
 from pydantic import ValidationError
 
-from anemoi.models.schemas.models import EncodersSchema
-from anemoi.models.schemas.models import LinearNodeEmbedderSchema
-from anemoi.models.schemas.models import NoOpNodeEmbedderSchema
+from anemoi.models.schemas.models import EncodersSchema, LinearNodeEmbedderSchema, NoOpNodeEmbedderSchema
 
 MAPPER = {
     "_target_": "anemoi.models.layers.mapper.PointWiseForwardMapper",

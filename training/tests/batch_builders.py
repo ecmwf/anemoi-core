@@ -28,9 +28,7 @@ import torch
 
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import Source
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import GriddedSource, Source, TabularSource
 
 LOGGER = logging.getLogger(__name__)
 

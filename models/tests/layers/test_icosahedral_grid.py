@@ -12,13 +12,13 @@ import pytest
 import torch
 from scipy.spatial import ConvexHull
 
-from anemoi.graphs.generate.icosahedral_diamonds import IcosahedralDiamonds
-from anemoi.graphs.generate.icosahedral_diamonds import label_icosahedron
-from anemoi.models.layers.icosahedral_grid import IcosahedralNeighbourhood
-from anemoi.models.layers.icosahedral_grid import hexagon_offsets
-from anemoi.models.layers.icosahedral_neighbourhood import IcosahedralAttentionWrapper
-from anemoi.models.layers.icosahedral_neighbourhood import IcosahedralGridNeighbourhood
-from anemoi.models.layers.icosahedral_neighbourhood import IcosahedralShards
+from anemoi.graphs.generate.icosahedral_diamonds import IcosahedralDiamonds, label_icosahedron
+from anemoi.models.layers.icosahedral_grid import IcosahedralNeighbourhood, hexagon_offsets
+from anemoi.models.layers.icosahedral_neighbourhood import (
+    IcosahedralAttentionWrapper,
+    IcosahedralGridNeighbourhood,
+    IcosahedralShards,
+)
 from anemoi.models.layers.neighbourhood_attention import build_grid_neighbourhood
 
 

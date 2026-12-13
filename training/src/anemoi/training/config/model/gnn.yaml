@@ -67,6 +67,7 @@ decoders:
       mlp_extra_layers: 0
       mlp_hidden_ratio: 1.0 # GNN only; use 1.0 for no expansion, ~2.67 for gated variants (glu/swiglu/geglu/reglu)
       mlp_implementation: mlp
+      data_extractor_precision: autocast # options: autocast (follow training precision), float64, float32, bfloat16, float16
       cpu_offload: ${model.cpu_offload}
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}

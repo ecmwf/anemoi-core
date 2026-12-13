@@ -11,12 +11,14 @@ import pytest
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
-from anemoi.models.schemas.data_processor import ImputerSchema
-from anemoi.models.schemas.data_processor import NormalizerSchema
-from anemoi.models.schemas.data_processor import PostprocessorSchema
-from anemoi.models.schemas.data_processor import PreprocessorSchema
-from anemoi.models.schemas.data_processor import PreprocessorTarget
-from anemoi.models.schemas.data_processor import RemapperSchema
+from anemoi.models.schemas.data_processor import (
+    ImputerSchema,
+    NormalizerSchema,
+    PostprocessorSchema,
+    PreprocessorSchema,
+    PreprocessorTarget,
+    RemapperSchema,
+)
 
 
 def test_preprocessor_with_raw_dict():

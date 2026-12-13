@@ -17,20 +17,16 @@ import pytest
 import torch
 
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
-from anemoi.models.distributed.point_ranges import PointRun
-from anemoi.models.distributed.point_ranges import assemble_point_run
-from anemoi.models.distributed.point_ranges import build_point_range_exchange
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.layers.mapper import TransformerBackwardMapper
-from anemoi.models.layers.mapper import TransformerForwardMapper
+from anemoi.models.distributed.point_ranges import PointRun, assemble_point_run, build_point_range_exchange
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo
+from anemoi.models.layers.mapper import TransformerBackwardMapper, TransformerForwardMapper
 from anemoi.models.layers.processor import TransformerProcessor
-from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.layers.reduced_grid import ReducedGridCrossNeighbourhoodMask
-from anemoi.models.layers.reduced_grid import ReducedGridNeighbourhoodMask
-from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridBands
-from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
-from anemoi.models.layers.reduced_grid_neighbourhood import split_into_bands
+from anemoi.models.layers.reduced_grid import (
+    ReducedGrid,
+    ReducedGridCrossNeighbourhoodMask,
+    ReducedGridNeighbourhoodMask,
+)
+from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridBands, ReducedGridNeighbourhood, split_into_bands
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.models.schemas.common_components import NeighbourhoodSchema
 

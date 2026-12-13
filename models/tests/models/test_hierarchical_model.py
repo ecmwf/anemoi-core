@@ -34,14 +34,15 @@ from omegaconf import OmegaConf
 
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.sample import create_batched_struct
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import GriddedSource, TabularSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.interface import AnemoiModelInterface
-from anemoi.models.layers.mapper import GNNBackwardMapper
-from anemoi.models.layers.mapper import GNNForwardMapper
-from anemoi.models.layers.mapper import GraphTransformerBackwardMapper
-from anemoi.models.layers.mapper import GraphTransformerForwardMapper
+from anemoi.models.layers.mapper import (
+    GNNBackwardMapper,
+    GNNForwardMapper,
+    GraphTransformerBackwardMapper,
+    GraphTransformerForwardMapper,
+)
 from anemoi.models.layers.processor import GNNProcessor
 from anemoi.models.models import AnemoiModelEncProcDecHierarchical
 from anemoi.models.utils.config import COORDS_DIM

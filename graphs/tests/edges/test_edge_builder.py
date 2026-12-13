@@ -10,11 +10,8 @@
 import pytest
 from torch_geometric.data import HeteroData
 
-from anemoi.graphs.edges import CutOffEdges
-from anemoi.graphs.edges import EdgeBuilder
-from anemoi.graphs.edges import KNNEdges
-from anemoi.graphs.edges.attributes import EdgeDirection
-from anemoi.graphs.edges.attributes import EdgeLength
+from anemoi.graphs.edges import CutOffEdges, EdgeBuilder, KNNEdges
+from anemoi.graphs.edges.attributes import EdgeDirection, EdgeLength
 
 EDGE_TYPE = ("test_nodes", "to", "test_nodes")
 

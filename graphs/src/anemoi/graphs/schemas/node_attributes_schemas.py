@@ -9,8 +9,7 @@
 
 
 import logging
-from typing import Annotated
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field
 

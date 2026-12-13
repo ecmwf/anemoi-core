@@ -23,8 +23,7 @@ import pytest
 import torch
 
 from anemoi.models.data import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import GriddedSource, TabularSource
 from anemoi.models.data.utils import apply_pairwise
 
 LAYOUT = TensorLayout(grid=0, variables=1)

@@ -26,9 +26,7 @@ import numpy as np
 import pytest
 import torch
 
-from anemoi.models.data import GriddedSample
-from anemoi.models.data import TabularSample
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import GriddedSample, TabularSample, TensorLayout
 from anemoi.models.data.batch import Batch
 from anemoi.training.data.readers import TabularDataReader
 

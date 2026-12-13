@@ -11,8 +11,7 @@ from itertools import pairwise
 
 from anemoi.training.diagnostics.callbacks.plot_adapter import SpatialDownscalerPlotAdapter
 from anemoi.training.tasks.base import BaseSingleStepTask
-from anemoi.utils.dates import as_timedelta
-from anemoi.utils.dates import frequency_to_string
+from anemoi.utils.dates import as_timedelta, frequency_to_string
 
 
 class SpatialDownscaler(BaseSingleStepTask):

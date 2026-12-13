@@ -29,8 +29,7 @@ import torch
 import torch.distributed as dist
 from torch_geometric.data import HeteroData
 
-from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
-from anemoi.models.distributed.balanced_partition import get_partition_range
+from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes, get_partition_range
 from anemoi.models.layers.residual import SpectralOrnsteinConnection
 
 from ._distributed_runner import _run_distributed_test
@@ -169,7 +168,7 @@ def _test_too_few_variables_rank(
     start, end = get_partition_range(grid_shard_sizes, rank)
     x = torch.zeros(1, 2, 1, end - start, 1, dtype=torch.float64, device=device)
 
-    with pytest.raises(AssertionError, match="truncated variables"):
+    with pytest.raises(ValueError, match="truncated variables"):
         connection(x, grid_shard_sizes=grid_shard_sizes, model_comm_group=group)
 
 

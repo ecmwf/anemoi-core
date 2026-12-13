@@ -14,9 +14,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 import torch
 
-from anemoi.models.data import GriddedSample
-from anemoi.models.data import TabularSample
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import GriddedSample, TabularSample, TensorLayout
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.sources.base import Source
 from tests.batch_builders import build_batch

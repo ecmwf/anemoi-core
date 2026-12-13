@@ -448,7 +448,9 @@ compilation:
 -  anemoi.models.layers.conv.GraphTransformerConv (when not using the
    triton backend)
 -  anemoi.models.layers.normalization.ConditionalLayerNorm (when using
-   the ensemble model)
+   the ensemble model). On GPUs,
+   anemoi.models.layers.normalization.TritonConditionalLayerNorm runs
+   fused kernels that are faster still without compilation.
 -  torch.nn.LayerNorm
 
 Compiling can also decrease the peak memory required by fusing multiple

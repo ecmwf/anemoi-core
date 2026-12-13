@@ -19,8 +19,7 @@ from anemoi.utils.testing import cli_testing
 
 if TYPE_CHECKING:
     from omegaconf import DictConfig
-    from pytest_mock import MockerFixture
-    from pytest_mock import MockType
+    from pytest_mock import MockerFixture, MockType
 
 
 @pytest.fixture
@@ -109,6 +108,7 @@ def _prepare_config(source: dict | None) -> "DictConfig":
                 "log": {
                     "mlflow": {
                         "tracking_uri": "http://localhost:5000",
+                        "authentication": False,
                         "experiment_name": "anemoi-tests",
                         "run_name": "a-run",
                         "expand_hyperparams": [],

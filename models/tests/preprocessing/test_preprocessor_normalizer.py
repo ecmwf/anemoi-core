@@ -14,8 +14,7 @@ import torch
 from omegaconf import DictConfig
 
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import GriddedSource, TabularSource
 from anemoi.models.preprocessing.normalizer import InputNormalizer
 
 VARIABLES = ["x", "y", "z", "q", "other"]

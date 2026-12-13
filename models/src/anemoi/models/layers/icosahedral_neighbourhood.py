@@ -18,8 +18,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Callable
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 import torch
@@ -29,14 +28,15 @@ from torch.distributed.distributed_c10d import ProcessGroup
 from anemoi.graphs.generate.icosahedral_diamonds import IcosahedralDiamonds
 from anemoi.models.distributed.graph import halo_exchange
 from anemoi.models.distributed.halo import HaloInfo
-from anemoi.models.layers.icosahedral_grid import IcosahedralNeighbourhood
-from anemoi.models.layers.icosahedral_grid import IcosahedralShard
-from anemoi.models.layers.neighbourhood_attention import GpuWork
-from anemoi.models.layers.neighbourhood_attention import LayerSplit
-from anemoi.models.layers.neighbourhood_attention import Neighbourhood
-from anemoi.models.layers.neighbourhood_attention import NeighbourhoodAttention
-from anemoi.models.layers.neighbourhood_attention import NeighbourhoodBand
-from anemoi.models.layers.neighbourhood_attention import check_settings
+from anemoi.models.layers.icosahedral_grid import IcosahedralNeighbourhood, IcosahedralShard
+from anemoi.models.layers.neighbourhood_attention import (
+    GpuWork,
+    LayerSplit,
+    Neighbourhood,
+    NeighbourhoodAttention,
+    NeighbourhoodBand,
+    check_settings,
+)
 
 
 @dataclass(frozen=True, eq=False)
