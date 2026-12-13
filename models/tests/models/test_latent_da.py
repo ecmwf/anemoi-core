@@ -9,6 +9,8 @@
 
 """AnemoiLatentDAModel: init / assimilate / step / decode on a toy graph."""
 
+import math
+
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -59,6 +61,7 @@ def _build(
     ckpt: list | None = None,
     update_processor: dict | None = None,
     graph: HeteroData | None = None,
+    processor: dict | None = None,
 ) -> AnemoiLatentDAModel:
     block = {
         "trainable_size": 0,
@@ -75,7 +78,7 @@ def _build(
         "trainable_parameters": {"data": 0, "hidden": 0, "data2hidden": 0, "hidden2data": 0, "hidden2hidden": 0},
         "model": {"hidden_nodes_name": "hidden", "latent_skip": True},
         "encoder": {"_target_": "anemoi.models.layers.mapper.GNNForwardMapper", **block},
-        "processor": {"_target_": "anemoi.models.layers.processor.GNNProcessor", "num_layers": 1, **block},
+        "processor": processor or {"_target_": "anemoi.models.layers.processor.GNNProcessor", "num_layers": 1, **block},
         "decoder": {"_target_": "anemoi.models.layers.mapper.GNNBackwardMapper", **block},
         "residual": {"_target_": "anemoi.models.layers.residual.SkipConnection", "step": -1},
         "bounding": [],
@@ -286,3 +289,90 @@ def test_update_processor_needs_hidden_edges() -> None:
     del graph["hidden", "to", "hidden"]
     with pytest.raises(ValueError, match="hidden->hidden"):
         _build(update_processor=_update_processor(), graph=graph)
+
+
+def _octahedral_graph() -> HeteroData:
+    """Toy graph whose hidden nodes are an O4 grid in grid order (latitude, longitude in radians)."""
+    from anemoi.models.layers.reduced_grid import ReducedGrid
+
+    grid = ReducedGrid.octahedral(4)
+    rows, positions = grid.rows_and_positions
+    lat = torch.deg2rad(torch.tensor(grid.row_latitudes, dtype=torch.float64))[rows]
+    lon = 2 * math.pi * positions / torch.tensor(grid.row_lengths, dtype=torch.float64)[rows]
+    n_hidden = grid.num_points
+    torch.manual_seed(0)
+    graph = HeteroData()
+    graph["data"].x = torch.rand(_GRID, 2)
+    graph["hidden"].x = torch.stack([lat, lon], dim=1).float()
+    for src, dst, n_src, n_dst in [
+        ("data", "hidden", _GRID, n_hidden),
+        ("hidden", "hidden", n_hidden, n_hidden),
+        ("hidden", "data", n_hidden, _GRID),
+    ]:
+        dst_idx = torch.arange(max(n_src, n_dst)) % n_dst
+        src_idx = torch.arange(max(n_src, n_dst)) % n_src
+        order = torch.argsort(dst_idx, stable=True)
+        graph[src, "to", dst].edge_index = torch.stack([src_idx[order], dst_idx[order]])
+        graph[src, "to", dst].edge_length = torch.rand(src_idx.numel(), 1)
+    return graph
+
+
+def _neighbourhood_transformer(**overrides) -> dict:
+    config = {
+        "_target_": "anemoi.models.layers.processor.TransformerProcessor",
+        "num_layers": 1,
+        "num_chunks": 1,
+        "num_heads": 1,  # rotary needs a head dimension of at least 6
+        "mlp_hidden_ratio": 1.0,
+        "window_size": None,
+        "dropout_p": 0.0,
+        "softcap": 0.0,
+        "qk_norm": False,
+        "trainable_size": 0,
+        "sub_graph_edge_attributes": ["edge_length"],
+        "cpu_offload": False,
+        "gradient_checkpointing": False,
+        "layer_kernels": {},
+        "attention_implementation": "neighbourhood",
+        "neighbourhood": {"grid": "octahedral", "kernel_size": [3, 5], "backend": "sdpa"},
+        "rotary_embeddings": {"max_frequency": 10000, "backend": "torch"},
+    }
+    return config | overrides
+
+
+@pytest.mark.parametrize("in_update", [False, True])
+def test_neighbourhood_processor_on_octahedral_hidden_grid(in_update: bool) -> None:
+    """Neighbourhood attention + rotary embeddings in the latent processor (and update processor) on O4."""
+    from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
+
+    model = _build(
+        processor=_neighbourhood_transformer(),
+        update_processor=_neighbourhood_transformer() if in_update else None,
+        graph=_octahedral_graph(),
+    )
+    assert all(isinstance(layer.attention.rotary, SphericalRotaryEmbedding) for layer in model.processor.proc)
+    if in_update:
+        assert all(layer.attention.rotary is not None for layer in model.update_processor.proc)
+    torch.nn.init.normal_(model.update_mlp[-1].weight, std=0.1)
+    z = model.assimilate(model.init_state(2), _x())
+    z = model.step(z, _x())
+    y = model.decode(z, _x())["data"]
+    assert y.shape == (2, 1, 1, _GRID, 3) and torch.isfinite(y).all()
+    y.sum().backward()
+    grads = [p.grad for p in model.processor.parameters() if p.requires_grad]
+    assert any(g is not None and g.abs().sum() > 0 for g in grads)
+
+
+def test_sliding_window_processor_gets_no_coordinates() -> None:
+    """Without neighbourhood attention or rotary embeddings the processor is built exactly as before."""
+    model = _build(
+        processor=_neighbourhood_transformer(
+            attention_implementation="scaled_dot_product_attention",
+            neighbourhood=None,
+            rotary_embeddings=None,
+            window_size=2,
+        ),
+        graph=_octahedral_graph(),
+    )
+    assert all(layer.attention.rotary is None for layer in model.processor.proc)
+    assert model.processor.bands is None

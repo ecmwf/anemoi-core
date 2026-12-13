@@ -221,6 +221,7 @@ class AnemoiLatentDAModel(AnemoiModelEncProcDec):
             _recursive_=False,
             num_channels=latent_dim,
             edge_dim=self.processor_graph_provider.edge_dim,
+            **self._node_coords(model_config.model.processor, node_coords=[hidden]),
         )
 
         # Cold start: a learned field from the hidden-node attributes.
@@ -249,6 +250,7 @@ class AnemoiLatentDAModel(AnemoiModelEncProcDec):
                 _recursive_=False,
                 num_channels=latent_dim,
                 edge_dim=self.update_graph_provider.edge_dim,
+                **self._node_coords(update_processor_config, node_coords=[hidden]),
             )
             self.update_spread_norm = nn.LayerNorm(latent_dim)
             update_in_dim = latent_dim
