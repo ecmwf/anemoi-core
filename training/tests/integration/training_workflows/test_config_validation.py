@@ -127,6 +127,11 @@ def test_config_validation_hierarchical(hierarchical_config: tuple[DictConfig, l
     BaseSchema(**cfg)
 
 
+def test_config_validation_point_wise(point_wise_config: tuple[DictConfig, str]) -> None:
+    cfg, _ = point_wise_config
+    BaseSchema(**cfg)
+
+
 def test_config_validation_autoencoder(autoencoder_config: tuple[DictConfig, list[str]]) -> None:
     cfg, _ = autoencoder_config
     BaseSchema(**cfg)
