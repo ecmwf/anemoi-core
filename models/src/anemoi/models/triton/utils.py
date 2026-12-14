@@ -8,16 +8,14 @@
 # nor does it submit to any jurisdiction.
 
 import os
-from typing import Optional
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 from torch_geometric.typing import Adj
 from torch_geometric.utils import index_sort
 from torch_geometric.utils.sparse import index2ptr
 
-from anemoi.models.distributed.khop_edges import is_edge_index_dst_sorted
-from anemoi.models.distributed.khop_edges import sort_edge_index_by_dst
+from anemoi.models.distributed.khop_edges import is_edge_index_dst_sorted, sort_edge_index_by_dst
 
 ANEMOI_DEBUG_SHARDING = os.environ.get("ANEMOI_DEBUG_SHARDING", "") != ""
 
@@ -85,6 +83,21 @@ def torch_dtype_to_triton(dtype):
         return tl.float32
     else:
         raise ValueError(f"Unsupported dtype: {dtype}")
+
+
+def single_config_under_pytest(configs: list, **meta_parameters) -> list:
+    """Return the configurations for ``triton.autotune``, with only one configuration under pytest.
+
+    Under pytest, return the configuration that has the given meta-parameters and the fewest
+    pipeline stages. With one configuration, Triton does not compile and time the other
+    configurations. Outside pytest, return all the configurations.
+    """
+    if "PYTEST_VERSION" not in os.environ:
+        return configs
+    matching = [config for config in configs if config.kwargs == meta_parameters]
+    if not matching:
+        raise ValueError(f"No configuration has the meta-parameters {meta_parameters}")
+    return [min(matching, key=lambda config: config.num_stages)]
 
 
 def is_hip():

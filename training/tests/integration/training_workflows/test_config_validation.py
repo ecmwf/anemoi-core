@@ -11,12 +11,10 @@ import logging
 from pathlib import Path
 
 import pytest
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from pydantic import ValidationError
 
-from anemoi.training.schemas.base_schema import BaseSchema
-from anemoi.training.schemas.base_schema import UnvalidatedBaseSchema
+from anemoi.training.schemas.base_schema import BaseSchema, UnvalidatedBaseSchema
 from anemoi.utils.testing import skip_if_offline
 
 LOGGER = logging.getLogger(__name__)
@@ -126,6 +124,11 @@ def test_config_validation_ensemble_truncated_connection(
 
 def test_config_validation_hierarchical(hierarchical_config: tuple[DictConfig, list[str]]) -> None:
     cfg, _ = hierarchical_config
+    BaseSchema(**cfg)
+
+
+def test_config_validation_point_wise(point_wise_config: tuple[DictConfig, str]) -> None:
+    cfg, _ = point_wise_config
     BaseSchema(**cfg)
 
 

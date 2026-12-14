@@ -9,10 +9,8 @@
 
 from __future__ import annotations
 
-from abc import ABC
-from abc import abstractmethod
-from typing import TYPE_CHECKING
-from typing import Any
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any
 
 import torch
 from hydra.utils import instantiate
@@ -20,10 +18,12 @@ from torch import nn
 
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.layers.activations import leaky_hardtanh
-from anemoi.models.preprocessing.normalization import check_normalization_method
-from anemoi.models.preprocessing.normalization import missing_statistics
-from anemoi.models.preprocessing.normalization import normalize_value
-from anemoi.models.preprocessing.normalization import remapped_statistics
+from anemoi.models.preprocessing.normalization import (
+    check_normalization_method,
+    missing_statistics,
+    normalize_value,
+    remapped_statistics,
+)
 
 if TYPE_CHECKING:
     from anemoi.models.data import Source
@@ -102,6 +102,40 @@ class SigmoidBounding(BaseBounding):
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
         data[..., indices] = self.min_val + (self.max_val - self.min_val) * torch.sigmoid(data[..., indices])
+        return data
+
+
+class SoftmaxBounding(BaseBounding):
+    """Bounding with a softmax over a group of variables, turning them into class probabilities.
+
+    The listed variables are the classes of one categorical variable, stored as one variable per class.
+    After the bounding they are positive and sum to one at every point.
+
+    The softmax is computed in float32. If none of the variables is in the source, the bounding does
+    nothing, as the other boundings do for missing variables. If only some of them are, it raises a
+    ``KeyError``, since a softmax over part of the classes would give wrong probabilities.
+
+    Parameters
+    ----------
+    variables : list[str]
+        The class variables, at least two.
+    """
+
+    def __init__(self, *, variables: list[str], **kwargs) -> None:
+        if len(variables) < 2:
+            msg = f"SoftmaxBounding needs at least two class variables, got {variables}."
+            raise ValueError(msg)
+        super().__init__(variables=variables)
+
+    def _get_indices(self, name_to_index: dict[str, int]) -> torch.Tensor:
+        missing = [name for name in self.variables if name not in name_to_index]
+        if missing and len(missing) < len(self.variables):
+            msg = f"SoftmaxBounding over {self.variables}: the classes {missing} are not in the output."
+            raise KeyError(msg)
+        return super()._get_indices(name_to_index)
+
+    def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
+        data[..., indices] = torch.softmax(data[..., indices].float(), dim=-1).to(data.dtype)
         return data
 
 
@@ -193,6 +227,47 @@ class NormalizedLeakyReluBounding(NormalizedReluBounding):
         return data
 
 
+class ForcingMaskBounding(NormalizedReluBounding):
+    """Set variables to ``fill_value`` where ``mask(target_forcings)`` is true.
+
+    ``mask`` is a callable returning a boolean ``(batch, time, ensemble, grid)`` tensor from the output-time
+    forcings, see :mod:`anemoi.models.layers.forcing_functions`. For example, to zero accumulated radiation where
+    the sun was down for the whole accumulation period::
+
+        _target_: anemoi.models.layers.bounding.ForcingMaskBounding
+        variables: [ssr, ssrd, fdir]
+        normalizer: [mean-std, mean-std, mean-std]  # normalises the fill value, as in NormalizedReluBounding
+        mask:
+          _target_: anemoi.models.layers.forcing_functions.NoSunlightInWindow
+          window: 6h
+    """
+
+    #: The model passes the output-time forcings of the dataset to ``forward``.
+    uses_target_forcings = True
+
+    def __init__(
+        self, *, variables: list[str], normalizer: list[str], mask: Any, fill_value: float = 0.0, **kwargs
+    ) -> None:
+        super().__init__(variables=variables, min_val=[float(fill_value)] * len(variables), normalizer=normalizer)
+        self.mask = mask
+
+    def forward(self, x: "Source", target_forcings: "Source | None" = None) -> "Source":
+        if target_forcings is None:
+            raise ValueError(
+                f"{self.__class__.__name__} needs the output-time forcings (target_forcings), but the runner did "
+                "not supply them. anemoi-inference does not yet pass target forcings."
+            )
+        indices = self._get_indices(x.name_to_index).to(x.device)
+        fill = self._compute_norm_min_val(x.name_to_index, x.statistics).to(x.device)
+        return x.apply_func(self.bound, indices=indices, norm_min_val=fill, condition=self.mask(target_forcings))
+
+    def bound(
+        self, data: torch.Tensor, indices: torch.Tensor, norm_min_val: torch.Tensor, condition: torch.Tensor, **_kwargs
+    ) -> torch.Tensor:
+        data[..., indices] = torch.where(condition.unsqueeze(-1), norm_min_val.to(data.dtype), data[..., indices])
+        return data
+
+
 class HardtanhBounding(BaseBounding):
     """Bounding with specified minimum and maximum values.
 
@@ -268,6 +343,21 @@ class LeakyFractionBounding(FractionBounding):
         data[..., indices] = leaky_hardtanh(data[..., indices], min_val=self.min_val, max_val=self.max_val)
         data[..., indices] *= data[..., total_index]
         return data
+
+
+def apply_boundings(boundings: nn.Module, x: "Source", target_forcings: "Source | None" = None) -> "Source":
+    """Apply the boundings of a dataset to its predictions, in order.
+
+    ``boundings`` is the module built by :func:`build_boundings` (a ``nn.Sequential``), but a single module or a
+    ``nn.ModuleList`` is accepted too. Boundings with ``uses_target_forcings`` also receive the output-time forcings.
+    """
+    modules = boundings if isinstance(boundings, (nn.Sequential, nn.ModuleList)) else [boundings]
+    for bounding in modules:
+        if getattr(bounding, "uses_target_forcings", False):
+            x = bounding(x, target_forcings=target_forcings)
+        else:
+            x = bounding(x)
+    return x
 
 
 def _build_dataset_boundings(

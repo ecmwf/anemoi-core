@@ -17,11 +17,7 @@ from anemoi.models.layers.aggregator import PointwiseCrossAttentionAggregator
 from anemoi.models.models.encoder_processor_decoder import AnemoiModelEncProcDec
 from anemoi.models.utils.config import COORDS_DIM
 from tests.batch_builders import build_batch
-from tests.models.test_hierarchical_model import N_LAT
-from tests.models.test_hierarchical_model import N_LON
-from tests.models.test_hierarchical_model import N_STEP_OUTPUT
-from tests.models.test_hierarchical_model import build_interface
-from tests.models.test_hierarchical_model import forward_inputs
+from tests.models.test_hierarchical_model import N_LAT, N_LON, N_STEP_OUTPUT, build_interface, forward_inputs
 
 
 class _AggregationReached(RuntimeError):

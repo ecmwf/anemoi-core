@@ -15,11 +15,8 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from anemoi.models.data import GriddedSource
-from anemoi.models.data import TabularSource
-from anemoi.models.data import TensorLayout
-from anemoi.training.losses import LossGradientScaler
-from anemoi.training.losses import gradient_scaling
+from anemoi.models.data import GriddedSource, TabularSource, TensorLayout
+from anemoi.training.losses import LossGradientScaler, gradient_scaling
 from anemoi.training.losses.gradient_scaling import LossGradientScaleFunction
 
 SHAPE = (2, 3, 2, 7, 4)  # gridded: (batch, time, ensemble, grid, variable)

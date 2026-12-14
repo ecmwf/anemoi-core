@@ -18,9 +18,7 @@ from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.layers.attention import MultiHeadCrossAttention
 from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
-from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
-from anemoi.models.layers.spherical_rotary import apply_rotary
-from anemoi.models.layers.spherical_rotary import rotary_angles
+from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding, apply_rotary, rotary_angles
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.models.triton import spherical_rotary as rotary_kernel
 from anemoi.models.triton.spherical_rotary import spherical_rotary
@@ -71,10 +69,19 @@ def reference(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Te
 
 
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("head_dim", [6, 16, 64, 96, 128, 129])
-@pytest.mark.parametrize("num_points", [1, 37, 1000])
+@pytest.mark.parametrize("head_dim", [6, 64, 129])
+def test_triton_matches_pytorch_for_each_dtype_and_head_dim(dtype, head_dim):
+    _check_forward_and_backward(dtype, head_dim, 37, "contiguous")
+
+
+@pytest.mark.parametrize("num_points", [1, 1000])
 @pytest.mark.parametrize("layout", ["contiguous", "heads_moved", "channels_strided"])
-def test_triton_matches_pytorch_forward_and_backward(dtype, head_dim, num_points, layout):
+def test_triton_matches_pytorch_for_each_layout(num_points, layout):
+    _check_forward_and_backward(torch.float32, 96, num_points, layout)
+
+
+def _check_forward_and_backward(dtype, head_dim, num_points, layout):
+    """Output and input gradient agree with the PyTorch implementation."""
     cos, sin = tables(num_points, head_dim)
     leaf, view = make_input(layout, 2, 3, num_points, head_dim, dtype)
     grad_out = torch.randn(

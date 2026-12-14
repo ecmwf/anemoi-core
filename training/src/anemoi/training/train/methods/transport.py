@@ -16,15 +16,13 @@ import torch
 
 from anemoi.models.layers.utils import maybe_checkpoint
 from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
-from anemoi.models.transport.objectives import EDMDiffusionModelObjective
-from anemoi.models.transport.objectives import FlowMatchingModelObjective
+from anemoi.models.transport.objectives import EDMDiffusionModelObjective, FlowMatchingModelObjective
 from anemoi.training.data.tendency_statistics import check_tendency_reference
 from anemoi.training.diagnostics.callbacks.plot_adapter import EnsemblePlotAdapterWrapper
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.methods.edm_diffusion import EDMDiffusionTransportObjective
 from anemoi.training.train.methods.flow_matching import FlowMatchingTransportObjective
-from anemoi.training.train.methods.transport_base import PreparedPredictionTarget
-from anemoi.training.train.methods.transport_base import TransportObjective
+from anemoi.training.train.methods.transport_base import PreparedPredictionTarget, TransportObjective
 from anemoi.training.train.step_output import TrainingStepOutput
 from anemoi.training.utils.index_space import IndexSpace
 from anemoi.training.utils.inference_support import check_inference_support

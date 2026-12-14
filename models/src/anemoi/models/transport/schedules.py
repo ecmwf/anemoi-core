@@ -10,8 +10,7 @@
 from __future__ import annotations
 
 import math
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 
 import torch
 
@@ -402,6 +401,48 @@ class CosineSigmaTrainingDistribution(SigmaTrainingDistribution):
         )
 
 
+class LogNormalSigmaTrainingDistribution(TrainingConditionDistribution):
+    """Log-normal sigma distribution used by EDM training, with an optional second log-normal component.
+
+    ``ln(sigma)`` is normal with mean ``mean`` and standard deviation ``std`` (``P_mean`` and ``P_std`` of
+    Karras et al., 2022). With probability ``mixture_weight``, a draw comes instead from a second component
+    with ``mixture_mean`` and ``mixture_std``. It takes no noise range, and its draws are not clipped.
+    """
+
+    def __init__(
+        self,
+        mean: float,
+        std: float,
+        mixture_weight: float = 0.0,
+        mixture_mean: float = 0.0,
+        mixture_std: float = 1.0,
+    ) -> None:
+        if std <= 0.0 or mixture_std <= 0.0:
+            raise ValueError("std and mixture_std must be strictly positive.")
+        if not 0.0 <= mixture_weight < 1.0:
+            raise ValueError("mixture_weight must be in [0, 1).")
+        self.mean = float(mean)
+        self.std = float(std)
+        self.mixture_weight = float(mixture_weight)
+        self.mixture_mean = float(mixture_mean)
+        self.mixture_std = float(mixture_std)
+
+    def _sample_base(
+        self,
+        *,
+        batch_size: int,
+        ensemble_size: int,
+        device: torch.device,
+        dtype: torch.dtype | None,
+    ) -> torch.Tensor:
+        shape = (batch_size, ensemble_size)
+        log_sigma = torch.normal(self.mean, self.std, size=shape, device=device, dtype=dtype)
+        if self.mixture_weight > 0.0:
+            log_sigma_mix = torch.normal(self.mixture_mean, self.mixture_std, size=shape, device=device, dtype=dtype)
+            log_sigma = torch.where(torch.rand(shape, device=device) < self.mixture_weight, log_sigma_mix, log_sigma)
+        return torch.exp(log_sigma)
+
+
 class UniformTimeTrainingDistribution(TrainingConditionDistribution):
     """Uniform time distribution used by flow-matching training."""
 
@@ -479,6 +520,7 @@ SIGMA_TRAINING_DISTRIBUTIONS = {
     "linear": LinearSigmaTrainingDistribution,
     "cosine": CosineSigmaTrainingDistribution,
     "exponential": ExponentialSigmaTrainingDistribution,
+    "log_normal": LogNormalSigmaTrainingDistribution,
 }
 
 TIME_TRAINING_DISTRIBUTIONS = {

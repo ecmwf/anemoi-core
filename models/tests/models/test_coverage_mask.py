@@ -17,15 +17,12 @@ encoded onto and decoded from the same mesh, its latent folded into the global o
 import numpy as np
 import pytest
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
-from anemoi.models.data import Batch
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Batch, TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.models.models import AnemoiEnsModelEncProcDec
-from anemoi.models.models import AnemoiModelEncProcDec
+from anemoi.models.models import AnemoiEnsModelEncProcDec, AnemoiModelEncProcDec
 from anemoi.models.utils.graphs import build_graph
 from anemoi.utils.config import DotDict
 

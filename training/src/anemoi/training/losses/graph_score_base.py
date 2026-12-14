@@ -19,11 +19,9 @@ from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources.base import Source
 from anemoi.models.data.utils import apply_pairwise
 from anemoi.models.distributed.graph import all_to_all_transpose
-from anemoi.models.distributed.shapes import ShardSizes
-from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.distributed.shapes import ShardSizes, get_shard_sizes
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
-from anemoi.training.losses.base import BaseLoss
-from anemoi.training.losses.base import Squash_mode
+from anemoi.training.losses.base import BaseLoss, Squash_mode
 from anemoi.training.losses.graph_score_graph import GraphScoreGraph
 from anemoi.training.utils.enums import TensorDim
 
@@ -73,6 +71,8 @@ class BaseGraphScoreLoss(BaseLoss):
 
     needs_graph_data: bool = True
     uses_edge_tensors: bool = False
+    # Smallest number of ensemble members the score is defined for.
+    min_ensemble_size: int = 2
     graph: GraphScoreGraph | None
 
     def __init__(
@@ -273,7 +273,10 @@ class BaseGraphScoreLoss(BaseLoss):
     ) -> tuple[torch.Tensor, bool]:
         layout = layout.normalized(y_pred_ens.ndim)
         self._validate_input_shapes(y_pred_ens, y_target, layout)
-        assert y_pred_ens.shape[layout.axis(TensorDim.ENSEMBLE_DIM)] > 1, "Ensemble size must be greater than 1."
+        ensemble_size = y_pred_ens.shape[layout.axis(TensorDim.ENSEMBLE_DIM)]
+        assert ensemble_size >= self.min_ensemble_size, (
+            f"{self.__class__.__name__} needs at least {self.min_ensemble_size} ensemble members, got {ensemble_size}."
+        )
 
         is_sharded = grid_shard_slice is not None
         is_model_sharded = self.graph is not None and is_sharded

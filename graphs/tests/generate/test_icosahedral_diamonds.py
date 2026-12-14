@@ -11,8 +11,7 @@ import numpy as np
 import pytest
 import trimesh
 
-from anemoi.graphs.generate.icosahedral_diamonds import IcosahedralDiamonds
-from anemoi.graphs.generate.icosahedral_diamonds import diamond_ordering
+from anemoi.graphs.generate.icosahedral_diamonds import IcosahedralDiamonds, diamond_ordering
 
 
 @pytest.mark.parametrize("resolution", [0, 1, 3])

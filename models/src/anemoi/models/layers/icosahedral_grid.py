@@ -35,8 +35,7 @@ import scipy.sparse.csgraph
 import torch
 from torch import Tensor
 
-from anemoi.graphs.generate.icosahedral_diamonds import NUM_DIAMONDS
-from anemoi.graphs.generate.icosahedral_diamonds import IcosahedralDiamonds
+from anemoi.graphs.generate.icosahedral_diamonds import NUM_DIAMONDS, IcosahedralDiamonds
 
 
 def hexagon_offsets(radius: int) -> np.ndarray:

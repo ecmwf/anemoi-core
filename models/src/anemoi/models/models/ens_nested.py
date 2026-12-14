@@ -9,8 +9,7 @@
 
 
 import logging
-from typing import TYPE_CHECKING
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import einops
 import torch
@@ -23,21 +22,14 @@ from anemoi.models.data.batch import Batch
 from anemoi.models.data.sources import BaseTemplate
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.graph import shard_tensor
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import GraphShardInfo
-from anemoi.models.distributed.shapes import ShardSizes
-from anemoi.models.distributed.shapes import get_shard_sizes
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo, ShardSizes, get_shard_sizes
 from anemoi.models.distributed.utils import model_is_distributed
-from anemoi.models.layers.graph_provider import ProjectionGraphProvider
-from anemoi.models.layers.graph_provider import create_graph_provider
+from anemoi.models.layers.graph_provider import ProjectionGraphProvider, create_graph_provider
 from anemoi.models.layers.sparse_projector import SparseProjector
 from anemoi.models.layers.utils import _uses_dropout
-from anemoi.models.models.encoder_processor_decoder import EncoderSource
-from anemoi.models.models.encoder_processor_decoder import latlons_to_sincos
-from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
-from anemoi.models.models.ens_encoder_processor_decoder import ProcessedLatent
-from anemoi.models.models.target_features import EncodedDataFeature
-from anemoi.models.models.target_features import create_decoding_target_features
+from anemoi.models.models.encoder_processor_decoder import EncoderSource, latlons_to_sincos
+from anemoi.models.models.ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec, ProcessedLatent
+from anemoi.models.models.target_features import EncodedDataFeature, create_decoding_target_features
 from anemoi.models.utils.config import COORDS_DIM
 from anemoi.utils.config import DotDict
 
@@ -500,7 +492,14 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             model_comm_group=model_comm_group,
             keep_x_dst_sharded=latent.in_out_sharded[name],
         )
-        return self._assemble_output(x_out, source.x_skip, target_template, dtype=x_out.dtype, dataset_name=name)
+        return self._assemble_output(
+            x_out,
+            source.x_skip,
+            target_template,
+            dtype=x_out.dtype,
+            dataset_name=name,
+            target_forcings=target_forcings.get(name, None),
+        )
 
     def _coarse_source(
         self,

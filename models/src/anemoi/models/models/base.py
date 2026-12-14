@@ -14,12 +14,9 @@ from enum import StrEnum
 from typing import Optional
 
 import torch
-from hydra.utils import get_class
-from hydra.utils import instantiate
-from omegaconf import DictConfig
-from omegaconf import ListConfig
-from torch import Tensor
-from torch import nn
+from hydra.utils import get_class, instantiate
+from omegaconf import DictConfig, ListConfig
+from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch_geometric.data import HeteroData
 
@@ -28,14 +25,14 @@ from anemoi.models.data.sources import BaseTemplate
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.utils import model_is_distributed
 from anemoi.models.layers.bounding import build_boundings
-from anemoi.models.layers.graph import NodeTrainableParameters
-from anemoi.models.layers.graph import StaticGraphGeometry
+from anemoi.models.layers.graph import NodeTrainableParameters, StaticGraphGeometry
 from anemoi.models.layers.node_embedder import is_noop_node_embedder_config
-from anemoi.models.models.target_features import DecodingTargetFeature
-from anemoi.models.models.target_features import create_decoding_target_features
-from anemoi.models.models.target_features import time_steps_per_node
-from anemoi.models.utils.config import COORDS_DIM
-from anemoi.models.utils.config import get_multiple_datasets_config
+from anemoi.models.models.target_features import (
+    DecodingTargetFeature,
+    create_decoding_target_features,
+    time_steps_per_node,
+)
+from anemoi.models.utils.config import COORDS_DIM, get_multiple_datasets_config
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)

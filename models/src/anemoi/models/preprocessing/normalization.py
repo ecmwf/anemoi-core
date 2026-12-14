@@ -18,8 +18,7 @@ in :data:`NORMALIZATION_STATISTICS`, :func:`normalization_coefficients` and :fun
 """
 
 import warnings
-from collections.abc import Mapping
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 import torch

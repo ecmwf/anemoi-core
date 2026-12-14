@@ -15,23 +15,20 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import GraphShardInfo
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo
 from anemoi.models.layers import attention as attention_module
 from anemoi.models.layers import neighbourhood_attention as neighbourhood_attention_module
 from anemoi.models.layers.attention import MultiHeadSelfAttention
-from anemoi.models.layers.mapper import TransformerBackwardMapper
-from anemoi.models.layers.mapper import TransformerForwardMapper
-from anemoi.models.layers.neighbourhood_attention import GRID_FAMILIES
-from anemoi.models.layers.neighbourhood_attention import Neighbourhood
-from anemoi.models.layers.neighbourhood_attention import build_grid_neighbourhood
-from anemoi.models.layers.neighbourhood_attention import load
+from anemoi.models.layers.mapper import TransformerBackwardMapper, TransformerForwardMapper
+from anemoi.models.layers.neighbourhood_attention import GRID_FAMILIES, Neighbourhood, build_grid_neighbourhood, load
 from anemoi.models.layers.processor import TransformerProcessor
 from anemoi.models.layers.reduced_grid import ReducedGrid
-from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridAttentionWrapper
-from anemoi.models.layers.reduced_grid_neighbourhood import ReducedGridNeighbourhood
-from anemoi.models.layers.reduced_grid_neighbourhood import check_every_key_attended
-from anemoi.models.layers.reduced_grid_neighbourhood import grid_from_coords
+from anemoi.models.layers.reduced_grid_neighbourhood import (
+    ReducedGridAttentionWrapper,
+    ReducedGridNeighbourhood,
+    check_every_key_attended,
+    grid_from_coords,
+)
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.models.schemas.decoder import TransformerDecoderSchema
 from anemoi.models.schemas.processor import TransformerProcessorSchema

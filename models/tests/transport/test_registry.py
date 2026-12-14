@@ -11,9 +11,11 @@ import pytest
 
 from anemoi.models.samplers.transport_samplers import DIFFUSION_SAMPLERS
 from anemoi.models.transport.registry import build_registered
-from anemoi.models.transport.schedules import SIGMA_SCHEDULES
-from anemoi.models.transport.schedules import SIGMA_TRAINING_DISTRIBUTIONS
-from anemoi.models.transport.schedules import LinearSigmaTrainingDistribution
+from anemoi.models.transport.schedules import (
+    SIGMA_SCHEDULES,
+    SIGMA_TRAINING_DISTRIBUTIONS,
+    LinearSigmaTrainingDistribution,
+)
 
 NOISE_RANGE = {"sigma_max": 80.0, "sigma_min": 0.02}
 
@@ -21,7 +23,7 @@ NOISE_RANGE = {"sigma_max": 80.0, "sigma_min": 0.02}
 SCHEDULE_EXTRA_SETTINGS = {"piecewise": {"sigma_transition": 1.0, "num_steps_high": 2}}
 
 
-@pytest.mark.parametrize("name", sorted(SIGMA_TRAINING_DISTRIBUTIONS))
+@pytest.mark.parametrize("name", sorted(set(SIGMA_TRAINING_DISTRIBUTIONS) - {"log_normal"}))
 def test_every_training_distribution_builds_from_the_noise_range(name: str) -> None:
     distribution = build_registered(SIGMA_TRAINING_DISTRIBUTIONS, name, NOISE_RANGE, "distribution")
 

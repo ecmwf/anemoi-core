@@ -33,11 +33,9 @@ The kernels compare queries and keys by content only; positions come from rotary
 from __future__ import annotations
 
 import importlib
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Callable
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from torch import Tensor

@@ -13,11 +13,14 @@ import pytest
 import torch
 
 from anemoi.models.transport.paths import karras_sigma_from_unit_time
-from anemoi.models.transport.schedules import SIGMA_TRAINING_DISTRIBUTIONS
-from anemoi.models.transport.schedules import KarrasSigmaTrainingDistribution
-from anemoi.models.transport.schedules import PiecewiseSigmaSchedule
-from anemoi.models.transport.schedules import UniformTimeTrainingDistribution
-from anemoi.models.transport.schedules import UnitTimeSchedule
+from anemoi.models.transport.schedules import (
+    SIGMA_TRAINING_DISTRIBUTIONS,
+    KarrasSigmaTrainingDistribution,
+    LogNormalSigmaTrainingDistribution,
+    PiecewiseSigmaSchedule,
+    UniformTimeTrainingDistribution,
+    UnitTimeSchedule,
+)
 
 
 def test_unit_time_schedule_returns_monotonic_time_grid() -> None:
@@ -100,6 +103,7 @@ def test_piecewise_sigma_schedule_validates_configuration(kwargs: dict[str, obje
     "distribution",
     [
         KarrasSigmaTrainingDistribution(sigma_max=2.0, sigma_min=0.5, rho=7.0),
+        LogNormalSigmaTrainingDistribution(mean=-1.2, std=1.2, mixture_weight=0.5, mixture_mean=1.0, mixture_std=2.5),
         UniformTimeTrainingDistribution(),
     ],
 )
@@ -119,7 +123,7 @@ def test_training_condition_distribution_samples_one_shared_condition_per_sample
     torch.testing.assert_close(condition["a"], condition["b"])
 
 
-@pytest.mark.parametrize("name", sorted(SIGMA_TRAINING_DISTRIBUTIONS))
+@pytest.mark.parametrize("name", sorted(set(SIGMA_TRAINING_DISTRIBUTIONS) - {"log_normal"}))
 def test_sigma_training_distributions_map_unit_time_onto_the_noise_range(name: str) -> None:
     """Unit time 0 is the largest noise level and 1 the smallest; noise falls steadily in between."""
     settings = {"sigma_max": 80.0, "sigma_min": 0.02}
@@ -134,7 +138,7 @@ def test_sigma_training_distributions_map_unit_time_onto_the_noise_range(name: s
     assert torch.all(sigma[1:] < sigma[:-1])
 
 
-@pytest.mark.parametrize("name", sorted(SIGMA_TRAINING_DISTRIBUTIONS))
+@pytest.mark.parametrize("name", sorted(set(SIGMA_TRAINING_DISTRIBUTIONS) - {"log_normal"}))
 def test_sigma_training_distributions_sample_within_the_noise_range(name: str) -> None:
     settings = {"sigma_max": 80.0, "sigma_min": 0.02}
     if name == "karras":
@@ -145,3 +149,24 @@ def test_sigma_training_distributions_sample_within_the_noise_range(name: str) -
 
     assert sigma.shape == (64, 1, 4, 1, 1)
     assert torch.all((sigma >= 0.02 * (1 - 1e-12)) & (sigma <= 80.0 * (1 + 1e-12)))
+
+
+def test_log_normal_training_distribution_draws_each_component_with_its_weight() -> None:
+    distribution = LogNormalSigmaTrainingDistribution(
+        mean=0.5, std=0.1, mixture_weight=0.3, mixture_mean=3.0, mixture_std=0.1
+    )
+    torch.manual_seed(0)
+    log_sigma = distribution.sample({"a": (100_000, 1, 1, 1, 1)}, device=torch.device("cpu"))["a"].log().flatten()
+
+    second = log_sigma > 1.75
+    assert second.float().mean().item() == pytest.approx(0.3, abs=0.01)
+    assert log_sigma[~second].mean().item() == pytest.approx(0.5, abs=0.01)
+    assert log_sigma[second].mean().item() == pytest.approx(3.0, abs=0.01)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"std": 0.0}, {"std": 1.0, "mixture_std": -1.0}, {"std": 1.0, "mixture_weight": 1.0}]
+)
+def test_log_normal_training_distribution_validates_its_settings(kwargs: dict[str, float]) -> None:
+    with pytest.raises(ValueError):
+        LogNormalSigmaTrainingDistribution(mean=0.0, **kwargs)

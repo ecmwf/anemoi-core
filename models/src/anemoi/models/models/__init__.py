@@ -12,8 +12,7 @@ from .encoder_processor_decoder import AnemoiModelEncProcDec
 from .ens_encoder_processor_decoder import AnemoiEnsModelEncProcDec
 from .ens_nested import AnemoiEnsModelEncProcDecNested
 from .hierarchical import AnemoiModelEncProcDecHierarchical
-from .transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec
-from .transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
+from .transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec, AnemoiTransportTendModelEncProcDec
 
 __all__ = [
     "BaseGraphModel",

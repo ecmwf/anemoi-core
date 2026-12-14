@@ -9,21 +9,20 @@
 
 from enum import StrEnum
 from functools import partial
-from typing import Annotated
-from typing import Any
-from typing import Literal
-from typing import Self
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import AfterValidator
-from pydantic import ConfigDict
-from pydantic import Discriminator
-from pydantic import Field
-from pydantic import NonNegativeFloat
-from pydantic import NonNegativeInt
-from pydantic import PositiveInt
-from pydantic import Tag
-from pydantic import field_validator
-from pydantic import model_validator
+from pydantic import (
+    AfterValidator,
+    ConfigDict,
+    Discriminator,
+    Field,
+    NonNegativeFloat,
+    NonNegativeInt,
+    PositiveInt,
+    Tag,
+    field_validator,
+    model_validator,
+)
 
 from anemoi.models.schemas.schema_utils import DatasetDict
 from anemoi.training.utils.enums import EnergyScoreDimension
@@ -263,6 +262,7 @@ class ImplementedLossesUsingBaseLossSchema(StrEnum):
     logcosh = "anemoi.training.losses.LogCoshLoss"
     huber = "anemoi.training.losses.HuberLoss"
     bce = "anemoi.training.losses.BinaryCrossEntropyLoss"
+    cross_entropy = "anemoi.training.losses.CrossEntropyLoss"
     fcl = "anemoi.training.losses.FourierCorrelationLoss"
     lsd = "anemoi.training.losses.LogSpectralDistance"
     logfft2d = "anemoi.training.losses.LogFFT2Distance"
@@ -390,6 +390,11 @@ class GraphEdgeEnergyScoreLossSchema(GraphScoreLossSchema):
     target_: Literal["anemoi.training.losses.GraphEdgeEnergyScoreLoss"] = Field(..., alias="_target_")
     loss_graph: GraphScoreGraphSchema
     fair: bool = True
+
+
+class GraphLaplacianSmoothnessLossSchema(GraphScoreLossSchema):
+    target_: Literal["anemoi.training.losses.GraphLaplacianSmoothnessLoss"] = Field(..., alias="_target_")
+    loss_graph: GraphScoreGraphSchema
 
 
 class MultiscaleConfigDiskSchema(BaseModel):
@@ -561,6 +566,15 @@ class BinaryCrossEntropyLossSchema(BaseLossSchema):
     "Extra factor on the positive term."
     eps: float = Field(default=1e-6, gt=0.0, lt=0.5)
     "Predictions are clamped to [eps, 1 - eps]."
+    ensemble_mean: bool = False
+    "Score the mean of the ensemble members' probabilities instead of each member on its own."
+
+
+class CrossEntropyLossSchema(BaseLossSchema):
+    eps: float = Field(default=1e-6, gt=0.0, lt=1.0)
+    "Predicted probabilities are clamped to at least eps."
+    ensemble_mean: bool = False
+    "Score the mean of the ensemble members' probabilities instead of each member on its own."
 
 
 class SpectralProjectionConfigSchema(BaseModel):
@@ -658,6 +672,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.GraphVariogramScoreLoss": "graph_variogram_score",
     "anemoi.training.losses.GraphEdgeCRPSLoss": "graph_edge_crps",
     "anemoi.training.losses.GraphEdgeEnergyScoreLoss": "graph_edge_energy_score",
+    "anemoi.training.losses.GraphLaplacianSmoothnessLoss": "graph_laplacian_smoothness",
     "anemoi.training.losses.FourierCorrelationLoss": "spectral",
     "anemoi.training.losses.LogSpectralDistance": "spectral",
     "anemoi.training.losses.LogFFT2Distance": "spectral",
@@ -666,6 +681,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
     "anemoi.training.losses.HuberLoss": "huber",
     "anemoi.training.losses.BinaryCrossEntropyLoss": "bce",
+    "anemoi.training.losses.CrossEntropyLoss": "cross_entropy",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
 }
 
@@ -693,12 +709,14 @@ class CombinedLossSchema(BaseLossSchema):
             Annotated[BaseLossSchema, Tag("base")]
             | Annotated[HuberLossSchema, Tag("huber")]
             | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
+            | Annotated[CrossEntropyLossSchema, Tag("cross_entropy")]
             | Annotated[CRPSSchema, Tag("crps")]
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
             | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
             | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
             | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
             | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
+            | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_laplacian_smoothness")]
             | Annotated[SpectralLossSchema, Tag("spectral")]
             | Annotated[MultiScaleLossSchema, Tag("multiscale")]
             | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")],
@@ -753,6 +771,7 @@ LossSchemas = Annotated[
     Annotated[BaseLossSchema, Tag("base")]
     | Annotated[HuberLossSchema, Tag("huber")]
     | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
+    | Annotated[CrossEntropyLossSchema, Tag("cross_entropy")]
     | Annotated[CombinedLossSchema, Tag("combined")]
     | Annotated[CRPSSchema, Tag("crps")]
     | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
@@ -760,6 +779,7 @@ LossSchemas = Annotated[
     | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
     | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
     | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
+    | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_laplacian_smoothness")]
     | Annotated[SpectralLossSchema, Tag("spectral")]
     | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")]
     | Annotated[MultiScaleLossSchema, Tag("multiscale")],

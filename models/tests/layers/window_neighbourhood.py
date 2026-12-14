@@ -18,23 +18,23 @@ kernels of a real grid. Register it with :func:`register_window_family`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from dataclasses import replace
-from typing import Callable
-from typing import Optional
+from dataclasses import dataclass, replace
+from typing import Callable, Optional
 
 import torch
 from torch import Tensor
 from torch.distributed.distributed_c10d import ProcessGroup
 
 from anemoi.models.layers import neighbourhood_attention
-from anemoi.models.layers.neighbourhood_attention import GpuWork
-from anemoi.models.layers.neighbourhood_attention import GridFamily
-from anemoi.models.layers.neighbourhood_attention import LayerSplit
-from anemoi.models.layers.neighbourhood_attention import Neighbourhood
-from anemoi.models.layers.neighbourhood_attention import NeighbourhoodAttention
-from anemoi.models.layers.neighbourhood_attention import NeighbourhoodBand
-from anemoi.models.layers.neighbourhood_attention import check_settings
+from anemoi.models.layers.neighbourhood_attention import (
+    GpuWork,
+    GridFamily,
+    LayerSplit,
+    Neighbourhood,
+    NeighbourhoodAttention,
+    NeighbourhoodBand,
+    check_settings,
+)
 
 WINDOW_FAMILY = GridFamily(
     description="points on a line, for tests",

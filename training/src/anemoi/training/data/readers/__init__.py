@@ -16,8 +16,7 @@ from anemoi.training.data.readers.gridded import GriddedDataReader
 from anemoi.training.data.readers.protocol import DataReader
 from anemoi.training.data.readers.tabular import TabularDataReader
 from anemoi.training.data.readers.trajectory import TrajectoryDataReader
-from anemoi.training.data.readers.utils import _as_dict
-from anemoi.training.data.readers.utils import _normalize_reader_config
+from anemoi.training.data.readers.utils import _as_dict, _normalize_reader_config
 
 LOGGER = logging.getLogger(__name__)
 

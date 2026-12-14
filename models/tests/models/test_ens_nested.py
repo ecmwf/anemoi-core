@@ -19,19 +19,14 @@ from dataclasses import replace
 import numpy as np
 import pytest
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
-from pydantic import TypeAdapter
-from pydantic import ValidationError
+from omegaconf import DictConfig, OmegaConf
+from pydantic import TypeAdapter, ValidationError
 
-from anemoi.models.data import Batch
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Batch, TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.models.models import AnemoiEnsModelEncProcDec
-from anemoi.models.models import AnemoiEnsModelEncProcDecNested
-from anemoi.models.schemas.models import ModelSchema
-from anemoi.models.schemas.models import NestedEnsModelSchema
+from anemoi.models.models import AnemoiEnsModelEncProcDec, AnemoiEnsModelEncProcDecNested
+from anemoi.models.schemas.models import ModelSchema, NestedEnsModelSchema
 from anemoi.models.utils.graphs import build_graph
 from anemoi.utils.config import DotDict
 

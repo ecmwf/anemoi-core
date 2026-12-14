@@ -19,20 +19,16 @@ import anemoi.models.models.transport_encoder_processor_decoder as transport_mod
 from anemoi.graphs.nodes.attributes import Timedeltas
 from anemoi.models.data import Batch
 from anemoi.models.data.layout import TensorLayout
-from anemoi.models.data.sources import BaseTemplate
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import GriddedTemplate
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import BaseTemplate, GriddedSource, GriddedTemplate, TabularSource
 from anemoi.models.layers.aggregator import SumAggregator
 from anemoi.models.layers.diffusion import SinusoidalEmbeddings
 from anemoi.models.layers.graph import StaticGraphGeometry
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec
-from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportTendModelEncProcDec
+from anemoi.models.models.transport_encoder_processor_decoder import (
+    AnemoiTransportModelEncProcDec,
+    AnemoiTransportTendModelEncProcDec,
+)
 from anemoi.models.samplers import transport_samplers
-from anemoi.models.transport import EDMDiffusionModelObjective
-from anemoi.models.transport import EdmSettings
-from anemoi.models.transport import FlowMatchingModelObjective
-from anemoi.models.transport import schedules
+from anemoi.models.transport import EDMDiffusionModelObjective, EdmSettings, FlowMatchingModelObjective, schedules
 from anemoi.models.transport.objectives import condition_batch_shape
 from anemoi.models.transport.paths import flow_matching_noisy_target
 from tests.batch_builders import build_batch

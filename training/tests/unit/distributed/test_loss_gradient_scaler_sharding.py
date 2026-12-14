@@ -18,9 +18,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from anemoi.models.data import GriddedSource
-from anemoi.models.data import TabularSource
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import GriddedSource, TabularSource, TensorLayout
 from anemoi.training.losses import LossGradientScaler
 
 GRIDDED_SHAPE = (2, 2, 3, 13, 4)  # (batch, time, ensemble, grid, variable); 13 points split unevenly

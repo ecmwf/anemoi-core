@@ -17,9 +17,7 @@ from typing import Any
 
 import torch
 from omegaconf import open_dict
-from pytorch_lightning import Callback
-from pytorch_lightning import LightningModule
-from pytorch_lightning import Trainer
+from pytorch_lightning import Callback, LightningModule, Trainer
 
 from anemoi.models.migrations import Migrator
 from anemoi.models.preprocessing.imputer import BaseImputer
@@ -58,8 +56,7 @@ def load_and_prepare_model(
         pytorch model, metadata.
 
     """
-    from hydra.utils import get_class
-    from hydra.utils import instantiate
+    from hydra.utils import get_class, instantiate
 
     # memory-mapped: only the hyperparameters are needed here, not the weights
     hyper_parameters = torch.load(
@@ -141,6 +138,102 @@ def check_classes(model: torch.nn.Module) -> None:
     pickle.dump(model, buffer)
     buffer.seek(0)
     _ = LoggingUnpickler(buffer).load()
+
+
+def _checkpoint_node_coordinates(graph_data: Any) -> dict[str, torch.Tensor]:
+    """Return the node coordinates of the graph stored in a checkpoint, by node set.
+
+    Checkpoints saved before anemoi-training 0.18.1 store the graph as the ``graph_data``
+    hyperparameter. It is one fused ``HeteroData``, or one ``HeteroData`` for each dataset.
+    In a graph for one dataset, the node set ``data`` is the grid of that dataset.
+    """
+    from torch_geometric.data import HeteroData
+
+    if isinstance(graph_data, HeteroData):
+        graphs = {None: graph_data}
+    elif isinstance(graph_data, dict) and graph_data and all(isinstance(g, HeteroData) for g in graph_data.values()):
+        graphs = graph_data
+    else:
+        return {}
+
+    coordinates = {}
+    for dataset_name, graph in graphs.items():
+        for node_name in graph.node_types:
+            x = getattr(graph[node_name], "x", None)
+            if not isinstance(x, torch.Tensor):
+                continue
+            name = dataset_name if dataset_name is not None and node_name == "data" else node_name
+            coordinates.setdefault(name, x)
+    return coordinates
+
+
+def check_node_coordinates_match_checkpoint(model: torch.nn.Module, checkpoint: dict[str, Any]) -> None:
+    """Raise if the model's graph has its nodes in a different order from the checkpoint's graph.
+
+    The trainable node and edge tensors load from the checkpoint, but the model builds
+    its graph again from the config. If the new graph has the same nodes in a different
+    order, the tensors load without an error and the model is incorrect. For example,
+    graphs built before anemoi-graphs used a stable sort have a different order of
+    icosahedral nodes.
+
+    Only checkpoints that store the graph (the ``graph_data`` hyperparameter, before
+    anemoi-training 0.18.1) can be checked. For other checkpoints, this function does
+    nothing.
+
+    A node set with a different number of nodes is a different mesh, not a different
+    order. This function ignores it. The load skips or rejects the tensors with a
+    different shape.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        The training module, built from the current graph.
+    checkpoint : dict[str, Any]
+        The checkpoint that loads into the model.
+
+    Raises
+    ------
+    CheckpointIncompatibleError
+        If the node coordinates of one or more node sets are different.
+    """
+    stored_coordinates = _checkpoint_node_coordinates(checkpoint.get("hyper_parameters", {}).get("graph_data"))
+    if not stored_coordinates:
+        return
+
+    geometry = next(
+        (m.static_graph_geometry for m in model.modules() if hasattr(m, "static_graph_geometry")),
+        None,
+    )
+    if geometry is None:
+        return
+
+    mismatched = []
+    for name, stored in stored_coordinates.items():
+        try:
+            current = geometry.coordinates(name)
+        except KeyError:
+            continue
+        if stored.shape != current.shape:
+            continue
+        stored_f64 = stored.detach().cpu().to(torch.float64)
+        current_f64 = current.detach().cpu().to(torch.float64)
+        n_rows = int((~torch.isclose(stored_f64, current_f64, atol=1e-6).all(dim=-1)).sum())
+        if n_rows:
+            mismatched.append(f"{name}: {n_rows}/{current.shape[0]} nodes differ")
+
+    if mismatched:
+        from anemoi.training.checkpoint.exceptions import CheckpointIncompatibleError
+
+        msg = (
+            "The nodes of the graph are different from the nodes of the graph stored in the checkpoint:\n  "
+            + "\n  ".join(mismatched)
+            + "\nThe graph was probably built again with a different node order. Set `system.input.graph` to "
+            "the graph file that the checkpoint was trained with, and do not set `graph.overwrite`. To get "
+            "the graph file from the checkpoint, do this:\n"
+            "    ckpt = torch.load(<checkpoint>, weights_only=False, map_location='cpu')\n"
+            "    torch.save(ckpt['hyper_parameters']['graph_data'], <graph file>)"
+        )
+        raise CheckpointIncompatibleError(msg, details={"mismatched_node_coordinates": mismatched})
 
 
 class RegisterMigrations(Callback):

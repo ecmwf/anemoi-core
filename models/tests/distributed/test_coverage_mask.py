@@ -18,8 +18,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from anemoi.models.distributed.khop_edges import shard_edges_1hop
-from anemoi.models.distributed.khop_edges import sort_edge_index_by_dst
+from anemoi.models.distributed.khop_edges import shard_edges_1hop, sort_edge_index_by_dst
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.layers.aggregator import hidden_coverage
 

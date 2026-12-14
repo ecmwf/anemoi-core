@@ -16,21 +16,16 @@ import pickle
 import pytest
 import torch
 
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.distributed.shapes import GraphShardInfo
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo
 from anemoi.models.layers import attention as attention_module
 from anemoi.models.layers import neighbourhood_attention
-from anemoi.models.layers.attention import MultiHeadCrossAttention
-from anemoi.models.layers.attention import MultiHeadSelfAttention
-from anemoi.models.layers.mapper import TransformerBackwardMapper
-from anemoi.models.layers.mapper import TransformerForwardMapper
+from anemoi.models.layers.attention import MultiHeadCrossAttention, MultiHeadSelfAttention
+from anemoi.models.layers.mapper import TransformerBackwardMapper, TransformerForwardMapper
 from anemoi.models.layers.neighbourhood_attention import build_grid_neighbourhood
 from anemoi.models.layers.processor import TransformerProcessor
 from anemoi.models.layers.utils import load_layer_kernels
 from tests.layers import window_neighbourhood
-from tests.layers.window_neighbourhood import WindowAttention
-from tests.layers.window_neighbourhood import WindowNeighbourhood
-from tests.layers.window_neighbourhood import register_window_family
+from tests.layers.window_neighbourhood import WindowAttention, WindowNeighbourhood, register_window_family
 
 NUM_CHANNELS = 16
 COND_CHANNELS = 3
