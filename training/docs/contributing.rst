@@ -29,7 +29,7 @@ notifications for this issue by clicking the "Subscribe" button on GitHub.
 
 Anemoi Training uses Hydra and Pydantic for configuration management,
 allowing for flexible and modular configuration of the training pipeline
-while provide robustness through validation. This guide explains how to
+while providing robustness through validation. This guide explains how to
 use Hydra and Pydantic effectively in the project.
 
 ***************************************
@@ -43,15 +43,17 @@ be used to validate a training configuration:
 
 .. code:: python
 
-   from pydantic import BaseModel, Field, PositiveFloat, Literal
+   from typing import Literal
+
+   from pydantic import BaseModel, Field, PositiveFloat
 
    class TrainingSchema(BaseModel):
-      model: Literal{"AlexNet", "ResNet", "VGG"} = Field(default="AlexNet")
-      """Model architecture to use for training."""
-      learning_rate: PositiveFloat = Field(default=0.01)
-      """Learning rate."""
-      loss: str = Field(default="mse")
-      """Loss function."""
+       model: Literal["AlexNet", "ResNet", "VGG"] = Field(default="AlexNet")
+       """Model architecture to use for training."""
+       learning_rate: PositiveFloat = Field(default=0.01)
+       """Learning rate."""
+       loss: str = Field(default="mse")
+       """Loss function."""
 
 To allow more complex configurations, Pydantic also supports nested
 schemas. For example, the following schema can be used to validate a
@@ -59,9 +61,9 @@ configuration with a configurable model:
 
 .. code:: python
 
-   from pydantic import BaseModel, Field, PositiveFloat, Literal
-
    from enum import StrEnum
+
+   from pydantic import BaseModel, Field, PositiveFloat, PositiveInt
 
    class ActivationFunctions(StrEnum):
        relu = "relu"
@@ -104,8 +106,8 @@ allows for:
 Hydra provides powerful tools for instantiating objects directly from
 configuration files:
 
--  `hydra.utils.instantiate()`: Creates object instances
--  `hydra.utils.call()`: Calls functions with configured parameters
+-  ``hydra.utils.instantiate()``: Creates object instances
+-  ``hydra.utils.call()``: Calls functions with configured parameters
 
 Example: Instantiating an Optimizer
 ===================================
@@ -132,11 +134,16 @@ Pydantic schema:
 
 .. code:: python
 
-   from pydantic import BaseModel
+   from pydantic import BaseModel, Field
 
    class OptimizerSchema(BaseModel):
+       target_: str = Field(alias="_target_")
        algorithm: str
        learning_rate: float
+
+Pydantic does not allow field names with a leading underscore, so the
+``_target_`` key is stored in a ``target_`` field with the ``_target_``
+alias.
 
 Instantiating in code:
 
@@ -144,36 +151,41 @@ Instantiating in code:
 
    from hydra.utils import instantiate
 
-   optimizer = instantiate(config.optimizer.model_dump())
+   # by_alias=True writes the field back as ``_target_``, which Hydra needs
+   optimizer = instantiate(config.optimizer.model_dump(by_alias=True))
 
 ********************************************
  Configurable Components in Anemoi Training
 ********************************************
 
-Anemoi Training uses Hydra's instantiation feature for various
+Anemoi Training uses Hydra's instantiation feature for most of its
 components, including:
 
-#. Model architectures
-#. Pressure level scalers
-#. Graph definitions
-
-And there are plans to extend these to other areas, such as:
-
-#. Loss functions
-#. Callbacks
-#. Data loaders
+#. Tasks and training methods
+#. Model architectures and graph definitions
+#. Loss functions and loss scalers
+#. Optimizers and learning rate schedulers
+#. Callbacks and loggers
+#. The dataloader loading policy
 
 Example: Configuring a Pressure Level Scaler
 ============================================
 
-In `config.training.pressure_level_scaler`, users can define custom
-scaling behavior:
+Loss scalers are defined per dataset under ``training.scalers``. For
+example, the default ``training/scalers/global.yaml`` scales the loss of
+pressure-level variables with a ReLU of the pressure level:
 
 .. code:: yaml
 
-   pressure_level_scaler:
-       _target_: anemoi.training.losses.scalers.ReLUPressureLevelScaler
-       min_weight: 0.2
+   training:
+     scalers:
+       datasets:
+         data:
+           pressure_level:
+             _target_: anemoi.training.losses.scalers.ReluVariableLevelScaler
+             group: pl
+             y_intercept: 0.2
+             slope: 0.001
 
 ****************************************
  Best Practices for Hydra Configuration
@@ -202,7 +214,7 @@ Hydra supports running multiple configurations in a single execution:
 
 .. code:: bash
 
-   python train.py --multirun optimizer.learning_rate=0.001,0.01,0.1
+   anemoi-training train --multirun training.optimization.lr=0.0001,0.001
 
 3. Sweeps
 =========
@@ -224,13 +236,14 @@ mature:
        direction: minimize
        n_trials: 20
        params:
-         optimizer.learning_rate: range(0.0001, 0.1, log=true)
+         training.optimization.lr: range(0.0001, 0.1, log=true)
 
-Run the sweep:
+This requires the ``hydra-optuna-sweeper`` plugin, which is not a
+dependency of anemoi-training. Run the sweep:
 
 .. code:: bash
 
-   python train.py --multirun
+   anemoi-training train --multirun
 
 By leveraging these Hydra features, you can create flexible,
 maintainable, and powerful configurations for Anemoi Training.
@@ -349,13 +362,11 @@ To add a new use case, follow these steps:
    configurations or are out-of-date with configuration changes in the
    templates.
 
-
-
 .. _accuracy-testing:
 
-****************
-Accuracy testing
-****************
+******************
+ Accuracy testing
+******************
 
 The accuracy test (`training/tests/integration/accuracy/test_accuracy.py`) trains a
 small global model for a fixed number of steps and compares its training

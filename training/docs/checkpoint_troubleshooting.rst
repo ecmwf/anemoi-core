@@ -155,8 +155,9 @@ an unreadable one raises ``CheckpointLoadError``.
    +training.checkpoint.source.run_id=<id>`` for a run, or
    ``training/checkpoint/source=local +training.checkpoint.source.path=<file>``
    for a file, or
--  pass the run id the ``run`` preset ships as ``null``, or check that the run
-   id and ``system.output.checkpoints.root`` point at an existing run, or
+-  set ``training.checkpoint.source.run_id`` (the ``run`` preset ships it as
+   ``null``), or check that the run id and ``system.output.checkpoints.root``
+   point at an existing run, or
 -  for a remote checkpoint, download it and use ``LocalSource``, or
 -  if you meant to start fresh training state from those weights, add a loading
    strategy (``WeightsOnlyLoader`` / ``TransferLearningLoader`` /
@@ -219,9 +220,9 @@ from a checkpoint.
 ``WeightsOnlyLoader``). If you wrote a custom loader, make sure it sets
 ``context.model.weights_initialized = True`` after loading.
 
-*********************************
+**********************************
  Loading and compatibility errors
-*********************************
+**********************************
 
 Keys do not match (strict load)
 ===============================

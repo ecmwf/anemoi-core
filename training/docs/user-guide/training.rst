@@ -42,22 +42,9 @@ To configure the training:
 -  Replace all "missing" values in config `???` with the appropriate
    values for your training setup.
 -  Choose the task (see :doc:`tasks`), training method
-   (see :doc:`training-methods`), and model type from :ref:`Models <Models>`.
+   (see :doc:`training-methods`), and model type from :doc:`models`.
 -  Optionally, customize additional components like the normaliser or
    optimization strategies to enhance model performance.
-
-*****************
- Parallelization
-*****************
-
-Anemoi Training supports different parallelization strategies based on
-the training task (see :ref:`Strategy <strategy target>`):
-
--  **DDPGroupStrategy**: Used for deterministic training tasks
--  **DDPEnsGroupStrategy**: Used for ensemble training tasks
-
-These strategies have to be set depending on the model task specified in
-the configuration.
 
 Step 4: Set Up Experiment Tracking (Optional)
 =============================================
@@ -81,6 +68,45 @@ To set up experiment tracking:
    command line interface.
 #. Start the experiment tracking server and monitor your training runs
    in real-time.
+
+Step 5: Execute Training
+========================
+
+With everything set up, you can now execute the training process. Anemoi
+Training will use the graph definition and dataset to train your model
+according to the specified configuration.
+
+To execute training:
+
+-  Run the training command given below, ensuring that all paths to the
+   graph definition and dataset are correctly specified.
+-  Monitor the training process, adjusting parameters as needed to
+   optimize model performance.
+-  Upon completion, the trained model will be registered and stored for
+   further use.
+
+Make sure you have a GPU available and simply call:
+
+.. code:: bash
+
+   anemoi-training train
+
+*****************
+ Parallelization
+*****************
+
+Anemoi Training supports different parallelization strategies, set in
+``training.strategy`` (see :ref:`Strategy <strategy target>`). The
+strategy depends on the training method (``training.method``), not on
+the task:
+
+-  **DDPGroupStrategy**: used with ``SingleTraining`` and
+   ``TransportTraining`` (``training: single``, ``training: transport``)
+-  **DDPEnsGroupStrategy**: used with ``EnsembleTraining``
+   (``training: ensemble``)
+
+The shipped ``training`` config groups already select the matching
+strategy. See :doc:`distributed` for model sharding and the GPU groups.
 
 ****************************
  Reproducibility and Seeding
@@ -139,7 +165,7 @@ Lightning resumes it into an empty epoch.
    such as noise injection or diffusion noise, therefore do not depend on what was
    drawn before the batch, and no generator state needs to be stored.
 
-When the rollout changes between epochs (``rollout.epoch_increment > 0``), the
+When the rollout changes between epochs (``task.rollout.epoch_increment > 0``), the
 number of samples changes with it, and the dataloaders are rebuilt every epoch.
 
 The same data and random numbers do not guarantee bitwise identical results. Two
@@ -161,28 +187,6 @@ does not store their running means in the checkpoint, so these values only cover
 the steps after the resume. Validation metrics logged for every batch are logged at
 Lightning's count of validation batches in the current job, which starts again at
 zero after a resume, so their values appear shifted.
-
-Step 5: Execute Training
-========================
-
-With everything set up, you can now execute the training process. Anemoi
-Training will use the graph definition and dataset to train your model
-according to the specified configuration.
-
-To execute training:
-
--  Run the training command given below, ensuring that all paths to the
-   graph definition and dataset are correctly specified.
--  Monitor the training process, adjusting parameters as needed to
-   optimize model performance.
--  Upon completion, the trained model will be registered and stored for
-   further use.
-
-Make sure you have a GPU available and simply call:
-
-.. code:: bash
-
-   anemoi-training train
 
 **************
  Data Routing
@@ -207,19 +211,57 @@ to any variable which is an input only. In some cases this includes
 
 ``Diagnostics`` includes the variables like precipitation that we want
 to predict, but which may not be available in forecast step zero due to
-technical limitations. These can aso include derived quantities which we
+technical limitations. These can also include derived quantities which we
 wish to train the model to predict directly, but do not want to use as
 inputs.
 
 ``Prognostic`` variables are the variables like temperature or humidity
 that we want to predict and appear as both inputs and outputs.
 
+``Target`` variables are used only to compute the loss against predicted
+variables, for example observations such as ``imerg`` that the model's
+``tp`` is compared with (see `Variable Compatibility Checks`_). They are
+neither inputs nor model outputs, and they cannot also be prognostic or
+diagnostic.
+
+.. graphviz::
+   :align: center
+   :caption: Where each kind of variable goes. Variables not listed under ``forcing``, ``diagnostic`` or ``target`` are prognostic.
+
+   digraph routing {
+     rankdir=LR;
+     node [width=1.6];
+
+     ds [shape=plain, style=solid, color=white, fillcolor=white, label=<
+       <table border="0" cellborder="1" cellspacing="0" cellpadding="5" color="#c9a227">
+         <tr><td bgcolor="#fff8e1"><b>dataset variables</b></td></tr>
+         <tr><td port="p" align="left">prognostic: t, u, v, q, ...<br/><font point-size="9">(everything not listed)</font></td></tr>
+         <tr><td port="f" align="left">forcing: lsm, insolation, ...</td></tr>
+         <tr><td port="d" align="left">diagnostic: tp, cp, ...</td></tr>
+         <tr><td port="t" align="left">target: imerg, ...</td></tr>
+       </table>
+     >];
+
+     inp   [label="model input"];
+     model [label="model", fillcolor="#d6e6f7", penwidth=1.6];
+     out   [label="model output"];
+     loss  [label="loss", fillcolor="#fbe9e7", color="#c0504d"];
+
+     ds:p -> inp; ds:f -> inp;
+     inp -> model -> out -> loss [label=""];
+     ds:p -> loss [style=dashed, label="truth"];
+     ds:d -> loss [style=dashed, label="truth"];
+     ds:t -> loss [style=dashed, label="truth only"];
+     out -> loss [label="prognostic +\ndiagnostic"];
+   }
+
 The user can specify the routing of the data for each dataset separately
-by setting the ``config.data.datasets.your_dataset_name.forcing`` and
-``config.data.datasets.your_dataset_name.diagnostic``. These are
+by setting ``config.data.datasets.your_dataset_name.forcing``,
+``config.data.datasets.your_dataset_name.diagnostic`` and, optionally,
+``config.data.datasets.your_dataset_name.target``. These are
 named strings, as Anemoi datasets enables us to address variables by
 name. Any variable in the dataset which is not listed as either forcing
-or diagnostic (or dropped, see :ref:`Dataloader <Dataloader>` below),
+or diagnostic or target (or dropped, see :ref:`Dataloader <user-guide/training:Dataloader>` below),
 will be classed as a prognostic variable.
 
 .. code:: yaml
@@ -260,10 +302,7 @@ The dataloader config exposes configuration options of the underlying pytorch da
       validation: null
       test: 20
 
-   prefetch_factor:
-      training: 2
-      validation: 2
-      test: 2
+   prefetch_factor: 2
 
    persistent_workers: false
    multiprocessing_context: None
@@ -337,7 +376,31 @@ normalise the input data, so all variables exhibit a similar range. This
 ensures variables have comparable contributions to the loss function,
 and enables the model to learn effectively.
 
-The nornmaliser is one of many 'preprocessors' within anemoi, it
+The normaliser is one of the dataset's *processors*. They run in the
+order they are listed in ``data.datasets.<name>.processors`` before the
+model, and are inverted in reverse order on the model output:
+
+.. graphviz::
+   :align: center
+   :caption: Pre- and post-processing around the model. The training loss is computed on normalised values.
+
+   digraph procs {
+     rankdir=LR;
+     node [width=1.2];
+
+     raw  [label="raw batch\n(physical units)", shape=note, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     pre  [label="processors, in config order\nimputer → normalizer → remapper", width=2.6];
+     model [label="model", fillcolor="#d6e6f7", penwidth=1.6];
+     loss [label="loss\n(normalised space)", fillcolor="#fbe9e7", color="#c0504d"];
+     post [label="inverse processors,\nreverse order", width=2.0];
+     phys [label="prediction in\nphysical units\n(plots, metrics, inference)", shape=note, style=filled, fillcolor="#e8f3e8", color="#4f8a4f"];
+
+     raw -> pre -> model -> loss;
+     pre -> loss [style=dashed, label="normalised\ntargets"];
+     model -> post -> phys;
+   }
+
+The normaliser is one of many 'preprocessors' within anemoi, it
 implements multiple strategies that can be applied to the data using the
 config. Currently, the normaliser supports the following strategies:
 
@@ -345,7 +408,7 @@ config. Currently, the normaliser supports the following strategies:
 -  ``mean-std``: Data is normalised by subtracting the mean and dividing
    by the standard deviation
 -  ``std``: Data is normalised by dividing by the standard deviation.
--  ``min-max``: Data is normalised by substracting the min value and
+-  ``min-max``: Data is normalised by subtracting the min value and
    dividing by the range.
 -  ``max``: Data is normalised by dividing by the max value.
 
@@ -442,7 +505,7 @@ The choice of loss function depends on the model task and the desired
 properties of the forecast and is configured for each dataset separately.
 
 For ensemble training, use :class:`anemoi.training.losses.CRPS`. See
-:ref:`ensemble-crps-training` for the complete setup and :ref:`Losses`
+:ref:`ensemble-crps-training` for the complete setup and :doc:`../modules/losses`
 for the available loss options.
 
 .. _loss-function-scaling:
@@ -452,10 +515,12 @@ for the available loss options.
 ***********************
 
 It is possible to change the weighting given to each of the variables in
-the loss function by changing the default `pressure_level` and
-`general_variable` scalers. They are by default applied to the fields
-before applying the training loss function and defined in the
-configuration `training.scalers`.
+the loss function by changing the default ``pressure_level`` and
+``general_variable`` scalers. Scalers are defined per dataset under
+``training.scalers.datasets.<dataset_name>`` and a loss only applies the
+scalers it names in its ``scalers:`` list. The default loss
+(``config/training/training_loss/single.yaml``) uses
+``['pressure_level', 'general_variable', 'node_weights', 'time_steps']``.
 
 While in the `general_variable` scaler each variable is given a
 weighting, the `pressure_level` scaler is applied to the pressure levels
@@ -465,7 +530,7 @@ weighting than the lower atmosphere pressure levels (i.e. pressure
 levels nearer to the surface). By default anemoi-training uses a ReLU
 Pressure Level scaler with a minimum weighting of 0.2 (i.e. no pressure
 level has a weighting less than 0.2), defined in class
-`anemoi.training.losses.scalers.ReluVariableLevelScaler`.
+``anemoi.training.losses.scalers.ReluVariableLevelScaler``.
 
 .. code:: yaml
 
@@ -507,7 +572,25 @@ according to the size of the geographical area it represents.
 
 It is also possible to rescale the weight of a subset of nodes after
 they are loaded from the graph using the class
-`anemoi.training.losses.scalers.ReweightedGraphNodeAttributeScaler`.
+``anemoi.training.losses.scalers.ReweightedGraphNodeAttributeScaler``.
+
+The ``time_steps`` scaler weights the output time steps that the model
+predicts in one step (``task.multistep_output``). The default,
+``UniformTimeStepScaler``, gives every output step the same weight;
+``LeadTimeDecayScaler`` changes the weight with lead time.
+
+The tendency scalers ``stdev_tendency`` (``StdevTendencyScaler``) and
+``var_tendency`` (``VarTendencyScaler``) scale the prognostic variables
+by the standard deviation or variance of their tendencies, for example of
+the 6-hourly differences. This helps when slowly and quickly evolving
+variables (for example land or ocean and atmosphere) are trained
+together; the ``general_variable`` weights of the prognostic variables
+should then be close to 1.
+
+With several datasets, each dataset has its own loss
+(``training.training_loss.datasets.<dataset_name>``) and the total loss
+is the unweighted sum of the per-dataset losses. To weight one dataset
+more than another, use its scalers.
 
 
 ***************
@@ -520,11 +603,15 @@ https://github.com/huggingface/pytorch-image-models/blob/main/timm/scheduler/cos
 The user can configure the maximum learning rate by setting
 ``config.training.optimization.lr``. Note that this learning rate is
 the local (per-GPU) rate; it is scaled by the number of GPUs at
-runtime with:
+runtime. For ``SingleTraining`` and ``TransportTraining``:
 
-.. code:: yaml
+.. code:: text
 
-   global_learning_rate = config.training.optimization.lr * num_gpus_per_node * num_nodes / gpus_per_model
+   effective_lr = training.optimization.lr * num_gpus_per_node * num_nodes / num_gpus_per_model
+
+``EnsembleTraining`` divides by ``num_gpus_per_ensemble`` instead of
+``num_gpus_per_model``, because all GPUs of an ensemble group train on
+the same sample (see :ref:`ensemble-crps-training`).
 
 The user can also control the rate at which the learning rate decreases
 by setting the total number of scheduler steps -
@@ -538,6 +625,10 @@ period is set to 0, the learning rate will start at the maximum
 learning rate. The default (see
 ``config/training/optimization/lr_scheduler/cosine_scheduler.yaml``)
 uses a warmup period of 1000 steps.
+
+.. plot:: lr_schedule.py
+   :align: center
+   :caption: The default learning rate schedule for a 150,000-step run, computed with the shipped ``cosine_scheduler.yaml``.
 
 .. _restart target:
 
@@ -646,21 +737,33 @@ autoregressive inference runs, because the training objective more closely
 resembles the multi-step forecasting use case.
 
 In most cases, in the first stage of training, the model is trained for
-many epochs to predict only one step (i.e. ``rollout.maximum = 1``). Once this
-is completed, there is a second stage of training, which uses *rollout*
-to fine-tune the model error at longer leadtimes. The model begins with
-a rollout loss defined by ``rollout.start``, usually 1, and then every n
-epochs (defined by ``rollout.epoch_increment``) the rollout value increases
-up until ``rollout.maximum``.
+many epochs to predict only one step (i.e. ``task.rollout.maximum: 1``,
+the shipped default). Once this is completed, there is a second stage of
+training, which uses *rollout* to fine-tune the model error at longer
+leadtimes. The model begins with a rollout loss defined by
+``task.rollout.start``, usually 1, and then every n epochs (defined by
+``task.rollout.epoch_increment``) the rollout value increases up until
+``task.rollout.maximum``. The rollout belongs to the forecasting tasks
+(``Forecaster`` and ``OffsetForecaster``); see :doc:`tasks`.
 
 .. code:: yaml
 
-   rollout:
-      start: 1
-      # increase rollout every n epochs
-      epoch_increment: 1
-      # maximum rollout to use
-      maximum: 12
+   task:
+      rollout:
+         start: 1
+         # increase rollout every n epochs (shipped default: 0, fixed rollout)
+         epoch_increment: 1
+         # maximum rollout to use (shipped default: 1)
+         maximum: 12
+      # unroll at least this many steps in validation; null follows the
+      # training rollout
+      validation_rollout: null
+
+``task.validation_rollout`` lets validation unroll more steps than
+training, to monitor longer lead times. Validation always unrolls at
+least the training rollout. The validation loss (``val_*_loss``) is
+averaged over the training rollout steps only, so it stays comparable to
+the training loss; the extra steps only produce metrics.
 
 This two stage approach requires the model training to be restarted
 after stage one, see :ref:`restart target` below. The user should
@@ -677,7 +780,7 @@ Restarting rollout training
 ===========================
 
 Every Forecaster checkpoint stores the task rollout state: the current
-``rollout.step`` and the last epoch that triggered an increment. This also
+rollout step and the last epoch that triggered an increment. This also
 applies when the rollout step is 1 or the rollout is fixed. The dataloader epoch
 is also stored.
 
@@ -685,7 +788,7 @@ A run restarted from a checkpoint, saved at the end of an epoch or within one,
 continues with the rollout and data order of the uninterrupted run, provided
 that you:
 
-1. Keep ``rollout.start``, ``epoch_increment``, and ``maximum``
+1. Keep ``task.rollout.start``, ``epoch_increment``, and ``maximum``
    **unchanged** in your configuration.
 2. Leave ``training.seed`` at ``null`` or at the original seed, and reuse the
    dataloader configuration and distributed configuration.
@@ -711,9 +814,9 @@ The saved record prevents the rollout from increasing twice.
 
    Fully resuming a training run restores the optimiser and scheduler state,
    current rollout step, and dataloader epoch from the checkpoint. The saved
-   ``rollout.step`` overrides ``rollout.start`` from the current configuration.
+   rollout step overrides ``task.rollout.start`` from the current configuration.
    Resetting the rollout step while restoring optimiser and scheduler state is
-   not currently supported. To start from ``rollout.start`` in the current
+   not currently supported. To start from ``task.rollout.start`` in the current
    configuration, load the checkpoint with the ``WeightsOnlyLoader`` instead
    (``training/checkpoint/loading=weights_only``); this restores the model
    weights but initialises new optimiser and scheduler state from the current
@@ -798,7 +901,7 @@ Configure this at ``training.check_variables_compatibility``:
    training:
       check_variables_compatibility:
         ignore_units: false           # true, or [var1, var2, ...]
-        ignore_period: false          # true, or [var1, var2, ...]
+        ignore_processing_period: false  # true, or [var1, var2, ...]
         ignore_time_processing: false # true, or [var1, var2, ...]
         ignore_type_of_level: false   # true, or [var1, var2, ...]
 
@@ -820,7 +923,7 @@ pairing:
             target_variables: [imerg]
             check_variables_compatibility:
               ignore_units: false   # true, or [tp]
-              ignore_period: false  # true, or [tp]
+              ignore_processing_period: false  # true, or [tp]
 
 
 ****************
@@ -909,7 +1012,7 @@ to be used by PyTorch. For example:
       preferred_blas_backend: "cublas"
       float32_matmul_precision: high
 
-Note that all entries are optional and can be left unspecified. The default precision is ``f16-mixed`` while the BLAS backend will fall back to the
+Note that all entries are optional and can be left unspecified. The default precision is ``16-mixed`` while the BLAS backend will fall back to the
 default selection of PyTorch.
 
 ``float32_matmul_precision`` is passed to ``torch.set_float32_matmul_precision`` and applies to the matrix products

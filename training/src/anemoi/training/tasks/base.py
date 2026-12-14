@@ -168,11 +168,13 @@ class BaseTask(ABC):
 
         Returns
         -------
-        tuple[Batch, dict[str, BaseTemplate], Batch]: (target, target_template, target_forcing)
-            target holds the target tensors per dataset, shape (bs, num_outputs, ensemble, grid, full_nvar)).
-            target_template describes what the model predicts at the target nodes: the model's output
+        targets : Batch
+            Holds the target tensors per dataset, shape (bs, num_outputs, ensemble, grid, full_nvar).
+        target_template : dict[str, BaseTemplate]
+            Describes what the model predicts at the target nodes: the model's output
             variables, in the model's output order, with their statistics, and no data.
-            target_forcing contains the output-time forcing variables used to
+        target_forcing : Batch
+            Contains the output-time forcing variables used to
             condition the decoder, preserving coordinates, timedeltas,
             metadata and layouts.
         """

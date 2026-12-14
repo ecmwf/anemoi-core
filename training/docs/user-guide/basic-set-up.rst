@@ -9,11 +9,11 @@ running
 
    anemoi-training train
 
-which will use the default model configurations with missing values to
-lauch a training run.
+which will use the default configuration (``config.yaml``) to launch a
+training run.
 
-The training script will intentionally crash as it does not know where
-your data is stored.
+The training script will intentionally crash, because the default
+configuration does not know where your data is stored.
 
 These missing values in the configuration are placeholders for the user
 to fill in marked with ``???``. You can find the default configurations
@@ -30,13 +30,13 @@ section shows how to :doc:`generate a user config file <configuring>`.
 
 Anemoi Training requires two primary components to get started:
 
-#. **Graph Definition** from `Anemoi Graphs
-   <https://anemoi-graphs.readthedocs.org>`_: This defines the structure
-   of your machine learning model, including the layers, connections,
-   and operations that will be used during training.
+#. **Graph Definition** from :ref:`anemoi-graphs
+   <anemoi-graphs:index-page>`: This defines the nodes (for example the
+   data grid and a coarser latent mesh), the edges connecting them and
+   their attributes, on which the model operates.
 
-#. **Dataset** from `Anemoi Datasets
-   <https://anemoi-datasets.readthedocs.org>`_ : This provides the
+#. **Dataset** from :ref:`anemoi-datasets <anemoi-datasets:index-page>`:
+   This provides the
    training data that will be fed into the model. The dataset should be
    pre-processed and formatted according to the specifications of the
    Anemoi Datasets module.
@@ -53,11 +53,15 @@ architecture of your machine learning model. You can either use a
 predefined graph that suits common forecasting tasks or customize your
 own to better fit your specific requirements.
 
-The graph defines the connectivity between your datapoints and the
-operations that will be performed on them during training. The data flow
-and "learnable parameters" are defined in the model itself, so the graph
-is a high-level description of the "connecitivity" within the model
-architecture.
+The graph defines the nodes and the connectivity between your
+datapoints. The operations and the learnable parameters are defined in
+the model itself, so the graph is a description of the connectivity
+within the model architecture.
+
+You do not have to build the graph in advance: if the file given in
+``system.input.graph`` does not exist, the graph is created from the
+``graph`` section of the configuration at the start of training and
+saved to that path.
 
 To prepare your graph:
 
@@ -78,3 +82,6 @@ To prepare your dataset:
    includes all relevant weather variables and historical data points.
 -  Pre-process the data to ensure it is in the correct format and
    structure required by the graph definition.
+
+If you just want to try anemoi-training, :doc:`download-era5-o96`
+describes how to get a ready-made ERA5 dataset.

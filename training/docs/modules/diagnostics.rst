@@ -14,8 +14,9 @@ during training. It is split into two parts:
 
 **Trackers**
 
-By default, anemoi-training uses MLFlow tracker, but it includes
-functionality to use both Weights & Biases and Tensorboard.
+anemoi-training can log to MLflow (the default logger configuration,
+disabled until ``diagnostics.log.mlflow.enabled`` is set) and to Weights &
+Biases (``diagnostics.log.wandb``). See :doc:`../user-guide/tracking`.
 
 **Callbacks**
 
@@ -43,13 +44,13 @@ callback, any other kwarg is passed to the callback's constructor.
 
 Plotting callbacks are configured in a similar way, but they are
 specified underneath the ``config.diagnostics.plot.callbacks`` key.
-This is done to ensure seperation and ease of configuration between
+This is done to ensure separation and ease of configuration between
 experiments.
 ``config.diagnostics.plot`` is a broader config file specifying the
 parameters to plot, as well as the plotting frequency, and
-asynchronosity.
+asynchronicity.
 
-Setting ``config.diagnostics.plot.asynchronous``, means that the model
+Setting ``config.diagnostics.plot.settings.asynchronous`` means that the model
 training doesn't stop whilst the callbacks are being evaluated. This is
 useful for large models where the plotting can take a long time. The
 plotting module uses asynchronous callbacks via `asyncio` and
@@ -67,11 +68,16 @@ callbacks can use the same interface across task types:
 
 - forecaster tasks use ``ForecasterPlotAdapter``;
 - autoencoder tasks use ``AutoencoderPlotAdapter``;
-- temporal downscaler tasks use ``TemporalDownscalerPlotAdapter``.
+- temporal downscaler tasks use ``TemporalDownscalerPlotAdapter``;
+- spatial downscaler tasks use ``SpatialDownscalerPlotAdapter``;
+- ensemble training wraps the task's adapter in
+  ``EnsemblePlotAdapterWrapper``.
 
-These adapters rely on the shared task ``_step`` return format
-``(loss, metrics, predictions)`` where ``predictions`` is always a list
-of dataset-keyed dictionaries.
+These adapters rely on the shared
+:class:`~anemoi.training.train.step_output.TrainingStepOutput` returned by
+the training method's ``_step`` (``loss``, ``metrics``, ``predictions``,
+``plot_kwargs``), where ``predictions`` is always a list of
+dataset-keyed dictionaries.
 
 **Focus Area**
 
@@ -163,10 +169,10 @@ in PyTorch Lightning 2.6+ may not work correctly. The progress bar is controlled
      refresh_rate: 1
 
 Lightning 2.6+ supports the
-(https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.RichProgressBar.html#lightning.pytorch.callbacks.RichProgressBar)[RichProgressBar],
-which is recommended for interactive terminals and
-(https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.TQDMProgressBar.html#lightning.pytorch.callbacks.TQDMProgressBar)[TQDMProgressBar]
-, that should be used with SLURM.
+`RichProgressBar <https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.RichProgressBar.html>`__,
+which is recommended for interactive terminals, and the
+`TQDMProgressBar <https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.callbacks.TQDMProgressBar.html>`__,
+which should be used with SLURM.
 
 .. code:: yaml
 
@@ -195,22 +201,22 @@ which is recommended for interactive terminals and
 
       callbacks:
          - _target_: anemoi.training.diagnostics.callbacks.plot.LossCurvePlot
-            dataset_names: ${diagnostics.plot.datasets_to_plot}
-            parameter_groups:
-               moisture: [tp, cp, tcw]
-               sfc_wind: [10u, 10v]
-            every_n_batches: ${diagnostics.plot.frequency.batch}
+           dataset_names: ${diagnostics.plot.datasets_to_plot}
+           parameter_groups:
+              moisture: [tp, cp, tcw]
+              sfc_wind: [10u, 10v]
+           every_n_batches: ${diagnostics.plot.frequency.batch}
 
          - _target_: anemoi.training.diagnostics.callbacks.plot.BatchOutputPlot
-            tag_infix: sample
-            dataset_names: ${diagnostics.plot.datasets_to_plot}
-            sample_idx: ${diagnostics.plot.sample_idx}
-            parameters: ${diagnostics.plot.parameters}
-            every_n_batches: ${diagnostics.plot.frequency.batch}
-            plot_fn:
-               _target_: anemoi.training.diagnostics.evaluation.plotting.batch_output.sample_plot_fn
-               _partial_: true
-               # per_sample, accumulation_levels_plot etc. are optional — omit to use defaults
+           tag_infix: sample
+           dataset_names: ${diagnostics.plot.datasets_to_plot}
+           sample_idx: ${diagnostics.plot.sample_idx}
+           parameters: ${diagnostics.plot.parameters}
+           every_n_batches: ${diagnostics.plot.frequency.batch}
+           plot_fn:
+              _target_: anemoi.training.diagnostics.evaluation.plotting.batch_output.sample_plot_fn
+              _partial_: true
+              # per_sample, accumulation_levels_plot etc. are optional — omit to use defaults
 
 Pluggable batch-output plots
 ============================
@@ -364,9 +370,9 @@ Contract notes:
   order together with the naming/grouping context, and does **not** apply any
   presentation-specific reordering, grouping or colouring itself.
 - The default ``loss_plot_fn`` reproduces the historic behaviour by calling
-  :func:`argsort_variablename_variablelevel` (sort by variable + level),
-  then :func:`sort_and_color_by_parameter_group` (group + colour), then
-  :func:`plot_loss` (bar-chart render). A custom ``plot_fn`` is free to
+  :func:`~anemoi.training.diagnostics.evaluation.plotting.settings.argsort_variablename_variablelevel` (sort by variable + level),
+  then :func:`~anemoi.training.diagnostics.evaluation.plotting.loss.sort_and_color_by_parameter_group` (group + colour), then
+  :func:`~anemoi.training.diagnostics.evaluation.plotting.loss.plot_loss` (bar-chart render). A custom ``plot_fn`` is free to
   replace or skip any of these steps.
 - ``loss`` and ``parameter_names`` share the same length and ordering.
 
@@ -467,10 +473,9 @@ will validate the signature at initialisation time.
 
    .. note::
 
-      Custom ``_target_`` values are not in the Pydantic ``Literal`` for
-      ``plot_fn._target_``, so schema validation will reject them. Override
-      ``BatchOutputPlotFnSchema`` in your own schema, or set
-      ``model_config = {"extra": "allow"}`` on a subclass, to permit them.
+      Schema validation accepts any ``plot_fn._target_``:
+      ``BatchOutputPlotFnSchema`` only requires a string target and passes
+      the remaining keys through to the plot function.
 
 Example: pressure–latitude cross-section
 -----------------------------------------

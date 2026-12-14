@@ -2,7 +2,12 @@
  Tracking
 ##########
 
-MLflow is the default training tracker for Anemoi.
+MLflow is the default experiment tracker for Anemoi: the default
+diagnostics config selects the ``mlflow`` logger
+(``diagnostics/log: mlflow``), but it is disabled until you set
+``config.diagnostics.log.mlflow.enabled: True``. Weights & Biases is also
+supported (``config.diagnostics.log.wandb``), as is logging to Azure ML
+through ``anemoi.training.diagnostics.mlflow.azureml.AnemoiAzureMLflowLogger``.
 
 *******************
  MLflow quickstart
@@ -22,7 +27,7 @@ The main MLflow interface looks like this:
    Example of MLflow server
 
 Here you can see all tracked experiments and runs. A run typically
-consists of one completed training session, altough it is possible to
+consists of one completed training session, although it is possible to
 extend runs by resuming them.
 
 It is possible to compare metrics of runs between experiments and within
@@ -38,7 +43,7 @@ mlflow logger.
 
 **Parent-Child Runs**
 
-In the experiment tracking UI, the runs appeared based on their
+In the experiment tracking UI, the runs appear based on their
 'run_name'. When we click on one of them, we can see a few more
 parameters:
 
@@ -122,18 +127,37 @@ will be saved to a local directory. After training is done, the user can
 synchronise the logs with an online MLflow server from a machine with
 internet access.
 
+.. graphviz::
+   :align: center
+   :caption: Online and offline MLflow tracking.
+
+   digraph mlflow {
+     rankdir=LR;
+     node [width=1.6];
+
+     train [label="training run\n(compute node)", fillcolor="#d6e6f7", penwidth=1.6];
+     server [label="MLflow server", fillcolor="#e8f3e8", color="#4f8a4f"];
+     local [label="local MLflow files\nsystem.output.logs.mlflow", shape=folder, style=filled, fillcolor="#fff8e1", color="#c9a227"];
+     sync [label="anemoi-training\nmlflow sync"];
+
+     train -> server [label="online:\ntracking_uri"];
+     train -> local [label="offline: true"];
+     local -> sync [label="later, from a node\nwith access to the server"];
+     sync -> server;
+   }
+
 To enable this functionality, the `mlflow-export-import
 <https://github.com/mlflow/mlflow-export-import>`_ package needs to be
 manually installed:
 
 .. code:: bash
 
-   pip install git+https:///github.com/mlflow/mlflow-export-import/#egg=mlflow-export-import
+   pip install git+https://github.com/mlflow/mlflow-export-import/#egg=mlflow-export-import
 
 To enable offline logging, set
 ``config.diagnostics.log.mlflow.offline`` to ``True`` and run the
 training as usual. Logs will be saved to the directory specified in
-``config.system.output.logs``
+``config.system.output.logs.mlflow`` (the logger's ``save_dir``).
 
 When training is done, use the ``mlflow sync`` command to sync the
 offline logs to a server:
@@ -142,24 +166,36 @@ offline logs to a server:
 
    $ anemoi-training mlflow sync --help
 
-   usage: anemoi-training mlflow sync [-h] --source SOURCE --destination DESTINATION
-                                       --run-id RUN_ID [--experiment-name EXPERIMENT_NAME]
-                                       [--export-deleted-runs] [--verbose]
+   usage: anemoi-training mlflow sync [-h] --source DIR --destination URI --run-id ID
+                                      [--experiment-name NAME] [--authentication]
+                                      [--export-deleted-runs] [--verbose]
+                                      [--incremental]
+                                      [--status {FINISHED,FAILED,KILLED}]
 
    Synchronise an offline run with an MLflow server.
 
    options:
-      -h, --help            show this help message and exit
-      --source SOURCE, -s SOURCE
-                           The MLflow logs source directory.
-      --destination DESTINATION, -d DESTINATION
+     -h, --help            show this help message and exit
+     --source DIR, -s DIR  The MLflow logs source directory.
+     --destination URI, -d URI
                            The destination MLflow tracking URI.
-      --run-id RUN_ID, -r RUN_ID
-                           The run ID to sync.
-      --experiment-name EXPERIMENT_NAME, -e EXPERIMENT_NAME
+     --run-id ID, -r ID    The run ID to sync.
+     --experiment-name NAME, -e NAME
                            The experiment name to sync to. (default: anemoi-debug)
-      --export-deleted-runs, -x
-      --verbose, -v
+     --authentication, -a  The destination server requires authentication.
+                           (default: False)
+     --export-deleted-runs, -x
+     --verbose, -v
+     --incremental         Update the same server run on every call, sending only
+                           what is new. Safe to run while the training is still
+                           running. The source must be an offline store. A run
+                           must be synced either with or without --incremental,
+                           not both. (default: False)
+     --status {FINISHED,FAILED,KILLED}
+                           With --incremental: the final status of the server
+                           run. By default the server run takes the offline
+                           status once the offline run has ended, and stays
+                           RUNNING until then. (default: None)
 
 For example:
 
@@ -212,3 +248,19 @@ For example, to sync every 15 minutes during a training:
       anemoi-training mlflow sync -s /log/path -d http://server.com -r 123-run-id -e my-experiment --incremental
       sleep 900
    done
+
+Other MLflow commands
+=====================
+
+``anemoi-training mlflow`` has two more subcommands:
+
+-  ``anemoi-training mlflow login [--url URL | --all | --list]
+   [--force-credentials]`` logs in to an authenticated MLflow server and
+   stores a token (needed when ``config.diagnostics.log.mlflow.authentication``
+   is ``True``, or for ``mlflow sync --authentication``). Without ``--url``
+   the last used server is tried.
+
+-  ``anemoi-training mlflow prepare [--config-name NAME] [--owner OWNER]
+   [--run-name NAME] [--output FILE]`` creates an MLflow run id for a
+   training configuration before the training starts, and writes its
+   metadata to ``./mlflow_metadata.json`` by default.

@@ -63,6 +63,7 @@ optional-dependencies.dev = [
 ]
 optional-dependencies.docs = [
   "autodoc-pydantic",
+  "matplotlib>=3.7.1",
   "nbsphinx",
   "pandoc",
   "sphinx<8.2; python_version<'3.11'",   # Fixed until nbsphinx updates
