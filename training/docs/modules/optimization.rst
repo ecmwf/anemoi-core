@@ -119,7 +119,9 @@ overrides the keys of an earlier one. In the example, the biases of the
 encoder get both ``weight_decay: 0.0`` and ``lr_scale: 0.1``. Parameters
 that match the same rules form one group, named after them
 (``no_decay+encoder``); the others form the group ``default``. The
-learning rate monitor logs one series per group.
+learning rate monitor logs one series per group. The log lists the
+parameters of each group, with the numbers of the layers replaced by
+``*``.
 
 A rule that matches no parameter is an error. Frozen parameters are left
 out, so a rule that matches only frozen parameters has no effect.
@@ -169,6 +171,20 @@ the rest:
            optimizer: muon
            lr_scale: 10        # to be tuned, Muon needs another rate than AdamW
 
+Without a rule that sets ``optimizer: muon``, all parameters use AdamW,
+and the log warns that Muon is not used.
+
+Muon is meant for weight matrices. ``ndim: [2]`` alone also selects the
+trainable node and edge tensors of the graph, which every model config
+has, and the first and last layers of the encoder and decoder. A later
+rule can send the trainable tensors back to AdamW:
+
+.. code:: yaml
+
+   parameter_groups:
+     - {name: matrices, ndim: [2], optimizer: muon, lr_scale: 10}
+     - {name: tensors, match: ["*.trainable"], optimizer: adamw, lr_scale: 1}
+
 For other optimizers, write a preset of your own and select it in the
 same way. A block under ``training.optimization.optimizer`` does not
 replace the selected preset but is merged into it, so keys such as
@@ -197,7 +213,8 @@ parameters. Load only the weights to change them. The check compares the
 names of the parameters, so it also refuses a checkpoint after a change
 in the model code that renames them. If the groups hold the
 same parameters, their options, such as ``lr_scale`` and
-``weight_decay``, come from the checkpoint and not from the config.
+``weight_decay``, come from the checkpoint and not from the config. The
+log warns about the options that differ.
 
 **************************
  Learning Rate Schedulers

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from abc import ABC, abstractmethod
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
@@ -1587,6 +1588,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                     sum(p.numel() for p in group["params"]),
                     {k: v for k, v in group.items() if k not in ("name", "params", "param_names")},
                 )
+                names = sorted({re.sub(r"\.\d+(?=\.)", ".*", name) for name in group["param_names"]})
+                LOGGER.info("Parameter group '%s' holds %s", group["name"], ", ".join(names))
 
     def _validate_spatial_processor_target_grid(self, graph_data: HeteroData) -> None:
         """Check each spatial projector's target grid against its dataset's graph nodes."""

@@ -122,6 +122,17 @@ def _check_same_groups(optimizer: torch.optim.Optimizer, state_dict: dict[str, A
         )
         raise ValueError(msg)
 
+    # torch restores the options of the checkpoint; ``lr`` is the scheduled value and always differs.
+    for old, new in zip(state_dict["param_groups"], optimizer.param_groups, strict=True):
+        keys = (old.keys() | new.keys()) - {"params", "param_names", "lr"}
+        if changed := {key: (old.get(key), new.get(key)) for key in sorted(keys) if old.get(key) != new.get(key)}:
+            LOGGER.warning(
+                "Parameter group '%s': the checkpoint and the config differ in %s (checkpoint, config). "
+                "A warm start uses the values of the checkpoint.",
+                new["name"],
+                changed,
+            )
+
 
 def _members(groups: list[dict[str, Any]]) -> set[str]:
     return {f"{name} in {group['name']}" for group in groups for name in group.get("param_names", [])}

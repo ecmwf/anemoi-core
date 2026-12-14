@@ -145,6 +145,7 @@ def test_parameter_groups(mocked_module: BaseTrainingModule, caplog: pytest.LogC
     assert all(type(group["betas"]) in (list, tuple) for group in optimizer.param_groups)
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert warnings == ["Parameter group 'vectors+norm' sets ['weight_deacy'], which Adam may ignore."]
+    assert "Parameter group 'vectors+norm' holds norm.bias, norm.weight" in caplog.text
 
     for bad_rule, message in (
         ({"name": "typo", "match": ["encoder.*"]}, "matches no parameter"),
@@ -155,7 +156,7 @@ def test_parameter_groups(mocked_module: BaseTrainingModule, caplog: pytest.LogC
             _configure(mocked_module, _ADAM_CFG, [*rules, bad_rule])
 
 
-def test_composite_optimizer_resume(mocked_module: BaseTrainingModule) -> None:
+def test_composite_optimizer_resume(mocked_module: BaseTrainingModule, caplog: pytest.LogCaptureFixture) -> None:
     """Groups of different child optimizers can alternate, and a resumed run continues exactly."""
     rules = [
         {"name": "encoder", "match": ["enc.weight"], "optimizer": "sgd", "lr_scale": 0.1},
@@ -163,6 +164,7 @@ def test_composite_optimizer_resume(mocked_module: BaseTrainingModule) -> None:
         {"name": "decoder", "match": ["dec.*"], "optimizer": "adagrad"},
     ]
     reference = _configure(mocked_module, _COMPOSITE_CFG, rules)
+    assert "no parameter group uses ['unused']" in caplog.text
     _train(*reference, range(6))
     half = _configure(mocked_module, _COMPOSITE_CFG, rules)
     _train(*half, range(3))
@@ -170,6 +172,7 @@ def test_composite_optimizer_resume(mocked_module: BaseTrainingModule) -> None:
     for new, old in zip(resumed, half, strict=True):
         new.load_state_dict(old.state_dict())
     _train(*resumed, range(3, 6))
+    assert "differ in" not in caplog.text
 
     net, optimizer, _ = resumed
     assert {name: type(child) for name, child in optimizer.children.items()} == {
@@ -190,6 +193,12 @@ def test_composite_optimizer_resume(mocked_module: BaseTrainingModule) -> None:
         _, optimizer, _ = _configure(mocked_module, _COMPOSITE_CFG, new_rules)
         with pytest.raises(ValueError, match="load only the weights"):
             optimizer.load_state_dict(half[1].state_dict())
+
+    # The same parameters with other options: the checkpoint's are used, and the log says so.
+    _, optimizer, _ = _configure(mocked_module, _COMPOSITE_CFG, [rules[0] | {"momentum": 0.5}, *rules[1:]])
+    optimizer.load_state_dict(half[1].state_dict())
+    assert "Parameter group 'encoder': the checkpoint and the config differ in {'momentum': (0.9, 0.5)}" in caplog.text
+    assert optimizer.param_groups[0]["momentum"] == 0.9
 
 
 def test_composite_optimizer_rejects_unknown_or_missing_child(mocked_module: BaseTrainingModule) -> None:

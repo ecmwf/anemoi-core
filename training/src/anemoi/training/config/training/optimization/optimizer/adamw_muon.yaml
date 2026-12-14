@@ -1,5 +1,6 @@
 # AdamW for all parameters, except the groups that set `optimizer: muon` in `parameter_groups`.
-# Muon needs PyTorch 2.9 or later and only takes matrices (`ndim: [2]`).
+# Without such a rule the run uses AdamW only. Muon needs PyTorch 2.9 or later and is meant for weight
+# matrices: `ndim: [2]` alone also selects the trainable node and edge tensors, see the docs.
 _target_: anemoi.training.optimizers.CompositeOptimizer
 default: adamw
 optimizers:

@@ -7,11 +7,14 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import logging
 from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
 from torch.optim import Optimizer
+
+LOGGER = logging.getLogger(__name__)
 
 
 class CompositeOptimizer(Optimizer):
@@ -54,6 +57,8 @@ class CompositeOptimizer(Optimizer):
             name: optimizers[name]([group for group in groups if group["optimizer"] == name], lr=lr)
             for name in dict.fromkeys(group["optimizer"] for group in groups)
         }
+        if unused := [name for name in optimizers if name not in self.children]:
+            LOGGER.warning("CompositeOptimizer: no parameter group uses %s, these optimizers are not created.", unused)
         super().__init__(groups, {"lr": lr})
         for child in self.children.values():
             self.state.update(child.state)
