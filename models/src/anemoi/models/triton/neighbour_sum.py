@@ -66,12 +66,14 @@ def block_size(size: int, largest: int, smallest: int = 1) -> int:
 def tile_for(tiles: dict[int, Tile], device: torch.device) -> Tile:
     """Tile for the GPU generation of ``device``.
 
-    ``tiles`` maps the major compute capability (8: Ampere, 9: Hopper) to a tile. A GPU uses the
-    tile of the newest generation that is not newer than it, or of the oldest one.
+    ``tiles`` maps the major compute capability (8: Ampere, 9: Hopper) to a tile. A GPU older than
+    the oldest generation in ``tiles`` uses the oldest tile, and a GPU newer than the newest one
+    uses the newest tile. Between them, a GPU uses the tile of the newest generation that is not
+    newer than it.
     """
-    major = torch.cuda.get_device_capability(device)[0]
     known = sorted(tiles)
-    return tiles[max((m for m in known if m <= major), default=known[0])]
+    major = min(max(torch.cuda.get_device_capability(device)[0], known[0]), known[-1])
+    return tiles[max(m for m in known if m <= major)]
 
 
 @triton.jit

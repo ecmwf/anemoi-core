@@ -151,6 +151,7 @@ def transpose_table(
             "Use the 'torch' backend."
         )
 
+    # Less padding would save memory: index unpadded rows as start[row] + k instead of row * width + k.
     rows_t = torch.zeros(num_columns, longest, dtype=torch.int32, device=device)
     weights_t = None if weights is None else torch.zeros(num_columns, longest, dtype=torch.float32, device=device)
     filled = torch.zeros(num_columns, dtype=torch.int64, device=device)

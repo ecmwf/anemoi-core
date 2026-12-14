@@ -25,14 +25,16 @@ import torch
 from anemoi.models.layers.projection_backend import accumulation_dtype
 from anemoi.models.triton.neighbour_sum import NeighbourWeights, Tile, neighbour_sum, tile_for
 
-# Tiles by GPU generation (major compute capability).
+# Tiles by GPU generation (major compute capability). Ampere: tuned on an A100 at O320. Hopper: swept
+# on a GH200 at O320 with 128 neighbours, best mean over 32, 100 and 256 channels. The number of
+# pipeline stages made no difference.
 _FORWARD_TILES = {
     8: Tile(points=8, neighbours=16, channels=128, warps=4, stages=3),
-    9: Tile(points=8, neighbours=16, channels=128, warps=4, stages=3),
+    9: Tile(points=2, neighbours=16, channels=128, warps=1, stages=1),
 }
 _BACKWARD_TILES = {
     8: Tile(points=8, neighbours=16, channels=128, warps=4, stages=3),
-    9: Tile(points=8, neighbours=16, channels=128, warps=4, stages=3),
+    9: Tile(points=2, neighbours=16, channels=64, warps=1, stages=1),
 }
 
 

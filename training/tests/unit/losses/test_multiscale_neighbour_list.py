@@ -25,11 +25,11 @@ from anemoi.graphs.utils import FORCE_CPU_ENV_VAR
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources.gridded import GriddedSource
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
+from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.training.losses import CRPS, multiscale
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.multiscale import _NEIGHBOUR_LISTS, MultiscaleLossWrapper, NeighbourSmoothingScale
 from anemoi.training.schemas.training import MultiscaleConfigNeighbourListSchema
-from tests.unit.grids import octahedral_graph
 
 
 class RecordingLoss(BaseLoss):
@@ -47,6 +47,13 @@ class RecordingLoss(BaseLoss):
 
 SIGMAS = (0.08, 0.04)  # widest first
 NEIGHBOUR_LIST_CONFIG = {"num_nearest_neighbours": 9, "sigmas": list(SIGMAS)}
+
+
+def octahedral_graph(n: int) -> HeteroData:
+    """Graph with the O``n`` grid points as ``data`` nodes."""
+    graph = HeteroData()
+    graph["data"].x = ReducedGrid.octahedral(n).coords.float()
+    return graph
 
 
 def _view(data: torch.Tensor) -> GriddedSource:

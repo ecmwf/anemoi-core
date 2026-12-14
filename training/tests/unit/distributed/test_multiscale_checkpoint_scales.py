@@ -26,10 +26,10 @@ from torch_geometric.data import HeteroData
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
+from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.training.losses.kcrps import CRPS
 from anemoi.training.losses.multiscale import MultiscaleLossWrapper
 from anemoi.training.utils.enums import TensorDim
-from tests.unit.grids import octahedral_graph
 
 WORLD_SIZE = 2
 SIGMAS = (0.08, 0.04)  # widest first
@@ -78,7 +78,8 @@ def _check_against_one_process(rank: int, init_file: str) -> None:
     )
     try:
         model_group = dist.new_group(list(range(WORLD_SIZE)))
-        graph = octahedral_graph(4)
+        graph = HeteroData()
+        graph["data"].x = ReducedGrid.octahedral(4).coords.float()
         num_points = graph["data"].num_nodes
         grid_shard_sizes = get_balanced_partition_sizes(num_points, WORLD_SIZE)
         start = sum(grid_shard_sizes[:rank])

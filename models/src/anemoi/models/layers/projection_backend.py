@@ -16,6 +16,8 @@ from typing import Literal, get_args
 
 import torch
 
+from anemoi.models.triton.utils import is_triton_available
+
 ProjectionBackend = Literal["triton", "torch"]
 PROJECTION_BACKENDS = get_args(ProjectionBackend)
 
@@ -55,13 +57,10 @@ def check_triton_backend(x: torch.Tensor, operation: str) -> None:
     """
     if x.device.type != "cuda":
         reason = f"runs only on a GPU, but the input is on '{x.device}'"
+    elif not is_triton_available():
+        reason = "needs Triton, which is not installed"
     else:
-        try:
-            import triton  # noqa: F401
-        except ImportError:
-            reason = "needs Triton, which is not installed"
-        else:
-            return
+        return
     raise RuntimeError(
         f"The 'triton' backend of the {operation} {reason}. "
         f"To use the 'torch' backend, which runs on any device, {_TORCH_BACKEND_HINTS[operation]}"

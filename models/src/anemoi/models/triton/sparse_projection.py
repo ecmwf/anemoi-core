@@ -31,15 +31,17 @@ from anemoi.models.triton.neighbour_sum import NeighbourWeights, Tile, neighbour
 Table = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 # Tiles by GPU generation (major compute capability), for narrow tables such as interpolation from
-# a coarser grid, and for wide ones.
+# a coarser grid, and for wide ones. Ampere: tuned on an A100. Hopper: swept on a GH200 on O96 <-> O320
+# projections and an O320 table of 128 neighbours, best mean over 32, 100 and 256 channels.
+# The number of pipeline stages made no difference.
 _SHORT_ROWS_WIDTH = 32
 _SHORT_ROWS_TILES = {
     8: Tile(points=16, neighbours=4, channels=128, warps=2, stages=3),
-    9: Tile(points=16, neighbours=4, channels=128, warps=2, stages=3),
+    9: Tile(points=32, neighbours=1, channels=64, warps=1, stages=1),
 }
 _WIDE_ROWS_TILES = {
     8: Tile(points=8, neighbours=8, channels=128, warps=2, stages=3),
-    9: Tile(points=8, neighbours=8, channels=128, warps=2, stages=3),
+    9: Tile(points=2, neighbours=16, channels=64, warps=1, stages=1),
 }
 
 

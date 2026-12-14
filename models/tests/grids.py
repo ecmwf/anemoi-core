@@ -9,20 +9,15 @@
 
 """Points of octahedral reduced Gaussian grids for tests."""
 
-import math
-
-import numpy as np
 import torch
 from torch_geometric.data import HeteroData
+
+from anemoi.models.layers.reduced_grid import ReducedGrid
 
 
 def octahedral_coords(n: int) -> torch.Tensor:
     """Lat/lon in radians of the O``n`` grid points, row by row."""
-    lengths = [4 * i + 20 for i in range(n)]
-    lengths = lengths + lengths[::-1]
-    latitudes = np.arcsin(np.polynomial.legendre.leggauss(2 * n)[0])[::-1]
-    points = [(latitudes[row], 2 * math.pi * j / length) for row, length in enumerate(lengths) for j in range(length)]
-    return torch.tensor(points, dtype=torch.float32)
+    return ReducedGrid.octahedral(n).coords.float()
 
 
 def octahedral_graph(n: int, nodes_name: str = "data") -> HeteroData:
