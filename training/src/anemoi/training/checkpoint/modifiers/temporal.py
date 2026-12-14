@@ -14,28 +14,54 @@ are laid out time-major: ``T`` consecutive groups of ``V`` per-step channels, th
 (the input offsets are sorted ascending, so the newest step, offset 0, is last). A checkpoint trained with
 ``T_old`` steps can start a model with ``T_new`` steps by moving the per-step groups of those layers.
 
-This module holds the pure tensor core of that move; it knows nothing about the model:
+The tensor core of that move knows nothing about the model:
 
 - :func:`parse_tokens` turns a list of ``keep`` / ``add`` / ``drop`` tokens (also ``k`` / ``a`` / ``d``)
   into a :class:`TemporalPlan`;
 - :func:`transplant_columns` rebuilds the weight of a layer whose input is a concatenation of blocks, some of
   which are time-dependent (:class:`ColumnBlock`);
 - :func:`transplant_rows` rebuilds the weight and bias of a layer whose output is time-dependent.
+
+:class:`TemporalModifier` applies them to a model of the standard encoder-processor-decoder family. The layers
+that depend on the number of time steps, and what their columns or rows hold (``V`` is the per-step width):
+
+========================================  ==========================================================
+Layer (path from the graph model)         Columns / rows
+========================================  ==========================================================
+``encoder_src_projection.<enc>.<data>``   ``[T_in x V_in, coordinates, dynamic attrs, trainable]``
+(``sequential`` encoders)                 (columns), one layer per source dataset
+``encoder.<enc>.emb_nodes_src``           the same, concatenated over the source datasets for
+(``none`` / ``concat_channels``)          ``concat_channels``
+``decoder.<dec>.emb_nodes_dst``           the blocks of ``decoders_target_input`` in order:
+                                          ``forcings`` ``T_in x V_forcing``, ``target_forcings``
+                                          ``T_out x V_forcing``, ``prognostics`` ``T_in x V_prog``,
+                                          ``coordinates`` and ``trainable_parameters`` fixed,
+                                          ``encoded_data`` the encoder input (see above) or fixed
+``decoder.<dec>.node_data_extractor.1``   rows ``T_out x V_out``
+========================================  ==========================================================
+
+Time is the slower index of each block and the oldest step comes first: the input offsets are sorted ascending.
+Everything else in the model is independent of the number of steps. Models with mappers that embed through an
+MLP (GNN), tabular datasets, and the ensemble, hierarchical and transport variants are refused.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
+from torch import nn
 
 from anemoi.training.checkpoint.exceptions import CheckpointConfigError, CheckpointValidationError
+from anemoi.training.checkpoint.modifiers.base import ModelModifier
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+    from anemoi.training.checkpoint.base import CheckpointContext
 
 LOGGER = logging.getLogger(__name__)
 
@@ -56,8 +82,6 @@ _TOKEN_ALIASES: dict[str, str] = {
 
 INIT_MODES = ("zero", "interpolate", "random")
 InitMode = Literal["zero", "interpolate", "random"]
-
-TimeAxis = Literal["input", "output"]
 
 
 @dataclass(frozen=True)
@@ -108,12 +132,13 @@ class ColumnBlock:
     width : int
         For a time-dependent block, the number of channels of one time step. For a fixed block
         (``axis`` is ``None``), the total width of the block.
-    axis : {"input", "output"} or None
-        The time axis the block follows (the plan to apply), or ``None`` for a block that does not depend on time.
+    axis : str or None
+        Key of the plan the block follows (for example ``"input:era5"``), or ``None`` for a block that does not
+        depend on time.
     """
 
     width: int
-    axis: TimeAxis | None = None
+    axis: str | None = None
 
 
 def parse_tokens(tokens: Sequence[str], name: str = "tokens") -> TemporalPlan:
@@ -235,7 +260,7 @@ def _column_widths(blocks: Sequence[ColumnBlock], plans: Mapping[str, TemporalPl
             new_width += block.width
             continue
         if block.axis not in plans:
-            msg = f"No plan for the '{block.axis}' time axis, needed by a block of width {block.width}."
+            msg = f"No plan '{block.axis}', needed by a block of width {block.width}."
             raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
         old_width += block.width * plans[block.axis].n_old
         new_width += block.width * plans[block.axis].n_new
@@ -283,7 +308,7 @@ def transplant_columns(
     blocks : Sequence[ColumnBlock]
         The column blocks, in order.
     plans : Mapping[str, TemporalPlan]
-        The plan per time axis (``"input"`` / ``"output"``), at least for the axes the blocks use.
+        The plans by key, at least those the blocks refer to.
     init : {"zero", "interpolate", "random"}, default "zero"
         Values of the added slots: zeros (the new input then has no effect on the output), a linear
         interpolation of the neighbouring kept slots (the nearest one at the ends) with all the
@@ -409,3 +434,416 @@ def transplant_rows(
     weight = rebuild(new_weight, old_weight)
     bias = rebuild(new_bias, old_bias) if new_bias is not None else None
     return weight, bias
+
+
+# --------------------------------------------------------------------------- the layers of a model
+
+_SUPPORTED_MODEL = "AnemoiModelEncProcDec"
+_GRAPH_MODEL_PATHS = ("model.model", "model", "")
+
+
+@dataclass(frozen=True)
+class _Layer:
+    """A linear layer of the graph model whose weights depend on the number of time steps."""
+
+    path: str
+    kind: Literal["columns", "rows"]
+    blocks: tuple[ColumnBlock, ...] = ()
+    plan_key: str | None = None
+    channels: int = 0
+    plans: Mapping[str, TemporalPlan] = field(default_factory=dict)
+
+
+def _unsupported(msg: str) -> CheckpointConfigError:
+    return CheckpointConfigError(f"TemporalModifier: {msg}", config_path=_CONFIG_PATH)
+
+
+def _find_graph_model(model: nn.Module) -> tuple[nn.Module, str]:
+    """Find the graph model below ``context.model`` and the prefix of its state-dict keys.
+
+    The model is the LightningModule in a training run (the graph model is at ``model.model``), or the
+    interface or the graph model itself.
+    """
+    for path in _GRAPH_MODEL_PATHS:
+        try:
+            candidate = model.get_submodule(path)
+        except AttributeError:
+            continue
+        if hasattr(candidate, "decoders_target_input"):
+            return candidate, f"{path}." if path else ""
+    msg = "no graph model found at model.model, model or on the context model itself."
+    raise _unsupported(msg)
+
+
+def _check_supported(graph: nn.Module, datasets: list[str]) -> None:
+    """Refuse the model variants and datasets whose layout is not known."""
+    name = type(graph).__name__
+    if name != _SUPPORTED_MODEL:
+        msg = f"model class {name} is not supported, only {_SUPPORTED_MODEL}."
+        raise _unsupported(msg)
+    static = getattr(graph, "is_dataset_static", {})
+    tabular = [d for d in datasets if not static.get(d, True)]
+    if tabular:
+        msg = f"datasets {tabular} are tabular (a single time step per node); only gridded datasets are supported."
+        raise _unsupported(msg)
+
+
+def _axis_plans(
+    graph: nn.Module,
+    datasets: list[str],
+    input_times: Sequence[str] | None,
+    output_times: Sequence[str] | None,
+) -> dict[str, TemporalPlan]:
+    """The plan of each dataset and time axis, keyed ``input:<dataset>`` / ``output:<dataset>``.
+
+    An axis without tokens is unchanged: all its slots are kept.
+    """
+    plans = {}
+    for dataset in datasets:
+        for axis, tokens, steps in (
+            ("input", input_times, graph.n_step_input[dataset]),
+            ("output", output_times, graph.n_step_output[dataset]),
+        ):
+            plan = parse_tokens(tokens, name=f"{axis}_times") if tokens is not None else parse_tokens([KEEP] * steps)
+            if plan.n_new != steps:
+                msg = (
+                    f"'{axis}_times' leaves {plan.n_new} {axis} step(s) but the new model has {steps} for dataset "
+                    f"'{dataset}'. Select the datasets with the same number of steps with the 'datasets' option."
+                )
+                raise _unsupported(msg)
+            plans[f"{axis}:{dataset}"] = plan
+    return plans
+
+
+def _dataset_input_blocks(graph: nn.Module, dataset: str) -> list[ColumnBlock]:
+    """Blocks of the assembled encoder input of one dataset: the time steps, then the fixed rest."""
+    channels = graph.num_input_channels[dataset]
+    rest = graph.input_dim[dataset] - graph.n_step_input[dataset] * channels
+    blocks = [ColumnBlock(channels, f"input:{dataset}")]
+    return [*blocks, ColumnBlock(rest)] if rest else blocks
+
+
+def _encoder_input_blocks(graph: nn.Module, encoder: str, dataset: str | None = None) -> list[ColumnBlock]:
+    """Blocks of the input of the encoder mapper: all the source datasets side by side for ``concat_channels``."""
+    sources = graph.encoder2datasets[encoder]
+    if str(graph.encoder_fusing_strategy[encoder]) == "concat_channels":
+        return [block for source in sources for block in _dataset_input_blocks(graph, source)]
+    shapes = {(graph.num_input_channels[d], graph.n_step_input[d], graph.input_dim[d]) for d in sources}
+    if len(shapes) > 1:
+        msg = f"the source datasets of encoder '{encoder}' share one embedding but differ in input layout."
+        raise _unsupported(msg)
+    return _dataset_input_blocks(graph, dataset or sources[0])
+
+
+def _encoder_layers(graph: nn.Module, encoder: str) -> list[_Layer]:
+    if str(graph.encoder_fusing_strategy[encoder]) == "sequential":
+        return [
+            _Layer(f"encoder_src_projection.{encoder}.{d}", "columns", tuple(_dataset_input_blocks(graph, d)))
+            for d in graph.encoder2datasets[encoder]
+        ]
+    return [_Layer(f"encoder.{encoder}.emb_nodes_src", "columns", tuple(_encoder_input_blocks(graph, encoder)))]
+
+
+def _target_feature_blocks(graph: nn.Module, decoder: str, dataset: str) -> list[ColumnBlock]:
+    """Blocks of the decoder target input, one per ``decoders_target_input`` feature, in order."""
+    forcings = graph.num_input_channels_forcings[dataset]
+    prognostics = graph.num_input_channels_prognostic[dataset]
+    blocks: list[ColumnBlock] = []
+    for feature in graph.decoders_target_input[decoder].features:
+        if feature.name == "forcings":
+            blocks.append(ColumnBlock(forcings, f"input:{dataset}"))
+        elif feature.name == "target_forcings":
+            blocks.append(ColumnBlock(forcings, f"output:{dataset}"))
+        elif feature.name == "prognostics":
+            blocks.append(ColumnBlock(prognostics, f"input:{dataset}"))
+        elif feature.name == "encoded_data":
+            blocks.extend(_encoded_data_blocks(graph, feature, dataset))
+        elif feature.name in ("coordinates", "trainable_parameters"):
+            blocks.append(ColumnBlock(feature.dim))
+        else:
+            msg = f"decoder '{decoder}' has the unknown target feature '{feature.name}'."
+            raise _unsupported(msg)
+    return blocks
+
+
+def _encoded_data_blocks(graph: nn.Module, feature: Any, dataset: str) -> list[ColumnBlock]:
+    """Blocks of the ``encoded_data`` target feature: the encoder input, or a fixed latent."""
+    encoder = graph.dataset2encoder[dataset]
+    latent = getattr(graph, "encoder_src_latent_dim", {}).get(encoder)
+    if latent is not None and not graph._encoder_projects_sources(encoder):
+        return [ColumnBlock(feature.dim)]
+    return _encoder_input_blocks(graph, encoder, dataset)
+
+
+def _layout(blocks: Sequence[ColumnBlock]) -> list[tuple[int, bool]]:
+    """Widths and time-dependence of the blocks, without the dataset the plan keys name."""
+    return [(block.width, block.axis is not None) for block in blocks]
+
+
+def _decoder_layers(graph: nn.Module, decoder: str) -> list[_Layer]:
+    datasets = graph.decoder2datasets[decoder]
+    lead = datasets[0]
+    reference = tuple(_target_feature_blocks(graph, decoder, lead))
+    for dataset in datasets[1:]:
+        if _layout(_target_feature_blocks(graph, decoder, dataset)) != _layout(reference):
+            msg = f"the datasets of decoder '{decoder}' share one layer but differ in their target layout."
+            raise _unsupported(msg)
+    return [
+        _Layer(f"decoder.{decoder}.emb_nodes_dst", "columns", reference),
+        _Layer(
+            f"decoder.{decoder}.node_data_extractor.1",
+            "rows",
+            plan_key=f"output:{lead}",
+            channels=graph.num_output_channels[lead],
+        ),
+    ]
+
+
+def _select_datasets(graph: nn.Module, datasets: Sequence[str] | None) -> list[str]:
+    """The datasets to process; an encoder or decoder is processed with all its datasets or not at all."""
+    known = list(dict.fromkeys([*graph.dataset2encoder, *graph.dataset2decoder]))
+    selected = known if datasets is None else list(datasets)
+    unknown = [d for d in selected if d not in known]
+    if unknown:
+        msg = f"unknown datasets {unknown}; the model has {known}."
+        raise _unsupported(msg)
+    for routing, groups, label in (
+        (graph.dataset2encoder, graph.encoder2datasets, "encoder"),
+        (graph.dataset2decoder, graph.decoder2datasets, "decoder"),
+    ):
+        for dataset in selected:
+            name = routing.get(dataset)
+            missing = [d for d in groups.get(name, []) if d not in selected]
+            if missing:
+                msg = f"the {label} '{name}' of '{dataset}' is shared with {missing}; select them as well."
+                raise _unsupported(msg)
+    return selected
+
+
+def _collect_layers(graph: nn.Module, datasets: list[str]) -> list[_Layer]:
+    """The layers to transplant for ``datasets``, each encoder and decoder once, and check they are linear."""
+    encoders = list(dict.fromkeys(graph.dataset2encoder[d] for d in datasets if d in graph.dataset2encoder))
+    decoders = list(dict.fromkeys(graph.dataset2decoder[d] for d in datasets if d in graph.dataset2decoder))
+    layers = [layer for encoder in encoders for layer in _encoder_layers(graph, encoder)]
+    layers += [layer for decoder in decoders for layer in _decoder_layers(graph, decoder)]
+    for layer in layers:
+        try:
+            module = graph.get_submodule(layer.path)
+        except AttributeError as err:
+            msg = f"the model has no layer '{layer.path}'."
+            raise _unsupported(msg) from err
+        if not isinstance(module, nn.Linear):
+            msg = (
+                f"'{layer.path}' is a {type(module).__name__}, not a linear layer. Mappers that embed through "
+                "an MLP (GNN) are not supported."
+            )
+            raise _unsupported(msg)
+    return layers
+
+
+# --------------------------------------------------------------------------- the modifier
+
+
+@dataclass(frozen=True)
+class _Rebuilt:
+    """A layer rebuilt from the checkpoint, not yet written to the model."""
+
+    key: str
+    module: nn.Linear
+    weight: Tensor
+    bias: Tensor | None
+    slots: dict[str, dict[str, Any]]
+
+
+class TemporalModifier(ModelModifier):
+    """Transfer a checkpoint to a model with another number of input or output time steps.
+
+    The layers that depend on the number of steps (see the module docstring) are rebuilt from the
+    checkpoint: the weights of the kept steps are moved to their new place, those of added steps are
+    initialised by ``init`` and those of dropped steps are left out. Run it after a loading stage that put the
+    other weights in (``transfer_learning``), which leaves these layers at their fresh initialisation
+    because their shapes differ. The new numbers of steps are those of the model; the old ones follow from
+    the tokens, and the checkpoint shapes are checked against them before any weight is changed.
+
+    ``input_times`` and ``output_times`` list, oldest step first, what happens to each step: ``keep`` takes the
+    next old step over, ``drop`` skips it, ``add`` inserts a new step (``k`` / ``a`` / ``d`` for short). For
+    example, going from two to three input steps by adding an older one is ``input_times: [a, k, k]``; going
+    from one to two output steps by adding a later one is ``output_times: [k, a]``. An axis without tokens is
+    unchanged.
+
+    Parameters
+    ----------
+    input_times : list[str], optional
+        Tokens of the input time steps.
+    output_times : list[str], optional
+        Tokens of the output time steps.
+    init : {"zero", "interpolate", "random"}, default "zero"
+        How the added steps start. ``zero``: the added input steps have no effect and the added output steps
+        start at zero. ``interpolate``: a mix of the neighbouring kept steps (the nearest one at the ends), with
+        the input weights rescaled by ``T_old / T_new``. ``random``: the fresh initialisation of the model.
+    datasets : list[str], optional
+        Only process these datasets (all by default). An encoder or decoder shared with another dataset is
+        processed with all its datasets, so those must be listed too.
+    strict : bool, default True
+        Raise when the checkpoint lacks the weights of a layer; if False, warn and leave that layer alone.
+        A shape that does not fit the tokens is always an error.
+    """
+
+    def __init__(
+        self,
+        input_times: Sequence[str] | None = None,
+        output_times: Sequence[str] | None = None,
+        init: InitMode = "zero",
+        datasets: Sequence[str] | None = None,
+        strict: bool = True,
+    ) -> None:
+        _check_init(init)
+        if input_times is None and output_times is None:
+            msg = "TemporalModifier needs 'input_times' or 'output_times'; with neither it would change nothing."
+            raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
+        for name, tokens in (("input_times", input_times), ("output_times", output_times)):
+            if tokens is not None:
+                parse_tokens(tokens, name=name)
+        self.input_times = None if input_times is None else list(input_times)
+        self.output_times = None if output_times is None else list(output_times)
+        self.init = init
+        self.datasets = None if datasets is None else list(datasets)
+        self.strict = strict
+
+    def process(self, context: CheckpointContext) -> CheckpointContext:
+        """Rebuild the time-dependent layers of ``context.model`` from ``context.checkpoint_data``.
+
+        Parameters
+        ----------
+        context : CheckpointContext
+            Pipeline context with the model and the checkpoint data.
+
+        Returns
+        -------
+        CheckpointContext
+            The same context, with the layers rewritten in place and ``modifiers_applied`` updated.
+            Layers this modifier recovered are removed from ``skipped_params``.
+
+        Raises
+        ------
+        CheckpointConfigError
+            If there is no model or no checkpoint data on the context, or the model is not supported.
+        CheckpointValidationError
+            If the checkpoint shapes do not fit the tokens, or (``strict``) the checkpoint lacks a layer.
+        """
+        from anemoi.training.checkpoint.formats import extract_state_dict
+        from anemoi.training.checkpoint.loading.base import LoadingStrategy
+
+        LoadingStrategy._abort_if_source_deferred(context)
+        if context.model is None:
+            msg = "TemporalModifier needs a model on the context, but context.model is None."
+            raise _unsupported(msg)
+        if context.checkpoint_data is None:
+            msg = (
+                "TemporalModifier moves weights from the checkpoint, but the context has no checkpoint data. "
+                "It cannot be used when resuming (the weights come from Lightning and must already fit)."
+            )
+            raise _unsupported(msg)
+
+        graph, prefix = _find_graph_model(context.model)
+        datasets = _select_datasets(graph, self.datasets)
+        _check_supported(graph, datasets)
+        plans = _axis_plans(graph, datasets, self.input_times, self.output_times)
+        layers = _collect_layers(graph, datasets)
+
+        state = extract_state_dict(context.checkpoint_data)
+
+        rebuilt = [item for layer in layers if (item := self._rebuild(layer, graph, prefix, state, plans))]
+        if not rebuilt:
+            msg = "no layer could be rebuilt from the checkpoint, nothing was transferred."
+            raise _unsupported(msg)
+
+        with torch.no_grad():
+            for item in rebuilt:
+                item.module.weight.copy_(item.weight)
+                if item.bias is not None:
+                    item.module.bias.copy_(item.bias)
+                LOGGER.info("Temporal transfer: rebuilt %s (%s)", item.key, item.slots)
+
+        self._record(context, datasets, rebuilt)
+        return context
+
+    def _rebuild(
+        self,
+        layer: _Layer,
+        graph: nn.Module,
+        prefix: str,
+        state: Mapping[str, Any],
+        plans: Mapping[str, TemporalPlan],
+    ) -> _Rebuilt | None:
+        """Rebuild one layer, or return None when ``strict`` is off and the checkpoint lacks it."""
+        key = f"{prefix}{layer.path}"
+        module = graph.get_submodule(layer.path)
+        old_weight = state.get(f"{key}.weight")
+        old_bias = state.get(f"{key}.bias") if module.bias is not None else None
+        if old_weight is None or (module.bias is not None and old_bias is None):
+            msg = f"the checkpoint has no weights for '{key}'."
+            if self.strict:
+                raise CheckpointValidationError(msg)
+            LOGGER.warning("TemporalModifier: %s Leaving the layer as it is (strict=False).", msg)
+            return None
+
+        if layer.kind == "columns":
+            weight = transplant_columns(module.weight, old_weight, layer.blocks, plans, self.init)
+            bias = self._copy_bias(module, old_bias)
+            axes = sorted({block.axis for block in layer.blocks if block.axis})
+        else:
+            weight, bias = transplant_rows(
+                module.weight,
+                module.bias,
+                old_weight,
+                old_bias,
+                plans[layer.plan_key],
+                layer.channels,
+                self.init,
+            )
+            axes = [layer.plan_key]
+        slots = {
+            axis: {
+                "tokens": list(plans[axis].tokens),
+                "old": plans[axis].n_old,
+                "new": plans[axis].n_new,
+                "kept": plans[axis].kept,
+                "added": plans[axis].added,
+                "dropped": plans[axis].dropped,
+            }
+            for axis in axes
+        }
+        return _Rebuilt(key, module, weight, bias, slots)
+
+    @staticmethod
+    def _copy_bias(module: nn.Linear, old_bias: Tensor | None) -> Tensor | None:
+        """The bias of a layer whose output does not depend on time is the checkpoint's, as is."""
+        if module.bias is None or old_bias is None:
+            return None
+        if old_bias.shape != module.bias.shape:
+            msg = f"the checkpoint bias has shape {tuple(old_bias.shape)}, the model's {tuple(module.bias.shape)}."
+            raise CheckpointValidationError(msg)
+        return old_bias.detach().to(device=module.bias.device, dtype=module.bias.dtype).clone()
+
+    def _record(self, context: CheckpointContext, datasets: list[str], rebuilt: list[_Rebuilt]) -> None:
+        """Note what was done in the metadata and drop the recovered layers from ``skipped_params``."""
+        skipped = context.metadata.get("skipped_params")
+        transferred = context.metadata.get("transferred_params")
+        for item in rebuilt:
+            for name in (f"{item.key}.weight", f"{item.key}.bias"):
+                if isinstance(skipped, dict):
+                    skipped.pop(name, None)
+                if isinstance(transferred, list) and name not in transferred:
+                    transferred.append(name)
+
+        context.metadata.setdefault("modifiers_applied", []).append(
+            {
+                "type": "temporal",
+                "input_times": self.input_times,
+                "output_times": self.output_times,
+                "init": self.init,
+                "datasets": datasets,
+                "layers": {item.key: item.slots for item in rebuilt},
+            },
+        )
