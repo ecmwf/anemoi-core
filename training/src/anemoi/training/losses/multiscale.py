@@ -62,7 +62,14 @@ class NeighbourSmoothingScale:
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         neighbours, unit_vectors = self.neighbour_list.get_neighbours(device=x.device)
-        return gaussian_smooth(x, neighbours, unit_vectors, self.sigma, backend=self.backend)
+        return gaussian_smooth(
+            x,
+            neighbours,
+            unit_vectors,
+            self.sigma,
+            backend=self.backend,
+            reverse_neighbours=lambda: self.neighbour_list.get_reverse_neighbours(device=x.device),
+        )
 
     def __repr__(self) -> str:
         return (

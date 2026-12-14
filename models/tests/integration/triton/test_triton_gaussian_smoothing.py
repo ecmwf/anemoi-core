@@ -72,12 +72,22 @@ def test_triton_passes_gradcheck() -> None:
     neighbours, unit_vectors = neighbour_tables(2, 5)
     x = torch.randn(2, neighbours.shape[0], 3, device="cuda", dtype=torch.float64, requires_grad=True)
 
-    # Atomic adds make the backward non-deterministic in the last bits.
     assert torch.autograd.gradcheck(
-        lambda field: gaussian_smooth(field, neighbours, unit_vectors, 0.1, backend="triton"),
-        (x,),
-        nondet_tol=1e-12,
+        lambda field: gaussian_smooth(field, neighbours, unit_vectors, 0.1, backend="triton"), (x,)
     )
+
+
+def test_triton_gradients_repeat_exactly() -> None:
+    neighbours, unit_vectors = neighbour_tables(24, 32)
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    x = torch.randn(2, neighbours.shape[0], 40, device="cuda", generator=generator)
+    grad = torch.randn(x.shape, device="cuda", generator=generator)
+
+    first = forward_backward(x, neighbours, unit_vectors, 0.03, "triton", grad)
+    second = forward_backward(x, neighbours, unit_vectors, 0.03, "triton", grad)
+
+    assert torch.equal(first[0], second[0])
+    assert torch.equal(first[1], second[1])
 
 
 def test_triton_in_bfloat16_matches_float32_to_bfloat16_precision() -> None:

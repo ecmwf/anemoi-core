@@ -27,9 +27,9 @@ class SparseProjector(torch.nn.Module):
 
     - ``"torch"``: CSR matrix and ``torch.sparse.mm``, on any device.
     - ``"triton"``: padded table and the kernels in :mod:`anemoi.models.triton.sparse_projection`.
-      Uses less memory. The forward kernel adds up each output in a fixed order, so it gives the
-      same result on every run. The backward pass uses atomic adds, so gradients can differ in the
-      last bits between runs, also with deterministic algorithms switched on.
+      Uses less memory. The backward pass is the same sum over the transposed table, which the
+      provider makes on the first backward pass. Each output and each gradient is a sum in a
+      fixed order, so results and gradients repeat exactly on every run.
 
     With deterministic algorithms switched on (``torch.use_deterministic_algorithms``), the torch
     backend multiplies with a dense copy of the matrix, as ``torch.sparse.mm`` has no deterministic
@@ -97,10 +97,13 @@ class SparseProjector(torch.nn.Module):
             check_triton_backend(x, "sparse projection")
             from anemoi.models.triton.sparse_projection import project_triton
 
-            neighbours, weights, row_lengths = provider.get_table(device=x.device)
+            table = provider.get_table(device=x.device)
+
+            def transposed_table() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                return provider.get_transposed_table(device=x.device)
 
             def project(flat: torch.Tensor) -> torch.Tensor:
-                return project_triton(flat, neighbours, weights, row_lengths)
+                return project_triton(flat, table, transposed_table)
 
         else:
             matrix = provider.get_edges(device=x.device)

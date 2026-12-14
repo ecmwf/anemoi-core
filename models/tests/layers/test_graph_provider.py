@@ -18,6 +18,7 @@ from anemoi.models.layers.graph_provider import (
     DynamicGraphProvider,
     ProjectionGraphProvider,
     StaticGraphProvider,
+    transpose_table,
     use_torch_projections,
 )
 from anemoi.models.layers.sparse_projector import SparseProjector
@@ -284,6 +285,54 @@ def test_each_backend_keeps_only_its_form_of_the_matrix() -> None:
         table_provider.get_edges()
     with pytest.raises(ValueError, match="get_edges"):
         matrix_provider.get_table()
+
+
+def test_transposed_table_holds_the_transposed_matrix() -> None:
+    provider = _uneven_provider("triton")
+    neighbours, weights, _ = provider.get_table()
+
+    rows, transposed_weights, counts = provider.get_transposed_table()
+
+    num_targets, num_sources = provider.shape
+    torch.testing.assert_close(
+        _dense_from_table(rows, transposed_weights, num_targets),
+        _dense_from_table(neighbours, weights, num_sources).T,
+    )
+    # Source 0 is read by target 2, source 2 by targets 2 and 3, and so on.
+    assert counts.tolist() == [1, 1, 2, 1, 1]
+    assert provider.get_transposed_table() is provider.get_transposed_table()
+
+
+def test_transposed_table_keeps_the_rows_in_order_in_bands(monkeypatch) -> None:
+    from anemoi.models.layers import graph_provider
+
+    generator = torch.Generator().manual_seed(0)
+    neighbours = torch.randint(0, 50, (300, 7), generator=generator, dtype=torch.int32)
+    row_lengths = torch.randint(0, 8, (300,), generator=generator, dtype=torch.int32)
+    weights = torch.rand(300, 7, generator=generator)
+
+    expected = transpose_table(neighbours, 50, row_lengths, weights)
+    monkeypatch.setattr(graph_provider, "_TABLE_BAND_ENTRIES", 20)
+    rows, transposed_weights, counts = transpose_table(neighbours, 50, row_lengths, weights)
+
+    assert all(torch.equal(a, b) for a, b in zip((rows, transposed_weights, counts), expected, strict=True))
+    for column, count in enumerate(counts.tolist()):
+        assert rows[column, :count].tolist() == sorted(rows[column, :count].tolist())
+    stored = torch.arange(7)[None, :] < row_lengths[:, None]
+    assert counts.tolist() == torch.bincount(neighbours[stored].long(), minlength=50).tolist()
+
+
+def test_transposed_table_refuses_tables_that_are_too_large(monkeypatch) -> None:
+    from anemoi.models.layers import graph_provider
+
+    # 4 rows that all read column 0 of 2 make a transposed table of 2 x 4 entries.
+    neighbours = torch.zeros(4, 1, dtype=torch.int32)
+    transpose_table(neighbours, 2)
+    monkeypatch.setattr(graph_provider, "_MAX_TABLE_ENTRIES", 8)
+    transpose_table(neighbours, 2)
+    monkeypatch.setattr(graph_provider, "_MAX_TABLE_ENTRIES", 7)
+    with pytest.raises(ValueError, match="too large"):
+        transpose_table(neighbours, 2)
 
 
 def test_projection_table_built_in_bands_is_the_same(monkeypatch) -> None:

@@ -22,6 +22,7 @@ which runs on any device, in bands of rows to limit the memory.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 from torch import Tensor
@@ -104,6 +105,7 @@ def gaussian_smooth(
     unit_vectors: Tensor,
     sigma: float,
     backend: ProjectionBackend = "triton",
+    reverse_neighbours: Callable[[], tuple[Tensor, Tensor]] | None = None,
 ) -> Tensor:
     """Smooth ``x`` with a Gaussian of width ``sigma`` over each point's neighbours.
 
@@ -119,6 +121,10 @@ def gaussian_smooth(
         Width of the Gaussian, in radians.
     backend : str
         ``"triton"`` (GPU) or ``"torch"`` (any device).
+    reverse_neighbours : Callable, optional
+        For the triton backend: returns the reverse neighbour table for the backward pass, see
+        :meth:`~anemoi.models.layers.graph_provider.NeighbourListProvider.get_reverse_neighbours`.
+        If not given, the backward pass makes the table again on every call.
 
     Returns
     -------
@@ -148,7 +154,15 @@ def gaussian_smooth(
         check_triton_backend(x, "Gaussian smoothing")
         from anemoi.models.triton.gaussian_smoothing import gaussian_smooth_triton
 
-        out = gaussian_smooth_triton(flat, neighbours, unit_vectors, float(sigma))
+        if reverse_neighbours is None:
+
+            def reverse_neighbours() -> tuple[Tensor, Tensor]:
+                from anemoi.models.layers.graph_provider import transpose_table
+
+                readers, _, counts = transpose_table(neighbours, num_points)
+                return readers, counts
+
+        out = gaussian_smooth_triton(flat, neighbours, unit_vectors, float(sigma), reverse_neighbours)
     else:
         out = _TorchGaussianSmoothing.apply(flat, neighbours, unit_vectors, float(sigma))
     return out.reshape(shape)
