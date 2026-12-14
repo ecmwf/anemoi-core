@@ -333,6 +333,30 @@ def test_switching_to_the_torch_backend_gives_the_matrix_back() -> None:
     torch.testing.assert_close(SparseProjector()(x, provider), SparseProjector()(x, expected))
 
 
+def test_provider_pickled_by_an_older_version_gets_the_torch_backend() -> None:
+    import pickle
+
+    # Providers pickled before the triton backend existed have no backend, shape or table.
+    old = _uneven_provider("torch")
+    for name in ("backend", "shape", "projection_table"):
+        del old.__dict__[name]
+
+    provider = pickle.loads(pickle.dumps(old))
+
+    assert provider.backend == "torch"
+    assert provider.projection_table is None
+    assert provider.shape == tuple(provider.get_edges().shape)
+    x = torch.randn(2, 5, 3)
+    torch.testing.assert_close(SparseProjector()(x, provider), SparseProjector()(x, _uneven_provider("torch")))
+
+
+def test_triton_backend_on_a_cpu_tells_how_to_switch_to_torch() -> None:
+    provider = _uneven_provider("triton")
+
+    with pytest.raises(RuntimeError, match="runs only on a GPU.*use_torch_projections"):
+        SparseProjector()(torch.randn(2, 5, 3), provider)
+
+
 def test_use_torch_projections_switches_every_projection_in_a_model() -> None:
     model = torch.nn.ModuleDict(
         {

@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from anemoi.models.layers.projection_backend import check_triton_backend
+
 if TYPE_CHECKING:
     from anemoi.models.layers.graph_provider import ProjectionGraphProvider
 
@@ -77,6 +79,11 @@ class SparseProjector(torch.nn.Module):
         -------
         torch.Tensor
             Projected tensor
+
+        Raises
+        ------
+        RuntimeError
+            If the provider's backend is ``"triton"`` and ``x`` is not on a GPU, or Triton is not installed.
         """
         num_chunks = self.num_chunks if num_chunks is None else num_chunks
         num_targets, num_sources = provider.shape
@@ -87,6 +94,7 @@ class SparseProjector(torch.nn.Module):
             )
 
         if provider.backend == "triton":
+            check_triton_backend(x, "sparse projection")
             from anemoi.models.triton.sparse_projection import project_triton
 
             neighbours, weights, row_lengths = provider.get_table(device=x.device)

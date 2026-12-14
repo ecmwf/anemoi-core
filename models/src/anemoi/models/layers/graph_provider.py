@@ -861,6 +861,24 @@ class ProjectionGraphProvider(BaseGraphProvider):
                 graph, edges_name, edge_weight_attribute, src_node_weight_attribute, edge_mask, row_normalize
             )
 
+    def __setstate__(self, state: dict) -> None:
+        """Fill in what providers pickled by older anemoi-models versions lack.
+
+        Inference checkpoints pickle the whole model, so unpickling skips ``__init__``.
+        Providers pickled before the triton backend existed hold only the CSR matrix. They
+        get the torch backend, which reads that matrix, and their ``shape``.
+
+        Parameters
+        ----------
+        state : dict
+            The pickled ``__dict__`` of the provider.
+        """
+        super().__setstate__(state)
+        if "backend" not in self.__dict__:
+            self.backend = "torch"
+            self.projection_table = None
+            self.shape = tuple(self.projection_matrix.shape)
+
     def __deepcopy__(self, memo: dict) -> "ProjectionGraphProvider":
         """Deepcopy that shares the static projection matrix by reference.
 

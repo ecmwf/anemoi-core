@@ -7,13 +7,12 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Triton and compiled torch Gaussian smoothing match the eager torch backend."""
+"""Triton Gaussian smoothing matches the torch backend."""
 
 import pytest
 import torch
 
-from anemoi.models.layers import gaussian_smoothing
-from anemoi.models.layers.gaussian_smoothing import CompiledGaussianSmoothing, gaussian_smooth
+from anemoi.models.layers.gaussian_smoothing import gaussian_smooth
 from anemoi.models.layers.graph_provider import NeighbourListProvider
 from anemoi.models.triton.utils import is_triton_available
 from tests.grids import octahedral_graph
@@ -34,11 +33,9 @@ def neighbour_tables(n: int, num_neighbours: int) -> tuple[torch.Tensor, torch.T
     )
 
 
-def forward_backward(
-    x: torch.Tensor, neighbours, unit_vectors, sigma: float, backend: str, grad: torch.Tensor, compiled=None
-):
+def forward_backward(x: torch.Tensor, neighbours, unit_vectors, sigma: float, backend: str, grad: torch.Tensor):
     x = x.detach().clone().requires_grad_(True)
-    out = gaussian_smooth(x, neighbours, unit_vectors, sigma, backend=backend, compiled=compiled)
+    out = gaussian_smooth(x, neighbours, unit_vectors, sigma, backend=backend)
     out.backward(grad)
     return out.detach(), x.grad
 
@@ -106,24 +103,6 @@ def test_triton_smoothing_of_a_field_with_zero_channels() -> None:
 
     assert out.shape == x.shape
     assert x.grad.shape == x.shape
-
-
-@pytest.mark.parametrize("band_points", [2**19, 1000])
-def test_compiled_torch_backend_matches_the_eager_one(band_points: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    # 1000 points per band: O24 (3,168 points) gives three full bands and a shorter one.
-    monkeypatch.setattr(gaussian_smoothing, "_COMPILED_BAND_POINTS", band_points)
-    neighbours, unit_vectors = neighbour_tables(24, 32)
-    generator = torch.Generator(device="cuda").manual_seed(2)
-    x = torch.randn(2, 3, neighbours.shape[0], 40, device="cuda", generator=generator)
-    grad = torch.randn(x.shape, device="cuda", generator=generator)
-    compiled = CompiledGaussianSmoothing()
-
-    for sigma in (0.02, 0.05):
-        out_c, grad_c = forward_backward(x, neighbours, unit_vectors, sigma, "torch", grad, compiled=compiled)
-        out_e, grad_e = forward_backward(x, neighbours, unit_vectors, sigma, "torch", grad)
-
-        torch.testing.assert_close(out_c, out_e, rtol=1e-5, atol=1e-6)
-        torch.testing.assert_close(grad_c, grad_e, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("backend", ["triton", "torch"])

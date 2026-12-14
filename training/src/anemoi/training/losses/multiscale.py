@@ -26,7 +26,7 @@ from torch_geometric.data import HeteroData
 from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
 from anemoi.models.distributed.graph import all_to_all_transpose
 from anemoi.models.distributed.shapes import ShardSizes, get_shard_sizes
-from anemoi.models.layers.gaussian_smoothing import CompiledGaussianSmoothing, gaussian_smooth
+from anemoi.models.layers.gaussian_smoothing import gaussian_smooth
 from anemoi.models.layers.graph_provider import NeighbourListProvider, ProjectionGraphProvider
 from anemoi.models.layers.projection_backend import ProjectionBackend
 from anemoi.models.layers.sparse_projector import SparseProjector
@@ -59,16 +59,15 @@ class NeighbourSmoothingScale:
         self.neighbour_list = neighbour_list
         self.sigma = sigma
         self.backend = backend
-        self.compiled: CompiledGaussianSmoothing | None = None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         neighbours, unit_vectors = self.neighbour_list.get_neighbours(device=x.device)
-        return gaussian_smooth(x, neighbours, unit_vectors, self.sigma, backend=self.backend, compiled=self.compiled)
+        return gaussian_smooth(x, neighbours, unit_vectors, self.sigma, backend=self.backend)
 
     def __repr__(self) -> str:
         return (
             f"NeighbourSmoothingScale(sigma={self.sigma}, neighbours={self.neighbour_list.num_neighbours}, "
-            f"backend={self.backend!r}, compiled={self.compiled is not None})"
+            f"backend={self.backend!r})"
         )
 
 
@@ -186,20 +185,15 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         yield self
 
     def compile_for_training(self, **options) -> None:
-        """Compile the per-scale loss and the torch neighbour-list smoothing; hook for ``model.compile``.
+        """Compile only the per-scale loss; hook for ``model.compile``.
 
-        The Triton kernels and the file-mode matrices are left as they are.
+        The smoothing (Triton kernels or torch) and the file-mode projections are not compiled.
         """
         compile_loss = getattr(self.loss, "compile_for_training", None)
         if compile_loss is not None:
             compile_loss(**options)
         else:
             self.loss.compile(**options)
-        scales = [s for s in self.smoothers if isinstance(s, NeighbourSmoothingScale) and s.backend == "torch"]
-        if scales:
-            compiled = CompiledGaussianSmoothing(**options)
-            for scale in scales:
-                scale.compiled = compiled
 
     def _build_smoothers(
         self,

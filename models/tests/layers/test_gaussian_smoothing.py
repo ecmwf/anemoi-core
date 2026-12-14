@@ -215,3 +215,11 @@ def test_torch_smoothing_of_a_field_with_zero_channels(neighbour_list: Neighbour
 
     assert out.shape == x.shape
     assert x.grad.shape == x.shape
+
+
+def test_triton_smoothing_on_a_cpu_tells_how_to_switch_to_torch(neighbour_list: NeighbourListProvider) -> None:
+    neighbours, unit_vectors = neighbour_list.get_neighbours()
+    x = torch.randn(2, neighbours.shape[0], 3)
+
+    with pytest.raises(RuntimeError, match="runs only on a GPU.*sparse_projector_backend: torch"):
+        gaussian_smooth(x, neighbours, unit_vectors, 0.05, backend="triton")

@@ -7,126 +7,38 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Triton kernels for a sparse projection stored as a padded table.
+"""Triton sparse projection stored as a padded table.
 
     y[t] = sum_k w[t, k] * x[idx[t, k]],   k < length[t]
 
 with the table from :meth:`anemoi.models.layers.graph_provider.ProjectionGraphProvider.get_table`.
-The forward kernel writes the sums directly into the output. The backward kernel scatters the
-gradients with atomic adds, so results can differ in the last bits between runs.
+The kernels are in :mod:`anemoi.models.triton.neighbour_sum`. They stop at each row's length, so
+the padding is never read. Uneven rows cost no extra work, and a NaN in the input only reaches the
+rows that hold it, as with ``torch.sparse.mm``.
 
-Both kernels stop at each row's length, so the padding is never read. Uneven rows cost no extra
-work, and a NaN in the input only reaches the rows that hold it, as with ``torch.sparse.mm``.
-
-Accumulation is in float32 (float64 for float64 inputs). Block sizes are fixed (tuned on an A100).
+Block sizes are fixed (tuned on an A100).
 """
 
 import torch
-import triton
-import triton.language as tl
 
-from anemoi.models.layers.projection_backend import accumulation_dtype
-from anemoi.models.triton.utils import torch_dtype_to_triton
+from anemoi.models.triton.neighbour_sum import (
+    NeighbourWeights,
+    Tile,
+    block_size,
+    neighbour_sum_backward,
+    neighbour_sum_forward,
+)
 
-# Forward tiles (target points, slots, warps): one for wide tables, one for narrow ones such as
-# interpolation from a coarser grid.
-_FWD_TILE = (8, 8, 2)
-_FWD_SHORT_ROWS_TILE = (16, 4, 2)
+# Forward tiles: one for wide tables, one for narrow ones such as interpolation from a coarser grid.
+# The neighbour block is the largest one; narrower tables use a smaller power of two.
+_FWD_TILE = Tile(points=8, neighbours=8, channels=128, warps=2)
+_FWD_SHORT_ROWS_TILE = Tile(points=16, neighbours=4, channels=128, warps=2)
 _SHORT_ROWS_WIDTH = 32
-_FWD_MAX_CHANNELS = 128
-_BWD_POINTS, _BWD_MAX_NEIGHBOURS, _BWD_CHANNELS, _BWD_WARPS = 8, 4, 32, 4
+_BWD_TILE = Tile(points=8, neighbours=4, channels=32, warps=4)
 
 
-def _block(size: int, largest: int, smallest: int = 1) -> int:
-    return min(largest, max(smallest, triton.next_power_of_2(size)))
-
-
-@triton.jit
-def _project_fwd(
-    x_ptr,
-    out_ptr,
-    neighbours_ptr,
-    weights_ptr,
-    lengths_ptr,
-    num_sources,
-    num_targets,
-    channels,
-    num_neighbours,
-    ACC: tl.constexpr,
-    BLOCK_POINTS: tl.constexpr,
-    BLOCK_NEIGHBOURS: tl.constexpr,
-    BLOCK_CHANNELS: tl.constexpr,
-):
-    points = (tl.program_id(0) * BLOCK_POINTS + tl.arange(0, BLOCK_POINTS)).to(tl.int64)
-    cols = tl.program_id(1) * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
-    field = tl.program_id(2).to(tl.int64)
-    point_mask = points < num_targets
-    col_mask = cols < channels
-    lengths = tl.load(lengths_ptr + points, mask=point_mask, other=0)
-
-    acc = tl.zeros([BLOCK_POINTS, BLOCK_CHANNELS], dtype=ACC)
-    # Loop to the longest row in the block; shorter rows are masked.
-    for k0 in range(0, tl.max(lengths, axis=0), BLOCK_NEIGHBOURS):
-        ks = k0 + tl.arange(0, BLOCK_NEIGHBOURS)
-        tile_mask = point_mask[:, None] & (ks[None, :] < lengths[:, None])
-        table = points[:, None] * num_neighbours + ks[None, :]
-        neighbour = tl.load(neighbours_ptr + table, mask=tile_mask, other=0).to(tl.int64)
-        weight = tl.load(weights_ptr + table, mask=tile_mask, other=0.0).to(ACC)
-        values = tl.load(
-            x_ptr + (field * num_sources + neighbour[:, :, None]) * channels + cols[None, None, :],
-            mask=tile_mask[:, :, None] & col_mask[None, None, :],
-            other=0.0,
-        )
-        acc += tl.sum(weight[:, :, None] * values.to(ACC), axis=1)
-
-    tl.store(
-        out_ptr + (field * num_targets + points[:, None]) * channels + cols[None, :],
-        acc.to(out_ptr.dtype.element_ty),
-        mask=point_mask[:, None] & col_mask[None, :],
-    )
-
-
-@triton.jit
-def _project_bwd(
-    grad_out_ptr,
-    grad_x_ptr,
-    neighbours_ptr,
-    weights_ptr,
-    lengths_ptr,
-    num_sources,
-    num_targets,
-    channels,
-    num_neighbours,
-    ACC: tl.constexpr,
-    BLOCK_POINTS: tl.constexpr,
-    BLOCK_NEIGHBOURS: tl.constexpr,
-    BLOCK_CHANNELS: tl.constexpr,
-):
-    points = (tl.program_id(0) * BLOCK_POINTS + tl.arange(0, BLOCK_POINTS)).to(tl.int64)
-    field = tl.program_id(1).to(tl.int64)
-    point_mask = points < num_targets
-    lengths = tl.load(lengths_ptr + points, mask=point_mask, other=0)
-
-    for k0 in range(0, tl.max(lengths, axis=0), BLOCK_NEIGHBOURS):
-        ks = k0 + tl.arange(0, BLOCK_NEIGHBOURS)
-        tile_mask = point_mask[:, None] & (ks[None, :] < lengths[:, None])
-        table = points[:, None] * num_neighbours + ks[None, :]
-        neighbour = tl.load(neighbours_ptr + table, mask=tile_mask, other=0).to(tl.int64)
-        weight = tl.load(weights_ptr + table, mask=tile_mask, other=0.0).to(ACC)
-        for c0 in range(0, channels, BLOCK_CHANNELS):
-            cols = c0 + tl.arange(0, BLOCK_CHANNELS)
-            col_mask = cols < channels
-            grad = tl.load(
-                grad_out_ptr + (field * num_targets + points[:, None]) * channels + cols[None, :],
-                mask=point_mask[:, None] & col_mask[None, :],
-                other=0.0,
-            ).to(ACC)
-            tl.atomic_add(
-                grad_x_ptr + (field * num_sources + neighbour[:, :, None]) * channels + cols[None, None, :],
-                weight[:, :, None] * grad[:, None, :],
-                mask=tile_mask[:, :, None] & col_mask[None, None, :],
-                sem="relaxed",
-            )
+def _fit_to_table(tile: Tile, num_neighbours: int) -> Tile:
+    return tile._replace(neighbours=block_size(num_neighbours, tile.neighbours))
 
 
 class SparseProjectionTriton(torch.autograd.Function):
@@ -136,66 +48,27 @@ class SparseProjectionTriton(torch.autograd.Function):
     def forward(ctx, x: torch.Tensor, neighbours: torch.Tensor, weights: torch.Tensor, row_lengths: torch.Tensor):
         x = x.contiguous()
         neighbours = neighbours.contiguous()
-        weights = weights.contiguous()
-        row_lengths = row_lengths.contiguous()
-        batch, num_sources, channels = x.shape
-        num_targets, num_neighbours = neighbours.shape
-        out = torch.empty(batch, num_targets, channels, dtype=x.dtype, device=x.device)
-        block_points, block_slots, warps = _FWD_SHORT_ROWS_TILE if num_neighbours <= _SHORT_ROWS_WIDTH else _FWD_TILE
-        block_channels = _block(channels, _FWD_MAX_CHANNELS, smallest=16)
-        grid = (triton.cdiv(num_targets, block_points), triton.cdiv(channels, block_channels), batch)
-        # A rank can hold zero channels when the grid is split by channels.
-        if out.numel() > 0:
-            with torch.cuda.device(out.device):
-                _project_fwd[grid](
-                    x,
-                    out,
-                    neighbours,
-                    weights,
-                    row_lengths,
-                    num_sources,
-                    num_targets,
-                    channels,
-                    num_neighbours,
-                    ACC=torch_dtype_to_triton(accumulation_dtype(x.dtype)),
-                    BLOCK_POINTS=block_points,
-                    BLOCK_NEIGHBOURS=_block(num_neighbours, block_slots),
-                    BLOCK_CHANNELS=block_channels,
-                    num_warps=warps,
-                )
-        ctx.save_for_backward(neighbours, weights, row_lengths)
-        ctx.num_sources = num_sources
+        table_weights = NeighbourWeights(weights=weights.contiguous(), row_lengths=row_lengths.contiguous())
+        num_neighbours = neighbours.shape[1]
+        tile = _FWD_SHORT_ROWS_TILE if num_neighbours <= _SHORT_ROWS_WIDTH else _FWD_TILE
+        out = neighbour_sum_forward(x, neighbours, table_weights, _fit_to_table(tile, num_neighbours))
+        ctx.save_for_backward(neighbours, table_weights.weights, table_weights.row_lengths)
+        ctx.num_sources = x.shape[1]
         ctx.dtype = x.dtype
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         neighbours, weights, row_lengths = ctx.saved_tensors
-        grad_out = grad_out.contiguous()
-        batch, num_targets, channels = grad_out.shape
-        acc_dtype = accumulation_dtype(ctx.dtype)
-        grad_x = torch.zeros(batch, ctx.num_sources, channels, dtype=acc_dtype, device=grad_out.device)
-        grid = (triton.cdiv(num_targets, _BWD_POINTS), batch)
-        # A rank can hold zero channels when the grid is split by channels.
-        if grad_x.numel() > 0:
-            with torch.cuda.device(grad_x.device):
-                _project_bwd[grid](
-                    grad_out,
-                    grad_x,
-                    neighbours,
-                    weights,
-                    row_lengths,
-                    ctx.num_sources,
-                    num_targets,
-                    channels,
-                    neighbours.shape[1],
-                    ACC=torch_dtype_to_triton(acc_dtype),
-                    BLOCK_POINTS=_BWD_POINTS,
-                    BLOCK_NEIGHBOURS=_block(neighbours.shape[1], _BWD_MAX_NEIGHBOURS),
-                    BLOCK_CHANNELS=_BWD_CHANNELS,
-                    num_warps=_BWD_WARPS,
-                )
-        return grad_x.to(ctx.dtype), None, None, None
+        grad_x = neighbour_sum_backward(
+            grad_out,
+            neighbours,
+            NeighbourWeights(weights=weights, row_lengths=row_lengths),
+            ctx.num_sources,
+            ctx.dtype,
+            _fit_to_table(_BWD_TILE, neighbours.shape[1]),
+        )
+        return grad_x, None, None, None
 
 
 def project_triton(
