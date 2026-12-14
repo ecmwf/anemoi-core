@@ -117,7 +117,11 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.tests == 'all' || github.event.inputs.tests == 'test_benchmark' }}
     uses: ./.github/workflows/run-integration-test-hpc.yml
     with:
-      pytest_cmd: srun python -m pytest -o tmp_path_retention_policy=all -v training/tests/integration/test_benchmark.py --slow --multigpu
+      # faulthandler_timeout: see test_training_cycle; kept just under the 1 h SLURM limit.
+      # --update-reference only in the nightly (scheduled) run, which always runs on main: only then do
+      # passed runs become reference runs, and only then are old MLflow runs pruned (see benchmark_server.py).
+      # Manual runs (workflow_dispatch), also on main, do not change the references.
+      pytest_cmd: srun python -m pytest -o tmp_path_retention_policy=all -o faulthandler_timeout=3000 -v training/tests/integration/test_benchmark.py --slow --multigpu --mlflow --mlflow-server=$MLFLOW_TEST_URL ${{ github.event_name == 'schedule' && '--update-reference' || '' }}
       timeout_minutes: 360
       sbatch_options: |
         #SBATCH --job-name=anemoi_core_benchmark_pytest
@@ -152,7 +156,7 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.tests == 'all' || github.event.inputs.tests == 'test_accuracy' }}
     uses: ./.github/workflows/run-integration-test-hpc.yml
     with:
-      pytest_cmd: python3 -m pytest -v training/tests/integration/test_accuracy.py --slow --mlflow --mlflow-server=$MLFLOW_TEST_URL --accuracy-reference-id=${{ github.event.inputs.accuracy_reference_id }}
+      pytest_cmd: python3 -m pytest -v training/tests/integration/test_accuracy.py -o faulthandler_timeout=1500 --slow --mlflow --mlflow-server=$MLFLOW_TEST_URL --accuracy-reference-id=${{ github.event.inputs.accuracy_reference_id }} ${{ github.event_name == 'schedule' && '--update-reference' || '' }}
       timeout_minutes: 120
       sbatch_options: |
         #SBATCH --job-name=anemoi_core_pytest_accuracy

@@ -10,6 +10,20 @@ or to the accuracy test configuration (`accuracy_testing/`).
 A candidate reference can be checked first by dispatching the HPC integration workflow
 with `accuracy_reference_id` set to its run ID, before committing it.
 
+### 2026-12-04 — final loss logged to MLflow
+
+- Reference run: `92c0ba2d85114d00bff1dd0f7d37bb11` (no change)
+- Reason: The final loss (`accuracyFinalLoss`) is logged to the MLflow run of the test as the metric
+  `benchmark/accuracyFinalLoss`, in place of the CSV file on the data server. The run is tagged with
+  its git commit, branch and test case. The test now does this on all branches, not only on main.
+
+### 2026-10-26 - richer batch ([#1435](https://github.com/ecmwf/anemoi-core/pull/1435))
+
+- Reference run: `92c0ba2d85114d00bff1dd0f7d37bb11`
+- Reason: sin/cos computed on the GPU in every forward pass (e.g. latlobs\_to\_sincos, encoder\_processor\_decoder.py:380).
+  Previously they were computed once on CPU during init. CPU and CUDA versions differ in the last bit for about 35% of values,
+  even from identical inputs.
+
 ### 2026-10-16 — exact resume and per-batch seeding ([#1433](https://github.com/ecmwf/anemoi-core/pull/1433))
 
 - Reference run: `8e284859bf914877a406407b589862e6`
@@ -46,6 +60,26 @@ with `accuracy_reference_id` set to its run ID, before committing it.
 ## Benchmark tests
 
 Changes to the benchmark tests (`test_benchmark.py`) and their configurations (`benchmark/`). Also documents performance changes from underlying model optimisations.
+
+### 2026-12-04 — reference results from MLflow
+
+- Benchmark changed: Yes
+- Performance change: No
+- Reason: The benchmarks log their results to the MLflow experiment `anemoi-core benchmark test` and compare
+  with a reference run there, in place of the CSV files on the data server. A run becomes a reference
+  run when it passes on main. The reference for a test is the newest reference run whose commit is in
+  the history of the branch. The experiment starts empty, thus the tests pass until the first run on main.
+  Only the nightly CI workflow on main makes reference runs and prunes old runs: it gives the pytest
+  option `--update-reference`. Manual CI runs and local runs on a branch with the name main do not
+  change the references.
+
+### 2026-10-26 - richer batch ([#1435](https://github.com/ecmwf/anemoi-core/pull/1435))
+
+- Commit: 985d7c8d1e0a1ba3238f267dd567cfd6af269d5e
+- Benchmark changed: Yes
+- Performance change: Memory usage increased for ensemble models.
+- Reason: Switching from `ignore_nans: False` to `ignore_nans: True` requires the nans to be masked. This masking creates full-size copies of the preds and targets in two places.
+  Improving this is future work and tracked under [this issue](https://github.com/ecmwf/anemoi-core/issues/1502).
 
 ### 2026-10-14 — Improved loss and data reader performance ([#1469](https://github.com/ecmwf/anemoi-core/pull/1469))
 
