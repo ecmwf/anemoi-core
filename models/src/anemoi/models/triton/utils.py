@@ -85,6 +85,21 @@ def torch_dtype_to_triton(dtype):
         raise ValueError(f"Unsupported dtype: {dtype}")
 
 
+def single_config_under_pytest(configs: list, **meta_parameters) -> list:
+    """Return the configurations for ``triton.autotune``, with only one configuration under pytest.
+
+    Under pytest, return the configuration that has the given meta-parameters and the fewest
+    pipeline stages. With one configuration, Triton does not compile and time the other
+    configurations. Outside pytest, return all the configurations.
+    """
+    if "PYTEST_VERSION" not in os.environ:
+        return configs
+    matching = [config for config in configs if config.kwargs == meta_parameters]
+    if not matching:
+        raise ValueError(f"No configuration has the meta-parameters {meta_parameters}")
+    return [min(matching, key=lambda config: config.num_stages)]
+
+
 def is_hip():
     import triton
 

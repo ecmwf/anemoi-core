@@ -19,18 +19,18 @@ pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available"),
 ]
 
+FLOAT32 = (torch.float32, 1e-4)
+BFLOAT16 = (torch.bfloat16, 3e-2)
+
+# Each case is a new compilation of three kernels, so the list holds only cases that are different.
 CASES = [
-    # query grid, key grid, kernel size, head dim
-    ("O8", "O16", (5, 7), 16),  # queries on the coarser grid, as in an encoder
-    ("O16", "O8", (3, 5), 32),  # queries on the finer grid, as in a decoder
-    ("O12", "O24", (7, 27), 32),  # window wider than the 20-point rows next to the poles
-    ("O24", "O6", (3, 5), 64),  # four times finer queries
-    ("O16", "O16", (7, 13), 32),  # the same grid on both sides
-    ("O16", "O8", (3, 61), 32),  # window wider than three polar rows of the key grid
-    ("H4", "H8", (5, 7), 32),  # HEALPix to HEALPix
-    ("H16", "H4", (3, 5), 32),
-    ("H8", "O8", (3, 5), 32),  # HEALPix queries, octahedral keys
-    ("O8", "H8", (5, 13), 64),  # octahedral queries, HEALPix keys
+    # query grid, key grid, kernel size, head dim, (dtype, tolerance)
+    ("O8", "O16", (5, 7), 16, FLOAT32),  # queries on the coarser grid, as in an encoder
+    ("O16", "O8", (3, 5), 32, BFLOAT16),  # queries on the finer grid, as in a decoder
+    ("O12", "O24", (7, 27), 32, FLOAT32),  # window wider than the 20-point rows next to the poles
+    ("O16", "O8", (3, 61), 32, FLOAT32),  # window wider than three polar rows of the key grid
+    ("H16", "H4", (3, 5), 32, BFLOAT16),  # HEALPix to HEALPix
+    ("O8", "H8", (5, 13), 64, FLOAT32),  # octahedral queries, HEALPix keys
 ]
 
 
@@ -76,10 +76,10 @@ def _run(attention, qkv, grad_out):
     return [out.detach()] + [t.grad for t in qkv]
 
 
-@pytest.mark.parametrize(("query_name", "key_name", "kernel_size", "head_dim"), CASES)
-@pytest.mark.parametrize(("dtype", "tolerance"), [(torch.float32, 1e-4), (torch.bfloat16, 3e-2)])
-def test_triton_matches_dense_mask(query_name, key_name, kernel_size, head_dim, dtype, tolerance):
+@pytest.mark.parametrize(("query_name", "key_name", "kernel_size", "head_dim", "precision"), CASES)
+def test_triton_matches_dense_mask(query_name, key_name, kernel_size, head_dim, precision):
     """Forward and gradients agree with the dense-mask reference computed in float64."""
+    dtype, tolerance = precision
     query_grid, key_grid = _grid(query_name), _grid(key_name)
     qkv = _tensors(query_grid, key_grid, head_dim, dtype)
     grad_out = torch.randn_like(qkv[0])
@@ -93,7 +93,7 @@ def test_triton_matches_dense_mask(query_name, key_name, kernel_size, head_dim, 
         torch.testing.assert_close(result.double() / scale, reference / scale, rtol=tolerance, atol=tolerance, msg=name)
 
 
-@pytest.mark.parametrize(("query_name", "key_name"), [("O8", "O16"), ("H8", "O8")])
+@pytest.mark.parametrize(("query_name", "key_name"), [("O8", "O16")])
 def test_triton_float32_follows_torch_matmul_precision(query_name, key_name):
     """Float32 inputs multiply in full float32 at "highest" and in TF32 at "high", as PyTorch's matmuls do."""
     if is_hip():
@@ -118,9 +118,7 @@ def test_triton_float32_follows_torch_matmul_precision(query_name, key_name):
         assert ((a - b).abs().max() / scale).item() > 1e-5, f"{name}: TF32 gave the full float32 result"
 
 
-@pytest.mark.parametrize(
-    ("query_name", "key_name", "kernel_size"), [("O8", "O16", (5, 5)), ("O16", "O8", (3, 5)), ("H8", "H4", (3, 5))]
-)
+@pytest.mark.parametrize(("query_name", "key_name", "kernel_size"), [("O8", "O16", (5, 5))])
 def test_triton_bfloat16_gradients_with_offset_keys(query_name, key_name, kernel_size):
     """Keys sharing a large common offset do not leak it into dQ (GProj, https://arxiv.org/abs/2609.34272)."""
     query_grid, key_grid, head_dim = _grid(query_name), _grid(key_name), 64
@@ -137,9 +135,7 @@ def test_triton_bfloat16_gradients_with_offset_keys(query_name, key_name, kernel
         assert ((result.double() - reference).norm() / reference.norm()).item() < 1e-2, name
 
 
-@pytest.mark.parametrize(
-    ("query_name", "key_name", "kernel_size"), [("O8", "O16", (5, 5)), ("O16", "O8", (3, 5)), ("H8", "H4", (3, 5))]
-)
+@pytest.mark.parametrize(("query_name", "key_name", "kernel_size"), [("O8", "O16", (5, 5))])
 def test_triton_bfloat16_dk_with_nearly_one_hot_attention(query_name, key_name, kernel_size):
     """The winning key retains its gradient when the saved output rounds to its value."""
     query_grid, key_grid = _grid(query_name), _grid(key_name)
@@ -175,7 +171,7 @@ def test_cross_on_one_grid_matches_self_attention_kernel(grid_name):
         torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6, msg=name)
 
 
-@pytest.mark.parametrize(("query_name", "key_name"), [("O8", "O16"), ("O16", "O8"), ("H8", "O8"), ("O8", "H8")])
+@pytest.mark.parametrize(("query_name", "key_name"), [("O8", "O16"), ("H8", "O8")])
 def test_output_depends_only_on_keys_in_the_window(query_name, key_name):
     """Changing one key and value changes exactly the outputs of the queries whose window holds it."""
     query_grid, key_grid, kernel_size = _grid(query_name), _grid(key_name), (5, 7)

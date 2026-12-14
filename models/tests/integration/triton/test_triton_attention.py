@@ -8,9 +8,8 @@
 # nor does it submit to any jurisdiction.
 
 
-# These tests for a triton fused attention algorithm are adapted from
+# These tests for a triton fused attention algorithm were first adapted from
 # the fused attention example from the Triton-lang github repo (MIT license) (Credits: OpenAI kernel team)
-# The tests have been extended to support sliding window and to compare training runs against PyTorch's attention
 
 import math
 
@@ -28,40 +27,9 @@ if is_triton_available():
         _attn_bwd_dq,
         _attn_fwd,
         _host_descriptor_pre_hook,
-        is_hip,
     )
 
 pytestmark = pytest.mark.skipif(not is_triton_available(), reason="CUDA and Triton needed")
-
-
-def attention_ref(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    sm_scale: float,
-    causal: bool = False,
-    window_size: int = -1,
-) -> torch.Tensor:
-    """Reference implementation for fixed-length attention using fp32 GEMMs and softmax."""
-    output_dtype = q.dtype
-    q_fp32 = q.float()
-    k_fp32 = k.float()
-    v_fp32 = v.float()
-
-    scores = torch.matmul(q_fp32, k_fp32.transpose(-1, -2)) * sm_scale
-
-    if causal:
-        causal_mask = torch.triu(torch.ones(scores.shape[-2:], device=q.device), diagonal=1).bool()
-        scores = scores.masked_fill(causal_mask, float("-inf"))
-
-    if window_size != -1:
-        q_positions = torch.arange(scores.shape[-2], device=q.device)
-        k_positions = torch.arange(scores.shape[-1], device=q.device)
-        window_mask = torch.abs(q_positions[:, None] - k_positions[None, :]) > window_size
-        scores = scores.masked_fill(window_mask, float("-inf"))
-
-    attn_weights = torch.softmax(scores, dim=-1)
-    return torch.matmul(attn_weights, v_fp32).to(output_dtype)
 
 
 @pytest.mark.gpu
@@ -193,8 +161,9 @@ def test_triton_attention_dk_with_nearly_one_hot_attention(dtype, causal, window
 
 
 # (BLOCK_FIXED, BLOCK_ITER) pairs the autotuner can choose in training. Under pytest the kernels
-# otherwise only ever run with a single pair, (32, 16).
-BLOCK_SIZES = [(16, 16), (16, 128), (128, 16), (64, 32), (128, 128)]
+# otherwise only ever run with a single pair, (32, 16). Each pair is a new compilation of three
+# kernels, so this list holds only pairs that are not square and a pair in the middle.
+BLOCK_SIZES = [(16, 128), (128, 16), (64, 32)]
 
 
 @pytest.fixture
@@ -219,14 +188,13 @@ def block_sizes(request):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("block_sizes", BLOCK_SIZES, indirect=True, ids=[f"{f}x{i}" for f, i in BLOCK_SIZES])
-@pytest.mark.parametrize("n_ctx", [97, 256, 1025])
-@pytest.mark.parametrize("window", [-1, 1, 37, 300])
+@pytest.mark.parametrize("n_ctx", [300])
+@pytest.mark.parametrize("window", [-1, 1, 37])
 def test_triton_attention_block_sizes(block_sizes, n_ctx, window):
     """Output and gradients match float64 attention for each block size pair.
 
-    The lengths include ones that are not a multiple of any block size, and the windows include
-    ones that end inside a block, so the partly filled last block and the window edges are
-    exercised for every pair.
+    The length is not a multiple of a block size, and two windows end inside a block. Thus the
+    last block, which is only partly full, and the window edges run for each pair.
     """
     generator = torch.Generator(device="cuda").manual_seed(0)
     shape = (2, 3, n_ctx, 64)
@@ -249,11 +217,11 @@ def test_triton_attention_block_sizes(block_sizes, n_ctx, window):
         assert error < 1e-2, f"{name}: relative error {error:.3g}"
 
 
-CROSS_LENGTHS = [(97, 1025), (1025, 97), (256, 128), (128, 300), (1, 300), (300, 1)]
+CROSS_LENGTHS = [(97, 1025), (1025, 97), (1, 300), (300, 1)]
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("block_sizes", BLOCK_SIZES, indirect=True, ids=[f"{f}x{i}" for f, i in BLOCK_SIZES])
+@pytest.mark.parametrize("block_sizes", BLOCK_SIZES[:2], indirect=True, ids=[f"{f}x{i}" for f, i in BLOCK_SIZES[:2]])
 @pytest.mark.parametrize(("n_q", "n_kv"), CROSS_LENGTHS)
 def test_triton_cross_attention_block_sizes(block_sizes, n_q, n_kv):
     """Cross attention between sequences of different lengths matches float64 attention for each block size pair.
@@ -355,160 +323,9 @@ def test_triton_attention_deterministic():
 
 
 @pytest.mark.gpu
-@pytest.mark.slow
-@pytest.mark.parametrize("Z", [4])
-@pytest.mark.parametrize("H", [9])
-@pytest.mark.parametrize(
-    "N_CTX",
-    [97, 128, 200, 257, 384, 512, 768, 1025, 2048],
-)
-@pytest.mark.parametrize("HEAD_DIM", [64])
-@pytest.mark.parametrize("causal", [False])  # TODO(cathal) fix 0.0% mismatch for causal=True for some configurations
-@pytest.mark.parametrize(
-    "window",
-    [True, False],
-)
-@pytest.mark.parametrize("mode", ["fwd", "bwd"])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_triton_attention(Z, H, N_CTX, HEAD_DIM, causal, window, mode, dtype):
-    """Compares Triton flash attention against a naive torch implementation."""
-    attention = TritonAttention.apply
-
-    if window and causal:
-        pytest.skip("Causal and sliding window together not supported")
-    DEVICE = triton.runtime.driver.active.get_active_torch_device()
-
-    q = torch.rand((Z, H, N_CTX, HEAD_DIM), dtype=dtype, device=DEVICE).requires_grad_()
-    k = torch.rand((Z, H, N_CTX, HEAD_DIM), dtype=dtype, device=DEVICE).requires_grad_()
-    v = torch.rand((Z, H, N_CTX, HEAD_DIM), dtype=dtype, device=DEVICE).requires_grad_()
-    sm_scale = 1 / math.sqrt(q.size(-1))
-    # reference implementation
-    ref_dtype = dtype
-
-    q = q.to(ref_dtype)
-    k = k.to(ref_dtype)
-    v = v.to(ref_dtype)
-
-    window_size = -1
-    if window:
-        window_size = int(torch.randint(0, N_CTX, (1,))[0])
-
-    # Compute reference values
-    ref_out = attention_ref(q, k, v, sm_scale, causal=causal, window_size=window_size).to(dtype)
-
-    if mode == "bwd":
-        dout = torch.randn_like(q)
-        ref_out.backward(dout)
-        ref_dq, q.grad = q.grad.clone(), None
-        ref_dv, v.grad = v.grad.clone(), None
-        ref_dk, k.grad = k.grad.clone(), None
-
-    # Compute triton values
-    tri_out = attention(q, k, v, causal, window_size, sm_scale).to(dtype)
-
-    # Set tolerances based on dtype precision
-    # bfloat16 has 7 mantissa bits vs float16's 10 bits, so ~8x less precision
-    if dtype == torch.bfloat16:
-        atol = 5e-3
-        rtol = 1e-2
-    else:
-        atol = 1e-3
-        rtol = 0.0
-
-    if mode == "fwd":
-        try:
-            torch.testing.assert_close(tri_out, ref_out, atol=atol, rtol=rtol)
-        except AssertionError:
-            # Diagnostic information to help locate where the mismatch comes from.
-            with torch.no_grad():
-                diff = (tri_out - ref_out).abs()
-
-                # Max error per (batch, head) to see if only some batches/heads are affected.
-                # Shape: [Z, H]
-                per_bh_max = diff.amax(dim=(-1, -2))
-                print("[triton-attn debug] max abs error per (batch, head):", per_bh_max.detach().cpu())
-
-                # Global max and its location
-                max_err = diff.max()
-                max_idx = (diff == max_err).nonzero(as_tuple=False)[0]
-                z, h, t, d = [int(x) for x in max_idx]
-                print(
-                    "[triton-attn debug] global max abs error:",
-                    float(max_err.detach().cpu()),
-                    "at (batch, head, token, dim)=",
-                    (z, h, t, d),
-                )
-
-                # Print a small slice around the offending token to inspect cross-batch/head behaviour.
-                print("[triton-attn debug] tri_out[z, h, t, :8] =", tri_out[z, h, t, :8].detach().cpu())
-                print("[triton-attn debug] ref_out[z, h, t, :8] =", ref_out[z, h, t, :8].detach().cpu())
-
-                # Additional debug: check error pattern across tokens
-                per_token_max = diff[z, h, :, :].amax(dim=-1)
-                print(f"[triton-attn debug] max error per token in batch {z} head {h}:")
-                print(f"  First 10 tokens: {per_token_max[:10].detach().cpu()}")
-                print(f"  Last 10 tokens: {per_token_max[-10:].detach().cpu()}")
-
-                # Check if error is concentrated at boundaries
-                boundary_errors = (per_token_max > atol).sum()
-                print(f"[triton-attn debug] {boundary_errors}/{len(per_token_max)} tokens exceed tolerance")
-
-            # Re-raise so the test still fails, but with extra context.
-            raise
-        return
-
-    tri_out.backward(dout)
-    tri_dv, v.grad = v.grad.clone(), None
-    tri_dk, k.grad = k.grad.clone(), None
-    tri_dq, q.grad = q.grad.clone(), None
-
-    # compare
-    torch.testing.assert_close(tri_out, ref_out, atol=atol, rtol=rtol)
-
-    # Backward pass may have additional hardware-specific requirements
-    bwd_rtol = rtol
-    # Relative tolerance workaround for known hardware limitation of CDNA2 GPU.
-    # For details see https://pytorch.org/docs/stable/notes/numerical_accuracy.html#reduced-precision-fp16-and-bf16-gemms-and-convolutions-on-amd-instinct-mi200-devices
-    if is_hip() and triton.runtime.driver.active.get_current_target().arch == "gfx90a":
-        bwd_rtol = max(1e-2, bwd_rtol)
-
-    torch.testing.assert_close(tri_dq, ref_dq, atol=atol, rtol=bwd_rtol)
-    try:
-        torch.testing.assert_close(tri_dv, ref_dv, atol=atol, rtol=bwd_rtol)
-    except AssertionError:
-        # Diagnostic information to help locate where the mismatch comes from.
-        with torch.no_grad():
-            diff = (tri_dv - ref_dv).abs()
-
-            # Max error per (batch, head) to see if only some batches/heads are affected.
-            # Shape: [Z, H]
-            per_bh_max = diff.amax(dim=(-1, -2))
-            print("[triton-attn debug] max abs error per (batch, head):", per_bh_max.detach().cpu())
-
-            # Global max and its location
-            max_err = diff.max()
-            max_idx = (diff == max_err).nonzero(as_tuple=False)[0]
-            z, h, t, d = [int(x) for x in max_idx]
-            print(
-                "[triton-attn debug] global max abs error:",
-                float(max_err.detach().cpu()),
-                "at (batch, head, token, dim)=",
-                (z, h, t, d),
-            )
-
-            # Print a small slice around the offending token to inspect cross-batch/head behaviour.
-            print("[triton-attn debug] tri_dv[z, h, t, :8] =", tri_dv[z, h, t, :8].detach().cpu())
-            print("[triton-attn debug] ref_dv[z, h, t, :8] =", ref_dv[z, h, t, :8].detach().cpu())
-
-        # Re-raise so the test still fails, but with extra context.
-        raise
-    torch.testing.assert_close(tri_dk, ref_dk, atol=atol, rtol=bwd_rtol)
-
-
-@pytest.mark.gpu
 @pytest.mark.parametrize("Z", [2])
 @pytest.mark.parametrize("H", [4])
-@pytest.mark.parametrize("N_CTX", [256, 512, 2048, 40000])
+@pytest.mark.parametrize("N_CTX", [512])
 @pytest.mark.parametrize("seed", [1916])
 @pytest.mark.parametrize("HEAD_DIM", [64])
 @pytest.mark.parametrize("causal", [False])

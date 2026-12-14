@@ -52,6 +52,7 @@ model:
       mlp_implementation: mlp
       num_heads: 16 # GraphTransformer or Transformer only
       initialise_data_extractor_zero: False
+      data_extractor_precision: autocast # options: autocast (follow training precision), float64, float32, bfloat16, float16
       qk_norm: False
       cpu_offload: ${model.cpu_offload}
       gradient_checkpointing: True

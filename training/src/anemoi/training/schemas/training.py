@@ -392,6 +392,11 @@ class GraphEdgeEnergyScoreLossSchema(GraphScoreLossSchema):
     fair: bool = True
 
 
+class GraphLaplacianSmoothnessLossSchema(GraphScoreLossSchema):
+    target_: Literal["anemoi.training.losses.GraphLaplacianSmoothnessLoss"] = Field(..., alias="_target_")
+    loss_graph: GraphScoreGraphSchema
+
+
 class MultiscaleConfigDiskSchema(BaseModel):
     """File-based multiscale config: smoothing matrices loaded from .npz files."""
 
@@ -667,6 +672,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.GraphVariogramScoreLoss": "graph_variogram_score",
     "anemoi.training.losses.GraphEdgeCRPSLoss": "graph_edge_crps",
     "anemoi.training.losses.GraphEdgeEnergyScoreLoss": "graph_edge_energy_score",
+    "anemoi.training.losses.GraphLaplacianSmoothnessLoss": "graph_laplacian_smoothness",
     "anemoi.training.losses.FourierCorrelationLoss": "spectral",
     "anemoi.training.losses.LogSpectralDistance": "spectral",
     "anemoi.training.losses.LogFFT2Distance": "spectral",
@@ -710,6 +716,7 @@ class CombinedLossSchema(BaseLossSchema):
             | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
             | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
             | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
+            | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_laplacian_smoothness")]
             | Annotated[SpectralLossSchema, Tag("spectral")]
             | Annotated[MultiScaleLossSchema, Tag("multiscale")]
             | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")],
@@ -772,6 +779,7 @@ LossSchemas = Annotated[
     | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
     | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
     | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
+    | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_laplacian_smoothness")]
     | Annotated[SpectralLossSchema, Tag("spectral")]
     | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")]
     | Annotated[MultiScaleLossSchema, Tag("multiscale")],

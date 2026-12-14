@@ -238,3 +238,29 @@ def test_pointwise_mappers_honor_gradient_checkpointing_config(mapper_init, devi
 
     assert forward_mapper.gradient_checkpointing is False
     assert backward_mapper.gradient_checkpointing is False
+
+
+@pytest.mark.parametrize(
+    ("precision", "expected_dtype"),
+    [("autocast", torch.bfloat16), ("float32", torch.float32), ("float64", torch.float64)],
+)
+def test_pointwise_backward_mapper_data_extractor_precision(mapper_init, device, precision, expected_dtype):
+    mapper = PointWiseBackwardMapper(
+        in_channels_src=mapper_init.num_channels,
+        in_channels_dst=mapper_init.in_channels_dst,
+        num_channels=mapper_init.num_channels,
+        out_channels_dst=mapper_init.out_channels_dst,
+        data_extractor_precision=precision,
+        cpu_offload=mapper_init.cpu_offload,
+        gradient_checkpointing=mapper_init.gradient_checkpointing,
+        layer_kernels=mapper_init.layer_kernels,
+    ).to(device)
+
+    x_hidden = torch.randn(4, mapper_init.num_channels, device=device)
+    x_dst = torch.randn(4, mapper_init.in_channels_dst, device=device)
+    shard_info = BipartiteGraphShardInfo(src_nodes=None, dst_nodes=None)
+
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+        x_out = mapper.forward((x_hidden, x_dst), batch_size=1, shard_info=shard_info)
+
+    assert x_out.dtype == expected_dtype
