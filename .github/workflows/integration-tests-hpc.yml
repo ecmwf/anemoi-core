@@ -118,10 +118,8 @@ jobs:
     uses: ./.github/workflows/run-integration-test-hpc.yml
     with:
       # faulthandler_timeout: see test_training_cycle; kept just under the 1 h SLURM limit.
-      # --update-reference only in the nightly (scheduled) run, which always runs on main: only then do
-      # passed runs become reference runs, and only then are old MLflow runs pruned (see benchmark_server.py).
-      # Manual runs (workflow_dispatch), also on main, do not change the references.
-      pytest_cmd: srun python -m pytest -o tmp_path_retention_policy=all -o faulthandler_timeout=3000 -v training/tests/integration/test_benchmark.py --slow --multigpu --mlflow --mlflow-server=$MLFLOW_TEST_URL ${{ github.event_name == 'schedule' && '--update-reference' || '' }}
+      # TEMPORARY (seed run): always --update-reference, so this run becomes the first reference run.
+      pytest_cmd: srun python -m pytest -o tmp_path_retention_policy=all -o faulthandler_timeout=3000 -v training/tests/integration/test_benchmark.py --slow --multigpu --mlflow --mlflow-server=$MLFLOW_TEST_URL --update-reference
       timeout_minutes: 360
       sbatch_options: |
         #SBATCH --job-name=anemoi_core_benchmark_pytest
