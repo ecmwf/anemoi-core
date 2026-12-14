@@ -16,14 +16,13 @@ from sklearn.neighbors import NearestNeighbors
 from torch_geometric.nn import radius as pyg_radius
 
 from anemoi.graphs import EARTH_RADIUS
-from anemoi.graphs.edges.builders.euclidean.base import BaseDistanceEdgeBuilders
-from anemoi.graphs.utils import crop_to_max_num_neighbours
-from anemoi.graphs.utils import get_grid_reference_distance
+from anemoi.graphs.edges.builders.euclidean.base import BaseDistanceEdgeConnectionBuilder
+from anemoi.graphs.utils import crop_to_max_num_neighbours, get_grid_reference_distance
 
 LOGGER = logging.getLogger(__name__)
 
 
-class BaseCutOffEdges(BaseDistanceEdgeBuilders):
+class BaseCutOffEdges(BaseDistanceEdgeConnectionBuilder):
     """Base class for cut-off based edges."""
 
     def __init__(
@@ -37,7 +36,13 @@ class BaseCutOffEdges(BaseDistanceEdgeBuilders):
         max_num_neighbours: int = 64,
         backend: Literal["auto", "sklearn"] = "auto",
     ) -> None:
-        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name, backend=backend)
+        super().__init__(
+            source_name,
+            target_name,
+            source_mask_attr_name,
+            target_mask_attr_name,
+            backend=backend,
+        )
 
         # Validate that exactly one of cutoff_factor or cutoff_distance_km is provided
         assert not (cutoff_factor is None and cutoff_distance_km is None), (
@@ -139,7 +144,7 @@ class BaseCutOffEdges(BaseDistanceEdgeBuilders):
             The maximum number of nearest neighbours to consider for each target node.
         skip_flip : bool, optional
             Whether to skip flipping the edge index. Defaults to False. This is
-            useful to avoid duplicated operations in reversed edge builders.
+            useful to avoid duplicated operations in reversed edge connection builders.
 
         Returns
         -------
@@ -222,9 +227,7 @@ class CutOffEdges(BaseCutOffEdges):
     -------
     register_edges(graph)
         Register the edges in the graph.
-    register_attributes(graph, config)
-        Register attributes in the edges of the graph.
-    update_graph(graph, attrs_config)
+    update_graph(graph)
         Update the graph with the edges.
     """
 
@@ -261,9 +264,7 @@ class ReversedCutOffEdges(BaseCutOffEdges):
     -------
     register_edges(graph)
         Register the edges in the graph.
-    register_attributes(graph, config)
-        Register attributes in the edges of the graph.
-    update_graph(graph, attrs_config)
+    update_graph(graph)
         Update the graph with the edges.
     """
 

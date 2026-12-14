@@ -15,10 +15,8 @@ import torch
 from einops import rearrange
 
 from anemoi.models.data import TensorLayout
-from anemoi.models.data.sample import GriddedSample
-from anemoi.models.data.sample import create_batched_struct
-from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
-from anemoi.models.distributed.balanced_partition import get_partition_range
+from anemoi.models.data.sample import GriddedSample, create_batched_struct
+from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes, get_partition_range
 from anemoi.training.data.readers.base import BaseAnemoiReader
 from anemoi.training.utils.time_indices import TimeIndices
 

@@ -8,11 +8,9 @@
 # nor does it submit to any jurisdiction.
 
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
-from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
-from anemoi.models.distributed.balanced_partition import get_partition_range
+from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes, get_partition_range
 from anemoi.models.distributed.shapes import ShardSizes
 
 

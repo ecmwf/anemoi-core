@@ -21,15 +21,11 @@ from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data.sources.base import Source
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.training.losses import CRPS
-from anemoi.training.losses import EnergyScoreLoss
-from anemoi.training.losses import get_loss_function
+from anemoi.training.losses import CRPS, EnergyScoreLoss, get_loss_function
 from anemoi.training.losses.aggregate import TimeAggregateLossWrapper
 from anemoi.training.losses.variable_mapper import LossVariableMapper
-from anemoi.training.schemas.training import CombinedLossSchema
-from anemoi.training.schemas.training import LossSchemas
-from anemoi.training.utils.enums import EnergyScoreDimension
-from anemoi.training.utils.enums import TensorDim
+from anemoi.training.schemas.training import CombinedLossSchema, LossSchemas
+from anemoi.training.utils.enums import EnergyScoreDimension, TensorDim
 from anemoi.training.utils.index_space import IndexSpace
 
 Norm = tuple[EnergyScoreDimension, ...]

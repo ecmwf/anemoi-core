@@ -11,16 +11,8 @@
 from .batch import Batch
 from .flat import FlatSource
 from .layout import TensorLayout
-from .sample import BaseSample
-from .sample import GriddedSample
-from .sample import TabularSample
-from .sample import create_batched_struct
-from .sources import BaseTemplate
-from .sources import GriddedSource
-from .sources import GriddedTemplate
-from .sources import Source
-from .sources import TabularSource
-from .sources import TabularTemplate
+from .sample import BaseSample, GriddedSample, TabularSample, create_batched_struct
+from .sources import BaseTemplate, GriddedSource, GriddedTemplate, Source, TabularSource, TabularTemplate
 
 __all__ = [
     "Batch",

@@ -109,7 +109,8 @@ def _gt_fwd(
     C: tl.constexpr,
     out_dtype: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    # The offset of a node's values reaches 2**31 on large graphs, so the node number is 64-bit.
+    pid = tl.program_id(0).to(tl.int64)
     dst_idx = pid
     if dst_idx >= N_dst:
         return
@@ -213,7 +214,8 @@ def _gt_bwd_dst_pass(
     C: tl.constexpr,
     out_dtype: tl.constexpr,
 ):
-    dst_idx = tl.program_id(0)
+    # The offset of a node's values reaches 2**31 on large graphs, so the node number is 64-bit.
+    dst_idx = tl.program_id(0).to(tl.int64)
     if dst_idx >= N_dst:
         return
 
@@ -305,7 +307,8 @@ def _gt_bwd_src_pass(
     C: tl.constexpr,
     out_dtype: tl.constexpr,
 ):
-    src_idx = tl.program_id(0)
+    # The offset of a node's values reaches 2**31 on large graphs, so the node number is 64-bit.
+    src_idx = tl.program_id(0).to(tl.int64)
     if src_idx >= N_src:
         return
 

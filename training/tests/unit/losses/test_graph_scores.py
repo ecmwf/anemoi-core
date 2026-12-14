@@ -11,8 +11,7 @@ from collections.abc import Callable
 
 import pytest
 import torch
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from pydantic import TypeAdapter
 from pytest_mock import MockerFixture
 from torch.utils.checkpoint import checkpoint
@@ -22,23 +21,27 @@ from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources.gridded import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.utils.compile import mark_for_compilation
-from anemoi.training.losses import CRPS
-from anemoi.training.losses import CombinedLoss
-from anemoi.training.losses import GraphEdgeCRPSLoss
-from anemoi.training.losses import GraphEdgeEnergyScoreLoss
-from anemoi.training.losses import GraphEnergyScoreLoss
-from anemoi.training.losses import GraphVariogramScoreLoss
-from anemoi.training.losses import MultiscaleLossWrapper
-from anemoi.training.losses import get_loss_function
+from anemoi.training.losses import (
+    CRPS,
+    CombinedLoss,
+    GraphEdgeCRPSLoss,
+    GraphEdgeEnergyScoreLoss,
+    GraphEnergyScoreLoss,
+    GraphLaplacianSmoothnessLoss,
+    GraphVariogramScoreLoss,
+    MultiscaleLossWrapper,
+    get_loss_function,
+)
 from anemoi.training.losses.base import BaseLoss
-from anemoi.training.losses.graph_edge_operations import compute_edge_validity
-from anemoi.training.losses.graph_edge_operations import edge_difference
-from anemoi.training.losses.graph_edge_operations import weighted_edge_row_l2_norm
-from anemoi.training.losses.graph_edge_operations import weighted_row_l2_norm
+from anemoi.training.losses.graph_edge_operations import (
+    compute_edge_validity,
+    edge_difference,
+    weighted_edge_row_l2_norm,
+    weighted_row_l2_norm,
+)
 from anemoi.training.losses.graph_score_graph import GraphScoreGraph
 from anemoi.training.losses.variable_mapper import LossVariableMapper
-from anemoi.training.schemas.training import CombinedLossSchema
-from anemoi.training.schemas.training import LossSchemas
+from anemoi.training.schemas.training import CombinedLossSchema, LossSchemas
 from anemoi.training.utils.index_space import IndexSpace
 
 
@@ -596,7 +599,13 @@ def test_graph_edge_energy_avoids_cancellation_for_locally_close_values() -> Non
 
 @pytest.mark.parametrize(
     "loss_cls",
-    [GraphEnergyScoreLoss, GraphVariogramScoreLoss, GraphEdgeCRPSLoss, GraphEdgeEnergyScoreLoss],
+    [
+        GraphEnergyScoreLoss,
+        GraphVariogramScoreLoss,
+        GraphEdgeCRPSLoss,
+        GraphEdgeEnergyScoreLoss,
+        GraphLaplacianSmoothnessLoss,
+    ],
 )
 def test_graph_scores_expand_the_graph_across_batch(
     graph_data: HeteroData,
@@ -633,7 +642,13 @@ def test_graph_provider_reuses_one_csr_matrix_across_the_batch(
 
 @pytest.mark.parametrize(
     "loss_cls",
-    [GraphEnergyScoreLoss, GraphVariogramScoreLoss, GraphEdgeCRPSLoss, GraphEdgeEnergyScoreLoss],
+    [
+        GraphEnergyScoreLoss,
+        GraphVariogramScoreLoss,
+        GraphEdgeCRPSLoss,
+        GraphEdgeEnergyScoreLoss,
+        GraphLaplacianSmoothnessLoss,
+    ],
 )
 def test_all_graph_scores_use_csr_graphs(
     graph_data: HeteroData,
@@ -829,7 +844,13 @@ def test_graph_scores_compile_with_checkpointing_and_nans(
 
 @pytest.mark.parametrize(
     "loss_cls",
-    [GraphEnergyScoreLoss, GraphVariogramScoreLoss, GraphEdgeCRPSLoss, GraphEdgeEnergyScoreLoss],
+    [
+        GraphEnergyScoreLoss,
+        GraphVariogramScoreLoss,
+        GraphEdgeCRPSLoss,
+        GraphEdgeEnergyScoreLoss,
+        GraphLaplacianSmoothnessLoss,
+    ],
 )
 @pytest.mark.parametrize("num_variables", [1, 2])
 def test_graph_scores_follow_standard_output_shape_contract(

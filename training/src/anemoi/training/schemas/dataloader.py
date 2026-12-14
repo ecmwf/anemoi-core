@@ -13,12 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel as PydanticBaseModel
-from pydantic import ConfigDict
-from pydantic import Field
-from pydantic import NonNegativeInt
-from pydantic import PositiveInt
-from pydantic import RootModel
-from pydantic import computed_field
+from pydantic import ConfigDict, Field, NonNegativeInt, PositiveInt, RootModel, computed_field
 
 from anemoi.models.schemas.schema_utils import DatasetDict
 from anemoi.training.schemas.training import GenericSchema
@@ -91,6 +86,13 @@ class NativeDatasetSchema(BaseModel):
     "Starting datetime for sample of the dataset."
     end: str | int | None = Field(default=None)
     "Ending datetime [inclusive] for sample of the dataset."
+    tendency_statistics_file: str | None = Field(default=None)
+    (
+        "Path to an .npz file with the normalisation statistics (mean, minimum, maximum, stdev per variable) "
+        "of this dataset's tendencies against another dataset (model.tendency_reference), used for every output "
+        "step in place of the dataset's tendency statistics. Only the training readers' tendency statistics are "
+        "used, so it is set under dataloader.training."
+    )
 
 
 class TrajectorySamplingSchema(PydanticBaseModel):

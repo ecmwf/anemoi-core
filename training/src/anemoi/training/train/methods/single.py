@@ -13,8 +13,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from torch.utils.checkpoint import checkpoint
-
+from anemoi.models.layers.utils import maybe_checkpoint
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.utils.index_space import IndexSpace
 
@@ -56,15 +55,15 @@ class SingleTraining(BaseTrainingModule):
 
             y_pred = self(x, target_forcings=target_forcings, target_template=target_template)
 
-            loss_next, metrics_next, y_preds_next = checkpoint(
+            loss_next, metrics_next, y_preds_next = maybe_checkpoint(
                 self.compute_loss_metrics,
+                self.loss_gradient_checkpointing,
                 y_pred,
                 y,
                 **task_kwargs,
                 validation_mode=validation_mode,
                 pred_layout=IndexSpace.MODEL_OUTPUT,
                 target_layout=IndexSpace.DATA_FULL,
-                use_reentrant=False,
             )
 
             # advance input state for each dataset, except on the final step

@@ -17,8 +17,7 @@ from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.utils.time_indices import normalize_time_indices
 
 if TYPE_CHECKING:
-    from anemoi.models.data import BaseTemplate
-    from anemoi.models.data import Batch
+    from anemoi.models.data import BaseTemplate, Batch
 
 LOGGER = logging.getLogger(__name__)
 

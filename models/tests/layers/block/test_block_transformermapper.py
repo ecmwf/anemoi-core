@@ -12,14 +12,12 @@ import pytest
 import torch
 import torch.nn as nn
 from hydra.utils import instantiate
-from hypothesis import given
-from hypothesis import settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.layers.attention import MultiHeadCrossAttention
-from anemoi.models.layers.block import MLP
-from anemoi.models.layers.block import TransformerMapperBlock
+from anemoi.models.layers.block import MLP, TransformerMapperBlock
 from anemoi.models.layers.utils import load_layer_kernels
 
 
@@ -129,7 +127,6 @@ def test_forward_output(
         dropout_p=dropout_p,
         layer_kernels=layer_kernels,
         attention_implementation="scaled_dot_product_attention",
-        softcap=None,
     )
 
     x = torch.randn((batch_size, num_channels))  # .to(torch.float16, non_blocking=True)
@@ -155,7 +152,6 @@ def test_forward_output_with_conditioning():
         dropout_p=0.0,
         layer_kernels=_conditional_layer_kernels(condition_shape),
         attention_implementation="scaled_dot_product_attention",
-        softcap=None,
         qk_norm=False,
     )
 

@@ -10,23 +10,23 @@
 
 import logging
 import time
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 
 import torch
-from hydra.utils import instantiate
 from torch_geometric.data import HeteroData
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.utils import concat_edges
-from anemoi.graphs.utils import get_distributed_device
-from anemoi.utils.config import DotDict
+from anemoi.graphs.utils import concat_edges, get_distributed_device
 
 LOGGER = logging.getLogger(__name__)
 
 
-class BaseEdgeBuilder(ABC):
-    """Base class for edge builders."""
+class BaseEdgeConnectionBuilder(ABC):
+    """Base class for edge connection builders.
+
+    An edge connection builder only computes the ``edge_index`` between two sets of nodes. The
+    edge attributes are computed by the :class:`~anemoi.graphs.edges.EdgeBuilder` wrapping it.
+    """
 
     def __init__(
         self,
@@ -43,7 +43,7 @@ class BaseEdgeBuilder(ABC):
 
     @property
     def name(self) -> tuple[str, str, str]:
-        """Name of the edge subgraph."""
+        """Name of the edges, as ``(source_name, "to", target_name)``."""
         return self.source_name, "to", self.target_name
 
     @abstractmethod
@@ -65,18 +65,13 @@ class BaseEdgeBuilder(ABC):
         edge_index = self.compute_edge_index(source_nodes, target_nodes)
         return edge_index.to(dtype=torch.int32, device=self.device)
 
-    def register_edges(self, graph: HeteroData) -> HeteroData:
-        """Register edges in the graph.
+    def register_edges(self, graph: HeteroData) -> None:
+        """Register edges in the graph in-place.
 
         Parameters
         ----------
         graph : HeteroData
             The graph to register the edges.
-
-        Returns
-        -------
-        HeteroData
-            The graph with the registered edges.
         """
         edge_index = self.get_edge_index(graph)
         edge_type = type(self).__name__
@@ -86,60 +81,30 @@ class BaseEdgeBuilder(ABC):
             graph[self.name].edge_index = concat_edges(graph[self.name].edge_index, edge_index)
             if edge_type not in graph[self.name].edge_type:
                 graph[self.name].edge_type = graph[self.name].edge_type + "," + edge_type
-            return graph
+            return
 
         # Register new edge indices
         graph[self.name].edge_index = edge_index
         graph[self.name].edge_type = edge_type
-        return graph
 
-    def register_attributes(self, graph: HeteroData, config: DotDict) -> HeteroData:
-        """Register attributes in the edges of the graph specified.
+    def update_graph(self, graph: HeteroData) -> HeteroData:
+        """Update the graph with the edge connections in-place.
 
-        Parameters
-        ----------
-        graph : HeteroData
-            The graph to register the attributes.
-        config : DotDict
-            The configuration of the attributes.
-
-        Returns
-        -------
-        HeteroData
-            The graph with the registered attributes.
-        """
-        for attr_name, attr_config in config.items():
-            edge_index = graph[self.name].edge_index
-            edge_attribute_builder = instantiate(attr_config)
-            graph[self.name][attr_name] = edge_attribute_builder(
-                x=(graph[self.name[0]], graph[self.name[2]]), edge_index=edge_index
-            )
-        return graph
-
-    def update_graph(self, graph: HeteroData, attrs_config: DotDict | None = None) -> HeteroData:
-        """Update the graph with the edges.
+        Edge attributes are not computed here: they are computed by the edge builder, which may
+        combine several edge connection builders (see ``anemoi.graphs.edges.EdgeBuilder``).
 
         Parameters
         ----------
         graph : HeteroData
             The graph.
-        attrs_config : DotDict
-            The configuration of the edge attributes.
 
         Returns
         -------
         HeteroData
-            The graph with the edges.
+            The graph with the edge connections.
         """
         t0 = time.time()
-        graph = self.register_edges(graph)
+        self.register_edges(graph)
         t1 = time.time()
         LOGGER.debug("Time to register edge indices (%s): %.2f s", self.__class__.__name__, t1 - t0)
-
-        if attrs_config is not None:
-            t0 = time.time()
-            graph = self.register_attributes(graph, attrs_config)
-            t1 = time.time()
-            LOGGER.debug("Time to register edge attribute (%s): %.2f s", self.__class__.__name__, t1 - t0)
-
         return graph

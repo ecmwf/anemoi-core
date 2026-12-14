@@ -14,13 +14,13 @@ import logging
 import torch
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.graphs.edges.builders.base import BaseEdgeBuilder
+from anemoi.graphs.edges.builders.base import BaseEdgeConnectionBuilder
 from anemoi.graphs.generate.multi_scale_edges import BaseIcosahedronEdgeStrategy
 
 LOGGER = logging.getLogger(__name__)
 
 
-class MultiScaleEdges(BaseEdgeBuilder):
+class MultiScaleEdges(BaseEdgeConnectionBuilder):
     """Base class for multi-scale edges in the nodes of a graph.
 
     Attributes
@@ -41,9 +41,7 @@ class MultiScaleEdges(BaseEdgeBuilder):
     -------
     register_edges(graph)
         Register the edges in the graph.
-    register_attributes(graph, config)
-        Register attributes in the edges of the graph.
-    update_graph(graph, attrs_config)
+    update_graph(graph)
         Update the graph with the edges.
 
     Note
@@ -57,9 +55,10 @@ class MultiScaleEdges(BaseEdgeBuilder):
         target_name: str,
         x_hops: int,
         scale_resolutions: int | list[int] | None = None,
-        **kwargs,
+        source_mask_attr_name: str | None = None,
+        target_mask_attr_name: str | None = None,
     ):
-        super().__init__(source_name, target_name)
+        super().__init__(source_name, target_name, source_mask_attr_name, target_mask_attr_name)
         assert source_name == target_name, f"{self.__class__.__name__} requires source and target nodes to be the same."
         assert isinstance(x_hops, int), "Number of x_hops must be an integer"
         assert x_hops > 0, "Number of x_hops must be positive"

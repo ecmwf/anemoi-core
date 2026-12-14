@@ -9,9 +9,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
-from typing import ClassVar
-from typing import Self
+from typing import Any, ClassVar, Self
 
 import torch
 from torch.utils.data import default_collate
@@ -19,8 +17,7 @@ from torch.utils.data import default_collate
 from anemoi.models.data.layout import TensorLayout
 from anemoi.models.data.sample import sample_registry
 from anemoi.models.data.sample.base import BaseSample
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import GriddedTemplate
+from anemoi.models.data.sources import GriddedSource, GriddedTemplate
 from anemoi.models.distributed.shapes import ShardSizes
 
 

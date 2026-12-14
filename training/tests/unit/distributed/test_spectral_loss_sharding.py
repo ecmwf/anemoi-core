@@ -20,11 +20,13 @@ import torch.multiprocessing as mp
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data.sources.base import Source
-from anemoi.training.losses import FourierCorrelationLoss
-from anemoi.training.losses import LogSpectralDistance
-from anemoi.training.losses import PowerSpectrumLoss
-from anemoi.training.losses import SpectralAMSELoss
-from anemoi.training.losses import SpectralCRPSLoss
+from anemoi.training.losses import (
+    FourierCorrelationLoss,
+    LogSpectralDistance,
+    PowerSpectrumLoss,
+    SpectralAMSELoss,
+    SpectralCRPSLoss,
+)
 from anemoi.training.utils.enums import TensorDim
 
 WORLD_SIZE = 2

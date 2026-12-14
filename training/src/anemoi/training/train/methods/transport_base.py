@@ -11,9 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING
-from typing import Any
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from anemoi.models.transport.registry import build_registered
 
@@ -65,8 +63,9 @@ class PreparedPredictionTarget:
         the decoder reads.
 
     reference:
-        Latest input state that predicted tendencies are added to. Set by the
-        tendency prediction mode only.
+        State in physical units that predicted tendencies are added to, per
+        predicted dataset (see ``AnemoiTransportTendModelEncProcDec.reference_state``).
+        Set by the tendency prediction mode only.
     """
 
     model_target: Batch

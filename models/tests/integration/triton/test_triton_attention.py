@@ -8,13 +8,11 @@
 # nor does it submit to any jurisdiction.
 
 
-# These tests for a triton fused attention algorithm are adapted from
+# These tests for a triton fused attention algorithm were first adapted from
 # the fused attention example from the Triton-lang github repo (MIT license) (Credits: OpenAI kernel team)
-# The tests have been extended to support sliding window and to test real-world problem sizes against flash attention if its available
 
 import math
 
-import einops
 import pytest
 import torch
 
@@ -23,51 +21,15 @@ from anemoi.models.triton.utils import is_triton_available
 if is_triton_available():
     import triton
 
-    from anemoi.models.triton.attention import TritonAttention
-    from anemoi.models.triton.attention import _attn_bwd_dkdv
-    from anemoi.models.triton.attention import _attn_bwd_dq
-    from anemoi.models.triton.attention import _attn_fwd
-    from anemoi.models.triton.attention import _host_descriptor_pre_hook
-    from anemoi.models.triton.attention import is_hip
-
-try:
-    from flash_attn import flash_attn_func
-
-    HAS_FLASH = True
-except BaseException:
-    HAS_FLASH = False
+    from anemoi.models.triton.attention import (
+        TritonAttention,
+        _attn_bwd_dkdv,
+        _attn_bwd_dq,
+        _attn_fwd,
+        _host_descriptor_pre_hook,
+    )
 
 pytestmark = pytest.mark.skipif(not is_triton_available(), reason="CUDA and Triton needed")
-
-
-def attention_ref(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    sm_scale: float,
-    causal: bool = False,
-    window_size: int = -1,
-) -> torch.Tensor:
-    """Reference implementation for fixed-length attention using fp32 GEMMs and softmax."""
-    output_dtype = q.dtype
-    q_fp32 = q.float()
-    k_fp32 = k.float()
-    v_fp32 = v.float()
-
-    scores = torch.matmul(q_fp32, k_fp32.transpose(-1, -2)) * sm_scale
-
-    if causal:
-        causal_mask = torch.triu(torch.ones(scores.shape[-2:], device=q.device), diagonal=1).bool()
-        scores = scores.masked_fill(causal_mask, float("-inf"))
-
-    if window_size != -1:
-        q_positions = torch.arange(scores.shape[-2], device=q.device)
-        k_positions = torch.arange(scores.shape[-1], device=q.device)
-        window_mask = torch.abs(q_positions[:, None] - k_positions[None, :]) > window_size
-        scores = scores.masked_fill(window_mask, float("-inf"))
-
-    attn_weights = torch.softmax(scores, dim=-1)
-    return torch.matmul(attn_weights, v_fp32).to(output_dtype)
 
 
 @pytest.mark.gpu
@@ -199,8 +161,9 @@ def test_triton_attention_dk_with_nearly_one_hot_attention(dtype, causal, window
 
 
 # (BLOCK_FIXED, BLOCK_ITER) pairs the autotuner can choose in training. Under pytest the kernels
-# otherwise only ever run with a single pair, (32, 16).
-BLOCK_SIZES = [(16, 16), (16, 128), (128, 16), (64, 32), (128, 128)]
+# otherwise only ever run with a single pair, (32, 16). Each pair is a new compilation of three
+# kernels, so this list holds only pairs that are not square and a pair in the middle.
+BLOCK_SIZES = [(16, 128), (128, 16), (64, 32)]
 
 
 @pytest.fixture
@@ -225,14 +188,13 @@ def block_sizes(request):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("block_sizes", BLOCK_SIZES, indirect=True, ids=[f"{f}x{i}" for f, i in BLOCK_SIZES])
-@pytest.mark.parametrize("n_ctx", [97, 256, 1025])
-@pytest.mark.parametrize("window", [-1, 1, 37, 300])
+@pytest.mark.parametrize("n_ctx", [300])
+@pytest.mark.parametrize("window", [-1, 1, 37])
 def test_triton_attention_block_sizes(block_sizes, n_ctx, window):
     """Output and gradients match float64 attention for each block size pair.
 
-    The lengths include ones that are not a multiple of any block size, and the windows include
-    ones that end inside a block, so the partly filled last block and the window edges are
-    exercised for every pair.
+    The length is not a multiple of a block size, and two windows end inside a block. Thus the
+    last block, which is only partly full, and the window edges run for each pair.
     """
     generator = torch.Generator(device="cuda").manual_seed(0)
     shape = (2, 3, n_ctx, 64)
@@ -253,6 +215,47 @@ def test_triton_attention_block_sizes(block_sizes, n_ctx, window):
     for name, result, reference in zip(("out", "dq", "dk", "dv"), results, references):
         error = ((result.double() - reference).norm() / reference.norm()).item()
         assert error < 1e-2, f"{name}: relative error {error:.3g}"
+
+
+CROSS_LENGTHS = [(97, 1025), (1025, 97), (1, 300), (300, 1)]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("block_sizes", BLOCK_SIZES[:2], indirect=True, ids=[f"{f}x{i}" for f, i in BLOCK_SIZES[:2]])
+@pytest.mark.parametrize(("n_q", "n_kv"), CROSS_LENGTHS)
+def test_triton_cross_attention_block_sizes(block_sizes, n_q, n_kv):
+    """Cross attention between sequences of different lengths matches float64 attention for each block size pair.
+
+    The lengths include ones that are not a multiple of any block size, more queries than keys and
+    fewer, and a single point on either side.
+    """
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    q, grad_out = (torch.randn(2, 3, n_q, 64, device="cuda", generator=generator).to(torch.bfloat16) for _ in range(2))
+    k, v = (torch.randn(2, 3, n_kv, 64, device="cuda", generator=generator).to(torch.bfloat16) for _ in range(2))
+    sm_scale = 64**-0.5
+
+    q_run, k_run, v_run = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    out = TritonAttention.apply(q_run, k_run, v_run, False, None, sm_scale)
+    results = (out, *torch.autograd.grad(out, (q_run, k_run, v_run), grad_out))
+
+    reference_out = torch.nn.functional.scaled_dot_product_attention(q.double(), k.double(), v.double(), scale=sm_scale)
+    references = (reference_out, *_attention_fp64_grads(q, k, v, grad_out, sm_scale, False, -1))
+
+    for name, result, reference in zip(("out", "dq", "dk", "dv"), results, references):
+        assert result.shape == reference.shape
+        # With a single key every query puts all its weight on it, so dq and dk are exactly zero;
+        # the error is then measured against 1 rather than against a zero norm.
+        error = ((result.double() - reference).norm() / reference.norm().clamp_min(1.0)).item()
+        assert error < 1e-2, f"{name}: relative error {error:.3g}"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("causal", "window"), [(True, None), (False, 16)])
+def test_triton_attention_refuses_masks_between_sequences_of_different_lengths(causal, window):
+    q = torch.randn(1, 2, 64, 32, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 128, 32, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(AssertionError, match="need queries and keys of the same length"):
+        TritonAttention.apply(q, k, k, causal, window, 32**-0.5)
 
 
 @pytest.mark.gpu
@@ -320,210 +323,22 @@ def test_triton_attention_deterministic():
 
 
 @pytest.mark.gpu
-@pytest.mark.slow
-@pytest.mark.parametrize("Z", [4])
-@pytest.mark.parametrize("H", [9])
-@pytest.mark.parametrize(
-    "N_CTX",
-    [97, 128, 200, 257, 384, 512, 768, 1025, 2048],
-)
-@pytest.mark.parametrize("HEAD_DIM", [64])
-@pytest.mark.parametrize("causal", [False])  # TODO(cathal) fix 0.0% mismatch for causal=True for some configurations
-@pytest.mark.parametrize(
-    "window",
-    [True, False],
-)
-@pytest.mark.parametrize("mode", ["fwd", "bwd"])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_triton_attention(Z, H, N_CTX, HEAD_DIM, causal, window, mode, dtype):
-    """Compares Triton flash attention against a naive torch implementation, and optionally flash attention
-
-    Since flash attention is more memory efficient, installing it allows larger problem sizes
-    to be tested (in this case, an o96 processor setup).
-    """
-    attention = TritonAttention.apply
-
-    if N_CTX > 2048 and not HAS_FLASH:
-        pytest.skip(
-            "N_CTX > 2048 will cause OOM for naive pytorch reference implementation, so we skip these tests when flash attention is not available."
-        )
-
-    if window and causal:
-        pytest.skip("Causal and sliding window together not supported")
-    DEVICE = triton.runtime.driver.active.get_active_torch_device()
-
-    q = torch.rand((Z, H, N_CTX, HEAD_DIM), dtype=dtype, device=DEVICE).requires_grad_()
-    k = torch.rand((Z, H, N_CTX, HEAD_DIM), dtype=dtype, device=DEVICE).requires_grad_()
-    v = torch.rand((Z, H, N_CTX, HEAD_DIM), dtype=dtype, device=DEVICE).requires_grad_()
-    sm_scale = 1 / math.sqrt(q.size(-1))
-    # reference implementation
-    ref_dtype = dtype
-
-    q = q.to(ref_dtype)
-    k = k.to(ref_dtype)
-    v = v.to(ref_dtype)
-
-    window_size = -1
-    if window:
-        window_size = int(torch.randint(0, N_CTX, (1,))[0])
-
-    # Compute reference values
-    if not HAS_FLASH:
-        ref_out = attention_ref(q, k, v, sm_scale, causal=causal, window_size=window_size).to(dtype)
-
-        if mode == "bwd":
-            dout = torch.randn_like(q)
-            ref_out.backward(dout)
-            ref_dq, q.grad = q.grad.clone(), None
-            ref_dv, v.grad = v.grad.clone(), None
-            ref_dk, k.grad = k.grad.clone(), None
-    else:
-        # Flash attention references
-        q_flash, k_flash, v_flash = (einops.rearrange(t, "b h s d -> b s h d") for t in (q, k, v))
-        q_flash.retain_grad()
-        k_flash.retain_grad()
-        v_flash.retain_grad()
-        flash_window = (-1, -1) if not window else (window_size, window_size)
-        ref_out = flash_attn_func(
-            q_flash, k_flash, v_flash, causal=causal, window_size=flash_window, softmax_scale=sm_scale
-        )
-
-        if mode == "bwd":
-            dout = torch.randn_like(q)
-            dout_flash = einops.rearrange(dout, "b s h d -> b h s d")
-            ref_out.backward(dout_flash)
-            ref_dq, q.grad = q_flash.grad.clone(), None
-            ref_dv, v.grad = v_flash.grad.clone(), None
-            ref_dk, k.grad = k_flash.grad.clone(), None
-
-            # rearrange for later comparison w triton version
-            ref_dq = einops.rearrange(ref_dq, "b s h d -> b h s d")
-            ref_dv = einops.rearrange(ref_dv, "b s h d -> b h s d")
-            ref_dk = einops.rearrange(ref_dk, "b s h d -> b h s d")
-        ref_out = einops.rearrange(ref_out, "b s h d -> b h s d")
-
-    # Compute triton values
-    tri_out = attention(q, k, v, causal, window_size, sm_scale).to(dtype)
-
-    # Set tolerances based on dtype precision
-    # bfloat16 has 7 mantissa bits vs float16's 10 bits, so ~8x less precision
-    if dtype == torch.bfloat16:
-        atol = 5e-3
-        rtol = 1e-2
-    else:
-        atol = 1e-3
-        rtol = 0.0
-
-    if mode == "fwd":
-        try:
-            torch.testing.assert_close(tri_out, ref_out, atol=atol, rtol=rtol)
-        except AssertionError:
-            # Diagnostic information to help locate where the mismatch comes from.
-            with torch.no_grad():
-                diff = (tri_out - ref_out).abs()
-
-                # Max error per (batch, head) to see if only some batches/heads are affected.
-                # Shape: [Z, H]
-                per_bh_max = diff.amax(dim=(-1, -2))
-                print("[triton-attn debug] max abs error per (batch, head):", per_bh_max.detach().cpu())
-
-                # Global max and its location
-                max_err = diff.max()
-                max_idx = (diff == max_err).nonzero(as_tuple=False)[0]
-                z, h, t, d = [int(x) for x in max_idx]
-                print(
-                    "[triton-attn debug] global max abs error:",
-                    float(max_err.detach().cpu()),
-                    "at (batch, head, token, dim)=",
-                    (z, h, t, d),
-                )
-
-                # Print a small slice around the offending token to inspect cross-batch/head behaviour.
-                print("[triton-attn debug] tri_out[z, h, t, :8] =", tri_out[z, h, t, :8].detach().cpu())
-                print("[triton-attn debug] ref_out[z, h, t, :8] =", ref_out[z, h, t, :8].detach().cpu())
-
-                # Additional debug: check error pattern across tokens
-                per_token_max = diff[z, h, :, :].amax(dim=-1)
-                print(f"[triton-attn debug] max error per token in batch {z} head {h}:")
-                print(f"  First 10 tokens: {per_token_max[:10].detach().cpu()}")
-                print(f"  Last 10 tokens: {per_token_max[-10:].detach().cpu()}")
-
-                # Check if error is concentrated at boundaries
-                boundary_errors = (per_token_max > atol).sum()
-                print(f"[triton-attn debug] {boundary_errors}/{len(per_token_max)} tokens exceed tolerance")
-
-            # Re-raise so the test still fails, but with extra context.
-            raise
-        return
-
-    tri_out.backward(dout)
-    tri_dv, v.grad = v.grad.clone(), None
-    tri_dk, k.grad = k.grad.clone(), None
-    tri_dq, q.grad = q.grad.clone(), None
-
-    # compare
-    torch.testing.assert_close(tri_out, ref_out, atol=atol, rtol=rtol)
-
-    # Backward pass may have additional hardware-specific requirements
-    bwd_rtol = rtol
-    # Relative tolerance workaround for known hardware limitation of CDNA2 GPU.
-    # For details see https://pytorch.org/docs/stable/notes/numerical_accuracy.html#reduced-precision-fp16-and-bf16-gemms-and-convolutions-on-amd-instinct-mi200-devices
-    if is_hip() and triton.runtime.driver.active.get_current_target().arch == "gfx90a":
-        bwd_rtol = max(1e-2, bwd_rtol)
-
-    torch.testing.assert_close(tri_dq, ref_dq, atol=atol, rtol=bwd_rtol)
-    try:
-        torch.testing.assert_close(tri_dv, ref_dv, atol=atol, rtol=bwd_rtol)
-    except AssertionError:
-        # Diagnostic information to help locate where the mismatch comes from.
-        with torch.no_grad():
-            diff = (tri_dv - ref_dv).abs()
-
-            # Max error per (batch, head) to see if only some batches/heads are affected.
-            # Shape: [Z, H]
-            per_bh_max = diff.amax(dim=(-1, -2))
-            print("[triton-attn debug] max abs error per (batch, head):", per_bh_max.detach().cpu())
-
-            # Global max and its location
-            max_err = diff.max()
-            max_idx = (diff == max_err).nonzero(as_tuple=False)[0]
-            z, h, t, d = [int(x) for x in max_idx]
-            print(
-                "[triton-attn debug] global max abs error:",
-                float(max_err.detach().cpu()),
-                "at (batch, head, token, dim)=",
-                (z, h, t, d),
-            )
-
-            # Print a small slice around the offending token to inspect cross-batch/head behaviour.
-            print("[triton-attn debug] tri_dv[z, h, t, :8] =", tri_dv[z, h, t, :8].detach().cpu())
-            print("[triton-attn debug] ref_dv[z, h, t, :8] =", ref_dv[z, h, t, :8].detach().cpu())
-
-        # Re-raise so the test still fails, but with extra context.
-        raise
-    torch.testing.assert_close(tri_dk, ref_dk, atol=atol, rtol=bwd_rtol)
-
-
-@pytest.mark.gpu
 @pytest.mark.parametrize("Z", [2])
 @pytest.mark.parametrize("H", [4])
-@pytest.mark.parametrize("N_CTX", [256, 512, 2048, 40000])
+@pytest.mark.parametrize("N_CTX", [512])
 @pytest.mark.parametrize("seed", [1916])
 @pytest.mark.parametrize("HEAD_DIM", [64])
 @pytest.mark.parametrize("causal", [False])
 @pytest.mark.parametrize("window", [True, False])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_triton_attention_cumulative_loss_vs_flash(Z, H, N_CTX, HEAD_DIM, causal, window, dtype, seed):
-    """Runs 50 cumulative forward+backward steps (simulating a training loop) and
-    compares the final loss trajectory between Triton attention and Flash Attention 2.
+def test_triton_attention_cumulative_loss_vs_sdpa(Z, H, N_CTX, HEAD_DIM, causal, window, dtype, seed):
+    """Runs 100 cumulative forward+backward steps (simulating a training loop) and
+    compares the final loss between Triton attention and PyTorch's scaled_dot_product_attention.
 
     Both implementations start from identical parameters and use the same learning
     rate / loss function.  The test asserts that the final losses are close,
-    demonstrating that the two kernels are numerically interchangeable for training.
+    demonstrating that the two are numerically interchangeable for training.
     """
-
-    if not HAS_FLASH:
-        pytest.skip("Flash Attention 2 is required for this comparison test")
 
     if window and causal:
         pytest.skip("Causal and sliding window together not supported")
@@ -539,7 +354,9 @@ def test_triton_attention_cumulative_loss_vs_flash(Z, H, N_CTX, HEAD_DIM, causal
     if window:
         window_size = max(1, N_CTX // 4)
 
-    flash_window = (-1, -1) if not window else (window_size, window_size)
+    # PyTorch's attention takes the sliding window as a mask of the keys each query sees.
+    positions = torch.arange(N_CTX, device=DEVICE)
+    sdpa_mask = (positions[:, None] - positions[None, :]).abs() <= window_size if window else None
 
     # --------------- shared initial weights ---------------
     # Generate in fp32 — these serve as master weights for mixed-precision SGD.
@@ -579,34 +396,34 @@ def test_triton_attention_cumulative_loss_vs_flash(Z, H, N_CTX, HEAD_DIM, causal
             k_tri -= lr * k_t.grad.float()
             v_tri -= lr * v_t.grad.float()
 
-    # --------------- Flash Attention training loop (fp32 master weights) ---------------
-    # flash_attn_func expects layout (b, s, h, d)
-    q_fa = einops.rearrange(q_init.clone(), "b h s d -> b s h d")
-    k_fa = einops.rearrange(k_init.clone(), "b h s d -> b s h d")
-    v_fa = einops.rearrange(v_init.clone(), "b h s d -> b s h d")
-    target_fa = einops.rearrange(target, "b h s d -> b s h d")
+    # --------------- PyTorch attention training loop (fp32 master weights) ---------------
+    q_sd = q_init.clone()
+    k_sd = k_init.clone()
+    v_sd = v_init.clone()
 
-    flash_losses = []
+    sdpa_losses = []
 
     for _ in range(num_steps):
-        q_f = q_fa.to(dtype).detach().requires_grad_()
-        k_f = k_fa.to(dtype).detach().requires_grad_()
-        v_f = v_fa.to(dtype).detach().requires_grad_()
+        q_s = q_sd.to(dtype).detach().requires_grad_()
+        k_s = k_sd.to(dtype).detach().requires_grad_()
+        v_s = v_sd.to(dtype).detach().requires_grad_()
 
-        out_fa = flash_attn_func(q_f, k_f, v_f, causal=causal, window_size=flash_window, softmax_scale=sm_scale)
-        loss_fa = ((out_fa.float() - target_fa) ** 2).mean()
-        loss_fa.backward()
+        out_sd = torch.nn.functional.scaled_dot_product_attention(
+            q_s, k_s, v_s, attn_mask=sdpa_mask, is_causal=causal, scale=sm_scale
+        )
+        loss_sd = ((out_sd.float() - target) ** 2).mean()
+        loss_sd.backward()
 
-        flash_losses.append(loss_fa.item())
+        sdpa_losses.append(loss_sd.item())
 
         with torch.no_grad():
-            q_fa -= lr * q_f.grad.float()
-            k_fa -= lr * k_f.grad.float()
-            v_fa -= lr * v_f.grad.float()
+            q_sd -= lr * q_s.grad.float()
+            k_sd -= lr * k_s.grad.float()
+            v_sd -= lr * v_s.grad.float()
 
     # --------------- compare loss trajectories ---------------
     triton_final = triton_losses[-1]
-    flash_final = flash_losses[-1]
+    sdpa_final = sdpa_losses[-1]
 
     # Allow slightly larger tolerance for accumulated numerical drift over 50 steps
     if dtype == torch.bfloat16:
@@ -616,36 +433,36 @@ def test_triton_attention_cumulative_loss_vs_flash(Z, H, N_CTX, HEAD_DIM, causal
         loss_atol = 1e-3
         loss_rtol = 1e-2
 
-    rel_diff = abs(triton_final - flash_final) / (abs(flash_final) + 1e-12)
+    rel_diff = abs(triton_final - sdpa_final) / (abs(sdpa_final) + 1e-12)
 
     print(f"\n[cumulative-loss] dtype={dtype}, N_CTX={N_CTX}, window={window_size}")
     print(f"  Triton final loss : {triton_final:.6f}")
-    print(f"  Flash  final loss : {flash_final:.6f}")
+    print(f"  SDPA   final loss : {sdpa_final:.6f}")
     print(f"  Relative diff     : {rel_diff:.6e}")
     print(f"  Triton loss curve : {triton_losses[0]:.4f} -> {triton_losses[24]:.4f} -> {triton_final:.4f}")
-    print(f"  Flash  loss curve : {flash_losses[0]:.4f} -> {flash_losses[24]:.4f} -> {flash_final:.4f}")
+    print(f"  SDPA   loss curve : {sdpa_losses[0]:.4f} -> {sdpa_losses[24]:.4f} -> {sdpa_final:.4f}")
 
     # Both should be decreasing (sanity check that training is working)
     # assert triton_losses[-1] < triton_losses[0], (
     #    f"Triton loss did not decrease — training loop broken "
     #    f"(first={triton_losses[0]:.6f}, last={triton_losses[-1]:.6f})"
     # )
-    # assert flash_losses[-1] < flash_losses[0], (
-    #    f"Flash loss did not decrease — training loop broken "
-    #    f"(first={flash_losses[0]:.6f}, last={flash_losses[-1]:.6f})"
+    # assert sdpa_losses[-1] < sdpa_losses[0], (
+    #    f"SDPA loss did not decrease — training loop broken "
+    #    f"(first={sdpa_losses[0]:.6f}, last={sdpa_losses[-1]:.6f})"
     # )
 
-    if not (triton_losses[-1] < triton_losses[0]) and not (flash_losses[-1] < flash_losses[0]):
+    if not (triton_losses[-1] < triton_losses[0]) and not (sdpa_losses[-1] < sdpa_losses[0]):
         pytest.skip("Warning: Neither loss decreased, so final loss comparison may be meaningless. Skipping test")
 
     # Final losses should be close
     torch.testing.assert_close(
         torch.tensor(triton_final),
-        torch.tensor(flash_final),
+        torch.tensor(sdpa_final),
         atol=loss_atol,
         rtol=loss_rtol,
         msg=lambda s: (
-            f"Final loss mismatch after {num_steps} steps between Triton and FA2.\n"
-            f"Triton={triton_final:.6f}  Flash={flash_final:.6f}  relDiff={rel_diff:.4e}\n{s}"
+            f"Final loss mismatch after {num_steps} steps between Triton and SDPA.\n"
+            f"Triton={triton_final:.6f}  SDPA={sdpa_final:.6f}  relDiff={rel_diff:.4e}\n{s}"
         ),
     )

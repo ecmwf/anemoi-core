@@ -10,10 +10,12 @@
 import pytest
 import torch
 
-from anemoi.models.transport.paths import flow_matching_clean
-from anemoi.models.transport.paths import flow_matching_noisy_target
-from anemoi.models.transport.paths import flow_matching_velocity
-from anemoi.models.transport.paths import karras_sigma_from_unit_time
+from anemoi.models.transport.paths import (
+    flow_matching_clean,
+    flow_matching_noisy_target,
+    flow_matching_velocity,
+    karras_sigma_from_unit_time,
+)
 from anemoi.models.transport.schedules import KarrasSigmaSchedule
 
 

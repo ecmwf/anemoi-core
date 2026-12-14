@@ -18,8 +18,7 @@ from _pytest.fixtures import SubRequest
 from omegaconf import DictConfig
 from torch_geometric.data import HeteroData
 
-from anemoi.models.data import Source
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Source, TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.losses import get_loss_function
@@ -27,9 +26,7 @@ from anemoi.training.losses.loss import get_metric_ranges
 from anemoi.training.losses.scalers import create_scalers
 from anemoi.training.losses.scalers.base_scaler import BaseUpdatingScaler
 from anemoi.training.losses.scalers.spectral import SpectralDimensionScaler
-from anemoi.training.losses.scalers.variable_tendency import BaseTendencyScaler
-from anemoi.training.losses.scalers.variable_tendency import StdevTendencyScaler
-from anemoi.training.losses.scalers.variable_tendency import VarTendencyScaler
+from anemoi.training.losses.scalers.variable_tendency import BaseTendencyScaler, StdevTendencyScaler, VarTendencyScaler
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.index_space import IndexSpace
 from anemoi.training.utils.masks import NoOutputMask

@@ -16,8 +16,7 @@ from anemoi.training.data.readers.gridded import GriddedDataReader
 from anemoi.training.data.readers.protocol import DataReader
 from anemoi.training.data.readers.tabular import TabularDataReader
 from anemoi.training.data.readers.trajectory import TrajectoryDataReader
-from anemoi.training.data.readers.utils import _as_dict
-from anemoi.training.data.readers.utils import _normalize_reader_config
+from anemoi.training.data.readers.utils import _as_dict, _normalize_reader_config
 
 LOGGER = logging.getLogger(__name__)
 
@@ -43,7 +42,10 @@ def create_reader(config: dict | DictConfig) -> DataReader:
     if trajectory_config is not None:
         sampling = _as_dict(trajectory_config.get("sampling")) if isinstance(trajectory_config, dict) else None
         LOGGER.info("Creating TrajectoryDataReader...")
-        return TrajectoryDataReader(**reader_config, sampling=sampling)
+        return TrajectoryDataReader(
+            **reader_config,
+            sampling=sampling,
+        )
 
     if "window" in reader_config["dataset_config"] and "frequency" in reader_config["dataset_config"]:
         LOGGER.info("Creating TabularDataReader...")

@@ -9,8 +9,7 @@
 
 import pytest
 import torch
-from pydantic import TypeAdapter
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.edges.attributes import Timedeltas
@@ -124,3 +123,8 @@ def test_timedeltas_edge_schema_validation():
 def test_timedeltas_edge_schema_rejects_invalid_settings(config):
     with pytest.raises(ValidationError):
         TypeAdapter(EdgeAttributeSchema).validate_python(config)
+
+
+def test_timedeltas_name_defaults_and_override():
+    assert Timedeltas(node_axis="source").name == "timedeltas"
+    assert Timedeltas(node_axis="source", name="src_dt").name == "src_dt"

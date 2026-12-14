@@ -17,9 +17,7 @@ import pytest
 import torch
 
 from anemoi.models.data import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import Source
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data.sources import GriddedSource, Source, TabularSource
 
 TABULAR_LAYOUT = TensorLayout.from_tuple("grid", "variables")
 TABULAR_ENSEMBLE_LAYOUT = TensorLayout.from_tuple("ensemble", "grid", "variables")

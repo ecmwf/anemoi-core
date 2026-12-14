@@ -30,6 +30,10 @@ The following loss functions are available by default:
 -  ``MAELoss``: mean-absolute-error.
 -  ``HuberLoss``: Huber loss.
 -  ``LogCoshLoss``: log-cosh loss.
+-  ``BinaryCrossEntropyLoss``: binary cross-entropy with an optional focal
+   term, for predicted probabilities (see below).
+-  ``CrossEntropyLoss``: cross-entropy for a categorical variable, see
+   :ref:`categorical-loss-functions`.
 -  ``CombinedLoss``: Combined component weighted loss.
 
 ``MSELoss``, ``MAELoss``, ``HuberLoss`` and ``LogCoshLoss`` also apply
@@ -60,6 +64,103 @@ reference it in the config as follows:
             # loss class to initialise
             _target_: anemoi.training.losses.MSELoss
             scalers: [pressure_level, general_variable, node_weights, time_steps]
+
+*********************************
+ Binary Cross-Entropy and Focal
+*********************************
+
+``BinaryCrossEntropyLoss`` is intended for rare 0/1 fields, such as a
+mask. The prediction must be a **probability in [0, 1]**, not a logit,
+for example the output of a sigmoid bounding on that variable. The
+target must also be in [0, 1], so the variable must not be standardised.
+The options are:
+
+-  ``focal_gamma`` (default 0): focusing parameter of the focal loss. 0
+   gives the plain binary cross-entropy; larger values down-weight points
+   that are already predicted well.
+-  ``alpha`` (default unset): weight ``alpha`` on positives and ``1 -
+   alpha`` on negatives.
+-  ``pos_weight`` (default 1): extra factor on the positive term.
+-  ``eps`` (default 1e-6): the prediction is clamped to ``[eps, 1 -
+   eps]``, so saturated predictions of exactly 0 or 1 give a finite loss.
+   The clamp is straight-through: outside it the gradient is the one at
+   the nearest bound, with the right sign, so confidently wrong points
+   keep learning. Near saturation gradients reach about ``1 / eps``, which
+   can overflow in float16, so train with bfloat16 or float32.
+-  ``ensemble_mean`` (default false): with an ensemble, score the mean of
+   the members' probabilities instead of each member on its own, see
+   below.
+
+The loss is computed in float32 with autocast disabled. Points where the
+target is NaN are excluded from the loss and from its normalisation (the
+result is the scaler-weighted mean over the valid points), whatever
+``ignore_nans`` is; with ``ignore_nans: true`` points where the
+prediction is NaN are excluded too.
+
+With an ensemble, each member is scored on its own and the members' losses
+are averaged, so as for ``CrossEntropyLoss`` (see
+:ref:`categorical-loss-functions`), the loss does not reward spread between
+members. With ``ensemble_mean: true`` it scores the mean of the members'
+probabilities instead (the clamp and the focal term apply to the mean),
+so that only the mean over the members is a calibrated probability, not
+each member on its own. With a single member, both give the same loss.
+
+.. warning::
+
+   Only the plain loss (``focal_gamma: 0``, no ``alpha``, ``pos_weight:
+   1``) is minimised by the calibrated probability. With ``focal_gamma``,
+   ``alpha`` or ``pos_weight`` the trained output is a **score**, not a
+   calibrated probability: it ranks points, a decision threshold has to
+   be chosen on validation data, and it should not be read as a
+   probability.
+
+As the loss averages over the variables it covers, use it as a child of
+``CombinedLoss`` with ``predicted_variables`` to apply it to one variable
+only, next to other losses on the remaining variables:
+
+.. code:: yaml
+
+   training_loss:
+      datasets:
+         your_dataset_name:
+            _target_: anemoi.training.losses.combined.CombinedLoss
+            losses:
+               - _target_: anemoi.training.losses.MSELoss
+                 predicted_variables: [2t, 10u, 10v]
+                 scalers: [general_variable, nan_mask_weights, node_weights]
+               - _target_: anemoi.training.losses.BinaryCrossEntropyLoss
+                 predicted_variables: [tc_mask]
+                 focal_gamma: 2.0
+                 alpha: 0.25
+                 scalers: [general_variable, nan_mask_weights, node_weights]
+                 ignore_nans: true
+            loss_weights: [1.0, 1.0]
+
+The loss is computed in normalised space, and it checks the targets of
+its first batch: it raises a ``ValueError`` if any valid target lies
+outside [0, 1], as happens when the variable is normalised with
+``mean-std``. Variables not listed in the normaliser config get its
+``default`` method, often ``mean-std``. List the variable under ``none``
+(or use ``min-max`` or ``max``) in
+``data.datasets.<dataset>.processors.normalizer.config``:
+
+.. code:: yaml
+
+   data:
+      datasets:
+         your_dataset_name:
+            processors:
+               normalizer:
+                  _target_: anemoi.models.preprocessing.normalizer.InputNormalizer
+                  config:
+                     default: "mean-std"
+                     none:
+                        - "tc_mask"
+
+.. note::
+
+   Only the first batch is checked, so the normaliser config remains
+   your responsibility.
 
 ******************************
  Probabilistic Loss Functions
@@ -118,6 +219,135 @@ deterministic:
 The ensemble examples below use the standard global ensemble scaler set. Adapt
 the list when the selected training scaler configuration defines different
 scalers.
+
+.. _categorical-loss-functions:
+
+****************************
+ Categorical Loss Functions
+****************************
+
+``CrossEntropyLoss`` is a cross-entropy loss for a categorical
+variable, such as precipitation type. The categorical variable is stored
+in the dataset as one variable per class, and the loss sees exactly these
+class variables:
+
+-  the predictions are class probabilities, one per class (and per member,
+   for an ensemble), from a ``SoftmaxBounding`` on the class variables
+   (see below);
+-  the targets are a one-hot or soft (fractional) class distribution, so
+   the class variables must not be normalised;
+-  the class order is the order of the class variables in the dataset.
+
+Select the class variables with ``predicted_variables``, normally as one
+child of a ``CombinedLoss`` next to the loss for the other variables, as in
+the example at the end of this section.
+
+The model itself turns its outputs for the class variables into
+probabilities with a ``SoftmaxBounding`` in the model config, so a trained
+model outputs probabilities at inference too. The bounding lists the
+classes of one categorical variable; a model with several categorical
+variables needs one bounding for each:
+
+.. code:: yaml
+
+   model:
+     bounding:
+       datasets:
+         your_dataset_name:
+           # precipitation type
+           - _target_: anemoi.models.layers.bounding.SoftmaxBounding
+             variables: [ptype_rain, ptype_snow, ptype_sleet]
+           # a second categorical variable gets its own bounding
+           - _target_: anemoi.models.layers.bounding.SoftmaxBounding
+             variables: [flash_count_0, flash_count_1_10, flash_count_gt10]
+
+On its first call, the loss checks that the predictions are non-negative
+and sum to one over the classes, and raises an error otherwise, for example
+when the bounding is missing. As in ``BinaryCrossEntropyLoss``, the
+probabilities are clamped to at least ``eps`` (default ``1e-6``) inside the
+logarithm, with a straight-through gradient.
+
+For a single 0/1 field whose prediction is already a probability, for
+example from a sigmoid bounding, see ``BinaryCrossEntropyLoss`` above.
+
+For a single prediction the loss is the usual cross-entropy,
+``-sum_c q(c) log p(c)``, where ``q`` is the target distribution and ``p``
+the predicted probabilities. For an ensemble of M members, each member is
+scored on its own and the losses are averaged:
+``-(1/M) sum_m sum_c q(c) log p_m(c)``.
+A member's loss does not depend on the other members, so the loss does not
+reward the members for having spread: every member is trained towards the
+same calibrated class probabilities. The members' probabilities can still
+differ where their predicted weather differs, but the loss itself creates
+ no spread. Each member's output is a usable probability on its own, and
+ the forecast probability is the mean of the members' probabilities.
+
+With ``ensemble_mean: true`` the loss scores the mean of the members'
+probabilities instead, ``-sum_c q(c) log(mean_m sum_m p_m(c))``. This scores the
+ensemble as a whole: members can disagree at less cost as long as their mean
+is right, but the loss still has no term that rewards spread. Only the mean
+over the members is then a calibrated probability, not each member on its
+own, so running with a different number of members than in training can
+change the forecast probabilities. With a single member, both give the same
+loss.
+
+.. code:: yaml
+
+   - _target_: anemoi.training.losses.CrossEntropyLoss
+     predicted_variables: [ptype_rain, ptype_snow, ptype_sleet]
+     ensemble_mean: true
+
+With ``ignore_nans: true`` a grid point where any class of the target, or of
+the prediction (of any member), is NaN does not contribute to the loss.
+
+The loss returns one term ``-q(c) log p(c)`` per class, so scalers on the
+variable dimension and the usual reduction apply. With the default
+``squash_mode="avg"`` the class terms are averaged, so the reported loss is
+the cross-entropy divided by the number of classes ``C``.
+
+Optional per-class weights are set with a variable scaler such as
+``general_variable``. For a one-hot target this multiplies the cross-entropy
+at each grid point by the weight of the observed class. Classes with larger
+weights then get higher probabilities than their observed frequency, so the
+probabilities are no longer calibrated. The weights are set per class
+variable in the scaler config, and the loss must list the scaler:
+
+.. code:: yaml
+
+   scalers:
+     datasets:
+       your_dataset_name:
+         general_variable:
+           _target_: anemoi.training.losses.scalers.GeneralVariableLossScaler
+           weights:
+             default: 1
+             ptype_rain: 0.4
+             ptype_snow: 0.8
+             ptype_sleet: 2.0
+
+   training_loss:
+     datasets:
+       your_dataset_name:
+         _target_: anemoi.training.losses.CrossEntropyLoss
+         predicted_variables: [ptype_rain, ptype_snow, ptype_sleet]
+         scalers: [general_variable, node_weights]
+
+The example below trains the continuous variables with CRPS and the
+precipitation type classes with the cross-entropy:
+
+.. code:: yaml
+
+   training_loss:
+     datasets:
+       your_dataset_name:
+         _target_: anemoi.training.losses.combined.CombinedLoss
+         scalers: [node_weights, time_steps]
+         loss_weights: [1.0, 1.0]
+         losses:
+           - _target_: anemoi.training.losses.CRPS
+             predicted_variables: [2t, msl, 10u, 10v]
+           - _target_: anemoi.training.losses.CrossEntropyLoss
+             predicted_variables: [ptype_rain, ptype_snow, ptype_sleet]
 
 ************************
  Combined Loss Functions
@@ -459,6 +689,54 @@ self-containing graph above can be reused. For example:
 Use ``GraphEdgeCRPSLoss`` with ``alpha`` or ``GraphVariogramScoreLoss`` with
 ``p`` to select the other edge statistics.
 
+Graph Laplacian smoothness
+==========================
+
+``GraphLaplacianSmoothnessLoss`` penalises roughness of the prediction on the
+``data``-to-``data`` loss graph of the graph scores, set up as in `Neighbour
+graph for graph scores`_. At each node ``i`` it forms the graph Laplacian
+
+.. code-block:: text
+
+   lap_i = sum_j w_ij * (f_i - f_j)
+
+over the edges arriving at ``i``, squares it, and averages over the ensemble
+members. With ``row_normalize: true`` the weights at each node sum to 1, so
+``lap_i`` is the difference between the value at the node and the weighted
+mean of its neighbours. Like the edge scores, it removes self-edges before row
+normalization.
+
+The penalty reads only the prediction: the target, and its missing values, do
+not enter it. With ``ignore_nans: true``, missing prediction values are left
+out of each neighbourhood, the weights are re-normalized over the neighbours
+that are present, and nodes whose own value is missing do not count. It accepts deterministic and ensemble forecasts, and it works on
+grid-sharded models the same way as the graph scores. Since the Laplacian of a
+feature of size ``L`` on a grid of spacing ``h`` scales like ``(h / L)^2``, the
+penalty falls mostly on grid-scale noise, but it also damps sharp real features
+such as fronts. It is usually added with a small weight next to a pointwise loss:
+
+.. code-block:: yaml
+
+   training:
+     training_loss:
+       datasets:
+         data:
+           _target_: anemoi.training.losses.combined.CombinedLoss
+           loss_weights: [1.0, 0.05]
+           losses:
+             - _target_: anemoi.training.losses.MSELoss
+               scalers: [pressure_level, general_variable, nan_mask_weights, node_weights]
+             - _target_: anemoi.training.losses.GraphLaplacianSmoothnessLoss
+               scalers: [node_weights]
+               predicted_variables: [z_500, t_850]
+               target_variables: [z_500, t_850]
+               loss_graph:
+                 edges_name: [data, to, data]
+                 row_normalize: true
+
+The penalty depends on the grid spacing, so the same weight smooths
+differently at different resolutions.
+
 Example: energy score at multiple scales
 ========================================
 
@@ -549,6 +827,9 @@ Graph scores can be selected through ``model.compile``:
          options:
            dynamic: false
        - module: anemoi.training.losses.GraphEdgeEnergyScoreLoss
+         options:
+           dynamic: false
+       - module: anemoi.training.losses.GraphLaplacianSmoothnessLoss
          options:
            dynamic: false
 
@@ -1265,9 +1546,46 @@ individual loss config.
 There is also generic functions that are useful for losses in
 ``anemoi/training/losses/utils.py``.
 
-Loss gradient scaling (https://arxiv.org/pdf/2306.06079.pdf, section
-4.3.2) is temporarily unavailable: ``config.training.loss_gradient_scaling``
-must be ``False``. We expect it to be reintroduced in a future PR.
+``LossGradientScaler`` (in
+``anemoi/training/losses/gradient_scaling.py``) rescales the loss
+gradients using the formula in
+https://arxiv.org/pdf/2306.06079.pdf, section 4.3.2. It is the identity
+in the forward pass. In the backward pass it takes, for every (batch,
+time) row, the L2 norm of the gradient of each output variable over the
+ensemble and grid dimensions, and rescales the gradients so that all
+active variables get the same norm. Variables with a zero gradient (for
+example outputs the loss does not see, or fully masked observations) are
+left at zero and do not take part in the normalisation. For tabular
+datasets, where time is folded into the grid axis, the
+norm is taken per sample, over all of its time steps. When the
+prediction is sharded across the model group, the norms are all-reduced
+over the group. Each dataset is rescaled on its own.
+
+It is off by default and is configured under
+``training.loss_gradient_scaling``:
+
+.. code:: yaml
+
+   training:
+     loss_gradient_scaling:
+       enabled: True
+       # 1 equalises the gradient norms, 0 leaves the gradients unchanged
+       power: 1.0
+       # optional cap on the weight of the weakest variable relative to
+       # the strongest one
+       max_gain: null
+
+The legacy form ``loss_gradient_scaling: True`` is equivalent to
+``enabled: True`` with the default ``power`` and ``max_gain``. The
+scaler has no state, so it can be switched on or off when resuming from
+a checkpoint.
+
+.. warning::
+
+   With ``power: 1`` the per-variable gradient norms are equalised, so
+   per-variable loss weights (variable and pressure-level scalers) no
+   longer affect the parameter update. Dataset, rollout and node
+   weights are unaffected. The reported loss value does not change.
 
 ``ScaleTensor`` is a class that can record and apply arbitrary scaling
 factors to tensors. It supports relative indexing, combining multiple

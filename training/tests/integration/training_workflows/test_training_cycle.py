@@ -10,12 +10,11 @@
 from typing import Any
 
 import pytest
-from omegaconf import DictConfig
-from omegaconf import open_dict
+from omegaconf import DictConfig, open_dict
 
+from anemoi.models.layers.processor import PointWiseMLPProcessor
 from anemoi.training.train.train import AnemoiTrainer
-from anemoi.utils.testing import GetTestArchive
-from anemoi.utils.testing import skip_if_offline
+from anemoi.utils.testing import GetTestArchive, GetTestData, skip_if_offline
 from tests.integration.helpers import assert_keys_exist
 
 
@@ -161,6 +160,23 @@ def test_training_cycle_hierarchical(
 
 @skip_if_offline
 @pytest.mark.slow
+def test_training_cycle_point_wise(
+    point_wise_config: tuple[DictConfig, str],
+    get_test_archive: GetTestArchive,
+    partial_metadata_schema: dict[str, Any],
+) -> None:
+    """Training cycle of the point-wise model, which encodes, processes and decodes each grid point independently."""
+    cfg, url = point_wise_config
+    get_test_archive(url)
+    trainer = AnemoiTrainer(cfg)
+    trainer.train()
+
+    assert isinstance(trainer.model.model.model.processor, PointWiseMLPProcessor)
+    assert_keys_exist(trainer.metadata, partial_metadata_schema)
+
+
+@skip_if_offline
+@pytest.mark.slow
 def test_training_cycle_autoencoder(
     autoencoder_config: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
@@ -289,6 +305,25 @@ def test_training_cycle_multidatasets_transport(
     cfg, urls = multidatasets_transport_config
     for url in urls:
         get_test_archive(url)
+    trainer = AnemoiTrainer(cfg)
+    trainer.train()
+    assert_keys_exist(trainer.metadata, partial_metadata_schema)
+
+
+@skip_if_offline
+@pytest.mark.slow
+def test_training_cycle_spatial_downscaler(
+    spatial_downscaler_config: tuple[DictConfig, list[str], list[str]],
+    get_test_archive: GetTestArchive,
+    get_test_data: GetTestData,
+    partial_metadata_schema: dict[str, Any],
+) -> None:
+    """Training cycle of the spatial downscaler (O48 to O96, two snapshots)."""
+    cfg, urls, test_data_paths = spatial_downscaler_config
+    for url in urls:
+        get_test_archive(url)
+    for path in test_data_paths:
+        get_test_data(path)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)

@@ -9,7 +9,7 @@ sets based on an ICON icosahedral mesh:
 -  class `ICONMultiMeshNodes`: hidden mesh, representing the vertices of
    a grid hierarchy
 
-Both classes, together with the corresponding edge builders
+Both classes, together with the corresponding edge connection builders
 
 -  class `ICONTopologicalProcessorEdges`
 -  class `ICONTopologicalEncoderEdges`
@@ -54,5 +54,5 @@ See the following YAML example:
 
    .. note::
 
-     The `ICONTopologicalEncoderEdges` and `ICONTopologicalDecoderEdges` edge builders produce
+     The `ICONTopologicalEncoderEdges` and `ICONTopologicalDecoderEdges` edge connection builders produce
      a set of edges that are structurally identical, but with opposite direction.

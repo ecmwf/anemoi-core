@@ -16,18 +16,14 @@ import pytest
 import torch
 from torch_geometric.data import HeteroData
 
-from anemoi.models.data import Batch
-from anemoi.models.data import TensorLayout
-from anemoi.models.data.sources import GriddedSource
-from anemoi.models.data.sources import TabularSource
+from anemoi.models.data import Batch, TensorLayout
+from anemoi.models.data.sources import GriddedSource, TabularSource
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
 from anemoi.models.distributed.graph import shard_tensor
-from anemoi.models.distributed.khop_edges import build_graph_partition
-from anemoi.models.distributed.khop_edges import shard_graph_to_local
+from anemoi.models.distributed.khop_edges import build_graph_partition, shard_graph_to_local
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.layers.graph import NodeTrainableParameters
-from anemoi.models.layers.mapper import GraphTransformerForwardMapper
-from anemoi.models.layers.mapper import TransformerForwardMapper
+from anemoi.models.layers.mapper import GraphTransformerForwardMapper, TransformerForwardMapper
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec
 from tests.graph_stubs import stub_graph_geometry
@@ -179,6 +175,7 @@ def _check_transport_conditioning(*, rank, world_size, device, group) -> None:
     torch.nn.Module.__init__(model)
     model.hidden_names = ["hidden"]
     model.dataset2hidden = {"data": "hidden"}
+    model.dataset2encoder = {}  # no concat_channels encoder: every dataset carries its coordinates
     model.static_graph_geometry = stub_graph_geometry(hidden=hidden_nodes)
     model.dynamic_node_attributes = {}
     model.residual = torch.nn.ModuleDict()  # no residual connection

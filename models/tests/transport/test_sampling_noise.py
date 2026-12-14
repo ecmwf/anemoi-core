@@ -12,8 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from anemoi.models.data import Batch
-from anemoi.models.data import TensorLayout
+from anemoi.models.data import Batch, TensorLayout
 from anemoi.models.data.sources import TabularSource
 from anemoi.models.models.transport_encoder_processor_decoder import AnemoiTransportModelEncProcDec
 

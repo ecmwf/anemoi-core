@@ -15,8 +15,7 @@ import torch
 from rich.tree import Tree
 
 from anemoi.models.data import TensorLayout
-from anemoi.models.data.sample import TabularSample
-from anemoi.models.data.sample import create_batched_struct
+from anemoi.models.data.sample import TabularSample, create_batched_struct
 from anemoi.training.data.readers.base import BaseAnemoiReader
 from anemoi.training.data.readers.utils import _to_local_window_shard_data
 from anemoi.training.utils.time_indices import TimeIndices
