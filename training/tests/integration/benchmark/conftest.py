@@ -43,6 +43,7 @@ def benchmark_config(
     request: pytest.FixtureRequest,
     config_with_tempdir: OmegaConf,
     get_test_data: GetTestData,
+    mlflow_server: str,
 ) -> tuple[OmegaConf, str]:
     test_case = request.param
     base_config = "config"  # which config we start from in anemoi/training/configs/
@@ -82,6 +83,9 @@ def benchmark_config(
     cfg = OmegaConf.merge(template, config_with_tempdir, use_case_modifications, base_benchmark_config)
 
     cfg.system.output.profiler = Path(cfg.system.output.root + "/" + cfg.system.output.profiler)
+    # The benchmark results are logged to MLflow and compared with a reference run there.
+    cfg.diagnostics.log.mlflow.tracking_uri = mlflow_server
+    cfg.diagnostics.log.mlflow.run_name = f"benchmark-{test_case}"
     OmegaConf.resolve(cfg)
 
     if test_case == "ensemble_crps":
