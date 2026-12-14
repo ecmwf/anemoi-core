@@ -122,6 +122,22 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=None,
         help="MLFlow server for tests requiring MLFlow (only if --mlflow is set)",
     )
+    parser.addoption(
+        "--accuracy-reference-id",
+        dest="accuracy_reference_id",
+        default="",
+        help="Not used at this commit. Registered so that the CI command line is accepted.",
+    )
+    parser.addoption(
+        "--update-reference",
+        action="store_true",
+        dest="update_reference",
+        default=False,
+        help=(
+            "make passed benchmark runs on main reference runs, and prune old MLflow runs "
+            "(only for the nightly CI workflow)"
+        ),
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
