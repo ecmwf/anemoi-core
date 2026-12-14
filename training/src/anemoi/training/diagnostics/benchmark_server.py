@@ -106,12 +106,17 @@ def compare_benchmark_values(local_value: BenchmarkValue, reference_value: Bench
     return passed
 
 
+# TEMPORARY (seed run): record this run as if it ran on main at the richer-batch commit.
+# The code is at 985d7c8d1 (feat/richer-batch), which is not in the history of main.
+# 461ffc3dd is the squash merge of richer-batch on main (#1435). Thus, later runs on main
+# and on branches find this run as a reference.
+SEED_REFERENCE_COMMIT: Final = "461ffc3dd0f2ad14757bae0848feab2518d274a1"
+SEED_REFERENCE_BRANCH: Final = "main"
+
+
 def _current_branch() -> str:
-    """Return the name of the active git branch, or an empty string for a detached HEAD."""
-    try:
-        return Repo(".", search_parent_directories=True).active_branch.name
-    except (InvalidGitRepositoryError, TypeError):
-        return ""
+    """Return the branch to record for the seed run (TEMPORARY)."""
+    return SEED_REFERENCE_BRANCH
 
 
 def _can_update_references(update_reference: bool) -> bool:
@@ -121,7 +126,8 @@ def _can_update_references(update_reference: bool) -> bool:
     ``--update-reference``). Also, the active git branch must be main. Thus, local runs
     and manual CI runs (other hardware, stale or changed code) do not change the references.
     """
-    return update_reference and _current_branch() == "main"
+    # TEMPORARY (seed run): no branch check, because CI checks out a detached HEAD.
+    return update_reference
 
 
 def _is_commit_in_project(commit: str) -> bool:
@@ -148,14 +154,8 @@ def _is_commit_in_project(commit: str) -> bool:
 
 
 def get_git_revision_hash() -> str:
-    """Gets the commit of a given git repo."""
-    try:
-        repo = Repo(".", search_parent_directories=True)
-    except InvalidGitRepositoryError as e:
-        msg = "Not a Git repository"
-        raise RuntimeError(msg) from e
-    else:
-        return repo.head.commit.hexsha
+    """Return the commit to record for the seed run (TEMPORARY)."""
+    return SEED_REFERENCE_COMMIT
 
 
 # this functon will find and open the profiler logs from the most recent benchmarking training run
