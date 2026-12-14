@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import datetime
+import pathlib
 from typing import Any
 
 import einops
@@ -291,7 +292,7 @@ def test_no_grad_steps_build_no_graph() -> None:
     assert seen == [False] * 4 + [True] * 4
 
 
-def test_sparse_validation_logs_loss_per_lead() -> None:
+def test_sparse_validation_logs_loss_per_lead(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     task = Forecaster(
         multistep_input=2,
         multistep_output=1,
@@ -307,6 +308,19 @@ def test_sparse_validation_logs_loss_per_lead() -> None:
     init = int((datetime.datetime(2023, 3, 1) - datetime.datetime(1970, 1, 1)).total_seconds())
     with torch.no_grad():
         out = module._step({"data": dense[:, keep], INIT_TIME_KEY: torch.tensor([init])}, validation_mode=True)
-    assert set(out.metrics) == {"data_stub_loss", "data_stub_loss/4", "data_stub_loss/8"}
+    assert set(out.metrics) == {"data_stub_loss", "data_stub_loss_lead/4", "data_stub_loss_lead/8"}
     assert len(out.predictions) == 2
-    torch.testing.assert_close(out.loss, (out.metrics["data_stub_loss/4"] + out.metrics["data_stub_loss/8"]) / 2)
+    torch.testing.assert_close(
+        out.loss,
+        (out.metrics["data_stub_loss_lead/4"] + out.metrics["data_stub_loss_lead/8"]) / 2,
+    )
+
+    # The MLflow file store (offline runs on MN5) writes each metric to metrics/<name>, so no
+    # name may also be a directory of another one ("x_loss" next to "x_loss/4" failed there).
+    from mlflow.entities import Metric
+    from mlflow.tracking import MlflowClient
+
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")  # mlflow >= 3.x refuses the file store otherwise
+    client = MlflowClient(tracking_uri=tmp_path.as_uri())
+    run_id = client.create_run(client.create_experiment("pf")).info.run_id
+    client.log_batch(run_id, metrics=[Metric("val_" + k, float(v), 0, 0) for k, v in out.metrics.items()])

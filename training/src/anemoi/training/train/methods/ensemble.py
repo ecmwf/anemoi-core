@@ -318,9 +318,10 @@ class EnsembleTraining(BaseTrainingModule):
                 loss_next = loss_next.detach()
 
             if validation_mode and len(loss_steps) < len(task_steps):
-                # Sparse validation leads: keep the loss of every lead, not only the last one.
+                # Sparse validation leads: keep the loss of every lead, not only the last one. Not "{k}/{lead}":
+                # the MLflow file store writes "{k}" as a file, so "{k}/{lead}" cannot be created under it.
                 lead = task_step_kwargs["rollout_step"] + 1
-                metrics_next.update({f"{k}/{lead}": v for k, v in metrics_next.items() if k.endswith("_loss")})
+                metrics_next.update({f"{k}_lead/{lead}": v for k, v in metrics_next.items() if k.endswith("_loss")})
 
             loss = loss + loss_next
             metrics.update(metrics_next)
