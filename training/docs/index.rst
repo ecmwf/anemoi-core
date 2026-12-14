@@ -39,7 +39,7 @@ This package provides the *Anemoi* training functionality.
 
 .. toctree::
    :maxdepth: 1
-   :caption: Building an experiment
+   :caption: Training your model
 
    user-guide/overview
    user-guide/training
