@@ -1,8 +1,8 @@
 .. _usage-getting-started:
 
-########################
- Building an experiment
-########################
+###################################
+ Building your training experiment
+###################################
 
 An experiment is defined by four choices, each in its own part of the
 configuration. You can change one without touching the others: the same
@@ -17,10 +17,10 @@ ensemble or as a diffusion model, on one dataset or on several.
      rankdir=LR;
      node [width=2.0];
 
-     data   [label="Data\ndata:, dataloader:\nwhich datasets, variables,\nnormalisation, periods"];
-     task   [label="Task\ntask:\nwhat is learned: inputs,\ntargets, rollout"];
-     method [label="Training method\ntraining.method\nhow it is learned: single,\nensemble, transport"];
-     model  [label="Model\nmodel:, graph:\nthe architecture and\nthe graph it runs on"];
+     data   [label=<<b>Data</b><br/> <br/>which datasets, variables,<br/>normalisation, periods>];
+     task   [label=<<b>Task</b><br/> <br/>what is learned: inputs,<br/>targets, rollout>];
+     method [label=<<b>Training method</b><br/> <br/>how it is learned: single,<br/>ensemble, transport>];
+     model  [label=<<b>Model</b><br/> <br/>the architecture and<br/>the graph it runs on>];
      run    [label="training run", fillcolor="#e8f3e8", color="#4f8a4f"];
 
      data -> run; task -> run; method -> run; model -> run;
