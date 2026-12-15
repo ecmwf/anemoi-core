@@ -95,7 +95,6 @@ optional-dependencies.tests = [
   "pytest-mock>=3",
   "pytest-skip-slow>=0.0.5",
   "pytest-xdist>=3",
-  "sshfs",
 ]
 optional-dependencies.wandb = [
   "wandb>=0.22.2",
