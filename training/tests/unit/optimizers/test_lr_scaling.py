@@ -14,10 +14,10 @@ import pytest
 from omegaconf import OmegaConf
 
 from anemoi.training.optimizers.lr_scaling import (
-    LRScaling,
     AutoLRScaling,
     ConstantLRScaling,
     LinearLRScaling,
+    LRScaling,
     SqrtLRScaling,
     compute_effective_lr,
 )

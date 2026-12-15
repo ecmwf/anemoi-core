@@ -10,10 +10,10 @@
 import logging
 import math
 from abc import ABC, abstractmethod
+from typing import ClassVar
 
 from hydra.utils import instantiate
 from omegaconf import DictConfig
-from typing import ClassVar
 
 LOGGER = logging.getLogger(__name__)
 
