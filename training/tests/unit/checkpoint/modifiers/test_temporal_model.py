@@ -501,7 +501,7 @@ def test_every_other_weight_is_the_checkpoints(tmp_path: Path) -> None:
     assert not rebuilt & {key.rsplit(".", 1)[0] for key in context.metadata["skipped_params"]}
 
 
-@pytest.mark.parametrize("init", ["interpolate", "random"])
+@pytest.mark.parametrize("init", ["interpolate", "nearest", "random"])
 def test_the_other_init_modes_give_a_finite_model_of_the_new_shape(init: str, tmp_path: Path) -> None:
     old = Holder(build_interface(2, 1, seed=0))
     new = Holder(build_interface(3, 2, seed=1))

@@ -23,6 +23,6 @@
 - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
   input_times: null             # e.g. [add, keep, keep]
   output_times: null            # e.g. [keep, add]
-  init: zero                    # added steps: zero | interpolate | random
+  init: zero                    # added steps: zero | interpolate | nearest | random
   datasets: null                # only these datasets (an encoder/decoder is processed with all its datasets)
   strict: true                  # raise if the checkpoint lacks a layer

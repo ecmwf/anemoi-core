@@ -224,6 +224,29 @@ def test_transplant_columns_interpolate_boundary_copies_the_nearest(tokens: list
     assert torch.allclose(new[added], old[nearest_old] * (2 / 3))
 
 
+@pytest.mark.parametrize(
+    ("tokens", "expected_old"),
+    [
+        (["k", "a", "k"], [0, 0, 1]),  # a tie goes to the older slot
+        (["k", "a", "a", "k"], [0, 0, 1, 1]),
+        (["a", "k", "k"], [0, 0, 1]),
+        (["k", "k", "a", "a"], [0, 1, 1, 1]),
+    ],
+)
+def test_transplant_columns_nearest_copies_the_closest_kept_slot(tokens: list[str], expected_old: list[int]) -> None:
+    blocks = [ColumnBlock(V, "input"), ColumnBlock(2)]
+    plans = {"input": parse_tokens(tokens)}
+    n_new = len(tokens)
+    old_w = torch.randn(ROWS, 2 * V + 2)
+    out = transplant_columns(torch.randn(ROWS, n_new * V + 2), old_w, blocks, plans, init="nearest")
+
+    old = _slots(old_w[:, : 2 * V], 2, V)
+    new = _slots(out[:, : n_new * V], n_new, V)
+    for slot, old_slot in enumerate(expected_old):
+        assert torch.allclose(new[slot], old[old_slot] * (2 / n_new))
+    assert torch.equal(out[:, n_new * V :], old_w[:, 2 * V :])
+
+
 def test_transplant_columns_interpolate_rescales_when_dropping() -> None:
     blocks = [ColumnBlock(V, "input")]
     plans = {"input": parse_tokens(["d", "k", "k"])}
@@ -335,6 +358,24 @@ def test_transplant_rows_interpolate_inner_and_boundary() -> None:
     )
     assert torch.equal(w[2 * C :], old_w[C:])
     assert torch.equal(b[2 * C :], old_b[C:])
+
+
+def test_transplant_rows_nearest_copies_the_closest_kept_step_without_rescaling() -> None:
+    old_w, old_b = torch.randn(2 * C, IN), torch.randn(2 * C)
+
+    w, b = transplant_rows(
+        torch.randn(4 * C, IN),
+        torch.randn(4 * C),
+        old_w,
+        old_b,
+        parse_tokens(["a", "k", "a", "k"]),
+        C,
+        init="nearest",
+    )
+    old_steps = [0, 0, 0, 1]  # the added step in between is equally close to both: the older one
+    for step, old_step in enumerate(old_steps):
+        assert torch.equal(w[step * C : (step + 1) * C], old_w[old_step * C : (old_step + 1) * C])
+        assert torch.equal(b[step * C : (step + 1) * C], old_b[old_step * C : (old_step + 1) * C])
 
 
 def test_transplant_rows_random_keeps_the_fresh_values_in_added_steps() -> None:

@@ -388,6 +388,11 @@ def test_temporal_modifier_schema_valid() -> None:
     assert schema.datasets is None
 
 
+@pytest.mark.parametrize("init", ["zero", "interpolate", "nearest", "random"])
+def test_temporal_modifier_schema_accepts_every_init_mode(init: str) -> None:
+    assert TemporalModifierSchema(_target_=_TEMPORAL, input_times=["a", "k"], init=init).init == init
+
+
 def test_temporal_modifier_schema_steps_count_the_kept_and_added_slots() -> None:
     assert TemporalModifierSchema(_target_=_TEMPORAL, input_times=["d", "k", "k"]).steps() == (2, None)
     assert TemporalModifierSchema(_target_=_TEMPORAL, output_times=["k", "a", "a"]).steps() == (None, 3)

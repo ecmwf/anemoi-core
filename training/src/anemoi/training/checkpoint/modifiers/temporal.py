@@ -80,8 +80,8 @@ _TOKEN_ALIASES: dict[str, str] = {
     "drop": DROP,
 }
 
-INIT_MODES = ("zero", "interpolate", "random")
-InitMode = Literal["zero", "interpolate", "random"]
+INIT_MODES = ("zero", "interpolate", "nearest", "random")
+InitMode = Literal["zero", "interpolate", "nearest", "random"]
 
 
 @dataclass(frozen=True)
@@ -212,7 +212,8 @@ def _interpolation_sources(plan: TemporalPlan) -> list[tuple[int, int, float]]:
     """For each new slot, the old slots to interpolate between and the weight of the second one.
 
     A kept slot uses its own old slot. An added slot between two kept slots mixes their old slots linearly in
-    the slot index; an added slot beyond the first or last kept slot copies the nearest kept one.
+    the slot index; an added slot beyond the first or last kept slot copies the nearest kept one. (``nearest``
+    takes the closer of the two, the older one when they are equally close.)
     """
     kept_new = [i for i, old in enumerate(plan.new_to_old) if old is not None]
     sources: list[tuple[int, int, float]] = []
@@ -243,6 +244,8 @@ def _fill_slots(new: Tensor, old: Tensor, plan: TemporalPlan, init: InitMode) ->
             out[i] = old[old_a]
         elif init == "interpolate":
             out[i] = (1.0 - t) * old[old_a] + t * old[old_b]
+        elif init == "nearest":
+            out[i] = old[old_a] if t <= 0.5 else old[old_b]
     return out
 
 
@@ -309,10 +312,11 @@ def transplant_columns(
         The column blocks, in order.
     plans : Mapping[str, TemporalPlan]
         The plans by key, at least those the blocks refer to.
-    init : {"zero", "interpolate", "random"}, default "zero"
+    init : {"zero", "interpolate", "nearest", "random"}, default "zero"
         Values of the added slots: zeros (the new input then has no effect on the output), a linear
-        interpolation of the neighbouring kept slots (the nearest one at the ends) with all the
-        time-dependent blocks rescaled by ``T_old / T_new``, or the fresh initialisation of ``new_weight``.
+        interpolation of the neighbouring kept slots (the nearest one at the ends), a copy of the nearest kept
+        slot (the older one at a tie), or the fresh initialisation of ``new_weight``. With ``interpolate`` and
+        ``nearest`` all the time-dependent blocks are rescaled by ``T_old / T_new``.
 
     Returns
     -------
@@ -351,7 +355,7 @@ def transplant_columns(
         old_slots = old_weight[:, old_at:old_end].reshape(rows, plan.n_old, block.width).transpose(0, 1)
         new_slots = out[:, new_at:new_end].reshape(rows, plan.n_new, block.width).transpose(0, 1)
         filled = _fill_slots(new_slots, old_slots, plan, init)
-        if init == "interpolate":
+        if init in ("interpolate", "nearest"):
             filled = filled * (plan.n_old / plan.n_new)
         out[:, new_at:new_end] = filled.transpose(0, 1).reshape(rows, plan.n_new * block.width)
         old_at = old_end
@@ -372,7 +376,7 @@ def transplant_rows(
 
     The output features of the layer are ``T`` groups of ``channels`` features, time-major, as the decoder
     output is. Kept slots are copied, dropped slots are removed and added slots get ``init``. Unlike the
-    input columns, the output is not rescaled for ``interpolate``.
+    input columns, the output is not rescaled for ``interpolate`` and ``nearest``.
 
     Parameters
     ----------
@@ -388,10 +392,10 @@ def transplant_rows(
         The plan of the output time axis.
     channels : int
         Number of output channels of one time step.
-    init : {"zero", "interpolate", "random"}, default "zero"
+    init : {"zero", "interpolate", "nearest", "random"}, default "zero"
         Values of the added slots: zero weights and bias (the added step starts at zero, before any
-        residual), a linear interpolation of the neighbouring kept slots (the nearest one at the ends), or the
-        fresh initialisation of the new layer.
+        residual), a linear interpolation of the neighbouring kept slots (the nearest one at the ends), a copy
+        of the nearest kept slot (the older one at a tie), or the fresh initialisation of the new layer.
 
     Returns
     -------
@@ -678,10 +682,11 @@ class TemporalModifier(ModelModifier):
     output_times : list[str], optional
         Tokens of the output time steps. With neither axis given the stage does nothing (like an empty
         freezing list); the config schema rejects that.
-    init : {"zero", "interpolate", "random"}, default "zero"
+    init : {"zero", "interpolate", "nearest", "random"}, default "zero"
         How the added steps start. ``zero``: the added input steps have no effect and the added output steps
-        start at zero. ``interpolate``: a mix of the neighbouring kept steps (the nearest one at the ends), with
-        the input weights rescaled by ``T_old / T_new``. ``random``: the fresh initialisation of the model.
+        start at zero. ``interpolate``: a mix of the neighbouring kept steps, linear in the step index (the
+        nearest one at the ends). ``nearest``: a copy of the nearest kept step (the older one at a tie). Both
+        rescale the input weights by ``T_old / T_new``. ``random``: the fresh initialisation of the model.
     datasets : list[str], optional
         Only process these datasets (all by default). An encoder or decoder shared with another dataset is
         processed with all its datasets, so those must be listed too.

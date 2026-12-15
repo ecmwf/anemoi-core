@@ -847,8 +847,8 @@ class TemporalModifierSchema(GenericSchema):
     "What happens to each input time step, oldest first: keep/k, add/a or drop/d. Null leaves the input unchanged."
     output_times: list[str] | None = Field(default=None, example=["keep", "add"])
     "What happens to each output time step, oldest first: keep/k, add/a or drop/d. Null leaves the output unchanged."
-    init: Literal["zero", "interpolate", "random"] = "zero"
-    "How the added steps start: zero, a mix of the neighbouring kept steps, or the fresh initialisation."
+    init: Literal["zero", "interpolate", "nearest", "random"] = "zero"
+    "How the added steps start: zero, a mix of the neighbouring kept steps, a copy of the nearest kept step, or fresh."
     datasets: list[str] | None = None
     "Only transfer these datasets (an encoder or decoder is processed with all its datasets). Null for all."
     strict: bool = True
