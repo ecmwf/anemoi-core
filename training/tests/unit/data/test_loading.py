@@ -17,7 +17,7 @@ from torch.utils.data import ConcatDataset, TensorDataset
 
 from anemoi.training.data.loading import (
     DataLoadingPolicy,
-    GroupedDatasetLoadingPolicy,
+    GroupedMultiDomainLoadingPolicy,
     MultiDomainBatchSampler,
     MultiDomainLoadingPolicy,
     SynchronizedLoadingPolicy,
@@ -53,9 +53,9 @@ def make_sampler(
         (SynchronizedLoadingPolicy, {}, SynchronizedLoadingPolicy),
         (MultiDomainLoadingPolicy, {}, MultiDomainLoadingPolicy),
         (
-            GroupedDatasetLoadingPolicy,
+            GroupedMultiDomainLoadingPolicy,
             {"dataset_groups": [["dataset_a", "dataset_b"], ["dataset_c"]]},
-            GroupedDatasetLoadingPolicy,
+            GroupedMultiDomainLoadingPolicy,
         ),
     ],
 )
@@ -77,7 +77,7 @@ def test_loading_policy_schema_instantiates_each_policy_target(
 def test_grouped_policy_stores_groups_and_combinations() -> None:
     dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]
 
-    policy = GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups))
+    policy = GroupedMultiDomainLoadingPolicy(OmegaConf.create(dataset_groups))
     assert policy.dataset_groups == dataset_groups
     assert policy.combinations == [
         ("dataset_a", "dataset_c"),
@@ -87,39 +87,49 @@ def test_grouped_policy_stores_groups_and_combinations() -> None:
     ]
 
 
+def test_grouped_policy_accepts_string_as_single_dataset_group() -> None:
+    policy = GroupedMultiDomainLoadingPolicy("dataset_a")
+
+    assert policy.dataset_groups == [["dataset_a"]]
+    assert policy.combinations == [("dataset_a",)]
+
+
 def test_grouped_policy_zip_pairs_datasets_by_position() -> None:
     dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]
 
-    policy = GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups), combination="zip")
+    policy = GroupedMultiDomainLoadingPolicy(OmegaConf.create(dataset_groups), combination="zip")
     assert policy.dataset_groups == dataset_groups
     assert policy.combinations == [("dataset_a", "dataset_c"), ("dataset_b", "dataset_d")]
 
 
 def test_grouped_policy_zip_rejects_groups_of_different_lengths() -> None:
     with pytest.raises(ValueError, match="must have the same length for combination='zip'"):
-        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_c"]]), combination="zip")
+        GroupedMultiDomainLoadingPolicy(
+            OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_c"]]),
+            combination="zip",
+        )
 
 
 def test_grouped_policy_rejects_unknown_combination() -> None:
     with pytest.raises(ValueError, match="Unknown combination type: cross"):
-        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a"], ["dataset_b"]]), combination="cross")
+        GroupedMultiDomainLoadingPolicy(OmegaConf.create([["dataset_a"], ["dataset_b"]]), combination="cross")
 
 
 @pytest.mark.parametrize("dataset_groups", [[[]], [["dataset_a"], []]])
 def test_grouped_policy_rejects_empty_groups(dataset_groups: list[list[str]]) -> None:
     with pytest.raises(ValueError, match="must not contain an empty group"):
-        GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups))
+        GroupedMultiDomainLoadingPolicy(OmegaConf.create(dataset_groups))
 
 
 def test_grouped_policy_rejects_datasets_in_multiple_groups() -> None:
     with pytest.raises(ValueError, match="must belong to a single group"):
-        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_b"]]))
+        GroupedMultiDomainLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_b"]]))
 
 
 @pytest.mark.parametrize("combination", ["product", "zip"])
 def test_grouped_policy_rejects_datasets_across_groups(combination: str) -> None:
     with pytest.raises(ValueError, match="must belong to a single group"):
-        GroupedDatasetLoadingPolicy(
+        GroupedMultiDomainLoadingPolicy(
             OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_a", "dataset_c"]]),
             combination=combination,
         )
@@ -127,11 +137,11 @@ def test_grouped_policy_rejects_datasets_across_groups(combination: str) -> None
 
 def test_grouped_policy_product_rejects_repeated_dataset_within_a_group() -> None:
     with pytest.raises(ValueError, match="must not repeat within a group"):
-        GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_a"], ["dataset_b"]]))
+        GroupedMultiDomainLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_a"], ["dataset_b"]]))
 
 
 def test_grouped_policy_zip_allows_repeated_dataset_within_a_group() -> None:
-    policy = GroupedDatasetLoadingPolicy(
+    policy = GroupedMultiDomainLoadingPolicy(
         OmegaConf.create([["dataset_a", "dataset_a"], ["dataset_b", "dataset_c"]]),
         combination="zip",
     )
@@ -140,14 +150,14 @@ def test_grouped_policy_zip_allows_repeated_dataset_within_a_group() -> None:
 
 def test_grouped_policy_error_lists_every_dataset_shared_across_groups() -> None:
     with pytest.raises(ValueError, match=r"\['dataset_a', 'dataset_b'\] appear in more than one group"):
-        GroupedDatasetLoadingPolicy(
+        GroupedMultiDomainLoadingPolicy(
             OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_a", "dataset_b", "dataset_c"]]),
         )
 
 
 def test_grouped_policy_builds_one_dataset_per_group_combination(mocker: MockFixture) -> None:
     dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]
-    policy = GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups))
+    policy = GroupedMultiDomainLoadingPolicy(OmegaConf.create(dataset_groups))
     data_readers = {name: mocker.MagicMock() for group in dataset_groups for name in group}
     relative_date_indices = {name: [0, 2, 6] for name in data_readers}
     mock_multi_dataset = mocker.patch(
@@ -172,7 +182,7 @@ def test_grouped_policy_builds_one_dataset_per_group_combination(mocker: MockFix
 
 
 def test_grouped_policy_requires_exactly_the_configured_datasets(mocker: MockFixture) -> None:
-    policy = GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a"], ["dataset_b"]]))
+    policy = GroupedMultiDomainLoadingPolicy(OmegaConf.create([["dataset_a"], ["dataset_b"]]))
     data_readers = {"dataset_a": mocker.MagicMock()}
 
     with pytest.raises(ValueError, match="must contain exactly the configured datasets"):
@@ -182,7 +192,7 @@ def test_grouped_policy_requires_exactly_the_configured_datasets(mocker: MockFix
 def test_grouped_policy_check_dataset_compatibility_rejects_datasets_with_different_variable_orders(
     mocker: MockFixture,
 ) -> None:
-    policy = GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"]]))
+    policy = GroupedMultiDomainLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"]]))
     dataset = mocker.MagicMock(
         name_to_index={
             "dataset_a": {"temperature": 0, "pressure": 1},
@@ -197,7 +207,7 @@ def test_grouped_policy_check_dataset_compatibility_rejects_datasets_with_differ
 def test_grouped_policy_check_dataset_compatibility_accepts_datasets_with_same_variable_order(
     mocker: MockFixture,
 ) -> None:
-    policy = GroupedDatasetLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"]]))
+    policy = GroupedMultiDomainLoadingPolicy(OmegaConf.create([["dataset_a", "dataset_b"]]))
     dataset = mocker.MagicMock(
         name_to_index={
             "dataset_a": {"temperature": 0, "pressure": 1},
@@ -216,8 +226,8 @@ def build_grouped_dataset(
     mocker: MockFixture,
     sizes: tuple[int, ...],
     combination: str = "product",
-) -> tuple[GroupedDatasetLoadingPolicy, ConcatDataset]:
-    policy = GroupedDatasetLoadingPolicy(
+) -> tuple[GroupedMultiDomainLoadingPolicy, ConcatDataset]:
+    policy = GroupedMultiDomainLoadingPolicy(
         OmegaConf.create([["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]),
         combination=combination,
     )
@@ -290,7 +300,7 @@ def test_grouped_policy_zip_batch_sampler_batches_each_position_in_order(mocker:
 
 def test_grouped_policy_zip_loads_samples_from_every_group_of_each_combination(mocker: MockFixture) -> None:
     dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"], ["dataset_e", "dataset_f"]]
-    policy = GroupedDatasetLoadingPolicy(OmegaConf.create(dataset_groups), combination="zip")
+    policy = GroupedMultiDomainLoadingPolicy(OmegaConf.create(dataset_groups), combination="zip")
     # Each combination has its own anchor positions, so the two combinations hold different numbers of samples.
     positions_by_combination = {
         ("dataset_a", "dataset_c", "dataset_e"): [3, 5, 9],

@@ -456,17 +456,17 @@ class GroupedMultiDomainLoadingPolicy(MultiDomainLoadingPolicy):
     """Multi-domain loading where each sample combines one dataset from every group.
 
     ``dataset_groups`` lists groups of interchangeable datasets, e.g. ``[[era5, cerra], [land]]``
-    feeds either era5 or cerra to one sample and always land to another. Every combination that
-    takes one dataset per group becomes a synchronized dataset (here ``(era5, land)`` and
+    feeds either era5 or cerra to one part of the sample and always land to another. Every combination
+    that takes one dataset per group becomes a synchronized MultiDataset (here ``(era5, land)`` and
     ``(cerra, land)``), and batches are drawn from one combination at a time as in
     :class:`MultiDomainLoadingPolicy`.
     """
 
     def __init__(self, dataset_groups: Sequence[Sequence[str] | str], combination: str = "product") -> None:
-        if isinstance(dataset_groups, Sequence):
-            self.dataset_groups = [list(group) for group in dataset_groups]
-        elif isinstance(dataset_groups, str):
+        if isinstance(dataset_groups, str):
             self.dataset_groups = [[dataset_groups]]
+        elif isinstance(dataset_groups, Sequence):
+            self.dataset_groups = [list(group) for group in dataset_groups]
         else:
             msg = f"dataset_groups must be a sequence of sequences or a string, got {type(dataset_groups)}."
             raise TypeError(msg)
