@@ -18,7 +18,7 @@ from anemoi.models.data import Batch
 from anemoi.models.distributed.graph import gather_tensor
 from anemoi.models.layers.utils import maybe_checkpoint
 from anemoi.training.diagnostics.callbacks.plot_adapter import EnsemblePlotAdapterWrapper
-from anemoi.training.optimizers.lr_scaling import _compute_effective_lr
+from anemoi.training.optimizers.lr_scaling import compute_effective_lr
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.index_space import IndexSpace
@@ -89,7 +89,7 @@ class EnsembleTraining(BaseTrainingModule):
             If you would like to run in deterministic mode, please use aifs-train"
         )
 
-        self.effective_lr = _compute_effective_lr(config, num_gpus_per_ensemble)
+        self.effective_lr = compute_effective_lr(config, num_gpus_per_ensemble)
 
         self.nens_per_device = config.training.ensemble_size_per_device
         self.nens_per_group = self.nens_per_device * num_gpus_per_ensemble // num_gpus_per_model
