@@ -93,9 +93,10 @@ class OptimizationSchema(BaseModel):
     pl_lr_scheduler: PLSchedulerSchema = Field(default_factory=PLSchedulerSchema)
     """PyTorch Lightning LRSchedulerConfig wrapper fields (interval, monitor, etc.)."""
     lr_scaling: GenericSchema = Field(
-        default_factory=lambda: GenericSchema(_target_="anemoi.training.optimizers.lr_scaling.LinearLRScaling")
+        default_factory=lambda: GenericSchema(_target_="anemoi.training.optimizers.lr_scaling.LinearLRScaling"),
     )
     """Hydra instantiation config for the LR scaling rule applied to `lr`."""
+
 
 class ExplicitTimes(BaseModel):
     """Time indices for input and output.

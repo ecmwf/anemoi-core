@@ -417,6 +417,6 @@ def test_optimization_schema_lr_scaling_requires_target() -> None:
 
 
 def test_optimization_schema_rejects_negative_lr() -> None:
-    """lr is NonNegativeFloat."""
+    """Lr is NonNegativeFloat."""
     with pytest.raises(ValidationError):
         OptimizationSchema(**{**_OPTIMIZATION_BASE, "lr": -1e-3})
