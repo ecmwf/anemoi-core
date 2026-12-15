@@ -466,12 +466,15 @@ class GroupedMultiDomainLoadingPolicy(MultiDomainLoadingPolicy):
         if isinstance(dataset_groups, str):
             self.dataset_groups = [[dataset_groups]]
         elif isinstance(dataset_groups, Sequence):
-            self.dataset_groups = [list(group) for group in dataset_groups]
+            if isinstance(dataset_groups[0], str):
+                self.dataset_groups = [dataset_groups]
+            else:
+                self.dataset_groups = [list(group) for group in dataset_groups]
         else:
-            msg = f"dataset_groups must be a sequence of sequences or a string, got {type(dataset_groups)}."
+            msg = f"Dataset_groups must be a sequence of sequences or a string, got {type(dataset_groups)}."
             raise TypeError(msg)
         if not all(self.dataset_groups):
-            msg = f"dataset_groups must not contain an empty group, got {self.dataset_groups}."
+            msg = f"Dataset_groups must not contain an empty group, got {self.dataset_groups}."
             raise ValueError(msg)
         group_counts = Counter(name for group in self.dataset_groups for name in set(group))
         if duplicates := sorted(name for name, count in group_counts.items() if count > 1):
@@ -488,7 +491,7 @@ class GroupedMultiDomainLoadingPolicy(MultiDomainLoadingPolicy):
         elif combination == "zip":
             if not all(len(group) == len(self.dataset_groups[0]) for group in self.dataset_groups):
                 msg = (
-                    f"dataset_groups must have the same length for combination='zip', "
+                    f"Dataset_groups must have the same length for combination='zip', "
                     f"but got {[len(group) for group in self.dataset_groups]}."
                 )
                 raise ValueError(msg)
@@ -506,7 +509,7 @@ class GroupedMultiDomainLoadingPolicy(MultiDomainLoadingPolicy):
     ) -> MultiDomainDataset:
         if set(data_readers) != set(itertools.chain.from_iterable(self.dataset_groups)):
             msg = (
-                f"dataset_groups {self.dataset_groups} must contain exactly the configured datasets "
+                f"Dataset_groups {self.dataset_groups} must contain exactly the configured datasets "
                 f"{list(data_readers)}."
             )
             raise ValueError(msg)

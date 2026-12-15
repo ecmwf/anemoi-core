@@ -161,7 +161,9 @@ More configurability may be needed for more complex multi-domain scenarios.
 The ``GroupedMultiDomainLoadingPolicy`` builds one ``MultiDataset`` per
 combination of datasets, so each ``MultiDataset`` can contain multiple datasets.
 This policy takes as input ``dataset_groups``, a list of lists grouping datasets
-from which samples are drawn combining one dataset from every group.
+from which samples are drawn combining one dataset from every group. Passing a
+single dataset group or a single dataset is also supported, in which case the
+policy behaves like ``MultiDomainLoadingPolicy``.
 
 Select it in the dataloader configuration::
 
@@ -210,13 +212,17 @@ configured to handle the multiple domains and their corresponding datasets::
      encoders:
        shared:
          source_datasets: [data, data_2]
-         dataset_fusing_strategy: not_supported
+         dataset_fusing_strategy: none
+         node_embedder:
+           _target_: anemoi.models.layers.node_embedder.NoOpNodeEmbedder
          mapper:
            _target_: anemoi.models.layers.mapper.GraphTransformerForwardMapper
            # ... mapper configuration
        separate:
          source_datasets: [data_3, data_4]
-         dataset_fusing_strategy: not_supported
+         dataset_fusing_strategy: none
+         node_embedder:
+           _target_: anemoi.models.layers.node_embedder.NoOpNodeEmbedder
          mapper:
            _target_: anemoi.models.layers.mapper.GraphTransformerForwardMapper
            # ... mapper configuration

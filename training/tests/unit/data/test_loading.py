@@ -94,6 +94,13 @@ def test_grouped_policy_accepts_string_as_single_dataset_group() -> None:
     assert policy.combinations == [("dataset_a",)]
 
 
+def test_grouped_policy_accepts_sequence_as_single_dataset_group() -> None:
+    policy = GroupedMultiDomainLoadingPolicy(["dataset_a", "dataset_b"])
+
+    assert policy.dataset_groups == [["dataset_a", "dataset_b"]]
+    assert policy.combinations == [("dataset_a",), ("dataset_b",)]
+
+
 def test_grouped_policy_zip_pairs_datasets_by_position() -> None:
     dataset_groups = [["dataset_a", "dataset_b"], ["dataset_c", "dataset_d"]]
 
