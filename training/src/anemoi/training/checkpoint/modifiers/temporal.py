@@ -7,17 +7,21 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Transfer learning across a change of the multistep input / output.
+"""Transfer learning across a change of the time offsets of the input / output.
 
 The weights that depend on the number of time steps are linear layers whose input columns (or output rows)
 are laid out time-major: ``T`` consecutive groups of ``V`` per-step channels, the oldest step first
 (the input offsets are sorted ascending, so the newest step, offset 0, is last). A checkpoint trained with
 ``T_old`` steps can start a model with ``T_new`` steps by moving the per-step groups of those layers.
 
+Which step goes where follows from the time offsets of the two models, which a task defines
+(``input_offsets`` / ``output_offsets`` of the ``OffsetForecaster``; the ``Forecaster`` is the special case of
+evenly spaced offsets): a step at the same offset in both models is kept, a step only in the new model is added
+and a step only in the old model is dropped.
+
 The tensor core of that move knows nothing about the model:
 
-- :func:`parse_tokens` turns a list of ``keep`` / ``add`` / ``drop`` tokens (also ``k`` / ``a`` / ``d``)
-  into a :class:`TemporalPlan`;
+- :func:`plan_from_offsets` compares the old and the new offsets of an axis and gives a :class:`TemporalPlan`;
 - :func:`transplant_columns` rebuilds the weight of a layer whose input is a concatenation of blocks, some of
   which are time-dependent (:class:`ColumnBlock`);
 - :func:`transplant_rows` rebuilds the weight and bias of a layer whose output is time-dependent.
@@ -47,6 +51,7 @@ MLP (GNN), tabular datasets, and the ensemble, hierarchical and transport varian
 
 from __future__ import annotations
 
+import datetime
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -57,6 +62,7 @@ from torch import nn
 
 from anemoi.training.checkpoint.exceptions import CheckpointConfigError, CheckpointValidationError
 from anemoi.training.checkpoint.modifiers.base import ModelModifier
+from anemoi.utils.dates import frequency_to_string, frequency_to_timedelta
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -66,19 +72,6 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 _CONFIG_PATH = "training.checkpoint.modifiers"
-
-KEEP = "keep"
-ADD = "add"
-DROP = "drop"
-
-_TOKEN_ALIASES: dict[str, str] = {
-    "k": KEEP,
-    "keep": KEEP,
-    "a": ADD,
-    "add": ADD,
-    "d": DROP,
-    "drop": DROP,
-}
 
 INIT_MODES = ("zero", "interpolate", "nearest", "random")
 InitMode = Literal["zero", "interpolate", "nearest", "random"]
@@ -90,22 +83,33 @@ class TemporalPlan:
 
     Parameters
     ----------
-    tokens : tuple[str, ...]
-        The normalised tokens (``keep`` / ``add`` / ``drop``), oldest slot first.
-    new_to_old : tuple[int | None, ...]
-        For each new slot, the index of the old slot it takes its weights from, or ``None`` for an added slot.
-    n_old : int
-        Number of slots of the old model (``keep`` plus ``drop`` tokens).
+    old_offsets : tuple[timedelta, ...]
+        The time offsets of the slots of the old model, oldest first.
+    new_offsets : tuple[timedelta, ...]
+        The time offsets of the slots of the new model, oldest first.
+
+    A slot at the same offset in both models is kept, a slot only in the new model is added and a slot only in
+    the old model is dropped.
     """
 
-    tokens: tuple[str, ...]
-    new_to_old: tuple[int | None, ...]
-    n_old: int
+    old_offsets: tuple[datetime.timedelta, ...]
+    new_offsets: tuple[datetime.timedelta, ...]
+
+    @property
+    def new_to_old(self) -> tuple[int | None, ...]:
+        """For each new slot, the index of the old slot at the same offset, or ``None`` for an added slot."""
+        old_index = {offset: i for i, offset in enumerate(self.old_offsets)}
+        return tuple(old_index.get(offset) for offset in self.new_offsets)
+
+    @property
+    def n_old(self) -> int:
+        """Number of slots of the old model."""
+        return len(self.old_offsets)
 
     @property
     def n_new(self) -> int:
-        """Number of slots of the new model (``keep`` plus ``add`` tokens)."""
-        return len(self.new_to_old)
+        """Number of slots of the new model."""
+        return len(self.new_offsets)
 
     @property
     def kept(self) -> int:
@@ -141,20 +145,67 @@ class ColumnBlock:
     axis: str | None = None
 
 
-def parse_tokens(tokens: Sequence[str], name: str = "tokens") -> TemporalPlan:
-    """Turn a list of ``keep`` / ``add`` / ``drop`` tokens into a :class:`TemporalPlan`.
+def _as_timedelta(value: Any, name: str) -> datetime.timedelta:
+    """A time offset given as a duration string (``"-6H"``) or as a ``timedelta``."""
+    if isinstance(value, datetime.timedelta):
+        return value
+    if isinstance(value, str):
+        try:
+            return frequency_to_timedelta(value)
+        except (ValueError, TypeError) as error:
+            msg = f"'{name}' has an offset {value!r} that is not a duration such as '6H' or '-1D'."
+            raise CheckpointConfigError(msg, config_path=_CONFIG_PATH) from error
+    msg = f"'{name}' has an offset {value!r} that is neither a duration string nor a timedelta."
+    raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
 
-    The tokens describe the move of the time slots from the old model to the new one, oldest slot first.
-    ``keep`` takes the next old slot over as the next new slot, ``drop`` skips the next old slot, and ``add``
-    inserts a new slot that has no old counterpart. Each token is a word or its first letter, in any case.
+
+def parse_offsets(offsets: Sequence[Any], name: str = "offsets") -> tuple[datetime.timedelta, ...]:
+    """Turn a list of time offsets into a sorted tuple of ``timedelta``.
 
     Parameters
     ----------
-    tokens : Sequence[str]
-        The tokens, for example ``["add", "keep", "keep"]`` (or ``["a", "k", "k"]``) to go from two to three
-        slots by adding an older one.
-    name : str, default "tokens"
-        Name of the configuration key the tokens come from, used in error messages.
+    offsets : Sequence[str | timedelta]
+        The offsets, for example ``["-6H", "0H"]``.
+    name : str, default "offsets"
+        Name of the configuration key the offsets come from, used in error messages.
+
+    Returns
+    -------
+    tuple[timedelta, ...]
+        The offsets, oldest first.
+
+    Raises
+    ------
+    CheckpointConfigError
+        If ``offsets`` is not a non-empty list, an offset is not a duration, or an offset is repeated.
+    """
+    if isinstance(offsets, str) or not isinstance(offsets, Sequence):
+        msg = f"'{name}' must be a list of offsets such as ['-6H', '0H'], got {offsets!r}."
+        raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
+    if len(offsets) == 0:
+        msg = f"'{name}' must not be empty."
+        raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
+    parsed = sorted(_as_timedelta(offset, name) for offset in offsets)
+    if len(set(parsed)) != len(parsed):
+        msg = f"'{name}' {list(offsets)!r} has a repeated offset."
+        raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
+    return tuple(parsed)
+
+
+def plan_from_offsets(old: Sequence[Any], new: Sequence[Any], name: str = "offsets") -> TemporalPlan:
+    """Compare the time offsets of a checkpoint with those of the new model and give a :class:`TemporalPlan`.
+
+    A slot that has the same offset in both is kept, a slot only in the new model is added and a slot only in
+    the old model is dropped. Offsets are compared exactly.
+
+    Parameters
+    ----------
+    old : Sequence[str | timedelta]
+        The offsets of the model that produced the checkpoint.
+    new : Sequence[str | timedelta]
+        The offsets of the new model.
+    name : str, default "offsets"
+        Name of the axis, used in error messages (``input_offsets`` or ``output_offsets``).
 
     Returns
     -------
@@ -164,42 +215,9 @@ def parse_tokens(tokens: Sequence[str], name: str = "tokens") -> TemporalPlan:
     Raises
     ------
     CheckpointConfigError
-        If ``tokens`` is not a non-empty list, a token is unknown, or no token is ``keep``.
+        If an offset list is empty, not a list of durations, or has a repeated offset.
     """
-    if isinstance(tokens, str) or not isinstance(tokens, Sequence):
-        msg = f"'{name}' must be a list of tokens (keep/add/drop or k/a/d), got {tokens!r}."
-        raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
-    if len(tokens) == 0:
-        msg = f"'{name}' must not be empty."
-        raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
-
-    normalised: list[str] = []
-    for token in tokens:
-        key = token.strip().lower() if isinstance(token, str) else None
-        if key not in _TOKEN_ALIASES:
-            msg = f"'{name}' has an unknown token {token!r}; allowed: keep/k, add/a, drop/d."
-            raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
-        normalised.append(_TOKEN_ALIASES[key])
-
-    if KEEP not in normalised:
-        msg = (
-            f"'{name}' {list(tokens)!r} keeps no slot. At least one 'keep' is needed to transfer anything; "
-            "replacing every slot is not a transfer."
-        )
-        raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
-
-    new_to_old: list[int | None] = []
-    n_old = 0
-    for token in normalised:
-        if token == KEEP:
-            new_to_old.append(n_old)
-            n_old += 1
-        elif token == DROP:
-            n_old += 1
-        else:
-            new_to_old.append(None)
-
-    return TemporalPlan(tokens=tuple(normalised), new_to_old=tuple(new_to_old), n_old=n_old)
+    return TemporalPlan(parse_offsets(old, f"old {name}"), parse_offsets(new, f"new {name}"))
 
 
 def _check_init(init: str) -> None:
@@ -211,24 +229,23 @@ def _check_init(init: str) -> None:
 def _interpolation_sources(plan: TemporalPlan) -> list[tuple[int, int, float]]:
     """For each new slot, the old slots to interpolate between and the weight of the second one.
 
-    A kept slot uses its own old slot. An added slot between two kept slots mixes their old slots linearly in
-    the slot index; an added slot beyond the first or last kept slot copies the nearest kept one. (``nearest``
-    takes the closer of the two, the older one when they are equally close.)
+    A kept slot uses its own old slot. An added slot between two old slots mixes them linearly in time, whether
+    those are kept or dropped; an added slot before the first or after the last old slot copies the nearest one.
+    (``nearest`` takes the closer of the two, the older one when they are equally close.)
     """
-    kept_new = [i for i, old in enumerate(plan.new_to_old) if old is not None]
     sources: list[tuple[int, int, float]] = []
-    for i, old in enumerate(plan.new_to_old):
+    for offset, old in zip(plan.new_offsets, plan.new_to_old, strict=True):
         if old is not None:
             sources.append((old, old, 0.0))
             continue
-        left = max((k for k in kept_new if k < i), default=None)
-        right = min((k for k in kept_new if k > i), default=None)
+        left = max((k for k, o in enumerate(plan.old_offsets) if o < offset), default=None)
+        right = min((k for k, o in enumerate(plan.old_offsets) if o > offset), default=None)
         if left is not None and right is not None:
-            t = (i - left) / (right - left)
-            sources.append((plan.new_to_old[left], plan.new_to_old[right], t))
+            span = plan.old_offsets[right] - plan.old_offsets[left]
+            sources.append((left, right, (offset - plan.old_offsets[left]) / span))
         else:
             nearest = left if left is not None else right
-            sources.append((plan.new_to_old[nearest], plan.new_to_old[nearest], 0.0))
+            sources.append((nearest, nearest, 0.0))
     return sources
 
 
@@ -314,9 +331,9 @@ def transplant_columns(
         The plans by key, at least those the blocks refer to.
     init : {"zero", "interpolate", "nearest", "random"}, default "zero"
         Values of the added slots: zeros (the new input then has no effect on the output), a linear
-        interpolation of the neighbouring kept slots (the nearest one at the ends), a copy of the nearest kept
-        slot (the older one at a tie), or the fresh initialisation of ``new_weight``. With ``interpolate`` and
-        ``nearest`` all the time-dependent blocks are rescaled by ``T_old / T_new``.
+        interpolation in time of the neighbouring old slots (the nearest one at the ends), a copy of the nearest
+        old slot in time (the older one at a tie), or the fresh initialisation of ``new_weight``. With
+        ``interpolate`` and ``nearest`` all the time-dependent blocks are rescaled by ``T_old / T_new``.
 
     Returns
     -------
@@ -394,8 +411,9 @@ def transplant_rows(
         Number of output channels of one time step.
     init : {"zero", "interpolate", "nearest", "random"}, default "zero"
         Values of the added slots: zero weights and bias (the added step starts at zero, before any
-        residual), a linear interpolation of the neighbouring kept slots (the nearest one at the ends), a copy
-        of the nearest kept slot (the older one at a tie), or the fresh initialisation of the new layer.
+        residual), a linear interpolation in time of the neighbouring old slots (the nearest one at the ends), a
+        copy of the nearest old slot in time (the older one at a tie), or the fresh initialisation of the new
+        layer.
 
     Returns
     -------
@@ -492,31 +510,126 @@ def _check_supported(graph: nn.Module, datasets: list[str]) -> None:
         raise _unsupported(msg)
 
 
+def _get(node: Any, key: str) -> Any:
+    """``node[key]`` for a config node (dict, DictConfig) or ``node.key`` for an object; None when absent."""
+    if node is None:
+        return None
+    if hasattr(node, "get"):
+        try:
+            return node.get(key)
+        except Exception:  # noqa: BLE001  (a config node that cannot be indexed has no such key)
+            return None
+    return getattr(node, key, None)
+
+
+def offsets_from_task_config(task: Any) -> tuple[list[Any], list[Any]] | None:
+    """The input and output offsets that the config of a task defines, or ``None`` if it defines none.
+
+    The ``OffsetForecaster`` lists them (``input_offsets`` / ``output_offsets``). The ``Forecaster`` is the
+    special case of evenly spaced ones, that this function writes out as the ``Forecaster`` does: with
+    ``timestep`` ``6H``, ``multistep_input`` 2 and ``multistep_output`` 1 the input offsets are ``-6H, 0H`` and
+    the output offset is ``6H``.
+    """
+    input_offsets = _get(task, "input_offsets")
+    output_offsets = _get(task, "output_offsets")
+    if input_offsets is not None and output_offsets is not None:
+        return list(input_offsets), list(output_offsets)
+    steps_in = _get(task, "multistep_input")
+    steps_out = _get(task, "multistep_output")
+    timestep = _get(task, "timestep")
+    if steps_in is None or steps_out is None or timestep is None:
+        return None
+    timestep = _as_timedelta(timestep, "timestep")
+    return [-i * timestep for i in range(int(steps_in))], [(i + 1) * timestep for i in range(int(steps_out))]
+
+
+def checkpoint_offsets(checkpoint_data: Mapping[str, Any]) -> tuple[list[Any], list[Any], str] | None:
+    """The input and output offsets of the model that produced a checkpoint, and where they were found.
+
+    Looked up in the task config saved in the checkpoint (``hyper_parameters.config.task``), then in the
+    config of older checkpoints (``training.multistep_input`` with ``data.timestep``), then in the explicit
+    offsets of the inference metadata. ``None`` when the checkpoint holds none of them.
+    """
+    hyper_parameters = _get(checkpoint_data, "hyper_parameters")
+    config = _get(hyper_parameters, "config")
+
+    found = offsets_from_task_config(_get(config, "task"))
+    if found is not None:
+        return *found, "hyper_parameters.config.task"
+
+    training = _get(config, "training")
+    timestep = _get(_get(config, "data"), "timestep")
+    if _get(training, "multistep_input") is not None and timestep is not None:
+        legacy = {
+            "multistep_input": _get(training, "multistep_input"),
+            "multistep_output": _get(training, "multistep_output") or 1,
+            "timestep": timestep,
+        }
+        return *offsets_from_task_config(legacy), "hyper_parameters.config.training (before the tasks)"
+
+    inference = _get(_get(hyper_parameters, "metadata"), "metadata_inference")
+    candidates = [
+        _get(inference, "timesteps"),
+        *(_get(_get(inference, name), "timesteps") for name in _datasets(inference)),
+    ]
+    for node in candidates:
+        if _get(node, "input_offsets") is not None and _get(node, "output_offsets") is not None:
+            return list(node["input_offsets"]), list(node["output_offsets"]), "metadata_inference timesteps"
+    return None
+
+
+def _datasets(inference: Any) -> list[str]:
+    names = _get(inference, "dataset_names")
+    return list(names) if names is not None else []
+
+
+def _task_offsets(model: nn.Module) -> tuple[list[datetime.timedelta], list[datetime.timedelta]]:
+    """The input and output offsets of the task of the new model."""
+    task = getattr(model, "task", None)
+    if task is None or not hasattr(task, "get_input_offsets"):
+        msg = (
+            "the model has no task, so the offsets of the new model are not known. The modifier runs in a "
+            "training run, where the LightningModule has the task."
+        )
+        raise _unsupported(msg)
+    return list(task.get_input_offsets()), list(task.get_output_offsets())
+
+
 def _axis_plans(
     graph: nn.Module,
     datasets: list[str],
-    input_times: Sequence[str] | None,
-    output_times: Sequence[str] | None,
+    old: Mapping[str, Sequence[Any]],
+    new: Mapping[str, Sequence[Any]],
+    init: str,
 ) -> dict[str, TemporalPlan]:
     """The plan of each dataset and time axis, keyed ``input:<dataset>`` / ``output:<dataset>``.
 
-    An axis without tokens is unchanged: all its slots are kept.
+    ``old`` and ``new`` hold the offsets of the checkpoint and of the new model by axis (``input`` / ``output``).
     """
     plans = {}
     for dataset in datasets:
-        for axis, tokens, steps in (
-            ("input", input_times, graph.n_step_input[dataset]),
-            ("output", output_times, graph.n_step_output[dataset]),
-        ):
-            plan = parse_tokens(tokens, name=f"{axis}_times") if tokens is not None else parse_tokens([KEEP] * steps)
+        for axis, steps in (("input", graph.n_step_input[dataset]), ("output", graph.n_step_output[dataset])):
+            plan = plan_from_offsets(old[axis], new[axis], name=f"{axis}_offsets")
             if plan.n_new != steps:
                 msg = (
-                    f"'{axis}_times' leaves {plan.n_new} {axis} step(s) but the new model has {steps} for dataset "
-                    f"'{dataset}'. Select the datasets with the same number of steps with the 'datasets' option."
+                    f"the task has {plan.n_new} {axis} offset(s) but the new model has {steps} {axis} step(s) for "
+                    f"dataset '{dataset}'. Select the datasets with the same number of steps with the 'datasets' "
+                    "option."
+                )
+                raise _unsupported(msg)
+            if plan.kept == 0 and init == "zero":
+                msg = (
+                    f"the {axis} offsets of the checkpoint {_strings(plan.old_offsets)} and of the new model "
+                    f"{_strings(plan.new_offsets)} have none in common, so with init 'zero' every {axis} weight "
+                    "would be zero. Use init 'nearest' or 'interpolate' to start from the nearest steps in time."
                 )
                 raise _unsupported(msg)
             plans[f"{axis}:{dataset}"] = plan
     return plans
+
+
+def _strings(offsets: Sequence[datetime.timedelta]) -> list[str]:
+    return [frequency_to_string(offset) for offset in offsets]
 
 
 def _dataset_input_blocks(graph: nn.Module, dataset: str) -> list[ColumnBlock]:
@@ -660,60 +773,76 @@ class _Rebuilt:
 
 
 class TemporalModifier(ModelModifier):
-    """Transfer a checkpoint to a model with another number of input or output time steps.
+    """Transfer a checkpoint to a model with other time offsets of the input or output.
 
     The layers that depend on the number of steps (see the module docstring) are rebuilt from the
-    checkpoint: the weights of the kept steps are moved to their new place, those of added steps are
-    initialised by ``init`` and those of dropped steps are left out. Run it after a loading stage that put the
-    other weights in (``transfer_learning``), which leaves these layers at their fresh initialisation
-    because their shapes differ. The new numbers of steps are those of the model; the old ones follow from
-    the tokens, and the checkpoint shapes are checked against them before any weight is changed.
+    checkpoint: the weights of a step at an offset the two models have in common are moved to their new
+    place, those of added steps are initialised by ``init`` and those of dropped steps are left out. Run it
+    after a loading stage that put the other weights in (``transfer_learning``), which leaves these layers at
+    their fresh initialisation because their shapes differ.
 
-    ``input_times`` and ``output_times`` list, oldest step first, what happens to each step: ``keep`` takes the
-    next old step over, ``drop`` skips it, ``add`` inserts a new step (``k`` / ``a`` / ``d`` for short). For
-    example, going from two to three input steps by adding an older one is ``input_times: [a, k, k]``; going
-    from one to two output steps by adding a later one is ``output_times: [k, a]``. An axis without tokens is
-    unchanged.
+    Nothing has to be listed: the offsets of the new model are those of the task of the training run
+    (``input_offsets`` / ``output_offsets`` of the ``OffsetForecaster``, or the evenly spaced offsets that a
+    ``Forecaster`` defines with ``multistep_input``, ``multistep_output`` and ``timestep``), and the offsets of
+    the checkpoint are read from the task config it carries. The number of steps of the checkpoint is also
+    checked against the shapes of its weights before any weight is changed.
 
     Parameters
     ----------
-    input_times : list[str], optional
-        Tokens of the input time steps.
-    output_times : list[str], optional
-        Tokens of the output time steps. With neither axis given the stage does nothing (like an empty
-        freezing list); the config schema rejects that.
     init : {"zero", "interpolate", "nearest", "random"}, default "zero"
         How the added steps start. ``zero``: the added input steps have no effect and the added output steps
-        start at zero. ``interpolate``: a mix of the neighbouring kept steps, linear in the step index (the
-        nearest one at the ends). ``nearest``: a copy of the nearest kept step (the older one at a tie). Both
-        rescale the input weights by ``T_old / T_new``. ``random``: the fresh initialisation of the model.
+        start at zero. ``interpolate``: a mix of the two old steps around it, linear in time (the nearest one
+        at the ends). ``nearest``: a copy of the old step nearest in time (the older one at a tie). Both rescale
+        the input weights by ``T_old / T_new``. ``random``: the fresh initialisation of the model. With ``zero``
+        the two models must have at least one offset in common.
+    old_input_offsets : list[str], optional
+        The input offsets of the checkpoint (for example ``["-6H", "0H"]``), for a checkpoint that does not
+        carry them.
+    old_output_offsets : list[str], optional
+        The output offsets of the checkpoint (for example ``["6H"]``).
     datasets : list[str], optional
         Only process these datasets (all by default). An encoder or decoder shared with another dataset is
         processed with all its datasets, so those must be listed too.
     strict : bool, default True
         Raise when the checkpoint lacks the weights of a layer; if False, warn and leave that layer alone.
-        A shape that does not fit the tokens is always an error.
+        A shape that does not fit the offsets is always an error.
     """
 
     def __init__(
         self,
-        input_times: Sequence[str] | None = None,
-        output_times: Sequence[str] | None = None,
         init: InitMode = "zero",
+        old_input_offsets: Sequence[str] | None = None,
+        old_output_offsets: Sequence[str] | None = None,
         datasets: Sequence[str] | None = None,
         strict: bool = True,
     ) -> None:
         _check_init(init)
-        if input_times is None and output_times is None:
-            LOGGER.warning("TemporalModifier has neither input_times nor output_times: it will change nothing")
-        for name, tokens in (("input_times", input_times), ("output_times", output_times)):
-            if tokens is not None:
-                parse_tokens(tokens, name=name)
-        self.input_times = None if input_times is None else list(input_times)
-        self.output_times = None if output_times is None else list(output_times)
+        for name, offsets in (("old_input_offsets", old_input_offsets), ("old_output_offsets", old_output_offsets)):
+            if offsets is not None:
+                parse_offsets(offsets, name=name)
         self.init = init
+        self.old_input_offsets = None if old_input_offsets is None else list(old_input_offsets)
+        self.old_output_offsets = None if old_output_offsets is None else list(old_output_offsets)
         self.datasets = None if datasets is None else list(datasets)
         self.strict = strict
+
+    def _old_offsets(self, checkpoint_data: Mapping[str, Any]) -> tuple[list[Any], list[Any], str]:
+        """The offsets of the checkpoint: the options where given, the rest from the checkpoint."""
+        if self.old_input_offsets is not None and self.old_output_offsets is not None:
+            return self.old_input_offsets, self.old_output_offsets, "the old_*_offsets options"
+        found = checkpoint_offsets(checkpoint_data)
+        if found is None:
+            msg = (
+                "the checkpoint does not say which time offsets its model had (no task config and no offsets in "
+                "its metadata). Give them with the options 'old_input_offsets' and 'old_output_offsets'."
+            )
+            raise _unsupported(msg)
+        found_input, found_output, source = found
+        return (
+            self.old_input_offsets if self.old_input_offsets is not None else found_input,
+            self.old_output_offsets if self.old_output_offsets is not None else found_output,
+            source,
+        )
 
     def process(self, context: CheckpointContext) -> CheckpointContext:
         """Rebuild the time-dependent layers of ``context.model`` from ``context.checkpoint_data``.
@@ -732,16 +861,13 @@ class TemporalModifier(ModelModifier):
         Raises
         ------
         CheckpointConfigError
-            If there is no model or no checkpoint data on the context, or the model is not supported.
+            If there is no model, task or checkpoint data on the context, the model is not supported, or the
+            offsets of the checkpoint are unknown or leave nothing to start from.
         CheckpointValidationError
-            If the checkpoint shapes do not fit the tokens, or (``strict``) the checkpoint lacks a layer.
+            If the checkpoint shapes do not fit the offsets, or (``strict``) the checkpoint lacks a layer.
         """
         from anemoi.training.checkpoint.formats import extract_state_dict
         from anemoi.training.checkpoint.loading.base import LoadingStrategy
-
-        if self.input_times is None and self.output_times is None:
-            LOGGER.info("No time steps specified for the temporal transfer")
-            return context
 
         LoadingStrategy._abort_if_source_deferred(context)
         if context.model is None:
@@ -757,9 +883,19 @@ class TemporalModifier(ModelModifier):
         graph, prefix = _find_graph_model(context.model)
         datasets = _select_datasets(graph, self.datasets)
         _check_supported(graph, datasets)
-        plans = _axis_plans(graph, datasets, self.input_times, self.output_times)
-        layers = _collect_layers(graph, datasets)
 
+        old_input, old_output, source = self._old_offsets(context.checkpoint_data)
+        new_input, new_output = _task_offsets(context.model)
+        plans = _axis_plans(
+            graph,
+            datasets,
+            {"input": old_input, "output": old_output},
+            {"input": new_input, "output": new_output},
+            self.init,
+        )
+        LOGGER.info("Temporal transfer: offsets of the checkpoint read from %s", source)
+
+        layers = _collect_layers(graph, datasets)
         state = extract_state_dict(context.checkpoint_data)
 
         rebuilt = [item for layer in layers if (item := self._rebuild(layer, graph, prefix, state, plans))]
@@ -814,9 +950,8 @@ class TemporalModifier(ModelModifier):
             axes = [layer.plan_key]
         slots = {
             axis: {
-                "tokens": list(plans[axis].tokens),
-                "old": plans[axis].n_old,
-                "new": plans[axis].n_new,
+                "old_offsets": _strings(plans[axis].old_offsets),
+                "new_offsets": _strings(plans[axis].new_offsets),
                 "kept": plans[axis].kept,
                 "added": plans[axis].added,
                 "dropped": plans[axis].dropped,
@@ -849,8 +984,8 @@ class TemporalModifier(ModelModifier):
         context.metadata.setdefault("modifiers_applied", []).append(
             {
                 "type": "temporal",
-                "input_times": self.input_times,
-                "output_times": self.output_times,
+                "old_input_offsets": self.old_input_offsets,
+                "old_output_offsets": self.old_output_offsets,
                 "init": self.init,
                 "datasets": datasets,
                 "layers": {item.key: item.slots for item in rebuilt},

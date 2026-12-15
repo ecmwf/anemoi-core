@@ -4,9 +4,10 @@
  Transfer learning across a change of time steps
 ##################################################
 
-A model is trained to take ``multistep_input`` time steps and to predict
-``multistep_output`` time steps. If you start a new run from a checkpoint
-whose model had **other** numbers of steps, a plain
+A model is trained on input and output time steps at given **offsets** (the
+``input_offsets`` and ``output_offsets`` of the ``OffsetForecaster``; the
+``Forecaster`` is the special case of evenly spaced offsets, see below). If you
+start a new run from a checkpoint whose model had **other** offsets, a plain
 ``TransferLearningLoader`` skips the layers whose shapes changed and leaves
 them at random initialisation: for the encoder-processor-decoder model these
 are the embedding of the input, the embedding of the decoder target and the
@@ -14,8 +15,9 @@ output layer. Most of what the model learned is then thrown away, although
 most of those layers still contain the weights of the steps the two models
 have in common.
 
-The ``temporal`` modifier recovers them. It moves the weights of the kept
-steps to their new place, and tells the added steps how to start.
+The ``temporal`` modifier recovers them. It compares the offsets of the
+checkpoint with those of the new model, moves the weights of the steps they
+have in common to their new place, and tells the added steps how to start.
 
 .. contents:: On this page
    :local:
@@ -32,27 +34,31 @@ steps to their new place, and tells the added steps how to start.
  Quick start
 *************
 
-Going from two to three input steps, adding an older one, and keeping the
-output as it is:
+A model that predicted the outputs at ``+3h`` and ``+6h`` becomes an hourly
+model (the example of issue #783). The modifier has nothing to be told: the new
+offsets are those of the task, and the old ones are read from the checkpoint.
 
 .. code:: yaml
 
    task:
-     _target_: anemoi.training.tasks.Forecaster
-     multistep_input: 3              # the new model
-     multistep_output: 1
-     timestep: "6H"                  # the other task options as usual
+     _target_: anemoi.training.tasks.OffsetForecaster
+     input_offsets: ["-6H", "0H"]
+     output_offsets: ["1H", "2H", "3H", "4H", "5H", "6H"]    # the new model
+     rollout:
+       start: 1
+       epoch_increment: 0
+       maximum: 1
 
    training:
      checkpoint:
        source:
          _target_: anemoi.training.checkpoint.sources.local.LocalSource
-         path: /path/to/model-with-2-input-steps.ckpt
+         path: /path/to/model-3h-6h.ckpt
        loading:
          _target_: anemoi.training.checkpoint.loading.strategies.TransferLearningLoader
        modifiers:
          - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
-           input_times: [add, keep, keep]
+           init: nearest
 
 Or, with the shipped template, from the command line:
 
@@ -61,51 +67,62 @@ Or, with the shipped template, from the command line:
    anemoi-training train \
      training/checkpoint/source=local training/checkpoint/loading=transfer_learning \
      training/checkpoint/modifiers=temporal \
-     training.checkpoint.modifiers.0.input_times=[a,k,k]
+     training.checkpoint.modifiers.0.init=nearest
 
-The numbers of steps of the **new** model are always those of the ``task``.
-You only describe what happens to each step.
+*********************************
+ How the steps are matched
+*********************************
 
-*******************
- Describing steps
-*******************
-
-``input_times`` and ``output_times`` are lists with **one token per step**,
-**oldest step first**:
+The modifier compares the **time offsets** of each axis (input and output):
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 12 70
+   :widths: 18 82
 
-   -  -  Token
-      -  Short
+   -  -  Step
       -  Meaning
 
-   -  -  ``keep``
-      -  ``k``
-      -  The step exists in the checkpoint and in the new model: its weights are taken over.
+   -  -  kept
+      -  The offset exists in the checkpoint and in the new model: its weights are taken over.
 
-   -  -  ``add``
-      -  ``a``
-      -  The step only exists in the new model: it starts as set by ``init`` (below).
+   -  -  added
+      -  The offset only exists in the new model: it starts as set by ``init`` (below).
 
-   -  -  ``drop``
-      -  ``d``
-      -  The step only exists in the checkpoint: its weights are left out.
+   -  -  dropped
+      -  The offset only exists in the old model: its weights are left out of the layer
+         (but they can still be the source of an added step).
 
-The tokens that ``keep`` or ``add`` give the steps of the new model, and must
-equal the steps of the task (a mismatch is an error when the config is
-validated). The tokens that ``keep`` or ``drop`` give the steps of the
-checkpoint. That number is **checked against the shapes of the checkpoint**
-before any weight is changed, so a wrong list is refused instead of giving a
-model that silently trains from the wrong start.
+Offsets are compared **exactly**, by time and not by position: going from
+outputs at ``+3h, +6h`` to ``+1h ... +6h`` keeps the first and the last old step
+at the positions 3 and 6 of the new layer.
 
-An axis with no list is left as it is. At least one of the two lists is
-needed.
+The offsets of the **new** model are those of the task of the run. The offsets
+of the **checkpoint** are read from the task config that the checkpoint carries
+(``hyper_parameters.config.task``), and for older checkpoints from their
+training config (``training.multistep_input`` with ``data.timestep``) or from
+the explicit offsets in their inference metadata. If a checkpoint holds none of
+these, give them with ``old_input_offsets`` and ``old_output_offsets``.
 
-The modifier works on **positions**, not on times: it does not look at the
-offsets of the steps. Make sure the steps you ``keep`` are at the same times in
-the old and the new model.
+The number of steps that follows for the checkpoint is also **checked against
+the shapes of the checkpoint weights** before any weight is changed, so wrong
+offsets are refused instead of giving a model that silently trains from the
+wrong start.
+
+An axis whose offsets did not change is copied as it is.
+
+Evenly spaced steps: the ``Forecaster``
+=======================================
+
+The ``Forecaster`` (``multistep_input``, ``multistep_output``, ``timestep``) is
+the special case of evenly spaced offsets, and is translated that way, for the
+new model and for the checkpoint. With ``timestep: 6H`` and
+``multistep_input: 2``, ``multistep_output: 1`` the offsets are inputs
+``-6H, 0H`` and output ``6H``. So going from ``multistep_input: 2`` to ``3``
+adds the older step ``-12H``, and a checkpoint of a ``Forecaster`` can start an
+``OffsetForecaster`` and the other way round.
+
+The modifier works on the offsets of a single step of the model: the shift
+between rollout steps does not change which weights belong to which step.
 
 *********************
  What is rebuilt
@@ -143,7 +160,7 @@ added steps get ``init``. The biases of the embeddings do not depend on the
 steps and are copied.
 
 .. figure:: images/temporal-modifier/temporal-tokens.png
-   :alt: How tokens move the column and row groups of a weight matrix.
+   :alt: How kept, added and dropped steps move the column and row groups of a weight matrix.
    :width: 100%
 
    The same colour is the same weights. Produced with the real functions of the modifier.
@@ -160,6 +177,10 @@ inserted in every block that depends on it.
  How the added steps start
 *****************************
 
+An added step starts from the steps of the **old** model, found **by time**: a
+dropped step can be the source of an added one, and a model with no offset in
+common with the old one can still start from the nearest steps.
+
 .. list-table::
    :header-rows: 1
    :widths: 18 82
@@ -169,15 +190,16 @@ inserted in every block that depends on it.
 
    -  -  ``zero`` (default)
       -  Zero. An added **input** step then has no effect, and the new model gives the output of the old one for
-         the kept steps. An added **output** step starts at zero (before any residual connection).
+         the kept steps. An added **output** step starts at zero (before any residual connection). The two models
+         must have at least one offset in common, else every weight of the axis would be zero.
 
    -  -  ``nearest``
-      -  A copy of the closest kept step (the older one at a tie). The input weights are rescaled by
+      -  A copy of the old step that is nearest in time (the older one at a tie). The input weights are rescaled by
          ``T_old / T_new``.
 
    -  -  ``interpolate``
-      -  A linear mix of the two neighbouring kept steps, in the step index (the nearest one beyond the first or the
-         last). The input weights are rescaled by ``T_old / T_new``.
+      -  A linear mix of the two old steps around it, **in time** (the nearest one before the first or after the
+         last old step). The input weights are rescaled by ``T_old / T_new``.
 
    -  -  ``random``
       -  The fresh initialisation of the new model.
@@ -186,62 +208,63 @@ inserted in every block that depends on it.
    :alt: The four init modes for going from 3 h and 6 h outputs to hourly outputs.
    :width: 90%
 
-   Going from outputs at ``+3h, +6h`` to ``+1h ... +6h`` (``output_times: [a, a, k, a, a, k]``).
+   Going from outputs at ``+3h, +6h`` to ``+1h ... +6h``.
 
-``interpolate`` works in the **step index**, not in hours: with unevenly
-spaced steps the mix is not proportional to the time distance.
+For example, with ``interpolate`` the added ``+4h`` is a mix of ``+3h`` (two
+thirds) and ``+6h`` (one third), proportional to the time distance, and the
+added ``+1h`` and ``+2h`` copy ``+3h``.
 
 **************
  Examples
 **************
 
-Single-step checkpoint to a two-step output
-===========================================
+A new older input step
+======================
+
+A ``Forecaster`` with two input steps becomes one with three. The new offsets
+are the ones of the task, and the checkpoint carries its own:
 
 .. code:: yaml
 
    task:
      _target_: anemoi.training.tasks.Forecaster
-     multistep_input: 2
-     multistep_output: 2
+     multistep_input: 3              # the new model (-12H, -6H, 0H); the checkpoint has -6H, 0H
+     multistep_output: 1
      timestep: "6H"
 
    training:
      checkpoint:
        source:
          _target_: anemoi.training.checkpoint.sources.local.LocalSource
-         path: /path/to/single-step-model.ckpt
+         path: /path/to/model-with-2-input-steps.ckpt
        loading:
          _target_: anemoi.training.checkpoint.loading.strategies.TransferLearningLoader
        modifiers:
          - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
-           input_times: [add, keep]      # 1 -> 2 input steps, a new older one
-           output_times: [keep, add]     # 1 -> 2 output steps, a new later one
-           init: zero
 
-Outputs every three hours to hourly outputs
-===========================================
+Another timestep
+================
 
-The example of issue #783: the model predicted ``+3h`` and ``+6h``, the new one
-predicts every hour up to ``+6h``. The inputs are the same.
+A model with a timestep of 6 hours becomes one with a timestep of 3 hours. The
+two share the input ``0H`` and the output ``6H``; the others are added, and
+start as a copy of the nearest old step.
 
 .. code:: yaml
 
    task:
      _target_: anemoi.training.tasks.OffsetForecaster
-     input_offsets: ["-6H", "0H"]
-     output_offsets: ["1H", "2H", "3H", "4H", "5H", "6H"]
+     input_offsets: ["-3H", "0H"]
+     output_offsets: ["3H", "6H"]
 
    training:
      checkpoint:
        source:
          _target_: anemoi.training.checkpoint.sources.local.LocalSource
-         path: /path/to/model-3h-6h.ckpt
+         path: /path/to/model-6h-steps.ckpt
        loading:
          _target_: anemoi.training.checkpoint.loading.strategies.TransferLearningLoader
        modifiers:
          - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
-           output_times: [add, add, keep, add, add, keep]    # +1h +2h [+3h] +4h +5h [+6h]
            init: nearest
 
 Dropping the oldest input step
@@ -264,7 +287,30 @@ Dropping the oldest input step
          _target_: anemoi.training.checkpoint.loading.strategies.TransferLearningLoader
        modifiers:
          - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
-           input_times: [drop, keep, keep]
+
+A checkpoint that does not carry its offsets
+============================================
+
+Say what the model of the checkpoint had:
+
+.. code:: yaml
+
+   task:
+     _target_: anemoi.training.tasks.OffsetForecaster
+     input_offsets: ["-12H", "-6H", "0H"]
+     output_offsets: ["6H", "12H"]
+
+   training:
+     checkpoint:
+       source:
+         _target_: anemoi.training.checkpoint.sources.local.LocalSource
+         path: /path/to/old-model.ckpt
+       loading:
+         _target_: anemoi.training.checkpoint.loading.strategies.TransferLearningLoader
+       modifiers:
+         - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
+           old_input_offsets: ["-6H", "0H"]
+           old_output_offsets: ["6H"]
 
 Transfer, then freeze everything but the layers that changed
 ============================================================
@@ -289,7 +335,6 @@ train only what was added. Stages run in the order of the list.
          _target_: anemoi.training.checkpoint.loading.strategies.TransferLearningLoader
        modifiers:
          - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
-           input_times: [a, k, k]
          - _target_: anemoi.training.checkpoint.modifiers.freezing.FreezingModifierStage
            submodules_to_freeze: ["model.model.processor"]
 
@@ -326,12 +371,22 @@ for variable subsets).
    -  -  Message
       -  Meaning and fix
 
-   -  -  ``'input_times' leaves N input step(s) but the new model has M``
-      -  The tokens that keep or add must equal the steps of the model (the task). Fix the list, or the task.
+   -  -  ``the task has N input offset(s) but the new model has M input step(s)``
+      -  The offsets of the task and the model disagree (for example because of the ``datasets`` option, when
+         datasets have different numbers of steps).
+
+   -  -  ``the checkpoint does not say which time offsets its model had``
+      -  Give them with ``old_input_offsets`` and ``old_output_offsets``.
+
+   -  -  ``... have none in common, so with init 'zero' every ... weight would be zero``
+      -  The two models share no offset on that axis. Use ``init: nearest`` or ``interpolate``.
 
    -  -  ``The weights do not match the temporal plan`` (``... the plan implies ...``)
-      -  The tokens that keep or drop describe another number of steps than the checkpoint has. Count the steps of
-         the model that produced the checkpoint, oldest first.
+      -  The offsets of the checkpoint (read or given) describe another number of steps than the weights have.
+         Check them, or give the right ones with ``old_input_offsets`` / ``old_output_offsets``.
+
+   -  -  ``the model has no task``
+      -  The modifier reads the new offsets from the task of the training module. Use it in a training run.
 
    -  -  ``'...' is a MLP, not a linear layer``
       -  The model uses a mapper that embeds through an MLP. Not supported (see above).

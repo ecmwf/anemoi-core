@@ -12,7 +12,6 @@
 import re
 from importlib.resources import files
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -22,7 +21,6 @@ from anemoi.training.checkpoint.builder import build_checkpoint_pipeline
 from anemoi.training.checkpoint.loading.strategies import TransferLearningLoader
 from anemoi.training.checkpoint.modifiers import FreezingModifierStage, TemporalModifier
 from anemoi.training.checkpoint.pipeline import CheckpointPipeline
-from anemoi.training.schemas.base_schema import check_temporal_modifier_steps
 from anemoi.training.schemas.training import CheckpointPipelineSchema
 
 _TRANSFER = "anemoi.training.checkpoint.loading.strategies.TransferLearningLoader"
@@ -34,34 +32,41 @@ def _preset() -> list:
     return OmegaConf.create(path.read_text())
 
 
-def test_preset_has_the_documented_keys_and_is_inert_until_given_tokens() -> None:
+def test_preset_has_the_documented_keys_and_needs_no_options() -> None:
     (stage_cfg,) = _preset()
-    assert set(stage_cfg) == {"_target_", "input_times", "output_times", "init", "datasets", "strict"}
+    assert set(stage_cfg) == {"_target_", "init", "old_input_offsets", "old_output_offsets", "datasets", "strict"}
 
     (stage,) = CheckpointPipeline(stages=[stage_cfg]).stages
-    assert stage.input_times is None
-    assert stage.output_times is None
-
-
-def test_preset_instantiates_with_tokens() -> None:
-    (stage_cfg,) = _preset()
-    stage_cfg.input_times = ["a", "k", "k"]
-    stage_cfg.output_times = ["keep", "add"]
-
-    (stage,) = CheckpointPipeline(stages=[stage_cfg]).stages
-
     assert isinstance(stage, TemporalModifier)
-    assert stage.input_times == ["a", "k", "k"]
-    assert stage.output_times == ["keep", "add"]
+    assert stage.old_input_offsets is None
+    assert stage.old_output_offsets is None
     assert stage.init == "zero"
     assert stage.datasets is None
     assert stage.strict is True
 
 
+def test_preset_instantiates_with_offsets_of_the_checkpoint() -> None:
+    (stage_cfg,) = _preset()
+    stage_cfg.old_input_offsets = ["-6H", "0H"]
+    stage_cfg.old_output_offsets = ["6H"]
+    stage_cfg.init = "nearest"
+
+    (stage,) = CheckpointPipeline(stages=[stage_cfg]).stages
+
+    assert stage.old_input_offsets == ["-6H", "0H"]
+    assert stage.old_output_offsets == ["6H"]
+    assert stage.init == "nearest"
+
+
+def test_preset_validates_with_the_pipeline_schema() -> None:
+    (stage_cfg,) = _preset()
+    schema = CheckpointPipelineSchema(modifiers=[OmegaConf.to_container(stage_cfg)])
+    assert len(schema.modifiers) == 1
+
+
 @pytest.mark.parametrize("order", ["temporal_first", "freezing_first"])
 def test_builder_places_the_temporal_modifier_after_the_loader_next_to_freezing(order: str) -> None:
     (temporal,) = _preset()
-    temporal.input_times = ["a", "k", "k"]
     freezing = OmegaConf.create({"_target_": _FREEZING, "submodules_to_freeze": ["model.model.processor"]})
     modifiers = [temporal, freezing] if order == "temporal_first" else [freezing, temporal]
     cfg = OmegaConf.create(
@@ -94,9 +99,6 @@ def test_the_examples_of_the_docs_are_valid_configs() -> None:
 
     for example in examples:
         checkpoint = example["training"]["checkpoint"]
-        schema = CheckpointPipelineSchema(**checkpoint)
-        assert schema.temporal_modifiers()
-        if "task" in example:
-            check_temporal_modifier_steps(schema, SimpleNamespace(**example["task"]))
+        CheckpointPipelineSchema(**checkpoint)
         stages = build_checkpoint_pipeline(OmegaConf.create(example)).stages
         assert any(isinstance(stage, TemporalModifier) for stage in stages)

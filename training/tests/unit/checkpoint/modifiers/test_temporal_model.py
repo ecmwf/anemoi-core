@@ -23,7 +23,9 @@ the small builder here is a reduced copy of ``models/tests/models/test_hierarchi
 
 from __future__ import annotations
 
+import datetime
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -283,12 +285,39 @@ def build_interface(
             os.environ["ANEMOI_GRAPHS_FORCE_CPU"] = previous
 
 
-class Holder(torch.nn.Module):
-    """What the training task holds: the interface at ``model``, so the graph model is at ``model.model``."""
+def _hours(*values: int) -> list[datetime.timedelta]:
+    return [datetime.timedelta(hours=v) for v in values]
 
-    def __init__(self, interface: AnemoiModelInterface) -> None:
+
+class Holder(torch.nn.Module):
+    """What the training task holds: the interface at ``model``, so the graph model is at ``model.model``.
+
+    The task is a ``Forecaster`` with a timestep of 6H unless the offsets are given.
+    """
+
+    def __init__(
+        self,
+        interface: AnemoiModelInterface,
+        input_offsets: list[int] | None = None,
+        output_offsets: list[int] | None = None,
+    ) -> None:
         super().__init__()
         self.model = interface
+        n_in = interface.n_step_input[MAIN]
+        n_out = interface.n_step_output[MAIN]
+        if input_offsets is None and output_offsets is None:
+            self.task_config = {"multistep_input": n_in, "multistep_output": n_out, "timestep": "6H"}
+            input_offsets = [-6 * (n_in - 1 - i) for i in range(n_in)]
+            output_offsets = [6 * (i + 1) for i in range(n_out)]
+        else:
+            self.task_config = {
+                "input_offsets": [f"{o}H" for o in input_offsets],
+                "output_offsets": [f"{o}H" for o in output_offsets],
+            }
+        self.task = SimpleNamespace(
+            get_input_offsets=lambda: _hours(*input_offsets),
+            get_output_offsets=lambda: _hours(*output_offsets),
+        )
 
 
 # --------------------------------------------------------------------------- inputs
@@ -368,7 +397,10 @@ def forward(
 
 
 def _checkpoint(model: Holder, path: Path) -> Path:
-    torch.save({"state_dict": model.state_dict()}, path)
+    torch.save(
+        {"state_dict": model.state_dict(), "hyper_parameters": {"config": {"task": model.task_config}}},
+        path,
+    )
     return path
 
 
@@ -408,7 +440,7 @@ def test_an_added_input_step_leaves_the_forward_pass_unchanged(
     old_values = make_inputs(old.model, 2, 1)
     expected = forward(old.model, old_values)
 
-    context = _transfer(old, new, tmp_path, input_times=["a", "k", "k"])
+    context = _transfer(old, new, tmp_path)
 
     result = forward(new.model, _add_oldest(old_values))
     for dataset, values in expected.items():
@@ -421,7 +453,7 @@ def test_an_added_input_step_does_matter_to_the_model_when_not_zero(tmp_path: Pa
     old = Holder(build_interface(2, 1, seed=0))
     new = Holder(build_interface(3, 1, seed=1))
     old_values = make_inputs(old.model, 2, 1)
-    _transfer(old, new, tmp_path, input_times=["a", "k", "k"], init="random")
+    _transfer(old, new, tmp_path, init="random")
 
     base = forward(new.model, _add_oldest(old_values, seed=7))
     other = forward(new.model, _add_oldest(old_values, seed=8))
@@ -448,7 +480,7 @@ def test_an_added_output_step_leaves_the_kept_step_unchanged(features: list[str]
     old_values = make_inputs(old.model, 2, 1)
     expected = forward(old.model, old_values)
 
-    _transfer(old, new, tmp_path, output_times=["k", "a"])
+    _transfer(old, new, tmp_path)
 
     result = forward(new.model, _add_later_output(old_values))
     # the values are (batch, time, ensemble, grid, variables): two output steps
@@ -462,28 +494,47 @@ def test_input_and_output_steps_can_change_together(tmp_path: Path) -> None:
     old_values = make_inputs(old.model, 2, 1)
     expected = forward(old.model, old_values)
 
-    _transfer(old, new, tmp_path, input_times=["a", "k", "k"], output_times=["k", "a"])
+    _transfer(old, new, tmp_path)
 
     result = forward(new.model, _add_later_output(_add_oldest(old_values)))
     torch.testing.assert_close(result[MAIN][:, :1], expected[MAIN])
 
 
-def test_an_axis_without_tokens_keeps_the_other_one(tmp_path: Path) -> None:
+def test_an_axis_with_the_same_offsets_keeps_the_other_one(tmp_path: Path) -> None:
     old = Holder(build_interface(2, 2, seed=0))
     new = Holder(build_interface(3, 2, seed=1))
     old_values = make_inputs(old.model, 2, 2)
     expected = forward(old.model, old_values)
 
-    _transfer(old, new, tmp_path, input_times=["a", "k", "k"])
+    _transfer(old, new, tmp_path)
 
     torch.testing.assert_close(forward(new.model, _add_oldest(old_values))[MAIN], expected[MAIN])
+
+
+def test_the_steps_are_matched_by_time_and_not_by_position(tmp_path: Path) -> None:
+    # the old model predicts +6h, the new one +3h and +6h: the kept step is the second new one
+    old = Holder(build_interface(2, 1, features=ALL_FEATURES, seed=0))
+    new = Holder(build_interface(2, 2, features=ALL_FEATURES, seed=1), input_offsets=[-6, 0], output_offsets=[3, 6])
+    old_values = make_inputs(old.model, 2, 1)
+    expected = forward(old.model, old_values)
+
+    _transfer(old, new, tmp_path)
+
+    # the added +3h step comes first: its target forcing is prepended
+    generator = torch.Generator().manual_seed(11)
+    values = {
+        dataset: (steps, torch.cat([torch.randn(1, *forcing.shape[1:], generator=generator), forcing]))
+        for dataset, (steps, forcing) in old_values.items()
+    }
+    result = forward(new.model, values)
+    torch.testing.assert_close(result[MAIN][:, 1:], expected[MAIN])
 
 
 def test_every_other_weight_is_the_checkpoints(tmp_path: Path) -> None:
     old = Holder(build_interface(2, 1, seed=0))
     new = Holder(build_interface(3, 2, seed=1))
 
-    context = _transfer(old, new, tmp_path, input_times=["a", "k", "k"], output_times=["k", "a"])
+    context = _transfer(old, new, tmp_path)
 
     (entry,) = context.metadata["modifiers_applied"]
     rebuilt = set(entry["layers"])
@@ -507,7 +558,7 @@ def test_the_other_init_modes_give_a_finite_model_of_the_new_shape(init: str, tm
     new = Holder(build_interface(3, 2, seed=1))
     old_values = make_inputs(old.model, 2, 1)
 
-    _transfer(old, new, tmp_path, input_times=["a", "k", "k"], output_times=["k", "a"], init=init)
+    _transfer(old, new, tmp_path, init=init)
 
     result = forward(new.model, _add_later_output(_add_oldest(old_values)))
     assert result[MAIN].shape[1] == 2
@@ -534,7 +585,7 @@ def test_datasets_sharing_an_encoder_are_transferred_together(
     old_values = make_inputs(old.model, 2, 1)
     expected = forward(old.model, old_values)
 
-    _transfer(old, new, tmp_path, input_times=["a", "k", "k"], output_times=["k", "a"])
+    _transfer(old, new, tmp_path)
 
     result = forward(new.model, _add_later_output(_add_oldest(old_values)))
     for dataset in datasets:
@@ -571,7 +622,7 @@ def test_the_pipeline_built_from_a_config_transfers_and_then_freezes(tmp_path: P
     cfg = _pipeline_config(
         path,
         [
-            {"_target_": _TEMPORAL, "input_times": ["add", "keep", "keep"], "init": "zero"},
+            {"_target_": _TEMPORAL, "init": "zero"},
             {"_target_": _FREEZING, "submodules_to_freeze": ["model.model.processor"]},
         ],
     )
@@ -592,7 +643,7 @@ def test_the_pipeline_built_from_a_config_transfers_and_then_freezes(tmp_path: P
 
 
 def test_the_catalog_name_builds_the_modifier() -> None:
-    cfg = OmegaConf.create({"training": {"checkpoint": {"modifiers": [{"_target_": _TEMPORAL, "input_times": ["k"]}]}}})
+    cfg = OmegaConf.create({"training": {"checkpoint": {"modifiers": [{"_target_": _TEMPORAL}]}}})
     (stage,) = build_checkpoint_pipeline(cfg).stages
     assert isinstance(stage, TemporalModifier)
 
@@ -606,7 +657,7 @@ def test_a_model_with_gnn_mappers_is_refused_and_left_untouched(tmp_path: Path) 
     before = {key: value.clone() for key, value in new.state_dict().items()}
 
     with pytest.raises(CheckpointConfigError, match="not a linear layer"):
-        _transfer(old, new, tmp_path, input_times=["a", "k", "k"])
+        _transfer(old, new, tmp_path)
 
     # the loader ran before the refusal: only the weights of the right shape were loaded, the rest is unchanged
     after = new.state_dict()
@@ -617,19 +668,19 @@ def test_a_model_with_gnn_mappers_is_refused_and_left_untouched(tmp_path: Path) 
     )
 
 
-def test_a_wrong_token_plan_is_refused_by_the_checkpoint_shapes(tmp_path: Path) -> None:
+def test_wrong_offsets_of_the_checkpoint_are_refused_by_its_shapes(tmp_path: Path) -> None:
     old = Holder(build_interface(2, 1, seed=0))
     new = Holder(build_interface(3, 1, seed=1))
-    # [k, k, k] says the checkpoint has three input steps
+    # three offsets say that the checkpoint has three input steps
     with pytest.raises(CheckpointError, match="plan implies"):
-        _transfer(old, new, tmp_path, input_times=["k", "k", "k"])
+        _transfer(old, new, tmp_path, old_input_offsets=["-12H", "-6H", "0H"], old_output_offsets=["6H"])
 
 
 def test_a_resume_has_no_checkpoint_data_and_is_refused(tmp_path: Path) -> None:
     old = Holder(build_interface(2, 1, seed=0))
     new = Holder(build_interface(3, 1, seed=1))
     path = _checkpoint(old, tmp_path / "old.ckpt")
-    cfg = _pipeline_config(path, [{"_target_": _TEMPORAL, "input_times": ["a", "k", "k"]}])
+    cfg = _pipeline_config(path, [{"_target_": _TEMPORAL}])
     cfg.training.checkpoint.loading = {"_target_": "anemoi.training.checkpoint.loading.strategies.WarmStartLoader"}
 
     with pytest.raises(CheckpointConfigError, match="no checkpoint data"):

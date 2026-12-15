@@ -14,6 +14,7 @@ embedding of the target features, output extractor) but no graph and no forward 
 to hand-built inputs. A real model is covered by the integration test.
 """
 
+import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -105,21 +106,70 @@ class AnemoiModelEncProcDec(nn.Module):
         return self.encoder_fusing_strategy[encoder] == "sequential"
 
 
-class LightningLike(nn.Module):
-    """``context.model``: the graph model sits at ``model.model``."""
+def _hours(*values: int) -> list[datetime.timedelta]:
+    return [datetime.timedelta(hours=v) for v in values]
 
-    def __init__(self, graph: nn.Module) -> None:
+
+def _forecaster_offsets(
+    n_in: int,
+    n_out: int,
+    timestep: int = 6,
+) -> tuple[list[datetime.timedelta], list[datetime.timedelta]]:
+    """The offsets of a ``Forecaster``: inputs ``..., -timestep, 0``, outputs ``timestep, 2 * timestep, ...``."""
+    return _hours(*(-timestep * (n_in - 1 - i) for i in range(n_in))), _hours(
+        *(timestep * (i + 1) for i in range(n_out)),
+    )
+
+
+class LightningLike(nn.Module):
+    """``context.model``: the graph model sits at ``model.model``, the task at ``model.task``."""
+
+    def __init__(self, graph: nn.Module, input_offsets: list, output_offsets: list, task_config: dict) -> None:
         super().__init__()
         self.model = nn.Module()
         self.model.model = graph
+        self.task = SimpleNamespace(
+            get_input_offsets=lambda: list(input_offsets),
+            get_output_offsets=lambda: list(output_offsets),
+        )
+        self.task_config = task_config
 
 
-def _build(n_in: int, n_out: int, **kwargs) -> LightningLike:
-    return LightningLike(AnemoiModelEncProcDec(n_in, n_out, **kwargs))
+def _build(
+    n_in: int,
+    n_out: int,
+    input_offsets: list | None = None,
+    output_offsets: list | None = None,
+    **kwargs,
+) -> LightningLike:
+    """A model with the offsets of a ``Forecaster`` (6H steps) unless others are given."""
+    if input_offsets is None and output_offsets is None:
+        input_offsets, output_offsets = _forecaster_offsets(n_in, n_out)
+        task_config = {
+            "_target_": "anemoi.training.tasks.Forecaster",
+            "multistep_input": n_in,
+            "multistep_output": n_out,
+            "timestep": "6H",
+        }
+    else:
+        task_config = {
+            "_target_": "anemoi.training.tasks.OffsetForecaster",
+            "input_offsets": [f"{o // datetime.timedelta(hours=1)}H" for o in input_offsets],
+            "output_offsets": [f"{o // datetime.timedelta(hours=1)}H" for o in output_offsets],
+        }
+    return LightningLike(AnemoiModelEncProcDec(n_in, n_out, **kwargs), input_offsets, output_offsets, task_config)
 
 
-def _context(new: nn.Module, old: nn.Module, **metadata) -> CheckpointContext:
-    return CheckpointContext(model=new, checkpoint_data={"state_dict": old.state_dict()}, metadata=dict(metadata))
+def _checkpoint(old: LightningLike, state: dict | None = None, config: dict | None = None) -> dict:
+    """Checkpoint data of ``old``: its weights and the task config that Lightning saved with it."""
+    return {
+        "state_dict": old.state_dict() if state is None else state,
+        "hyper_parameters": {"config": {"task": old.task_config} if config is None else config},
+    }
+
+
+def _context(new: nn.Module, old: LightningLike, **metadata) -> CheckpointContext:
+    return CheckpointContext(model=new, checkpoint_data=_checkpoint(old), metadata=dict(metadata))
 
 
 @pytest.fixture(autouse=True)
@@ -138,7 +188,7 @@ def test_sequential_encoder_zero_transfer_keeps_the_outputs_of_the_kept_steps() 
     old, new = _build(2, 1), _build(3, 2)
     context = _context(new, old)
 
-    TemporalModifier(input_times=["a", "k", "k"], output_times=["k", "a"]).process(context)
+    TemporalModifier().process(context)
 
     n = 7
     # encoder embedding: [steps (V_IN each) | coordinates and trainable]; the added step is the oldest
@@ -181,7 +231,7 @@ def test_mapper_embedding_encoders_follow_their_input_layout(strategy: str) -> N
     old = _build(2, 1, strategy=strategy, datasets=datasets)
     new = _build(3, 1, strategy=strategy, datasets=datasets)
 
-    TemporalModifier(input_times=["a", "k", "k"]).process(_context(new, old))
+    TemporalModifier().process(_context(new, old))
 
     n = 5
     # one block per dataset, in order: its steps, then its fixed rest (coordinates only on the first)
@@ -201,7 +251,7 @@ def test_mapper_embedding_encoders_follow_their_input_layout(strategy: str) -> N
 def test_dropping_an_input_step_matches_the_old_model_with_that_step_zeroed() -> None:
     old, new = _build(3, 1), _build(2, 1)
 
-    TemporalModifier(input_times=["d", "k", "k"]).process(_context(new, old))
+    TemporalModifier().process(_context(new, old))
 
     n = 5
     steps = torch.randn(n, 3 * V_IN)
@@ -217,7 +267,7 @@ def test_dropping_an_input_step_matches_the_old_model_with_that_step_zeroed() ->
 def test_an_axis_without_tokens_is_copied_unchanged() -> None:
     old, new = _build(2, 2), _build(3, 2)
 
-    TemporalModifier(input_times=["a", "k", "k"]).process(_context(new, old))
+    TemporalModifier().process(_context(new, old))
 
     old_extractor = _graph(old).decoder["dec"].node_data_extractor[1]
     new_extractor = _graph(new).decoder["dec"].node_data_extractor[1]
@@ -231,7 +281,7 @@ def test_the_biases_and_the_other_weights_are_not_touched() -> None:
     layer_norm = _graph(new).decoder["dec"].node_data_extractor[0].weight.detach().clone()
     mapper_weight = _graph(new).encoder["enc"].emb_nodes_src.weight.detach().clone()
 
-    TemporalModifier(input_times=["a", "k", "k"], output_times=["k", "a"]).process(context)
+    TemporalModifier().process(context)
 
     assert torch.equal(
         _graph(new).encoder_src_projection["enc"]["a"].bias,
@@ -247,7 +297,7 @@ def test_the_parameters_are_updated_in_place() -> None:
     parameter = _graph(new).decoder["dec"].emb_nodes_dst.weight
     parameter.requires_grad_(False)
 
-    TemporalModifier(input_times=["a", "k", "k"]).process(_context(new, old))
+    TemporalModifier().process(_context(new, old))
 
     assert _graph(new).decoder["dec"].emb_nodes_dst.weight is parameter
     assert not parameter.requires_grad
@@ -258,7 +308,7 @@ def test_encoded_data_feature_follows_the_encoder_input() -> None:
     old = _build(2, 1, strategy="none", features=features)
     new = _build(3, 1, strategy="none", features=features)
 
-    TemporalModifier(input_times=["a", "k", "k"]).process(_context(new, old))
+    TemporalModifier().process(_context(new, old))
 
     n = 4
     enc_steps, enc_fixed = torch.randn(n, 2 * V_IN), torch.randn(n, COORDS + TRAINABLE)
@@ -296,7 +346,7 @@ def test_a_latent_encoded_data_feature_is_not_time_dependent() -> None:
         width = steps * V_FORCE + V_FORCE * 1 + steps * V_PROG + COORDS + TRAINABLE + 3
         decoder.emb_nodes_dst = nn.Linear(width, HIDDEN)
 
-    TemporalModifier(input_times=["a", "k", "k"]).process(_context(new, old))
+    TemporalModifier().process(_context(new, old))
 
     # the last 3 columns (the latent) are copied as they are
     assert torch.equal(
@@ -318,7 +368,7 @@ def test_metadata_records_the_transfer_and_clears_the_recovered_skipped_params()
         transferred_params=[],
     )
 
-    TemporalModifier(input_times=["a", "k", "k"], output_times=["k", "a"], init="zero").process(context)
+    TemporalModifier(init="zero").process(context)
 
     assert context.metadata["skipped_params"] == {"model.model.other.weight": "Shape mismatch"}
     assert recovered in context.metadata["transferred_params"]
@@ -328,73 +378,198 @@ def test_metadata_records_the_transfer_and_clears_the_recovered_skipped_params()
     assert entry["datasets"] == ["a"]
     assert recovered.removesuffix(".weight") in entry["layers"]
     extractor = entry["layers"]["model.model.decoder.dec.node_data_extractor.1"]
-    assert extractor["output:a"] == {"tokens": ["keep", "add"], "old": 1, "new": 2, "kept": 1, "added": 1, "dropped": 0}
+    assert extractor["output:a"] == {
+        "old_offsets": ["6h"],
+        "new_offsets": ["6h", "12h"],
+        "kept": 1,
+        "added": 1,
+        "dropped": 0,
+    }
+    encoder = entry["layers"]["model.model.encoder_src_projection.enc.a"]
+    assert encoder["input:a"]["old_offsets"] == ["-6h", "0h"]
+    assert encoder["input:a"]["new_offsets"] == ["-12h", "-6h", "0h"]
 
 
 # --------------------------------------------------------------------------- refusals
 
 
-def test_without_tokens_the_stage_does_nothing() -> None:
-    new = _build(3, 1)
-    context = CheckpointContext(model=new)
-    before = {key: value.clone() for key, value in new.state_dict().items()}
+def test_the_same_offsets_copy_the_layers_and_still_check_the_shapes() -> None:
+    old, new = _build(2, 1), _build(2, 1)
+    TemporalModifier().process(_context(new, old))
+    assert torch.equal(_graph(new).decoder["dec"].emb_nodes_dst.weight, _graph(old).decoder["dec"].emb_nodes_dst.weight)
 
-    assert TemporalModifier().process(context) is context
+    # offsets that claim another number of steps than the checkpoint has are refused, not ignored
+    with pytest.raises(CheckpointValidationError, match="plan implies"):
+        TemporalModifier(old_input_offsets=["-12H", "-6H", "0H"]).process(_context(new, old))
 
-    assert "modifiers_applied" not in context.metadata
-    assert all(torch.equal(value, before[key]) for key, value in new.state_dict().items())
 
-
-def test_the_constructor_checks_tokens_and_init() -> None:
-    with pytest.raises(CheckpointConfigError, match="unknown token"):
-        TemporalModifier(input_times=["x"])
+def test_the_constructor_checks_the_offsets_and_init() -> None:
+    with pytest.raises(CheckpointConfigError, match="not a duration"):
+        TemporalModifier(old_input_offsets=["x"])
+    with pytest.raises(CheckpointConfigError, match="repeated"):
+        TemporalModifier(old_output_offsets=["6H", "6H"])
     with pytest.raises(CheckpointConfigError, match="init"):
-        TemporalModifier(input_times=["k"], init="ones")
+        TemporalModifier(init="ones")
 
 
-def test_tokens_must_match_the_steps_of_the_new_model() -> None:
+def test_the_task_must_have_the_steps_of_the_new_model() -> None:
     old, new = _build(2, 1), _build(3, 1)
-    with pytest.raises(CheckpointConfigError, match="leaves 2 input step"):
-        TemporalModifier(input_times=["k", "k"]).process(_context(new, old))
+    new.task.get_input_offsets = lambda: _hours(-6, 0)  # the task says two input steps, the model has three
+    with pytest.raises(CheckpointConfigError, match="2 input offset"):
+        TemporalModifier().process(_context(new, old))
 
 
-def test_a_checkpoint_that_does_not_fit_the_tokens_changes_nothing() -> None:
-    # the tokens say one output step before, the checkpoint has two: the decoder fails after the encoder fitted
+def test_a_checkpoint_that_does_not_fit_its_offsets_changes_nothing() -> None:
+    # the config of the checkpoint says one output step, its weights have two: the decoder fails after the encoder
     old, new = _build(2, 2), _build(3, 2)
+    wrong = {"task": {"multistep_input": 2, "multistep_output": 1, "timestep": "6H"}}
     before = {key: value.clone() for key, value in new.state_dict().items()}
+    context = CheckpointContext(model=new, checkpoint_data=_checkpoint(old, config=wrong))
 
     with pytest.raises(CheckpointValidationError, match="plan implies"):
-        TemporalModifier(input_times=["a", "k", "k"], output_times=["k", "a"]).process(_context(new, old))
+        TemporalModifier().process(context)
 
     assert all(torch.equal(value, before[key]) for key, value in new.state_dict().items())
+
+
+# --------------------------------------------------------------------------- the offsets
+
+
+def test_the_offsets_follow_the_time_not_the_position() -> None:
+    # the model that predicted +3h and +6h to the hourly one: the common steps are not in the same position
+    old = _build(1, 2, input_offsets=_hours(0), output_offsets=_hours(3, 6))
+    new = _build(1, 6, input_offsets=_hours(0), output_offsets=_hours(1, 2, 3, 4, 5, 6))
+
+    TemporalModifier().process(_context(new, old))
+
+    h = torch.randn(4, HIDDEN)
+    y_old = _graph(old).decoder["dec"].node_data_extractor[1](h).reshape(4, 2, V_OUT)
+    y_new = _graph(new).decoder["dec"].node_data_extractor[1](h).reshape(4, 6, V_OUT)
+    torch.testing.assert_close(y_new[:, 2], y_old[:, 0])  # +3h
+    torch.testing.assert_close(y_new[:, 5], y_old[:, 1])  # +6h
+    for added in (0, 1, 3, 4):
+        assert torch.count_nonzero(y_new[:, added]) == 0
+
+
+def test_nearest_starts_the_added_steps_from_the_nearest_old_step_in_time() -> None:
+    old = _build(1, 2, input_offsets=_hours(0), output_offsets=_hours(3, 6))
+    new = _build(1, 6, input_offsets=_hours(0), output_offsets=_hours(1, 2, 3, 4, 5, 6))
+
+    TemporalModifier(init="nearest").process(_context(new, old))
+
+    h = torch.randn(4, HIDDEN)
+    y_old = _graph(old).decoder["dec"].node_data_extractor[1](h).reshape(4, 2, V_OUT)
+    y_new = _graph(new).decoder["dec"].node_data_extractor[1](h).reshape(4, 6, V_OUT)
+    for slot, old_slot in enumerate([0, 0, 0, 0, 1, 1]):  # +4h is closer to +3h, +5h to +6h
+        torch.testing.assert_close(y_new[:, slot], y_old[:, old_slot])
+
+
+def test_a_forecaster_with_another_timestep_matches_the_common_offsets() -> None:
+    # 6H steps to 3H steps: the inputs share 0H only, the output +6H of the old model is the second new output
+    old = _build(2, 1)
+    new = _build(2, 2, input_offsets=_hours(-3, 0), output_offsets=_hours(3, 6))
+
+    TemporalModifier(init="nearest").process(_context(new, old))
+
+    h = torch.randn(4, HIDDEN)
+    y_old = _graph(old).decoder["dec"].node_data_extractor[1](h)
+    y_new = _graph(new).decoder["dec"].node_data_extractor[1](h).reshape(4, 2, V_OUT)
+    torch.testing.assert_close(y_new[:, 1], y_old)  # +6h
+    torch.testing.assert_close(y_new[:, 0], y_old)  # +3h: the nearest old step in time is +6h
+
+
+def test_nothing_in_common_needs_an_init_that_starts_from_the_old_steps() -> None:
+    old = _build(1, 1, input_offsets=_hours(0), output_offsets=_hours(6))
+    new = _build(1, 1, input_offsets=_hours(0), output_offsets=_hours(1))
+    with pytest.raises(CheckpointConfigError, match="none in common"):
+        TemporalModifier().process(_context(new, old))
+
+    TemporalModifier(init="nearest").process(_context(new, old))  # +1h starts from the old +6h step
+    assert torch.equal(
+        _graph(new).decoder["dec"].node_data_extractor[1].weight,
+        _graph(old).decoder["dec"].node_data_extractor[1].weight,
+    )
+
+
+def test_the_offsets_of_the_checkpoint_can_be_the_explicit_offsets_of_an_offset_forecaster() -> None:
+    old = _build(2, 1, input_offsets=_hours(-6, 0), output_offsets=_hours(6))
+    new = _build(3, 1)
+    assert old.task_config["_target_"].endswith("OffsetForecaster")
+    context = _context(new, old)
+
+    TemporalModifier().process(context)
+
+    assert context.metadata["modifiers_applied"][0]["layers"]
+    assert (
+        _graph(new).decoder["dec"].emb_nodes_dst.weight.shape[1]
+        > _graph(old).decoder["dec"].emb_nodes_dst.weight.shape[1]
+    )
+
+
+def test_the_offsets_of_an_older_checkpoint_come_from_its_training_config() -> None:
+    old, new = _build(2, 1), _build(3, 1)
+    legacy = {"training": {"multistep_input": 2}, "data": {"timestep": "6h"}}
+    context = CheckpointContext(model=new, checkpoint_data=_checkpoint(old, config=legacy))
+
+    TemporalModifier().process(context)
+
+    assert context.metadata["modifiers_applied"][0]["layers"]
+
+
+def test_the_offsets_of_the_checkpoint_can_be_given() -> None:
+    old, new = _build(2, 1), _build(3, 1)
+    context = CheckpointContext(model=new, checkpoint_data=_checkpoint(old, config={}))
+    with pytest.raises(CheckpointConfigError, match="old_input_offsets"):
+        TemporalModifier().process(context)
+
+    context = CheckpointContext(model=new, checkpoint_data=_checkpoint(old, config={}))
+    TemporalModifier(old_input_offsets=["-6H", "0H"], old_output_offsets=["6H"]).process(context)
+    assert context.metadata["modifiers_applied"][0]["old_input_offsets"] == ["-6H", "0H"]
+
+
+def test_one_given_axis_overrides_the_checkpoint_and_the_other_is_read() -> None:
+    old, new = _build(2, 1), _build(3, 1)
+    wrong = {"task": {"multistep_input": 5, "multistep_output": 1, "timestep": "6H"}}
+    context = CheckpointContext(model=new, checkpoint_data=_checkpoint(old, config=wrong))
+
+    TemporalModifier(old_input_offsets=["-6H", "0H"]).process(context)
+
+    assert context.metadata["modifiers_applied"][0]["layers"]
+
+
+def test_a_model_without_a_task_is_refused() -> None:
+    old, new = _build(2, 1), _build(3, 1)
+    del new.task
+    with pytest.raises(CheckpointConfigError, match="no task"):
+        TemporalModifier().process(_context(new, old))
 
 
 def test_a_missing_layer_is_an_error_when_strict_and_skipped_otherwise() -> None:
     old, new = _build(2, 1), _build(3, 1)
     state = {k: v for k, v in old.state_dict().items() if "emb_nodes_dst" not in k}
-    context = CheckpointContext(model=new, checkpoint_data={"state_dict": state})
+    context = CheckpointContext(model=new, checkpoint_data=_checkpoint(old, state))
     with pytest.raises(CheckpointValidationError, match="emb_nodes_dst"):
-        TemporalModifier(input_times=["a", "k", "k"]).process(context)
+        TemporalModifier().process(context)
 
     before = _graph(new).decoder["dec"].emb_nodes_dst.weight.detach().clone()
-    context = CheckpointContext(model=new, checkpoint_data={"state_dict": state})
-    TemporalModifier(input_times=["a", "k", "k"], strict=False).process(context)
+    context = CheckpointContext(model=new, checkpoint_data=_checkpoint(old, state))
+    TemporalModifier(strict=False).process(context)
     assert torch.equal(_graph(new).decoder["dec"].emb_nodes_dst.weight, before)
     assert "model.model.encoder_src_projection.enc.a" in context.metadata["modifiers_applied"][0]["layers"]
 
 
 def test_nothing_rebuilt_is_an_error_even_when_not_strict() -> None:
     new = _build(3, 1)
-    context = CheckpointContext(model=new, checkpoint_data={"state_dict": {"unrelated": torch.zeros(1)}})
+    context = CheckpointContext(model=new, checkpoint_data=_checkpoint(_build(2, 1), {"unrelated": torch.zeros(1)}))
     with pytest.raises(CheckpointConfigError, match="nothing was transferred"):
-        TemporalModifier(input_times=["a", "k", "k"], strict=False).process(context)
+        TemporalModifier(strict=False).process(context)
 
 
 def test_no_model_or_no_checkpoint_data_is_refused() -> None:
     with pytest.raises(CheckpointConfigError, match=r"context\.model is None"):
-        TemporalModifier(input_times=["k"]).process(CheckpointContext(checkpoint_data={}))
+        TemporalModifier().process(CheckpointContext(checkpoint_data={}))
     with pytest.raises(CheckpointConfigError, match="no checkpoint data"):
-        TemporalModifier(input_times=["k"]).process(CheckpointContext(model=_build(1, 1)))
+        TemporalModifier().process(CheckpointContext(model=_build(1, 1)))
 
 
 def test_unsupported_models_are_refused() -> None:
@@ -402,36 +577,37 @@ def test_unsupported_models_are_refused() -> None:
     # tabular datasets
     tabular = _build(3, 1, static=False)
     with pytest.raises(CheckpointConfigError, match="tabular"):
-        TemporalModifier(input_times=["a", "k", "k"]).process(_context(tabular, old))
+        TemporalModifier().process(_context(tabular, old))
     # another model class
     other = _build(3, 1)
     _graph(other).__class__ = type("AnemoiEnsModelEncProcDec", (AnemoiModelEncProcDec,), {})
     with pytest.raises(CheckpointConfigError, match="AnemoiEnsModelEncProcDec"):
-        TemporalModifier(input_times=["a", "k", "k"]).process(_context(other, old))
+        TemporalModifier().process(_context(other, old))
     # an MLP embedding
     mlp_old, mlp_new = (
         _build(2, 1, strategy="none", mlp_embedding=True),
         _build(3, 1, strategy="none", mlp_embedding=True),
     )
     with pytest.raises(CheckpointConfigError, match="not a linear layer"):
-        TemporalModifier(input_times=["a", "k", "k"]).process(_context(mlp_new, mlp_old))
+        TemporalModifier().process(_context(mlp_new, mlp_old))
     # no graph model
     with pytest.raises(CheckpointConfigError, match="no graph model"):
-        TemporalModifier(input_times=["a", "k", "k"]).process(_context(nn.Linear(2, 2), old))
+        TemporalModifier().process(_context(nn.Linear(2, 2), old))
 
 
 def test_a_shared_encoder_needs_all_its_datasets() -> None:
     old, new = _build(2, 1, datasets=("a", "b")), _build(3, 1, datasets=("a", "b"))
     with pytest.raises(CheckpointConfigError, match="shared with"):
-        TemporalModifier(input_times=["a", "k", "k"], datasets=["a"]).process(_context(new, old))
+        TemporalModifier(datasets=["a"]).process(_context(new, old))
     with pytest.raises(CheckpointConfigError, match="unknown datasets"):
-        TemporalModifier(input_times=["a", "k", "k"], datasets=["z"]).process(_context(new, old))
+        TemporalModifier(datasets=["z"]).process(_context(new, old))
 
-    TemporalModifier(input_times=["a", "k", "k"], datasets=["a", "b"]).process(_context(new, old))
+    TemporalModifier(datasets=["a", "b"]).process(_context(new, old))
 
 
 def test_a_model_given_as_the_graph_model_itself_is_accepted() -> None:
-    old, new = AnemoiModelEncProcDec(2, 1), AnemoiModelEncProcDec(3, 1)
-    context = CheckpointContext(model=new, checkpoint_data={"state_dict": old.state_dict()})
-    TemporalModifier(input_times=["a", "k", "k"]).process(context)
+    old, new = _build(2, 1), _build(3, 1)
+    new.model.model.task = new.task  # the graph model itself has no task; the stand-in gets it
+    context = CheckpointContext(model=new.model.model, checkpoint_data=_checkpoint(old, old.model.model.state_dict()))
+    TemporalModifier().process(context)
     assert "encoder_src_projection.enc.a" in context.metadata["modifiers_applied"][0]["layers"]

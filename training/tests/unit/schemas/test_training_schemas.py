@@ -7,13 +7,10 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
-from pydantic_core import PydanticCustomError
 
-from anemoi.training.schemas.base_schema import check_temporal_modifier_steps
 from anemoi.training.schemas.training import (
     BaseDDPStrategySchema,
     BaseTrainingSchema,
@@ -376,37 +373,32 @@ def _temporal_pipeline(**kwargs: object) -> CheckpointPipelineSchema:
     return CheckpointPipelineSchema(modifiers=[{"_target_": _TEMPORAL, **kwargs}])
 
 
-def test_temporal_modifier_schema_valid() -> None:
-    schema = TemporalModifierSchema(
-        _target_=_TEMPORAL,
-        input_times=["a", "keep", "K"],
-        output_times=["keep", "add"],
-        init="interpolate",
-    )
-    assert schema.steps() == (3, 2)
+def test_temporal_modifier_schema_valid_and_needs_no_options() -> None:
+    schema = TemporalModifierSchema(_target_=_TEMPORAL, init="interpolate", old_input_offsets=["-6H", "0H"])
+    assert schema.init == "interpolate"
+    assert schema.old_input_offsets == ["-6H", "0H"]
+    assert schema.old_output_offsets is None
     assert schema.strict is True
     assert schema.datasets is None
+
+    bare = TemporalModifierSchema(_target_=_TEMPORAL)
+    assert bare.init == "zero"
 
 
 @pytest.mark.parametrize("init", ["zero", "interpolate", "nearest", "random"])
 def test_temporal_modifier_schema_accepts_every_init_mode(init: str) -> None:
-    assert TemporalModifierSchema(_target_=_TEMPORAL, input_times=["a", "k"], init=init).init == init
-
-
-def test_temporal_modifier_schema_steps_count_the_kept_and_added_slots() -> None:
-    assert TemporalModifierSchema(_target_=_TEMPORAL, input_times=["d", "k", "k"]).steps() == (2, None)
-    assert TemporalModifierSchema(_target_=_TEMPORAL, output_times=["k", "a", "a"]).steps() == (None, 3)
+    assert TemporalModifierSchema(_target_=_TEMPORAL, init=init).init == init
 
 
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
-        ({}, "input_times or output_times"),
-        ({"input_times": ["x"]}, "unknown token"),
-        ({"input_times": ["a", "d"]}, "keeps no slot"),
-        ({"output_times": []}, "must not be empty"),
-        ({"input_times": ["k"], "init": "ones"}, "init"),
-        ({"input_times": ["k"], "step": 2}, "step"),
+        ({"old_input_offsets": ["x"]}, "not a duration"),
+        ({"old_input_offsets": ["-6H", "-6H"]}, "repeated"),
+        ({"old_output_offsets": []}, "must not be empty"),
+        ({"init": "ones"}, "init"),
+        ({"input_times": ["k"]}, "input_times"),
+        ({"step": 2}, "step"),
     ],
 )
 def test_temporal_modifier_in_the_pipeline_schema_is_type_checked(kwargs: dict, match: str) -> None:
@@ -418,37 +410,13 @@ def test_pipeline_schema_leaves_other_modifiers_and_short_target_alone() -> None
     schema = CheckpointPipelineSchema(
         modifiers=[
             {"_target_": "anemoi.training.checkpoint.modifiers.freezing.FreezingModifierStage", "anything": 1},
-            {"_target_": "anemoi.training.checkpoint.modifiers.TemporalModifier", "input_times": ["k", "a"]},
+            {"_target_": "anemoi.training.checkpoint.modifiers.TemporalModifier", "init": "nearest"},
         ],
     )
-    assert [m.steps() for m in schema.temporal_modifiers()] == [(2, None)]
-    with pytest.raises(ValidationError, match="unknown token"):
+    assert len(schema.modifiers) == 2
+    with pytest.raises(ValidationError, match="not a duration"):
         CheckpointPipelineSchema(
-            modifiers=[{"_target_": "anemoi.training.checkpoint.modifiers.TemporalModifier", "input_times": ["z"]}],
+            modifiers=[
+                {"_target_": "anemoi.training.checkpoint.modifiers.TemporalModifier", "old_output_offsets": ["z"]},
+            ],
         )
-
-
-@pytest.mark.parametrize(
-    "task",
-    [
-        SimpleNamespace(multistep_input=3, multistep_output=2),
-        SimpleNamespace(input_offsets=["-12H", "-6H", "0H"], output_offsets=["6H", "12H"]),
-        SimpleNamespace(),
-    ],
-    ids=["forecaster", "offset_forecaster", "task_without_steps"],
-)
-def test_temporal_modifier_steps_agree_with_the_task(task: SimpleNamespace) -> None:
-    pipeline = _temporal_pipeline(input_times=["a", "k", "k"], output_times=["k", "a"])
-    check_temporal_modifier_steps(pipeline, task)
-
-
-def test_temporal_modifier_steps_that_differ_from_the_task_are_rejected() -> None:
-    task = SimpleNamespace(multistep_input=2, multistep_output=2)
-    with pytest.raises(PydanticCustomError, match=r"leaves 3 input step.* the task has 2"):
-        check_temporal_modifier_steps(_temporal_pipeline(input_times=["a", "k", "k"]), task)
-    with pytest.raises(PydanticCustomError, match=r"leaves 3 output step.* the task has 2"):
-        check_temporal_modifier_steps(_temporal_pipeline(output_times=["k", "a", "a"]), task)
-    # an unchanged axis, no modifier and no checkpoint block are all fine
-    check_temporal_modifier_steps(_temporal_pipeline(input_times=["a", "k"]), task)
-    check_temporal_modifier_steps(CheckpointPipelineSchema(), task)
-    check_temporal_modifier_steps(None, task)
