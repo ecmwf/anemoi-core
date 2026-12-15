@@ -43,7 +43,7 @@ class SWAWeightAveraging(_PLWeightAveraging):
     """
 
     def __init__(
-        self,
+        self, *,
         use_buffers: bool = False,
         update_every_n_steps: int = 1,
         update_starting_at_step: int | None = None,
