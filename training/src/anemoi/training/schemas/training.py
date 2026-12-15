@@ -844,7 +844,10 @@ class TemporalModifierSchema(GenericSchema):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     init: Literal["zero", "interpolate", "nearest", "random"] = "zero"
-    "How the added steps start: zero, a mix of the two old steps around them, a copy of the nearest old step, or fresh."
+    (
+        "How new lead times (added rows of the output layer) start: zero, linear in time between the old ones "
+        "around them, a copy of the nearest one, or fresh (a control). Added input columns always start at zero."
+    )
     old_input_offsets: list[str] | None = Field(default=None, example=["-6H", "0H"])
     "Input offsets of the checkpoint, when it does not carry them (read from the checkpoint when null)."
     old_output_offsets: list[str] | None = Field(default=None, example=["6H"])

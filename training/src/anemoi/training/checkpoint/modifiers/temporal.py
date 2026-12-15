@@ -9,17 +9,24 @@
 
 """Transfer learning across a change of the time offsets of the input / output.
 
-The weights that depend on the number of time steps are linear layers whose input columns (or output rows)
-are laid out time-major: ``T`` consecutive groups of ``V`` per-step channels, the oldest step first
-(the input offsets are sorted ascending, so the newest step, offset 0, is last). A checkpoint trained with
-``T_old`` steps can start a model with ``T_new`` steps by moving the per-step groups of those layers.
+Some linear layers of the model have weights whose size depends on the number of time steps: their input
+columns (or output rows) are ``T`` groups of per-step channels, time-major, oldest step first. A checkpoint
+trained with other time offsets can start the new model by moving those groups. Which step goes where follows
+from the offsets (``input_offsets`` / ``output_offsets`` of the ``OffsetForecaster``; the ``Forecaster`` is
+the case of evenly spaced offsets): a step at an offset of both models is kept, a step only in the new model
+is added, a step only in the old model is dropped.
 
-Which step goes where follows from the time offsets of the two models, which a task defines
-(``input_offsets`` / ``output_offsets`` of the ``OffsetForecaster``; the ``Forecaster`` is the special case of
-evenly spaced offsets): a step at the same offset in both models is kept, a step only in the new model is added
-and a step only in the old model is dropped.
+How added steps start:
 
-The tensor core of that move knows nothing about the model:
+- added columns (new input steps of the encoder and decoder embeddings, target forcings of new lead times)
+  start at zero, so on the kept steps the new model gives the output of the old one;
+- added rows of the output layer (new lead times) start as set by ``init``: ``zero``, ``nearest`` (copy of
+  the old step nearest in time), ``interpolate`` (linear in time between the old steps around it, the
+  nearest one beyond the ends) or ``random`` (the fresh initialisation, a control). For the prognostic
+  outputs of a dataset with a residual connection the output layer predicts the change since t0, so
+  ``nearest`` and ``interpolate`` count t0 as an old step whose rows are zero.
+
+The tensor core knows nothing about the model:
 
 - :func:`plan_from_offsets` compares the old and the new offsets of an axis and gives a :class:`TemporalPlan`;
 - :func:`transplant_columns` rebuilds the weight of a layer whose input is a concatenation of blocks, some of
@@ -44,9 +51,8 @@ Layer (path from the graph model)         Columns / rows
 ``decoder.<dec>.node_data_extractor.1``   rows ``T_out x V_out``
 ========================================  ==========================================================
 
-Time is the slower index of each block and the oldest step comes first: the input offsets are sorted ascending.
-Everything else in the model is independent of the number of steps. Models with mappers that embed through an
-MLP (GNN), tabular datasets, and the ensemble, hierarchical and transport variants are refused.
+Models with mappers that embed through an MLP (GNN), tabular datasets, and the ensemble, hierarchical and
+transport variants are refused.
 """
 
 from __future__ import annotations
@@ -148,16 +154,11 @@ class ColumnBlock:
 
 def _as_timedelta(value: Any, name: str) -> datetime.timedelta:
     """A time offset given as a duration string (``"-6H"``) or as a ``timedelta``."""
-    if isinstance(value, datetime.timedelta):
-        return value
-    if isinstance(value, str):
-        try:
-            return frequency_to_timedelta(value)
-        except (ValueError, TypeError) as error:
-            msg = f"'{name}' has an offset {value!r} that is not a duration such as '6H' or '-1D'."
-            raise CheckpointConfigError(msg, config_path=_CONFIG_PATH) from error
-    msg = f"'{name}' has an offset {value!r} that is neither a duration string nor a timedelta."
-    raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
+    try:
+        return frequency_to_timedelta(value)
+    except (ValueError, TypeError, AssertionError) as error:
+        msg = f"'{name}' has an offset {value!r} that is not a duration such as '6H' or '-1D'."
+        raise CheckpointConfigError(msg, config_path=_CONFIG_PATH) from error
 
 
 def parse_offsets(offsets: Sequence[Any], name: str = "offsets") -> tuple[datetime.timedelta, ...]:
@@ -227,44 +228,49 @@ def _check_init(init: str) -> None:
         raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
 
 
-def _interpolation_sources(plan: TemporalPlan) -> list[tuple[int, int, float]]:
-    """For each new slot, the old slots to interpolate between and the weight of the second one.
+_T0 = datetime.timedelta(0)
 
-    A kept slot uses its own old slot. An added slot between two old slots mixes them linearly in time, whether
-    those are kept or dropped; an added slot before the first or after the last old slot copies the nearest one.
-    (``nearest`` takes the closer of the two, the older one when they are equally close.)
+
+def _row_mix(plan: TemporalPlan, init: InitMode, t0: bool = False) -> Tensor:
+    """Weights ``(n_new, n_old)``: new slot ``j`` is ``sum_i mix[j, i] * old slot i``.
+
+    A kept slot copies its old slot. An added slot is zero for ``zero`` and ``random``; for ``nearest`` and
+    ``interpolate`` it comes from the old slots around its offset in time (kept or dropped), the nearest one
+    beyond the ends. With ``t0`` the offset 0 is one of those points, with zero weights.
     """
-    sources: list[tuple[int, int, float]] = []
-    for offset, old in zip(plan.new_offsets, plan.new_to_old, strict=True):
+    mix = torch.zeros(plan.n_new, plan.n_old, dtype=torch.float64)
+    points: list[tuple[datetime.timedelta, int | None]] = [(o, i) for i, o in enumerate(plan.old_offsets)]
+    if t0 and _T0 not in plan.old_offsets:
+        points = sorted([*points, (_T0, None)], key=lambda point: point[0])
+    for j, (offset, old) in enumerate(zip(plan.new_offsets, plan.new_to_old, strict=True)):
         if old is not None:
-            sources.append((old, old, 0.0))
+            mix[j, old] = 1.0
             continue
-        left = max((k for k, o in enumerate(plan.old_offsets) if o < offset), default=None)
-        right = min((k for k, o in enumerate(plan.old_offsets) if o > offset), default=None)
-        if left is not None and right is not None:
-            span = plan.old_offsets[right] - plan.old_offsets[left]
-            sources.append((left, right, (offset - plan.old_offsets[left]) / span))
+        if init not in ("nearest", "interpolate") or (t0 and offset == _T0):
+            continue
+        before = [point for point in points if point[0] < offset]
+        after = [point for point in points if point[0] > offset]
+        if not after:
+            sources = [(before[-1][1], 1.0)]
+        elif not before:
+            sources = [(after[0][1], 1.0)]
         else:
-            nearest = left if left is not None else right
-            sources.append((nearest, nearest, 0.0))
-    return sources
+            (time_a, a), (time_b, b) = before[-1], after[0]
+            share_b = (offset - time_a) / (time_b - time_a)
+            if init == "interpolate":
+                sources = [(a, 1.0 - share_b), (b, share_b)]
+            else:  # nearest; the older one at a tie
+                sources = [(a, 1.0)] if share_b <= 0.5 else [(b, 1.0)]
+        for i, weight in sources:
+            if i is not None:  # t0 has zero weights
+                mix[j, i] += weight
+    return mix
 
 
-def _fill_slots(new: Tensor, old: Tensor, plan: TemporalPlan, init: InitMode) -> Tensor:
-    """Build the new slot-major tensor ``(n_new, ...)`` from the old one ``(n_old, ...)``.
-
-    ``new`` supplies the freshly initialised values that ``init="random"`` leaves in the added slots.
-    """
-    out = torch.zeros_like(new) if init != "random" else new.clone()
-    sources = _interpolation_sources(plan)
-    for i, (old_a, old_b, t) in enumerate(sources):
-        if plan.new_to_old[i] is not None:
-            out[i] = old[old_a]
-        elif init == "interpolate":
-            out[i] = (1.0 - t) * old[old_a] + t * old[old_b]
-        elif init == "nearest":
-            out[i] = old[old_a] if t <= 0.5 else old[old_b]
-    return out
+def _mix_slots(mix: Tensor, old: Tensor, like: Tensor) -> Tensor:
+    """``out[j] = sum_i mix[j, i] * old[i]``, in float64 on the CPU so that copies are exact."""
+    out = torch.einsum("no,o...->n...", mix, old.detach().to("cpu", torch.float64))
+    return out.to(device=like.device, dtype=like.dtype)
 
 
 def _as_old(old: Tensor, like: Tensor) -> Tensor:
@@ -304,31 +310,23 @@ def _check_column_shapes(old_weight: Tensor, new_weight: Tensor, old_width: int,
         raise CheckpointValidationError(msg, validation_errors=errors)
 
 
-def transplant_columns(
-    new_weight: Tensor,
-    old_weight: Tensor,
-    blocks: Sequence[ColumnBlock],
-    init: InitMode = "zero",
-) -> Tensor:
+def transplant_columns(new_weight: Tensor, old_weight: Tensor, blocks: Sequence[ColumnBlock]) -> Tensor:
     """Rebuild the weight of a linear layer whose input columns depend on the number of time steps.
 
     The columns of the layer are the concatenation of ``blocks``. A time-dependent block holds ``T`` groups of
-    ``width`` columns, time-major; it is rebuilt following its plan. A fixed block is copied.
+    ``width`` columns, time-major; kept groups are moved to their new place, dropped groups are left out and
+    added groups are zero, so that on the kept steps the new layer gives what the old one did. A fixed block is
+    copied.
 
     Parameters
     ----------
     new_weight : Tensor
-        Weight of the new layer, shape ``(out, in_new)``. It is not modified; its values stay in the added
-        slots when ``init`` is ``"random"``.
+        Weight of the new layer, shape ``(out, in_new)``. It is not modified; only its shape, device and dtype
+        are used.
     old_weight : Tensor
         Weight of the checkpoint layer, shape ``(out, in_old)``.
     blocks : Sequence[ColumnBlock]
         The column blocks, in order.
-    init : {"zero", "interpolate", "nearest", "random"}, default "zero"
-        Values of the added slots: zeros (the new input then has no effect on the output), a linear
-        interpolation in time of the neighbouring old slots (the nearest one at the ends), a copy of the nearest
-        old slot in time (the older one at a tie), or the fresh initialisation of ``new_weight``. With
-        ``interpolate`` and ``nearest`` all the time-dependent blocks are rescaled by ``T_old / T_new``.
 
     Returns
     -------
@@ -337,42 +335,62 @@ def transplant_columns(
 
     Raises
     ------
-    CheckpointConfigError
-        If ``init`` is unknown.
     CheckpointValidationError
         If the shapes of the weights do not match the blocks and plans (for example, when the old model
         was not trained with the number of slots the plan implies).
     """
-    _check_init(init)
-    rows = new_weight.shape[0]
-
     old_width, new_width = _column_widths(blocks)
     _check_column_shapes(old_weight, new_weight, old_width, new_width)
 
     old_weight = _as_old(old_weight, new_weight)
-    out = new_weight.detach().clone()
-    old_at = 0
-    new_at = 0
+    out = torch.zeros_like(new_weight, requires_grad=False)
+    old_at = new_at = 0
     for block in blocks:
-        plan = block.plan
-        if plan is None:
-            out[:, new_at : new_at + block.width] = old_weight[:, old_at : old_at + block.width]
-            old_at += block.width
-            new_at += block.width
+        width = block.width
+        if block.plan is None:
+            out[:, new_at : new_at + width] = old_weight[:, old_at : old_at + width]
+            old_at, new_at = old_at + width, new_at + width
             continue
-
-        old_end = old_at + block.width * plan.n_old
-        new_end = new_at + block.width * plan.n_new
-        # (rows, T * V) -> slot-major (T, rows, V)
-        old_slots = old_weight[:, old_at:old_end].reshape(rows, plan.n_old, block.width).transpose(0, 1)
-        new_slots = out[:, new_at:new_end].reshape(rows, plan.n_new, block.width).transpose(0, 1)
-        filled = _fill_slots(new_slots, old_slots, plan, init)
-        if init in ("interpolate", "nearest"):
-            filled = filled * (plan.n_old / plan.n_new)
-        out[:, new_at:new_end] = filled.transpose(0, 1).reshape(rows, plan.n_new * block.width)
-        old_at = old_end
-        new_at = new_end
+        for new_slot, old_slot in enumerate(block.plan.new_to_old):
+            if old_slot is not None:
+                out[:, new_at + new_slot * width : new_at + (new_slot + 1) * width] = old_weight[
+                    :,
+                    old_at + old_slot * width : old_at + (old_slot + 1) * width,
+                ]
+        old_at += width * block.plan.n_old
+        new_at += width * block.plan.n_new
     return out
+
+
+def _check_row_shapes(
+    new_weight: Tensor,
+    new_bias: Tensor | None,
+    old_weight: Tensor,
+    old_bias: Tensor | None,
+    plan: TemporalPlan,
+    channels: int,
+    t0_channels: Sequence[int],
+) -> None:
+    """Refuse weights, biases and ``t0_channels`` that do not fit the plan and ``channels``."""
+    errors = []
+    if new_weight.ndim != 2 or old_weight.ndim != 2:
+        errors.append(f"weights must be 2-dimensional, got {tuple(old_weight.shape)} and {tuple(new_weight.shape)}")
+    else:
+        if old_weight.shape[0] != plan.n_old * channels:
+            errors.append(f"old weight has {old_weight.shape[0]} output rows, the plan implies {plan.n_old * channels}")
+        if new_weight.shape[0] != plan.n_new * channels:
+            errors.append(f"new weight has {new_weight.shape[0]} output rows, the plan implies {plan.n_new * channels}")
+        if old_weight.shape[1] != new_weight.shape[1]:
+            errors.append(
+                f"old and new weights differ in input features: {old_weight.shape[1]} vs {new_weight.shape[1]}",
+            )
+    if (new_bias is None) != (old_bias is None):
+        errors.append("only one of the old and new layers has a bias")
+    if any(not 0 <= channel < channels for channel in t0_channels):
+        errors.append(f"t0_channels {list(t0_channels)} are not all in 0 .. {channels - 1}")
+    if errors:
+        msg = "The weights do not match the temporal plan."
+        raise CheckpointValidationError(msg, validation_errors=errors)
 
 
 def transplant_rows(
@@ -383,12 +401,13 @@ def transplant_rows(
     plan: TemporalPlan,
     channels: int,
     init: InitMode = "zero",
+    t0_channels: Sequence[int] = (),
 ) -> tuple[Tensor, Tensor | None]:
     """Rebuild the weight and bias of a linear layer whose output depends on the number of time steps.
 
     The output features of the layer are ``T`` groups of ``channels`` features, time-major, as the decoder
-    output is. Kept slots are copied, dropped slots are removed and added slots get ``init``. Unlike the
-    input columns, the output is not rescaled for ``interpolate`` and ``nearest``.
+    output is. Kept slots are copied, dropped slots are removed and added slots (new lead times) start as set
+    by ``init``.
 
     Parameters
     ----------
@@ -405,10 +424,12 @@ def transplant_rows(
     channels : int
         Number of output channels of one time step.
     init : {"zero", "interpolate", "nearest", "random"}, default "zero"
-        Values of the added slots: zero weights and bias (the added step starts at zero, before any
-        residual), a linear interpolation in time of the neighbouring old slots (the nearest one at the ends), a
-        copy of the nearest old slot in time (the older one at a tie), or the fresh initialisation of the new
-        layer.
+        Start of the added slots: zero, a linear interpolation in time of the old slots around it (the nearest
+        one beyond the ends), a copy of the nearest old slot in time (the older one at a tie), or the fresh
+        initialisation of the new layer.
+    t0_channels : Sequence[int], default ()
+        The channels that predict the change since t0. For these, ``nearest`` and ``interpolate`` count the
+        offset 0 as an old slot with zero weights and bias.
 
     Returns
     -------
@@ -420,33 +441,26 @@ def transplant_rows(
     CheckpointConfigError
         If ``init`` is unknown.
     CheckpointValidationError
-        If the shapes do not match the plan and ``channels``, or only one of the two layers has a bias.
+        If the shapes do not match the plan and ``channels``, only one of the two layers has a bias, or a
+        ``t0_channels`` entry is not a channel.
     """
     _check_init(init)
+    _check_row_shapes(new_weight, new_bias, old_weight, old_bias, plan, channels, t0_channels)
 
-    errors = []
-    if new_weight.ndim != 2 or old_weight.ndim != 2:
-        errors.append(f"weights must be 2-dimensional, got {tuple(old_weight.shape)} and {tuple(new_weight.shape)}")
-    else:
-        if old_weight.shape[0] != plan.n_old * channels:
-            errors.append(f"old weight has {old_weight.shape[0]} output rows, the plan implies {plan.n_old * channels}")
-        if new_weight.shape[0] != plan.n_new * channels:
-            errors.append(f"new weight has {new_weight.shape[0]} output rows, the plan implies {plan.n_new * channels}")
-        if old_weight.shape[1] != new_weight.shape[1]:
-            errors.append(
-                f"old and new weights differ in input features: {old_weight.shape[1]} vs {new_weight.shape[1]}",
-            )
-    if (new_bias is None) != (old_bias is None):
-        errors.append("only one of the old and new layers has a bias")
-    if errors:
-        msg = "The weights do not match the temporal plan."
-        raise CheckpointValidationError(msg, validation_errors=errors)
+    plain = _row_mix(plan, init)
+    with_t0 = _row_mix(plan, init, t0=True)
+    anchored = list(t0_channels)
+    added = [j for j, old in enumerate(plan.new_to_old) if old is None]
 
     def rebuild(new: Tensor, old: Tensor) -> Tensor:
-        old = _as_old(old, new)
         slots_new = new.detach().reshape(plan.n_new, channels, *new.shape[1:])
-        slots_old = old.reshape(plan.n_old, channels, *old.shape[1:])
-        return _fill_slots(slots_new, slots_old, plan, init).reshape(new.shape)
+        slots_old = _as_old(old, new).reshape(plan.n_old, channels, *old.shape[1:])
+        out = _mix_slots(plain, slots_old, like=slots_new)
+        if anchored:
+            out[:, anchored] = _mix_slots(with_t0, slots_old[:, anchored], like=slots_new)
+        if init == "random" and added:
+            out[added] = slots_new[added]
+        return out.reshape(new.shape)
 
     weight = rebuild(new_weight, old_weight)
     bias = rebuild(new_bias, old_bias) if new_bias is not None else None
@@ -468,6 +482,7 @@ class _Layer:
     blocks: tuple[ColumnBlock, ...] = ()
     plan: TemporalPlan | None = None
     channels: int = 0
+    t0_channels: tuple[int, ...] = ()
 
 
 def _unsupported(msg: str) -> CheckpointConfigError:
@@ -594,7 +609,6 @@ def _axis_plans(
     datasets: list[str],
     old: Mapping[str, Sequence[Any]],
     new: Mapping[str, Sequence[Any]],
-    init: str,
 ) -> dict[str, TemporalPlan]:
     """The plan of each time axis, ``input`` and ``output``, checked against the steps of the datasets.
 
@@ -611,13 +625,13 @@ def _axis_plans(
                     "'datasets' option."
                 )
                 raise _unsupported(msg)
-        if plan.kept == 0 and init == "zero":
-            msg = (
-                f"the {axis} offsets of the checkpoint {_strings(plan.old_offsets)} and of the new model "
-                f"{_strings(plan.new_offsets)} have none in common, so with init 'zero' every {axis} weight "
-                "would be zero. Use init 'nearest' or 'interpolate' to start from the nearest steps in time."
-            )
-            raise _unsupported(msg)
+    if plans["input"].kept == 0:
+        msg = (
+            f"the input offsets of the checkpoint {_strings(plans['input'].old_offsets)} and of the new model "
+            f"{_strings(plans['input'].new_offsets)} have none in common, so every input-step weight would start "
+            "at zero. Check the offsets of the checkpoint, or give them with 'old_input_offsets'."
+        )
+        raise _unsupported(msg)
     return plans
 
 
@@ -700,6 +714,28 @@ def _encoded_data_blocks(
     return _encoder_input_blocks(graph, encoder, plans, dataset)
 
 
+def _t0_channels(graph: nn.Module, decoder: str) -> tuple[int, ...]:
+    """The output channels of ``decoder`` that predict the change since t0.
+
+    Those are the prognostic outputs of a dataset whose residual connection adds the same t0 state to every
+    output step: every residual except a ``SkipConnection`` with ``step: matching``.
+    """
+    residual = getattr(graph, "residual", {})
+    found = set()
+    for dataset in graph.decoder2datasets[decoder]:
+        if dataset in residual and not getattr(residual[dataset], "pairs_output_steps", False):
+            found.add(tuple(int(i) for i in graph._internal_output_idx[dataset]))
+        else:
+            found.add(())
+    if len(found) > 1:
+        msg = (
+            f"the datasets of decoder '{decoder}' share one output layer but differ in their prognostic "
+            "outputs or residual connection."
+        )
+        raise _unsupported(msg)
+    return found.pop()
+
+
 def _decoder_layers(graph: nn.Module, decoder: str, plans: Mapping[str, TemporalPlan]) -> list[_Layer]:
     datasets = graph.decoder2datasets[decoder]
     lead = datasets[0]
@@ -715,6 +751,7 @@ def _decoder_layers(graph: nn.Module, decoder: str, plans: Mapping[str, Temporal
             "rows",
             plan=plans["output"],
             channels=graph.num_output_channels[lead],
+            t0_channels=_t0_channels(graph, decoder),
         ),
     ]
 
@@ -777,31 +814,19 @@ class _Rebuilt:
 class TemporalModifier(ModelModifier):
     """Transfer a checkpoint to a model with other time offsets of the input or output.
 
-    The layers that depend on the number of steps (see the module docstring) are rebuilt from the
-    checkpoint: the weights of a step at an offset the two models have in common are moved to their new
-    place, those of added steps are initialised by ``init`` and those of dropped steps are left out. Run it
-    after a loading stage that put the other weights in (``transfer_learning``), which leaves these layers at
-    their fresh initialisation because their shapes differ.
-
-    Nothing has to be listed: the offsets of the new model are those of the task of the training run
-    (``input_offsets`` / ``output_offsets`` of the ``OffsetForecaster``, or the evenly spaced offsets that a
-    ``Forecaster`` defines with ``multistep_input``, ``multistep_output`` and ``timestep``), and the offsets of
-    the checkpoint are read from the task config it carries. The number of steps of the checkpoint is also
-    checked against the shapes of its weights before any weight is changed.
+    Runs after a loading stage such as ``transfer_learning``, which leaves the layers that depend on the number
+    of steps at their fresh initialisation. The new offsets are those of the task of the run, the old ones are
+    read from the task config of the checkpoint; see the module docstring for what is rebuilt and how.
 
     Parameters
     ----------
     init : {"zero", "interpolate", "nearest", "random"}, default "zero"
-        How the added steps start. ``zero``: the added input steps have no effect and the added output steps
-        start at zero. ``interpolate``: a mix of the two old steps around it, linear in time (the nearest one
-        at the ends). ``nearest``: a copy of the old step nearest in time (the older one at a tie). Both rescale
-        the input weights by ``T_old / T_new``. ``random``: the fresh initialisation of the model. With ``zero``
-        the two models must have at least one offset in common.
+        How new lead times (added rows of the output layer) start. Added input columns always start at zero.
     old_input_offsets : list[str], optional
-        The input offsets of the checkpoint (for example ``["-6H", "0H"]``), for a checkpoint that does not
-        carry them.
+        The input offsets of the checkpoint (for example ``["-6H", "0H"]``). Overrides what is read from the
+        checkpoint, and is needed for a checkpoint that carries none.
     old_output_offsets : list[str], optional
-        The output offsets of the checkpoint (for example ``["6H"]``).
+        The output offsets of the checkpoint (for example ``["6H"]``); as ``old_input_offsets``.
     datasets : list[str], optional
         Only process these datasets (all by default). An encoder or decoder shared with another dataset is
         processed with all its datasets, so those must be listed too.
@@ -868,7 +893,7 @@ class TemporalModifier(ModelModifier):
         ------
         CheckpointConfigError
             If there is no model, task or checkpoint data on the context, the model is not supported, or the
-            offsets of the checkpoint are unknown or leave nothing to start from.
+            offsets of the checkpoint are unknown or have no input offset in common with the new model.
         CheckpointValidationError
             If the checkpoint shapes do not fit the offsets, or (``strict``) the checkpoint lacks a layer.
         """
@@ -897,7 +922,6 @@ class TemporalModifier(ModelModifier):
             datasets,
             {"input": old_input, "output": old_output},
             {"input": new_input, "output": new_output},
-            self.init,
         )
         LOGGER.info(
             "Temporal transfer: input offsets %s -> %s, output offsets %s -> %s (checkpoint offsets from %s, init %s)",
@@ -941,7 +965,7 @@ class TemporalModifier(ModelModifier):
             return None
 
         if layer.kind == "columns":
-            weight = transplant_columns(module.weight, old_weight, layer.blocks, self.init)
+            weight = transplant_columns(module.weight, old_weight, layer.blocks)
             bias = self._copy_bias(module, old_bias)
         else:
             weight, bias = transplant_rows(
@@ -952,7 +976,14 @@ class TemporalModifier(ModelModifier):
                 layer.plan,
                 layer.channels,
                 self.init,
+                layer.t0_channels,
             )
+            if layer.t0_channels:
+                LOGGER.info(
+                    "Temporal transfer: t0 point for %d prognostic output channels of %s",
+                    len(layer.t0_channels),
+                    key,
+                )
         return _Rebuilt(key, module, weight, bias)
 
     @staticmethod

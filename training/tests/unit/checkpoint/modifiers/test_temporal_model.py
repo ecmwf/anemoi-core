@@ -448,12 +448,11 @@ def test_an_added_input_step_leaves_the_forward_pass_unchanged(
     assert not [key for key in context.metadata["skipped_params"] if "emb_nodes_" in key or "projection" in key]
 
 
-def test_an_added_input_step_does_matter_to_the_model_when_not_zero(tmp_path: Path) -> None:
+def test_the_added_input_step_matters_to_a_fresh_model() -> None:
     """Guard of the tests above: a model that ignored the extra step would pass them for the wrong reason."""
     old = Holder(build_interface(2, 1, seed=0))
     new = Holder(build_interface(3, 1, seed=1))
     old_values = make_inputs(old.model, 2, 1)
-    _transfer(old, new, tmp_path, init="random")
 
     base = forward(new.model, _add_oldest(old_values, seed=7))
     other = forward(new.model, _add_oldest(old_values, seed=8))
@@ -511,6 +510,15 @@ def test_an_axis_with_the_same_offsets_keeps_the_other_one(tmp_path: Path) -> No
     torch.testing.assert_close(forward(new.model, _add_oldest(old_values))[MAIN], expected[MAIN])
 
 
+def _add_earlier_output(values: dict, seed: int = 11) -> dict:
+    """The target forcings of a model with one more, earlier output step (prepended), of any content."""
+    generator = torch.Generator().manual_seed(seed)
+    return {
+        dataset: (steps, torch.cat([torch.randn(1, *forcing.shape[1:], generator=generator), forcing]))
+        for dataset, (steps, forcing) in values.items()
+    }
+
+
 def test_the_steps_are_matched_by_time_and_not_by_position(tmp_path: Path) -> None:
     # the old model predicts +6h, the new one +3h and +6h: the kept step is the second new one
     old = Holder(build_interface(2, 1, features=ALL_FEATURES, seed=0))
@@ -520,14 +528,34 @@ def test_the_steps_are_matched_by_time_and_not_by_position(tmp_path: Path) -> No
 
     _transfer(old, new, tmp_path)
 
-    # the added +3h step comes first: its target forcing is prepended
-    generator = torch.Generator().manual_seed(11)
-    values = {
-        dataset: (steps, torch.cat([torch.randn(1, *forcing.shape[1:], generator=generator), forcing]))
-        for dataset, (steps, forcing) in old_values.items()
-    }
-    result = forward(new.model, values)
+    result = forward(new.model, _add_earlier_output(old_values))
     torch.testing.assert_close(result[MAIN][:, 1:], expected[MAIN])
+
+
+def test_new_lead_times_start_from_t0_for_prognostic_variables(tmp_path: Path) -> None:
+    old = Holder(build_interface(2, 1, features=ALL_FEATURES, seed=0))
+    offsets = {"input_offsets": [-6, 0], "output_offsets": [3, 6]}
+    zero_model = Holder(build_interface(2, 2, features=ALL_FEATURES, seed=1), **offsets)
+    interp_model = Holder(build_interface(2, 2, features=ALL_FEATURES, seed=1), **offsets)
+    values = _add_earlier_output(make_inputs(old.model, 2, 1))
+    expected = forward(old.model, {d: (steps, forcing[1:]) for d, (steps, forcing) in values.items()})[MAIN]
+
+    _transfer(old, zero_model, tmp_path, init="zero")
+    _transfer(old, interp_model, tmp_path, init="interpolate")
+
+    # zero rows: the +3h forecast is the residual alone, x(t0)
+    persistence = forward(zero_model.model, values)[MAIN][:, :1]
+    result = forward(interp_model.model, values)[MAIN]
+    names = _names(interp_model.model, MAIN, "output")
+    prognostic = [i for i, name in enumerate(names) if name not in DIAGNOSTIC]
+    diagnostic = [i for i, name in enumerate(names) if name in DIAGNOSTIC]
+
+    torch.testing.assert_close(result[:, 1:], expected)
+    torch.testing.assert_close(
+        result[:, :1][..., prognostic],
+        0.5 * (persistence[..., prognostic] + expected[..., prognostic]),
+    )
+    torch.testing.assert_close(result[:, :1][..., diagnostic], expected[..., diagnostic])
 
 
 def test_every_other_weight_is_the_checkpoints(tmp_path: Path) -> None:

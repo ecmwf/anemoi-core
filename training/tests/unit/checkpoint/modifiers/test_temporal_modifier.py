@@ -45,6 +45,7 @@ class AnemoiModelEncProcDec(nn.Module):
         features: tuple[str, ...] = FEATURES,
         static: bool = True,
         mlp_embedding: bool = False,
+        residual: bool = False,
     ) -> None:
         super().__init__()
         self.datasets = list(datasets)
@@ -96,6 +97,10 @@ class AnemoiModelEncProcDec(nn.Module):
         decoder.emb_nodes_dst = nn.Linear(sum(widths[n] for n in features), HIDDEN)
         decoder.node_data_extractor = nn.Sequential(nn.LayerNorm(HIDDEN), nn.Linear(HIDDEN, n_out * V_OUT))
         self.decoder = nn.ModuleDict({"dec": decoder})
+        if residual:
+            self.residual = nn.ModuleDict({d: nn.Identity() for d in datasets})
+        # the prognostic variables come first in the output
+        self._internal_output_idx = {d: list(range(V_PROG)) for d in datasets}
 
     def encoded_input_dim(self, dataset: str) -> int:
         if self.encoder_fusing_strategy["enc"] == "concat_channels":
@@ -476,17 +481,63 @@ def test_a_forecaster_with_another_timestep_matches_the_common_offsets() -> None
     torch.testing.assert_close(y_new[:, 0], y_old)  # +3h: the nearest old step in time is +6h
 
 
-def test_nothing_in_common_needs_an_init_that_starts_from_the_old_steps() -> None:
+def test_new_lead_times_with_nothing_in_common_are_allowed() -> None:
     old = _build(1, 1, input_offsets=_hours(0), output_offsets=_hours(6))
     new = _build(1, 1, input_offsets=_hours(0), output_offsets=_hours(1))
-    with pytest.raises(CheckpointConfigError, match="none in common"):
-        TemporalModifier().process(_context(new, old))
+    TemporalModifier().process(_context(new, old))  # zero rows: the residual alone
+    assert torch.count_nonzero(_graph(new).decoder["dec"].node_data_extractor[1].weight) == 0
 
+    new = _build(1, 1, input_offsets=_hours(0), output_offsets=_hours(1))
     TemporalModifier(init="nearest").process(_context(new, old))  # +1h starts from the old +6h step
     assert torch.equal(
         _graph(new).decoder["dec"].node_data_extractor[1].weight,
         _graph(old).decoder["dec"].node_data_extractor[1].weight,
     )
+
+
+def test_input_offsets_with_nothing_in_common_are_refused() -> None:
+    old = _build(1, 1, input_offsets=_hours(0), output_offsets=_hours(6))
+    new = _build(1, 1, input_offsets=_hours(-1), output_offsets=_hours(6))
+    with pytest.raises(CheckpointConfigError, match="none in common"):
+        TemporalModifier(old_input_offsets=["0H"], old_output_offsets=["6H"]).process(_context(new, old))
+
+
+def _extractor_rows(model: LightningLike, n_out: int) -> torch.Tensor:
+    weight = _graph(model).decoder["dec"].node_data_extractor[1].weight
+    return weight.detach().reshape(n_out, V_OUT, -1)
+
+
+def test_prognostic_outputs_with_a_residual_start_from_t0() -> None:
+    old = _build(1, 1, input_offsets=_hours(0), output_offsets=_hours(6), residual=True)
+    new = _build(1, 2, input_offsets=_hours(0), output_offsets=_hours(3, 6), residual=True)
+
+    TemporalModifier(init="interpolate").process(_context(new, old))
+
+    old_rows, new_rows = _extractor_rows(old, 1), _extractor_rows(new, 2)
+    torch.testing.assert_close(new_rows[1], old_rows[0])  # +6h, kept
+    torch.testing.assert_close(new_rows[0, :V_PROG], 0.5 * old_rows[0, :V_PROG])  # halfway from t0
+    torch.testing.assert_close(new_rows[0, V_PROG:], old_rows[0, V_PROG:])  # diagnostic: no t0 point
+
+
+def test_no_t0_point_without_a_residual_or_with_a_matching_one() -> None:
+    offsets = {"input_offsets": _hours(0), "output_offsets": _hours(6)}
+    for residual, matching in ((False, False), (True, True)):
+        old = _build(1, 1, **offsets, residual=residual)
+        new = _build(1, 2, input_offsets=_hours(0), output_offsets=_hours(3, 6), residual=residual)
+        if matching:
+            _graph(new).residual["a"].pairs_output_steps = True
+
+        TemporalModifier(init="interpolate").process(_context(new, old))
+
+        torch.testing.assert_close(_extractor_rows(new, 2)[0], _extractor_rows(old, 1)[0])
+
+
+def test_a_shared_decoder_with_different_prognostic_outputs_is_refused() -> None:
+    kwargs = {"datasets": ("a", "b"), "residual": True}
+    old, new = _build(2, 1, **kwargs), _build(3, 1, **kwargs)
+    _graph(new)._internal_output_idx["b"] = [0]
+    with pytest.raises(CheckpointConfigError, match="differ in their prognostic outputs"):
+        TemporalModifier().process(_context(new, old))
 
 
 def test_the_offsets_of_the_checkpoint_can_be_the_explicit_offsets_of_an_offset_forecaster() -> None:
