@@ -31,7 +31,7 @@ class EMAWeightAveraging(_PLEMAWeightAveraging):
     This works with integer buffers too.
     """
 
-    def __init__(self, use_buffers: bool = False, **kwargs: Any) -> None:
+    def __init__(self, *, use_buffers: bool = False, **kwargs: Any) -> None:
         super().__init__(use_buffers=use_buffers, **kwargs)
 
 
