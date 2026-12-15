@@ -13,7 +13,6 @@ from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 
 import numpy as np
-from omegaconf import ListConfig
 from rich.console import Console
 from rich.tree import Tree
 from torch.utils.data import ConcatDataset, Dataset, Sampler
@@ -453,18 +452,24 @@ class MultiDomainBatchSampler(Sampler[list[int]]):
         return self
 
 
-class GroupedDatasetLoadingPolicy(MultiDomainLoadingPolicy):
+class GroupedMultiDomainLoadingPolicy(MultiDomainLoadingPolicy):
     """Multi-domain loading where each sample combines one dataset from every group.
 
     ``dataset_groups`` lists groups of interchangeable datasets, e.g. ``[[era5, cerra], [land]]``
-    feeds either era5 or cerra to one encoder and always land to another. Every combination that
+    feeds either era5 or cerra to one sample and always land to another. Every combination that
     takes one dataset per group becomes a synchronized dataset (here ``(era5, land)`` and
     ``(cerra, land)``), and batches are drawn from one combination at a time as in
     :class:`MultiDomainLoadingPolicy`.
     """
 
-    def __init__(self, dataset_groups: ListConfig, combination: str = "product") -> None:
-        self.dataset_groups = [list(group) for group in dataset_groups]
+    def __init__(self, dataset_groups: Sequence[Sequence[str] | str], combination: str = "product") -> None:
+        if isinstance(dataset_groups, Sequence):
+            self.dataset_groups = [list(group) for group in dataset_groups]
+        elif isinstance(dataset_groups, str):
+            self.dataset_groups = [[dataset_groups]]
+        else:
+            msg = f"dataset_groups must be a sequence of sequences or a string, got {type(dataset_groups)}."
+            raise TypeError(msg)
         if not all(self.dataset_groups):
             msg = f"dataset_groups must not contain an empty group, got {self.dataset_groups}."
             raise ValueError(msg)
@@ -515,6 +520,9 @@ class GroupedDatasetLoadingPolicy(MultiDomainLoadingPolicy):
                 for combination in self.combinations
             ],
         )
+
+    def co_loaded_datasets(self, _: Sequence[str]) -> list[frozenset[str]]:
+        return [frozenset(c) for c in self.combinations]
 
     def check_dataset_compatibility(self, dataset: MultiDomainDataset, **options: object) -> None:
         # Datasets of one group feed the same encoder, so they must share their variable order.

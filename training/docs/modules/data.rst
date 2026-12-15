@@ -154,11 +154,11 @@ With the current distributed strategy, domain-specific trainable node and edge
 features must be disabled because the active domain, and therefore the active
 graph-specific parameters, changes between batches.
 
-Combining Multi-Domain and Multi-Dataset
+Grouped Multi-Domain
 ----------------------------------------
 
-The multi-domain and multi-dataset features can be combined.
-The ``GroupedDatasetLoadingPolicy`` builds one ``MultiDomainDataset`` per
+More configurability may be needed for more complex multi-domain scenarios.
+The ``GroupedMultiDomainLoadingPolicy`` builds one ``MultiDataset`` per
 combination of datasets, so each ``MultiDataset`` can contain multiple datasets.
 This policy takes as input ``dataset_groups``, a list of lists grouping datasets
 from which samples are drawn combining one dataset from every group.
@@ -167,7 +167,7 @@ Select it in the dataloader configuration::
 
    dataloader:
      loading_policy:
-       _target_: anemoi.training.data.loading.GroupedDatasetLoadingPolicy
+       _target_: anemoi.training.data.loading.GroupedMultiDomainLoadingPolicy
        dataset_groups:
          - [data, data_2]
          - [data_3]
@@ -183,7 +183,7 @@ number of datasets. For example, with::
 
    dataloader:
      loading_policy:
-       _target_: anemoi.training.data.loading.GroupedDatasetLoadingPolicy
+       _target_: anemoi.training.data.loading.GroupedMultiDomainLoadingPolicy
        dataset_groups:
          - [data, data_2]
          - [data_3, data_4]
