@@ -11,7 +11,7 @@ import logging
 import math
 
 import pytest
-from omegaconf import OmegaConf, DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from anemoi.training.optimizers.lr_scaling import (
     AutoLRScaling,
