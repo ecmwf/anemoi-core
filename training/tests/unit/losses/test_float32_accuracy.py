@@ -16,9 +16,9 @@ import torch
 
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import GriddedSource
-from anemoi.training.losses.spectral import PowerSpectrumLoss, SpectralCRPSLoss
 from anemoi.models.layers.spectral_helpers import InverseSphericalHarmonicTransform
 from anemoi.models.layers.spectral_transforms import octahedral_lons_per_lat
+from anemoi.training.losses.spectral import PowerSpectrumLoss, SpectralCRPSLoss
 
 NLAT = 24
 TRUNCATION = 11
