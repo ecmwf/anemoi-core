@@ -1,0 +1,28 @@
+# Modifier stages — a list applied in order after a loading strategy, composed
+# under training.checkpoint.modifiers. The temporal modifier moves the
+# time-dependent weights of the checkpoint (encoder and decoder embeddings of
+# the input steps, the output layer) across a change of multistep_input /
+# multistep_output, which a plain loader leaves at random initialisation
+# because the shapes differ. Chain it after `loading=transfer_learning`.
+#
+# Tokens list, oldest step first, what happens to each step: keep (k) takes the
+# next old step over, drop (d) skips it, add (a) inserts a new step. Examples:
+#   2 -> 3 input steps, a new oldest one:   input_times: [add, keep, keep]  (or [a, k, k])
+#   1 -> 2 output steps, a new later one:   output_times: [keep, add]
+#   3 -> 2 input steps, dropping the oldest: input_times: [drop, keep, keep]
+# The number of tokens that keep or add must equal the multistep of the new
+# model (task.multistep_input / multistep_output); the old one follows from the
+# tokens and is checked against the checkpoint. An axis left null is unchanged;
+# with both null the stage does nothing (the config schema rejects that).
+# The variables per step must not change (see training.allow_variable_subset).
+#
+# One config group entry selects one file, so to combine this with the freezing
+# modifier write both stages in the list directly (this one first or last).
+# Set the tokens with e.g.
+#   training.checkpoint.modifiers.0.input_times=[a,k,k]
+- _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
+  input_times: null             # e.g. [add, keep, keep]
+  output_times: null            # e.g. [keep, add]
+  init: zero                    # added steps: zero | interpolate | random
+  datasets: null                # only these datasets (an encoder/decoder is processed with all its datasets)
+  strict: true                  # raise if the checkpoint lacks a layer

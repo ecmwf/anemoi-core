@@ -334,9 +334,18 @@ def test_metadata_records_the_transfer_and_clears_the_recovered_skipped_params()
 # --------------------------------------------------------------------------- refusals
 
 
-def test_the_constructor_needs_tokens_and_a_known_init() -> None:
-    with pytest.raises(CheckpointConfigError, match="input_times"):
-        TemporalModifier()
+def test_without_tokens_the_stage_does_nothing() -> None:
+    new = _build(3, 1)
+    context = CheckpointContext(model=new)
+    before = {key: value.clone() for key, value in new.state_dict().items()}
+
+    assert TemporalModifier().process(context) is context
+
+    assert "modifiers_applied" not in context.metadata
+    assert all(torch.equal(value, before[key]) for key, value in new.state_dict().items())
+
+
+def test_the_constructor_checks_tokens_and_init() -> None:
     with pytest.raises(CheckpointConfigError, match="unknown token"):
         TemporalModifier(input_times=["x"])
     with pytest.raises(CheckpointConfigError, match="init"):

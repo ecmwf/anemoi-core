@@ -676,7 +676,8 @@ class TemporalModifier(ModelModifier):
     input_times : list[str], optional
         Tokens of the input time steps.
     output_times : list[str], optional
-        Tokens of the output time steps.
+        Tokens of the output time steps. With neither axis given the stage does nothing (like an empty
+        freezing list); the config schema rejects that.
     init : {"zero", "interpolate", "random"}, default "zero"
         How the added steps start. ``zero``: the added input steps have no effect and the added output steps
         start at zero. ``interpolate``: a mix of the neighbouring kept steps (the nearest one at the ends), with
@@ -699,8 +700,7 @@ class TemporalModifier(ModelModifier):
     ) -> None:
         _check_init(init)
         if input_times is None and output_times is None:
-            msg = "TemporalModifier needs 'input_times' or 'output_times'; with neither it would change nothing."
-            raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
+            LOGGER.warning("TemporalModifier has neither input_times nor output_times: it will change nothing")
         for name, tokens in (("input_times", input_times), ("output_times", output_times)):
             if tokens is not None:
                 parse_tokens(tokens, name=name)
@@ -733,6 +733,10 @@ class TemporalModifier(ModelModifier):
         """
         from anemoi.training.checkpoint.formats import extract_state_dict
         from anemoi.training.checkpoint.loading.base import LoadingStrategy
+
+        if self.input_times is None and self.output_times is None:
+            LOGGER.info("No time steps specified for the temporal transfer")
+            return context
 
         LoadingStrategy._abort_if_source_deferred(context)
         if context.model is None:
