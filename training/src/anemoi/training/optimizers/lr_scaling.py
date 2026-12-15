@@ -26,6 +26,31 @@ class ConstantLRScaling(LRScaling):
     def __call__(self, lr: float, num_replicas: int, optimizer_name: str) -> float:
         return lr
 
+class AutoLRScaling(LRScaling):
+    """Pick a scaling rule based on the optimizer class name."""
+
+    _SQRT_OPTIMIZERS = {"Adam", "AdamW", "AdEMAMix"}   # Adam-family
+    _LINEAR_OPTIMIZERS = {"SGD"}                        # momentum SGD
+
+    def __call__(self, lr: float, num_replicas: int, optimizer_name: str) -> float:
+        name = optimizer_name.rsplit(".", 1)[-1]
+        if name in self._SQRT_OPTIMIZERS:
+            rule, factor = "sqrt", math.sqrt(num_replicas)
+        elif name in self._LINEAR_OPTIMIZERS:
+            rule, factor = "linear", float(num_replicas)
+        else:
+            rule, factor = "linear (fallback)", float(num_replicas)
+            LOGGER.warning(
+                "AutoLRScaling: no known scaling rule for optimizer %r; "
+                "falling back to linear scaling.", optimizer_name,
+            )
+        LOGGER.info(
+            "AutoLRScaling selected %r scaling for optimizer %r "
+            "(lr=%e, num_replicas=%d -> effective_lr=%e)",
+            rule, optimizer_name, lr, num_replicas, lr * factor,
+        )
+        return lr * factor
+
 def _optimizer_target_name(config) -> str:
     opt = config.training.optimization.optimizer
     if opt._target_.endswith("ZeroRedundancyOptimizer") and "optimizer_class" in opt:
