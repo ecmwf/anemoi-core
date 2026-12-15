@@ -159,8 +159,8 @@ rows), one group per step. Kept steps are copied, dropped steps are left out,
 added steps get ``init``. The biases of the embeddings do not depend on the
 steps and are copied.
 
-.. figure:: images/temporal-modifier/temporal-tokens.png
-   :alt: How kept, added and dropped steps move the column and row groups of a weight matrix.
+.. figure:: images/temporal-modifier/temporal-offsets.png
+   :alt: How steps matched by time offset move the column and row groups of a weight matrix.
    :width: 100%
 
    The same colour is the same weights. Produced with the real functions of the modifier.
