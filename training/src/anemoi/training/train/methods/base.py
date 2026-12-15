@@ -19,6 +19,7 @@ import pytorch_lightning as pl
 import torch
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
+from pytorch_lightning.trainer.states import TrainerFn
 from timm.scheduler.scheduler import Scheduler as TimmScheduler
 
 from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
@@ -489,7 +490,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
     def _warn_if_averaged_weights_are_dropped(self, checkpoint: dict[str, Any]) -> None:
         """Warn when a weight-averaged checkpoint is resumed without a weight-averaging callback."""
         trainer = getattr(self, "_trainer", None)
-        if "averaging_state" not in checkpoint or trainer is None:
+        if "averaging_state" not in checkpoint or trainer is None or trainer.state.fn != TrainerFn.FITTING:
             return
         if any(isinstance(callback, pl.callbacks.WeightAveraging) for callback in trainer.callbacks):
             return

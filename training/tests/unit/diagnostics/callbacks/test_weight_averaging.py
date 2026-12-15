@@ -9,6 +9,8 @@
 
 """Unit tests for weight averaging callback functionality."""
 
+from types import SimpleNamespace
+
 import omegaconf
 import pytest
 import pytorch_lightning as pl
@@ -19,6 +21,7 @@ from anemoi.training.diagnostics.callbacks import _get_weight_averaging_callback
 from anemoi.training.diagnostics.callbacks.weight_averaging import (
     EMAWeightAveraging,
     SWAWeightAveraging,
+    averaged_weights,
 )
 
 default_config = """
@@ -90,3 +93,38 @@ def test_should_update_respects_step_schedule(callback_class: type) -> None:
     assert not callback.should_update(step_idx=101)
     assert callback.should_update(step_idx=100)
     assert callback.should_update(step_idx=105)
+
+
+@pytest.mark.parametrize("callback_class", [EMAWeightAveraging, SWAWeightAveraging])
+def test_validation_uses_training_weights_before_first_update(callback_class: type) -> None:
+    model = _ModelWithIntegerBuffer()
+    callback = callback_class()
+    callback.setup(None, model, "fit")
+    model.weight.data.fill_(2.0)
+
+    callback.on_validation_epoch_start(None, model)
+    assert model.weight.item() == 2.0
+    callback.on_validation_epoch_end(None, model)
+
+    callback._average_model.update_parameters(model)
+    model.weight.data.fill_(3.0)
+    callback.on_validation_epoch_start(None, model)
+    assert model.weight.item() == 2.0
+    callback.on_validation_epoch_end(None, model)
+    assert model.weight.item() == 3.0
+
+
+def test_averaged_weights_does_not_swap_after_lightning_finalized_the_weights() -> None:
+    model = _ModelWithIntegerBuffer()
+    callback = EMAWeightAveraging()
+    callback.setup(None, model, "fit")
+    callback._average_model.update_parameters(model)
+    model.weight.data.fill_(2.0)
+    trainer = SimpleNamespace(callbacks=[callback], lightning_module=model)
+
+    with averaged_weights(trainer):
+        assert model.weight.item() == 1.0
+
+    callback._weights_finalized = True
+    with averaged_weights(trainer):
+        assert model.weight.item() == 2.0

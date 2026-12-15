@@ -1,1 +1,2 @@
 _target_: anemoi.training.diagnostics.callbacks.weight_averaging.SWAWeightAveraging
+update_starting_at_step: ???

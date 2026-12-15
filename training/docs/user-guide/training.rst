@@ -947,6 +947,8 @@ Validation uses the averaged weights, which are also saved in inference
 checkpoints. A Lightning checkpoint saves the average in ``state_dict``
 and the training weights in ``current_model_state``. On resume, Lightning
 restores the training weights and continues updating the saved average.
+Warm start and transfer learning read ``state_dict``, so they start from
+the averaged weights.
 
 The supported methods are:
 
@@ -966,14 +968,17 @@ The supported methods are:
 
 -  **Stochastic Weight Averaging (SWA)**: Averages weights from multiple
       points along the training trajectory, typically resulting in wider
-      optima and improved generalization.
+      optima and improved generalization. Every update has equal weight,
+      so the mean includes the weights of all steps from
+      ``update_starting_at_step`` on. The ``swa`` config therefore
+      requires this option. The learning rate schedule is not changed.
 
       .. code:: yaml
 
          weight_averaging:
             _target_: anemoi.training.diagnostics.callbacks.weight_averaging.SWAWeightAveraging
             update_every_n_steps: 1
-            update_starting_at_step: null
+            update_starting_at_step: 100000
             update_starting_at_epoch: null
 
 

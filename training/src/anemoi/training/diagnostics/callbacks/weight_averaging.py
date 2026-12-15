@@ -24,7 +24,28 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 
-class EMAWeightAveraging(_PLEMAWeightAveraging):
+def _average_is_ready(callback: _PLWeightAveraging) -> bool:
+    """Whether the average has had an update and Lightning has not yet moved it into the model when training ended."""
+    return (
+        callback._average_model is not None
+        and callback._average_model.n_averaged > 0
+        and not getattr(callback, "_weights_finalized", False)
+    )
+
+
+class _ValidateOnAverageOnceReady:
+    """Validate on the training weights until the first averaging update, as Lightning does after 2.6."""
+
+    def on_validation_epoch_start(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
+        if _average_is_ready(self):
+            super().on_validation_epoch_start(trainer, pl_module)
+
+    def on_validation_epoch_end(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
+        if _average_is_ready(self):
+            super().on_validation_epoch_end(trainer, pl_module)
+
+
+class EMAWeightAveraging(_ValidateOnAverageOnceReady, _PLEMAWeightAveraging):
     """Maintain an exponential moving average of the model weights.
 
     With the default ``use_buffers=False``, each update copies buffers from the live model.
@@ -35,7 +56,7 @@ class EMAWeightAveraging(_PLEMAWeightAveraging):
         super().__init__(use_buffers=use_buffers, **kwargs)
 
 
-class SWAWeightAveraging(_PLWeightAveraging):
+class SWAWeightAveraging(_ValidateOnAverageOnceReady, _PLWeightAveraging):
     """Keep a running mean of the model weights, giving each update equal weight.
 
     Use the same update schedule as :class:`EMAWeightAveraging`. By default, each update
@@ -62,13 +83,9 @@ class SWAWeightAveraging(_PLWeightAveraging):
 
 @contextmanager
 def averaged_weights(trainer: "pl.Trainer") -> Iterator[None]:
-    """Temporarily swap the averaged weights into the model; does nothing before the first averaging update."""
+    """Temporarily swap the averaged weights into the model; does nothing while the average is not ready."""
     callback = next(
-        (
-            cb
-            for cb in trainer.callbacks
-            if isinstance(cb, _PLWeightAveraging) and cb._average_model is not None and cb._average_model.n_averaged > 0
-        ),
+        (cb for cb in trainer.callbacks if isinstance(cb, _PLWeightAveraging) and _average_is_ready(cb)),
         None,
     )
     if callback is None:

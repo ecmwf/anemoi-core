@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
+from pytorch_lightning.trainer.states import TrainerFn
 
 from anemoi.models.preprocessing import Processors
 from anemoi.training.checkpoint.base import CheckpointContext
@@ -151,13 +152,19 @@ def test_on_load_checkpoint_warns_when_averaged_weights_are_dropped(caplog: pyte
     }
     module = _make_dummy_module(DummyModel(offset=1.0))
 
-    module._trainer = SimpleNamespace(callbacks=[], datamodule=None)
+    fitting = SimpleNamespace(fn=TrainerFn.FITTING)
+    module._trainer = SimpleNamespace(callbacks=[], datamodule=None, state=fitting)
     with caplog.at_level(logging.WARNING):
         BaseTrainingModule.on_load_checkpoint(module, checkpoint)
     assert "weight averaging" in caplog.text
 
     caplog.clear()
-    module._trainer = SimpleNamespace(callbacks=[EMAWeightAveraging()], datamodule=None)
+    module._trainer = SimpleNamespace(callbacks=[EMAWeightAveraging()], datamodule=None, state=fitting)
+    with caplog.at_level(logging.WARNING):
+        BaseTrainingModule.on_load_checkpoint(module, checkpoint)
+    assert "weight averaging" not in caplog.text
+
+    module._trainer = SimpleNamespace(callbacks=[], datamodule=None, state=SimpleNamespace(fn=TrainerFn.VALIDATING))
     with caplog.at_level(logging.WARNING):
         BaseTrainingModule.on_load_checkpoint(module, checkpoint)
     assert "weight averaging" not in caplog.text
