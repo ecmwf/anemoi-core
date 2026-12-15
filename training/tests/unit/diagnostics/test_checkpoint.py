@@ -236,15 +236,26 @@ class TrainedDummyModule(DummyModule):
         return torch.optim.SGD(self.model.parameters(), lr=0.1)
 
 
-def test_inference_checkpoint_holds_averaged_weights(tmp_path: str, metadata: dict, config: DictConfig) -> None:
-    dirpath = Path(tmp_path) / "averaged_inference"
+@pytest.mark.parametrize(
+    ("update_starting_at_step", "expected_weights"),
+    [(None, "state_dict"), (100, "current_model_state")],
+    ids=["averaged", "before-first-update"],
+)
+def test_inference_checkpoint_holds_averaged_weights(
+    tmp_path: str,
+    metadata: dict,
+    config: DictConfig,
+    update_starting_at_step: int | None,
+    expected_weights: str,
+) -> None:
+    dirpath = Path(tmp_path) / f"averaged_inference_{expected_weights}"
     steps = 4
     callback = AnemoiCheckpoint(dirpath=str(dirpath), filename="{step}", save_last=True, every_n_train_steps=steps)
 
     trainer = Trainer(
         default_root_dir=str(dirpath),
         accelerator="cpu",
-        callbacks=[EMAWeightAveraging(decay=0.9), callback],
+        callbacks=[EMAWeightAveraging(decay=0.9, update_starting_at_step=update_starting_at_step), callback],
         max_steps=steps,
         limit_train_batches=2,
         limit_val_batches=0,
@@ -256,9 +267,7 @@ def test_inference_checkpoint_holds_averaged_weights(tmp_path: str, metadata: di
     trainer.fit(TrainedDummyModule(config=config, metadata=metadata))
 
     saved = torch.load(dirpath / "last.ckpt", weights_only=False)
-    averaged = saved["state_dict"]["model.fc1.weight"]
-    raw = saved["current_model_state"]["model.fc1.weight"]
-    assert not torch.equal(averaged, raw)
+    assert not torch.equal(saved["state_dict"]["model.fc1.weight"], saved["current_model_state"]["model.fc1.weight"])
 
     inference_model = torch.load(dirpath / "inference-last.ckpt", weights_only=False)
-    assert torch.equal(inference_model.fc1.weight, averaged)
+    assert torch.equal(inference_model.fc1.weight, saved[expected_weights]["model.fc1.weight"])

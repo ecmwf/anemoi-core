@@ -62,9 +62,13 @@ class SWAWeightAveraging(_PLWeightAveraging):
 
 @contextmanager
 def averaged_weights(trainer: "pl.Trainer") -> Iterator[None]:
-    """Temporarily swap the averaged weights into the model; does nothing without weight averaging."""
+    """Temporarily swap the averaged weights into the model; does nothing before the first averaging update."""
     callback = next(
-        (cb for cb in trainer.callbacks if isinstance(cb, _PLWeightAveraging) and cb._average_model is not None),
+        (
+            cb
+            for cb in trainer.callbacks
+            if isinstance(cb, _PLWeightAveraging) and cb._average_model is not None and cb._average_model.n_averaged > 0
+        ),
         None,
     )
     if callback is None:
