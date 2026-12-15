@@ -13,6 +13,7 @@ from abc import ABC, abstractmethod
 
 from hydra.utils import instantiate
 from omegaconf import DictConfig
+from typing import ClassVar
 
 LOGGER = logging.getLogger(__name__)
 
@@ -27,29 +28,29 @@ class LRScaling(ABC):
 class LinearLRScaling(LRScaling):
     """Current behaviour: lr * num_replicas (linear scaling rule)."""
 
-    def __call__(self, lr: float, num_replicas: int, optimizer_name: str) -> float:
+    def __call__(self, lr: float, num_replicas: int, optimizer_name: str) -> float:  # noqa: ARG002
         return lr * num_replicas
 
 
 class SqrtLRScaling(LRScaling):
     """lr * sqrt(num_replicas) — better suited to Adam-family optimizers."""
 
-    def __call__(self, lr: float, num_replicas: int, optimizer_name: str) -> float:
+    def __call__(self, lr: float, num_replicas: int, optimizer_name: str) -> float:  # noqa: ARG002
         return lr * math.sqrt(num_replicas)
 
 
 class ConstantLRScaling(LRScaling):
     """No rescaling: the configured lr is used as-is."""
 
-    def __call__(self, lr: float, num_replicas: int, optimizer_name: str) -> float:
+    def __call__(self, lr: float, num_replicas: int, optimizer_name: str) -> float:  # noqa: ARG002
         return lr
 
 
 class AutoLRScaling(LRScaling):
     """Pick a scaling rule based on the optimizer class name."""
 
-    _SQRT_OPTIMIZERS = {"Adam", "AdamW", "AdEMAMix"}  # Adam-family
-    _LINEAR_OPTIMIZERS = {"SGD"}  # momentum SGD
+    _SQRT_OPTIMIZERS: ClassVar[frozenset[str]] = frozenset({"Adam", "AdamW", "AdEMAMix"})  # Adam-family
+    _LINEAR_OPTIMIZERS: ClassVar[frozenset[str]] = frozenset({"SGD"})  # momentum SGD
 
     def __call__(self, lr: float, num_replicas: int, optimizer_name: str) -> float:
         name = optimizer_name.rsplit(".", 1)[-1]
@@ -74,7 +75,7 @@ class AutoLRScaling(LRScaling):
         return lr * factor
 
 
-def _optimizer_target_name(config) -> str:
+def _optimizer_target_name(config: DictConfig) -> str:
     opt = config.training.optimization.optimizer
     if opt._target_.endswith("ZeroRedundancyOptimizer") and "optimizer_class" in opt:
         return opt.optimizer_class._target_
