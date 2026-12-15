@@ -574,12 +574,8 @@ class AnemoiTrainer(ABC):
         )
 
         LOGGER.info(
-            "Total GPU count / model group size: %d - NB: the learning rate will be scaled by this factor!",
+            "Total GPU count / model group size: %d",
             total_number_of_model_instances,
-        )
-        LOGGER.info(
-            "Effective learning rate: %.3e",
-            int(total_number_of_model_instances) * self.config.training.optimization.lr,
         )
 
         if self.config.training.max_epochs is not None and self.config.training.max_steps not in (None, -1):
