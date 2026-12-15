@@ -10,6 +10,13 @@ or to the accuracy test configuration (`accuracy/config/`).
 A candidate reference can be checked first by dispatching the HPC integration workflow
 with `accuracy_reference_id` set to its run ID, before committing it.
 
+### 2026-12-04 — final loss logged to MLflow
+
+- Reference run: `92c0ba2d85114d00bff1dd0f7d37bb11` (no change)
+- Reason: The final loss (`accuracyFinalLoss`) is logged to the MLflow run of the test as the metric
+  `benchmark/accuracyFinalLoss`, in place of the CSV file on the data server. The run is tagged with
+  its git commit, branch and test case. The test now does this on all branches, not only on main.
+
 ### 2026-10-26 - richer batch ([#1435](https://github.com/ecmwf/anemoi-core/pull/1435))
 
 - Reference run: `92c0ba2d85114d00bff1dd0f7d37bb11`
@@ -53,6 +60,40 @@ with `accuracy_reference_id` set to its run ID, before committing it.
 ## Benchmark tests
 
 Changes to the benchmark tests (`test_benchmark.py`) and their configurations (`benchmark/`). Also documents performance changes from underlying model optimisations.
+
+### 2026-12-14 — edm\_diffusion\_tendency config change
+
+- Commit: fb06c04b2f04fba0f98031cb489ae8729c87917f
+- Benchmark changed: Yes
+- Performance change: Throughput decreased and memory usage increased for the edm\_diffusion\_tendency model
+- Reason: The configuration of the edm\_diffusion\_tendency benchmark changed.
+  These are the differences in the composed configuration:
+  - `model.compile` is `[]`. Before, `GraphTransformerConv` and `ConditionalLayerNorm` were compiled.
+    The transport model configs stopped compiling modules in the transport config refactor
+    (835c5fcd1, in [#1435](https://github.com/ecmwf/anemoi-core/pull/1435)). Compiled modules in the
+    activation-checkpointed mappers raise a `CheckpointError` on torch 2.9 and 2.10.
+    This is the most likely cause of the throughput and memory regression.
+  - `training.strategy.static_graph: False` and `find_unused_parameters: True`. Before, they were `True` and `False`.
+    The transport training config now uses the reproducible DDP defaults ([#1513](https://github.com/ecmwf/anemoi-core/pull/1513)).
+  - `training.loss_gradient_checkpointing: True` ([#1644](https://github.com/ecmwf/anemoi-core/pull/1644)).
+  - The loss is `MSELoss` with `ignore_nans: True`. Before, it was `WeightedMSELoss` with `ignore_nans: False`.
+```
+# edm_diffusion_tendency
+INFO FAIL. Local value for avThroughputIterPerS has degraded compared to the reference value (1.40iter/s local vs 2.09iter/s reference)
+INFO FAIL. Local value for peakMemoryMB has degraded compared to the reference value (7778.28MB local vs 6659.65MB reference)
+```
+
+### 2026-12-04 — reference results from MLflow
+
+- Benchmark changed: Yes
+- Performance change: No
+- Reason: The benchmarks log their results to the MLflow experiment `anemoi-core benchmark test` and compare
+  with a reference run there, in place of the CSV files on the data server. A run becomes a reference
+  run when it passes on main. The reference for a test is the newest reference run whose commit is in
+  the history of the branch. The experiment starts empty, thus the tests pass until the first run on main.
+  Only the nightly CI workflow on main makes reference runs and prunes old runs: it gives the pytest
+  option `--update-reference`. Manual CI runs and local runs on a branch with the name main do not
+  change the references.
 
 ### 2026-10-26 - richer batch ([#1435](https://github.com/ecmwf/anemoi-core/pull/1435))
 

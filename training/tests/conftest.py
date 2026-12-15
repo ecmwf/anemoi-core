@@ -102,6 +102,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default="",
         help="MLflow run ID to compare the accuracy test against (empty: use the hard-coded reference)",
     )
+    parser.addoption(
+        "--update-reference",
+        action="store_true",
+        dest="update_reference",
+        default=False,
+        help=(
+            "make passed benchmark runs on main reference runs, and prune old MLflow runs "
+            "(only for the nightly CI workflow)"
+        ),
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
