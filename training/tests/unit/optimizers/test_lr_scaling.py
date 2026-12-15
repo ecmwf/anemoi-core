@@ -37,16 +37,16 @@ def _config(
                     "num_nodes": num_nodes,
                     "num_gpus_per_node": gpus_per_node,
                     "num_gpus_per_model": gpus_per_model,
-                }
+                },
             },
             "training": {
                 "optimization": {
                     "lr": lr,
                     "lr_scaling": {"_target_": scaling_target},
                     "optimizer": {"_target_": optimizer_target},
-                }
+                },
             },
-        }
+        },
     )
 
 
@@ -70,6 +70,7 @@ def test_constant_scaling_ignores_replicas():
 
 
 # ---- AutoLRScaling ----
+
 
 @pytest.mark.parametrize(
     "optimizer,expected_factor",
@@ -95,6 +96,7 @@ def test_auto_scaling_unknown_optimizer_warns_and_falls_back(caplog) -> None:
 
 
 # ---- compute_effective_lr helper ----
+
 
 def test_compute_effective_lr_linear() -> None:
     # 2 nodes * 4 gpus / 2 per model = 4 replicas
