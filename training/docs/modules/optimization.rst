@@ -22,8 +22,13 @@ parts:
    │   ├── adamw.yaml        # default optimizer
    │   ├── ademamix.yaml     # AdEMAMix preset
    │   └── zero.yaml         # ZeroRedundancyOptimizer preset
-   └── lr_scheduler/
-       └── cosine_scheduler.yaml  # default scheduler (timm CosineLRScheduler)
+   ├── lr_scheduler/
+   │   └── cosine_scheduler.yaml  # default scheduler (timm CosineLRScheduler)
+   └── lr_scaling/
+       ├── linear.yaml       # default: lr * num_replicas
+       ├── sqrt.yaml         # lr * sqrt(num_replicas)
+       ├── none.yaml         # no rescaling
+       └── auto.yaml         # pick a rule based on the optimizer
 
 The top-level ``default.yaml`` selects sub-configs through Hydra's
 defaults list and sets the learning rate and Lightning scheduler
@@ -34,6 +39,7 @@ integration options:
    defaults:
      - optimizer: adamw
      - lr_scheduler: cosine_scheduler
+     - lr_scaling: linear
      - _self_
 
    lr: 0.625e-4  # local_lr — scaled by hardware config at runtime
@@ -63,9 +69,9 @@ config group. The default is AdamW:
 
 The learning rate is set separately via ``config.training.optimization.lr``
 and is not part of the optimizer config. At runtime, ``BaseGraphModule``
-computes an effective LR by scaling ``optimization.lr`` by the total
-number of GPUs divided by the number of GPUs per model, and passes
-that as the ``lr`` argument when instantiating the optimizer.
+computes an effective LR by applying the rule configured under
+``optimization/lr_scaling`` (see :ref:`lr-scaling`) and passes that as
+the ``lr`` argument when instantiating the optimizer.
 
 To override the optimizer at the command line:
 
@@ -83,6 +89,88 @@ Or inline in a training config override:
          _target_: torch.optim.AdamW
          betas: [0.9, 0.95]
          weight_decay: 0.1
+
+.. _lr-scaling:
+
+**************************
+ Learning Rate Scaling
+**************************
+
+``config.training.optimization.lr`` is a *local* (per-replica) learning
+rate. Before the optimizer is built, it is converted to an effective
+learning rate by a scaling rule configured under
+``optimization/lr_scaling``. The rule receives the base LR and the
+number of model replicas, defined as
+
+.. math::
+
+   \texttt{num\_replicas} =
+       \frac{\texttt{num\_nodes} \times \texttt{num\_gpus\_per\_node}}
+            {\texttt{num\_gpus\_per\_model}}
+
+(for ensemble training, ``num_gpus_per_ensemble`` is used as the
+divisor instead).
+
+The default is ``linear``, which reproduces the historical behaviour:
+
+.. code:: yaml
+
+   # optimization/lr_scaling/linear.yaml
+   _target_: anemoi.training.optimizers.lr_scaling.LinearLRScaling
+
+To select a different rule:
+
+.. code:: bash
+
+   anemoi-training train training/optimization/lr_scaling=sqrt
+
+Or inline:
+
+.. code:: yaml
+
+   training:
+     optimization:
+       lr_scaling:
+         _target_: anemoi.training.optimizers.lr_scaling.SqrtLRScaling
+
+Available rules
+===============
+
+``optimization/lr_scaling: linear`` (default)
+   ``lr * num_replicas``. The linear scaling rule, appropriate for
+   SGD-style optimizers.
+
+``optimization/lr_scaling: sqrt``
+   ``lr * sqrt(num_replicas)``. Commonly used for Adam-family
+   optimizers, where the update magnitude does not grow linearly with
+   batch size.
+
+``optimization/lr_scaling: none``
+   ``lr`` unchanged. The configured value is passed to the optimizer
+   as-is; use this when ``lr`` is already meant as the global rate.
+
+``optimization/lr_scaling: auto``
+   Selects a rule based on the optimizer ``_target_``: ``sqrt`` for
+   Adam-family optimizers (``Adam``, ``AdamW``, ``AdEMAMix``),
+   ``linear`` for ``SGD``. For ``ZeroRedundancyOptimizer`` the inner
+   ``optimizer_class`` is inspected instead. For unrecognised
+   optimizers it falls back to ``linear`` and logs a warning. The
+   selected rule is reported in an INFO log at startup.
+
+Custom rules
+============
+
+Any callable taking ``(lr, num_replicas, optimizer_name)`` and
+returning a float can be used via ``_target_``, including classes from
+external packages:
+
+.. code:: yaml
+
+   training:
+     optimization:
+       lr_scaling:
+         _target_: my_package.my_scalers.MyCustomScaling
+         extra_arg: 1.5
 
 **************************
  Learning Rate Schedulers
@@ -219,6 +307,11 @@ Or inline:
 **************************
 
 .. automodule:: anemoi.training.optimizers.AdEMAMix
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+.. automodule:: anemoi.training.optimizers.lr_scaling
    :members:
    :no-undoc-members:
    :show-inheritance:

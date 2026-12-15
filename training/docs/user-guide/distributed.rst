@@ -160,8 +160,8 @@ batch size linearly. The shipped learning rates are tuned for
 ``B_eff = 16`` — the default ``batch_size.training=2`` across 8
 data-parallel replicas, not the single-GPU defaults in the table above.
 If you change either ``batch_size.training`` or the number of replicas
-the per-step learning-rate scale changes with it. Anemoi rescales the
-base learning rate as
+the per-step learning-rate scale changes with it. By default Anemoi
+rescales the base learning rate linearly as
 
 .. math::
 
@@ -170,8 +170,12 @@ base learning rate as
             {\texttt{num\_gpus\_per\_model}}
 
 so if you want to keep the *global* learning rate fixed while changing
-the number of GPUs, adjust ``local_lr`` accordingly. See
-``config/training/single.yaml`` for the reference values.
+the number of GPUs, adjust ``local_lr`` accordingly. The scaling rule
+is configurable via ``training/optimization/lr_scaling`` — for example
+``sqrt`` (``local_lr * sqrt(num_replicas)``, often preferred for
+Adam-family optimizers) or ``none`` to disable rescaling entirely. See
+:ref:`lr-scaling` for all options. See ``config/training/single.yaml``
+for the reference values.
 
 Trade-offs and tips
 ===================

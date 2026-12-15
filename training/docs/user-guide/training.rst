@@ -519,12 +519,17 @@ default learning rate scheduler. Docs for this scheduler can be found here
 https://github.com/huggingface/pytorch-image-models/blob/main/timm/scheduler/cosine_lr.py
 The user can configure the maximum learning rate by setting
 ``config.training.optimization.lr``. Note that this learning rate is
-the local (per-GPU) rate; it is scaled by the number of GPUs at
-runtime with:
+the local (per-replica) rate; it is scaled at runtime by the rule
+configured under ``config.training.optimization.lr_scaling``. The
+default ``linear`` rule gives:
 
 .. code:: yaml
 
    global_learning_rate = config.training.optimization.lr * num_gpus_per_node * num_nodes / gpus_per_model
+
+Other built-in rules are ``sqrt`` (square-root scaling, suited to
+Adam-family optimizers), ``none`` (no rescaling), and ``auto`` (selects
+the rule based on the optimizer). See :ref:`lr-scaling` for details.
 
 The user can also control the rate at which the learning rate decreases
 by setting the total number of scheduler steps -
