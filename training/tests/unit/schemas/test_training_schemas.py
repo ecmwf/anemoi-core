@@ -19,6 +19,7 @@ from anemoi.training.schemas.training import (
     MultiscaleConfigDiskSchema,
     MultiscaleConfigOnTheFlySchema,
     MultiScaleLossSchema,
+    OptimizationSchema,
     OptimizerSchema,
     TimeAggregateLossWrapperSchema,
 )
@@ -362,3 +363,60 @@ def test_loss_gradient_scaling_defaults_to_disabled() -> None:
 def test_loss_gradient_scaling_rejects_invalid_options(bad: dict) -> None:
     with pytest.raises(ValidationError):
         LossGradientScalingSchema(enabled=True, **bad)
+
+
+_OPTIMIZATION_BASE = {
+    "lr": 0.625e-4,
+    "optimizer": {"_target_": "torch.optim.AdamW", "betas": [0.9, 0.95]},
+}
+
+
+def test_optimization_schema_lr_scaling_defaults_to_linear() -> None:
+    """Omitting lr_scaling gives the historical linear rule."""
+    schema = OptimizationSchema(**_OPTIMIZATION_BASE)
+    assert schema.lr_scaling.target_ == "anemoi.training.optimizers.lr_scaling.LinearLRScaling"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "anemoi.training.optimizers.lr_scaling.LinearLRScaling",
+        "anemoi.training.optimizers.lr_scaling.SqrtLRScaling",
+        "anemoi.training.optimizers.lr_scaling.ConstantLRScaling",
+        "anemoi.training.optimizers.lr_scaling.AutoLRScaling",
+        "my_package.my_scalers.MyCustomScaling",
+    ],
+)
+def test_optimization_schema_accepts_lr_scaling_targets(target: str) -> None:
+    """Built-in rules and arbitrary user _target_ classes are all valid."""
+    schema = OptimizationSchema(**{**_OPTIMIZATION_BASE, "lr_scaling": {"_target_": target}})
+    assert schema.lr_scaling.target_ == target
+
+
+def test_optimization_schema_lr_scaling_allows_extra_keys() -> None:
+    """Extra kwargs are forwarded to the instantiated scaler (GenericSchema extra='allow')."""
+    cfg = {
+        **_OPTIMIZATION_BASE,
+        "lr_scaling": {
+            "_target_": "my_package.my_scalers.MyCustomScaling",
+            "extra_arg": 1.5,
+        },
+    }
+    schema = OptimizationSchema(**cfg)
+    assert schema.lr_scaling.extra_arg == 1.5
+
+    model_dump = schema.model_dump(by_alias=True)
+    assert model_dump["lr_scaling"]["_target_"] == "my_package.my_scalers.MyCustomScaling"
+    assert model_dump["lr_scaling"]["extra_arg"] == 1.5
+
+
+def test_optimization_schema_lr_scaling_requires_target() -> None:
+    """An lr_scaling block without _target_ is rejected."""
+    with pytest.raises(ValidationError):
+        OptimizationSchema(**{**_OPTIMIZATION_BASE, "lr_scaling": {"extra_arg": 1.5}})
+
+
+def test_optimization_schema_rejects_negative_lr() -> None:
+    """lr is NonNegativeFloat."""
+    with pytest.raises(ValidationError):
+        OptimizationSchema(**{**_OPTIMIZATION_BASE, "lr": -1e-3})
