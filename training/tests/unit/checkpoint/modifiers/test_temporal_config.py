@@ -9,15 +9,21 @@
 
 """The shipped ``temporal.yaml`` preset and its place in the checkpoint pipeline."""
 
+import re
 from importlib.resources import files
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import yaml
 from omegaconf import OmegaConf
 
 from anemoi.training.checkpoint.builder import build_checkpoint_pipeline
 from anemoi.training.checkpoint.loading.strategies import TransferLearningLoader
 from anemoi.training.checkpoint.modifiers import FreezingModifierStage, TemporalModifier
 from anemoi.training.checkpoint.pipeline import CheckpointPipeline
+from anemoi.training.schemas.base_schema import check_temporal_modifier_steps
+from anemoi.training.schemas.training import CheckpointPipelineSchema
 
 _TRANSFER = "anemoi.training.checkpoint.loading.strategies.TransferLearningLoader"
 _FREEZING = "anemoi.training.checkpoint.modifiers.freezing.FreezingModifierStage"
@@ -69,3 +75,28 @@ def test_builder_places_the_temporal_modifier_after_the_loader_next_to_freezing(
         TransferLearningLoader,
         *(expected if order == "temporal_first" else expected[::-1]),
     ]
+
+
+_DOCS = Path(__file__).parents[4] / "docs" / "checkpoint_temporal_transfer.rst"
+
+
+def _documented_examples() -> list[dict]:
+    """The yaml code blocks of the docs page that configure a ``TemporalModifier``."""
+    blocks = re.findall(r"^\.\. code:: yaml\n\n((?:(?:   .*)?\n)+)", _DOCS.read_text(), flags=re.MULTILINE)
+    texts = ["\n".join(line[3:] for line in block.splitlines()) for block in blocks]
+    return [yaml.safe_load(text) for text in texts if "TemporalModifier" in text]
+
+
+@pytest.mark.skipif(not _DOCS.exists(), reason="the docs are not part of the installed package")
+def test_the_examples_of_the_docs_are_valid_configs() -> None:
+    examples = _documented_examples()
+    assert len(examples) >= 5
+
+    for example in examples:
+        checkpoint = example["training"]["checkpoint"]
+        schema = CheckpointPipelineSchema(**checkpoint)
+        assert schema.temporal_modifiers()
+        if "task" in example:
+            check_temporal_modifier_steps(schema, SimpleNamespace(**example["task"]))
+        stages = build_checkpoint_pipeline(OmegaConf.create(example)).stages
+        assert any(isinstance(stage, TemporalModifier) for stage in stages)

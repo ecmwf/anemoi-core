@@ -295,7 +295,7 @@ The available groups are:
          ``cold_start``
 
    -  -  ``training/checkpoint/modifiers=``
-      -  ``freezing``
+      -  ``freezing`` · ``temporal``
 
 Explicit path — write the blocks in YAML
 ========================================
@@ -662,8 +662,28 @@ fixed during training (it sets ``requires_grad=False``):
    ``model`` is the LightningModule) and prefix each dotted path with
    ``model.model.``.
 
-Freezing is the only modifier shipped today. Adding more (adapters, LoRA,
-quantisation) is exactly the extensibility story in the next section.
+Transferring across a change of time steps
+==========================================
+
+``TemporalModifier`` carries a checkpoint over to a model with another
+``multistep_input`` / ``multistep_output``: it moves the weights of the steps
+the two models have in common and tells the added steps how to start. It runs
+after a loader such as ``TransferLearningLoader``:
+
+.. code:: yaml
+
+   training:
+     checkpoint:
+       modifiers:
+         - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
+           input_times: [add, keep, keep]     # 2 -> 3 input steps, a new older one
+
+See :ref:`checkpoint_temporal_transfer` for the tokens, the initialisation of
+added steps, examples and the supported models.
+
+``FreezingModifierStage`` and ``TemporalModifier`` ship today. Adding more
+(adapters, LoRA, quantisation) is exactly the extensibility story in the next
+section.
 
 .. _cp_resume_fork:
 
@@ -707,7 +727,7 @@ it in one place now.
 ***************************************
 
 Here is what makes the pipeline genuinely flexible: **every station is open**.
-The four sources, four loading strategies, and the freezing modifier that ship
+The four sources, four loading strategies, and the two modifiers (freezing, temporal) that ship
 with Anemoi are not special — they are simply the built-in examples of three
 open "shapes". You can write your own and drop it into any station, and it
 behaves *exactly* like a built-in.
