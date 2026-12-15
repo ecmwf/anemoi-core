@@ -373,21 +373,19 @@ def test_metadata_records_the_transfer_and_clears_the_recovered_skipped_params()
     assert context.metadata["skipped_params"] == {"model.model.other.weight": "Shape mismatch"}
     assert recovered in context.metadata["transferred_params"]
     (entry,) = context.metadata["modifiers_applied"]
-    assert entry["type"] == "temporal"
-    assert entry["init"] == "zero"
-    assert entry["datasets"] == ["a"]
-    assert recovered.removesuffix(".weight") in entry["layers"]
-    extractor = entry["layers"]["model.model.decoder.dec.node_data_extractor.1"]
-    assert extractor["output:a"] == {
-        "old_offsets": ["6h"],
-        "new_offsets": ["6h", "12h"],
-        "kept": 1,
-        "added": 1,
-        "dropped": 0,
+    assert entry == {
+        "type": "temporal",
+        "init": "zero",
+        "offsets_source": "hyper_parameters.config.task",
+        "input_offsets": {"old": ["-6h", "0h"], "new": ["-12h", "-6h", "0h"]},
+        "output_offsets": {"old": ["6h"], "new": ["6h", "12h"]},
+        "datasets": ["a"],
+        "layers": [
+            "model.model.encoder_src_projection.enc.a",
+            "model.model.decoder.dec.emb_nodes_dst",
+            "model.model.decoder.dec.node_data_extractor.1",
+        ],
     }
-    encoder = entry["layers"]["model.model.encoder_src_projection.enc.a"]
-    assert encoder["input:a"]["old_offsets"] == ["-6h", "0h"]
-    assert encoder["input:a"]["new_offsets"] == ["-12h", "-6h", "0h"]
 
 
 # --------------------------------------------------------------------------- refusals
@@ -513,7 +511,9 @@ def test_the_offsets_of_an_older_checkpoint_come_from_its_training_config() -> N
 
     TemporalModifier().process(context)
 
-    assert context.metadata["modifiers_applied"][0]["layers"]
+    entry = context.metadata["modifiers_applied"][0]
+    assert entry["layers"]
+    assert entry["offsets_source"] == "hyper_parameters.config.training"
 
 
 def test_the_offsets_of_the_checkpoint_can_be_given() -> None:
@@ -524,7 +524,9 @@ def test_the_offsets_of_the_checkpoint_can_be_given() -> None:
 
     context = CheckpointContext(model=new, checkpoint_data=_checkpoint(old, config={}))
     TemporalModifier(old_input_offsets=["-6H", "0H"], old_output_offsets=["6H"]).process(context)
-    assert context.metadata["modifiers_applied"][0]["old_input_offsets"] == ["-6H", "0H"]
+    entry = context.metadata["modifiers_applied"][0]
+    assert entry["offsets_source"] == "options"
+    assert entry["input_offsets"]["old"] == ["-6h", "0h"]
 
 
 def test_one_given_axis_overrides_the_checkpoint_and_the_other_is_read() -> None:
@@ -534,7 +536,9 @@ def test_one_given_axis_overrides_the_checkpoint_and_the_other_is_read() -> None
 
     TemporalModifier(old_input_offsets=["-6H", "0H"]).process(context)
 
-    assert context.metadata["modifiers_applied"][0]["layers"]
+    entry = context.metadata["modifiers_applied"][0]
+    assert entry["layers"]
+    assert entry["offsets_source"] == "hyper_parameters.config.task and old_input_offsets"
 
 
 def test_a_model_without_a_task_is_refused() -> None:

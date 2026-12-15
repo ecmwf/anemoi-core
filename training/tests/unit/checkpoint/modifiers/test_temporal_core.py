@@ -128,7 +128,7 @@ def test_interpolation_follows_the_time_not_the_index() -> None:
     # +3h and +6h to +1h .. +6h: the added +4h is a third of the way from +3h to +6h
     old_w = torch.randn(ROWS, 2 * V)
     plan = plan_from_offsets(["3H", "6H"], ["1H", "2H", "3H", "4H", "5H", "6H"])
-    out = transplant_columns(torch.randn(ROWS, 6 * V), old_w, [ColumnBlock(V, "input")], {"input": plan}, "interpolate")
+    out = transplant_columns(torch.randn(ROWS, 6 * V), old_w, [ColumnBlock(V, plan)], "interpolate")
 
     old = _slots(old_w, 2, V)
     new = _slots(out, 6, V)
@@ -143,13 +143,13 @@ def test_added_steps_start_from_dropped_old_steps_too() -> None:
     # nothing in common: the new +1h step is the nearest in time to the old +6h one
     old_w = torch.randn(ROWS, V)
     plan = plan_from_offsets(["6H"], ["1H"])
-    out = transplant_columns(torch.randn(ROWS, V), old_w, [ColumnBlock(V, "input")], {"input": plan}, "nearest")
+    out = transplant_columns(torch.randn(ROWS, V), old_w, [ColumnBlock(V, plan)], "nearest")
     assert torch.equal(out, old_w)
     # a dropped old step is a source as well: +9h lies midway between +6h (kept) and +12h (dropped)
     plan = plan_from_offsets(["0H", "6H", "12H"], ["6H", "9H"])
     old_w = torch.randn(ROWS, 3 * V)
-    blocks = [ColumnBlock(V, "input")]
-    out = transplant_columns(torch.randn(ROWS, 2 * V), old_w, blocks, {"input": plan}, "interpolate")
+    blocks = [ColumnBlock(V, plan)]
+    out = transplant_columns(torch.randn(ROWS, 2 * V), old_w, blocks, "interpolate")
     old, new = _slots(old_w, 3, V), _slots(out, 2, V)
     assert torch.allclose(new[0], old[1] * (3 / 2))
     assert torch.allclose(new[1], 0.5 * (old[1] + old[2]) * (3 / 2))
@@ -158,16 +158,16 @@ def test_added_steps_start_from_dropped_old_steps_too() -> None:
 # --------------------------------------------------------------------------- transplant_columns
 
 
-def _remap_inputs(x_old: torch.Tensor, blocks: list[ColumnBlock], plans: dict) -> torch.Tensor:
+def _remap_inputs(x_old: torch.Tensor, blocks: list[ColumnBlock]) -> torch.Tensor:
     """Build the new input from the old one: kept slots moved, added slots random, dropped slots gone."""
     parts = []
     at = 0
     for block in blocks:
-        if block.axis is None:
+        if block.plan is None:
             parts.append(x_old[:, at : at + block.width])
             at += block.width
             continue
-        plan = plans[block.axis]
+        plan = block.plan
         old = x_old[:, at : at + block.width * plan.n_old].reshape(x_old.shape[0], plan.n_old, block.width)
         at += block.width * plan.n_old
         new = torch.randn(x_old.shape[0], plan.n_new, block.width)
@@ -178,15 +178,15 @@ def _remap_inputs(x_old: torch.Tensor, blocks: list[ColumnBlock], plans: dict) -
     return torch.cat(parts, dim=1)
 
 
-def _zero_dropped(x_old: torch.Tensor, blocks: list[ColumnBlock], plans: dict) -> torch.Tensor:
+def _zero_dropped(x_old: torch.Tensor, blocks: list[ColumnBlock]) -> torch.Tensor:
     """Copy of the old input with the dropped slots set to zero."""
     x = x_old.clone()
     at = 0
     for block in blocks:
-        if block.axis is None:
+        if block.plan is None:
             at += block.width
             continue
-        plan = plans[block.axis]
+        plan = block.plan
         kept = {o for o in plan.new_to_old if o is not None}
         for o in range(plan.n_old):
             if o not in kept:
@@ -195,18 +195,18 @@ def _zero_dropped(x_old: torch.Tensor, blocks: list[ColumnBlock], plans: dict) -
     return x
 
 
-def _widths(blocks: list[ColumnBlock], plans: dict) -> tuple[int, int]:
-    old = sum(b.width if b.axis is None else b.width * plans[b.axis].n_old for b in blocks)
-    new = sum(b.width if b.axis is None else b.width * plans[b.axis].n_new for b in blocks)
+def _widths(blocks: list[ColumnBlock]) -> tuple[int, int]:
+    old = sum(b.width if b.plan is None else b.width * b.plan.n_old for b in blocks)
+    new = sum(b.width if b.plan is None else b.width * b.plan.n_new for b in blocks)
     return old, new
 
 
 def test_transplant_columns_noop_is_exact_copy() -> None:
-    blocks = [ColumnBlock(V, "input"), ColumnBlock(2)]
-    plans = {"input": tokens_plan(["k", "k"])}
+    plan = tokens_plan(["k", "k"])
+    blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     old_w = torch.randn(ROWS, 2 * V + 2)
     new_w = torch.randn(ROWS, 2 * V + 2)
-    out = transplant_columns(new_w, old_w, blocks, plans)
+    out = transplant_columns(new_w, old_w, blocks)
     assert torch.equal(out, old_w)
 
 
@@ -215,61 +215,61 @@ def test_transplant_columns_noop_is_exact_copy() -> None:
     [["a", "k", "k"], ["k", "k", "a"], ["k", "a", "k"], ["a", "k", "a", "k", "a"]],
 )
 def test_transplant_columns_zero_added_slots_keep_the_output(tokens: list[str]) -> None:
-    blocks = [ColumnBlock(V, "input"), ColumnBlock(2)]
-    plans = {"input": tokens_plan(tokens)}
+    plan = tokens_plan(tokens)
+    blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     old_w = torch.randn(ROWS, 2 * V + 2)
-    old_width, new_width = _widths(blocks, plans)
+    old_width, new_width = _widths(blocks)
     new_w = torch.randn(ROWS, new_width)
-    out = transplant_columns(new_w, old_w, blocks, plans, init="zero")
+    out = transplant_columns(new_w, old_w, blocks, init="zero")
 
     x_old = torch.randn(5, old_width)
-    assert torch.allclose(_remap_inputs(x_old, blocks, plans) @ out.T, x_old @ old_w.T, atol=1e-6)
+    assert torch.allclose(_remap_inputs(x_old, blocks) @ out.T, x_old @ old_w.T, atol=1e-6)
 
 
 @pytest.mark.parametrize("tokens", [["d", "k", "k"], ["k", "d", "k"], ["k", "k", "d"], ["d", "k", "a", "k"]])
 def test_transplant_columns_drop_matches_old_with_zeroed_dropped_inputs(tokens: list[str]) -> None:
-    blocks = [ColumnBlock(V, "input"), ColumnBlock(2)]
-    plans = {"input": tokens_plan(tokens)}
-    old_width, new_width = _widths(blocks, plans)
+    plan = tokens_plan(tokens)
+    blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
+    old_width, new_width = _widths(blocks)
     old_w = torch.randn(ROWS, old_width)
-    out = transplant_columns(torch.randn(ROWS, new_width), old_w, blocks, plans, init="zero")
+    out = transplant_columns(torch.randn(ROWS, new_width), old_w, blocks, init="zero")
 
     x_old = torch.randn(5, old_width)
-    expected = _zero_dropped(x_old, blocks, plans) @ old_w.T
-    assert torch.allclose(_remap_inputs(x_old, blocks, plans) @ out.T, expected, atol=1e-6)
+    expected = _zero_dropped(x_old, blocks) @ old_w.T
+    assert torch.allclose(_remap_inputs(x_old, blocks) @ out.T, expected, atol=1e-6)
 
 
 def test_transplant_columns_two_time_axes_and_fixed_blocks() -> None:
-    blocks = [ColumnBlock(2, "input"), ColumnBlock(1), ColumnBlock(2, "output"), ColumnBlock(3)]
-    plans = {"input": tokens_plan(["a", "k"]), "output": tokens_plan(["k", "a", "a"])}
-    old_width, new_width = _widths(blocks, plans)
+    in_plan, out_plan = tokens_plan(["a", "k"]), tokens_plan(["k", "a", "a"])
+    blocks = [ColumnBlock(2, in_plan), ColumnBlock(1), ColumnBlock(2, out_plan), ColumnBlock(3)]
+    old_width, new_width = _widths(blocks)
     assert (old_width, new_width) == (2 + 1 + 2 + 3, 4 + 1 + 6 + 3)
     old_w = torch.randn(ROWS, old_width)
-    out = transplant_columns(torch.randn(ROWS, new_width), old_w, blocks, plans, init="zero")
+    out = transplant_columns(torch.randn(ROWS, new_width), old_w, blocks, init="zero")
 
     x_old = torch.randn(5, old_width)
-    assert torch.allclose(_remap_inputs(x_old, blocks, plans) @ out.T, x_old @ old_w.T, atol=1e-6)
+    assert torch.allclose(_remap_inputs(x_old, blocks) @ out.T, x_old @ old_w.T, atol=1e-6)
     # the fixed blocks are copied untouched
     assert torch.equal(out[:, 4:5], old_w[:, 2:3])
     assert torch.equal(out[:, 11:], old_w[:, 5:])
 
 
 def test_transplant_columns_does_not_modify_its_inputs() -> None:
-    blocks = [ColumnBlock(V, "input")]
-    plans = {"input": tokens_plan(["a", "k"])}
+    plan = tokens_plan(["a", "k"])
+    blocks = [ColumnBlock(V, plan)]
     old_w = torch.randn(ROWS, V)
     new_w = torch.randn(ROWS, 2 * V)
     old_copy, new_copy = old_w.clone(), new_w.clone()
-    transplant_columns(new_w, old_w, blocks, plans)
+    transplant_columns(new_w, old_w, blocks)
     assert torch.equal(old_w, old_copy)
     assert torch.equal(new_w, new_copy)
 
 
 def test_transplant_columns_interpolate_inner_slot_and_rescale() -> None:
-    blocks = [ColumnBlock(V, "input"), ColumnBlock(2)]
-    plans = {"input": tokens_plan(["k", "a", "k"])}
+    plan = tokens_plan(["k", "a", "k"])
+    blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     old_w = torch.randn(ROWS, 2 * V + 2)
-    out = transplant_columns(torch.randn(ROWS, 3 * V + 2), old_w, blocks, plans, init="interpolate")
+    out = transplant_columns(torch.randn(ROWS, 3 * V + 2), old_w, blocks, init="interpolate")
 
     old = _slots(old_w[:, : 2 * V], 2, V)
     new = _slots(out[:, : 3 * V], 3, V)
@@ -282,10 +282,10 @@ def test_transplant_columns_interpolate_inner_slot_and_rescale() -> None:
 
 
 def test_transplant_columns_interpolate_weights_follow_the_slot_distance() -> None:
-    blocks = [ColumnBlock(V, "input")]
-    plans = {"input": tokens_plan(["k", "a", "a", "k"])}
+    plan = tokens_plan(["k", "a", "a", "k"])
+    blocks = [ColumnBlock(V, plan)]
     old_w = torch.randn(ROWS, 2 * V)
-    out = transplant_columns(torch.randn(ROWS, 4 * V), old_w, blocks, plans, init="interpolate")
+    out = transplant_columns(torch.randn(ROWS, 4 * V), old_w, blocks, init="interpolate")
 
     old = _slots(old_w, 2, V)
     new = _slots(out, 4, V)
@@ -296,14 +296,14 @@ def test_transplant_columns_interpolate_weights_follow_the_slot_distance() -> No
 
 @pytest.mark.parametrize(("tokens", "nearest_old"), [(["a", "k", "k"], 0), (["k", "k", "a"], 1)])
 def test_transplant_columns_interpolate_boundary_copies_the_nearest(tokens: list[str], nearest_old: int) -> None:
-    blocks = [ColumnBlock(V, "input")]
-    plans = {"input": tokens_plan(tokens)}
+    plan = tokens_plan(tokens)
+    blocks = [ColumnBlock(V, plan)]
     old_w = torch.randn(ROWS, 2 * V)
-    out = transplant_columns(torch.randn(ROWS, 3 * V), old_w, blocks, plans, init="interpolate")
+    out = transplant_columns(torch.randn(ROWS, 3 * V), old_w, blocks, init="interpolate")
 
     old = _slots(old_w, 2, V)
     new = _slots(out, 3, V)
-    added = plans["input"].new_to_old.index(None)
+    added = plan.new_to_old.index(None)
     assert torch.allclose(new[added], old[nearest_old] * (2 / 3))
 
 
@@ -317,11 +317,11 @@ def test_transplant_columns_interpolate_boundary_copies_the_nearest(tokens: list
     ],
 )
 def test_transplant_columns_nearest_copies_the_closest_kept_slot(tokens: list[str], expected_old: list[int]) -> None:
-    blocks = [ColumnBlock(V, "input"), ColumnBlock(2)]
-    plans = {"input": tokens_plan(tokens)}
+    plan = tokens_plan(tokens)
+    blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     n_new = len(tokens)
     old_w = torch.randn(ROWS, 2 * V + 2)
-    out = transplant_columns(torch.randn(ROWS, n_new * V + 2), old_w, blocks, plans, init="nearest")
+    out = transplant_columns(torch.randn(ROWS, n_new * V + 2), old_w, blocks, init="nearest")
 
     old = _slots(old_w[:, : 2 * V], 2, V)
     new = _slots(out[:, : n_new * V], n_new, V)
@@ -331,10 +331,10 @@ def test_transplant_columns_nearest_copies_the_closest_kept_slot(tokens: list[st
 
 
 def test_transplant_columns_interpolate_rescales_when_dropping() -> None:
-    blocks = [ColumnBlock(V, "input")]
-    plans = {"input": tokens_plan(["d", "k", "k"])}
+    plan = tokens_plan(["d", "k", "k"])
+    blocks = [ColumnBlock(V, plan)]
     old_w = torch.randn(ROWS, 3 * V)
-    out = transplant_columns(torch.randn(ROWS, 2 * V), old_w, blocks, plans, init="interpolate")
+    out = transplant_columns(torch.randn(ROWS, 2 * V), old_w, blocks, init="interpolate")
 
     old = _slots(old_w, 3, V)
     new = _slots(out, 2, V)
@@ -343,11 +343,11 @@ def test_transplant_columns_interpolate_rescales_when_dropping() -> None:
 
 
 def test_transplant_columns_random_keeps_the_fresh_values_in_added_slots() -> None:
-    blocks = [ColumnBlock(V, "input"), ColumnBlock(2)]
-    plans = {"input": tokens_plan(["a", "k"])}
+    plan = tokens_plan(["a", "k"])
+    blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     old_w = torch.randn(ROWS, V + 2)
     new_w = torch.randn(ROWS, 2 * V + 2)
-    out = transplant_columns(new_w, old_w, blocks, plans, init="random")
+    out = transplant_columns(new_w, old_w, blocks, init="random")
 
     assert torch.equal(out[:, :V], new_w[:, :V])
     assert torch.equal(out[:, V : 2 * V], old_w[:, :V])
@@ -355,27 +355,23 @@ def test_transplant_columns_random_keeps_the_fresh_values_in_added_slots() -> No
 
 
 def test_transplant_columns_rejects_shapes_that_do_not_match_the_plan() -> None:
-    blocks = [ColumnBlock(V, "input")]
-    plans = {"input": tokens_plan(["a", "k"])}
+    plan = tokens_plan(["a", "k"])
+    blocks = [ColumnBlock(V, plan)]
     new_w = torch.randn(ROWS, 2 * V)
     # an old weight of two slots, where the plan says the old model had one
     with pytest.raises(CheckpointValidationError, match="plan implies"):
-        transplant_columns(new_w, torch.randn(ROWS, 2 * V), blocks, plans)
+        transplant_columns(new_w, torch.randn(ROWS, 2 * V), blocks)
     # a new weight of the wrong width
     with pytest.raises(CheckpointValidationError, match="plan implies"):
-        transplant_columns(torch.randn(ROWS, V), torch.randn(ROWS, V), blocks, plans)
+        transplant_columns(torch.randn(ROWS, V), torch.randn(ROWS, V), blocks)
     # different output features
     with pytest.raises(CheckpointValidationError, match="output features"):
-        transplant_columns(new_w, torch.randn(ROWS + 1, V), blocks, plans)
+        transplant_columns(new_w, torch.randn(ROWS + 1, V), blocks)
 
 
-def test_transplant_columns_rejects_missing_plan_and_unknown_init() -> None:
-    blocks = [ColumnBlock(V, "output")]
-    plans = {"input": tokens_plan(["k"])}
-    with pytest.raises(CheckpointConfigError, match="output"):
-        transplant_columns(torch.randn(ROWS, V), torch.randn(ROWS, V), blocks, plans)
+def test_transplant_columns_rejects_an_unknown_init() -> None:
     with pytest.raises(CheckpointConfigError, match="init"):
-        transplant_columns(torch.randn(ROWS, V), torch.randn(ROWS, V), [ColumnBlock(V)], plans, init="ones")
+        transplant_columns(torch.randn(ROWS, V), torch.randn(ROWS, V), [ColumnBlock(V)], init="ones")
 
 
 # --------------------------------------------------------------------------- transplant_rows
