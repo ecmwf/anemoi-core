@@ -9,12 +9,14 @@
 
 
 import math
+from pathlib import Path
 
 import pytest
 import torch
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from torch_geometric.data import HeteroData
 
+from anemoi.graphs.create import GraphCreator
 from anemoi.graphs.edges.attributes import (
     AttributeFromSourceNode,
     AttributeFromTargetNode,
@@ -25,7 +27,9 @@ from anemoi.graphs.edges.attributes import (
     GaussianDistanceWeights,
     RadialBasisFeatures,
 )
+from anemoi.graphs.schemas.base_graph import BaseGraphSchema
 from anemoi.graphs.schemas.edge_attributes_schemas import EdgeAttributeSchema
+from anemoi.utils.config import DotDict
 
 TEST_EDGES = ("test_nodes", "to", "test_nodes")
 
@@ -367,3 +371,44 @@ def test_gaussian_distance_weights_schema_accepts_sigma(config):
     validated = TypeAdapter(EdgeAttributeSchema).validate_python({"_target_": target, **config})
 
     assert validated.sigma == config.get("sigma", 1.0)
+
+
+@pytest.mark.parametrize("builder_cls", [AttributeFromSourceNode, AttributeFromTargetNode])
+def test_edge_attribute_from_node_schema_takes_node_attr_name(builder_cls):
+    """The from-node schemas take the node attribute name, as the builders do, and no norm."""
+    target = f"{builder_cls.__module__}.{builder_cls.__name__}"
+    adapter = TypeAdapter(EdgeAttributeSchema)
+
+    validated = adapter.validate_python({"_target_": target, "node_attr_name": "uniform"})
+
+    assert validated.node_attr_name == "uniform"
+    assert not hasattr(validated, "norm")
+    with pytest.raises(ValidationError):
+        adapter.validate_python({"_target_": target})
+    with pytest.raises(ValidationError):
+        adapter.validate_python({"_target_": target, "node_attr_name": "uniform", "norm": "unit-std"})
+
+
+def test_graph_with_edge_attribute_from_source_node_validates_and_builds(
+    config_file: tuple[Path, str], mock_grids_path: tuple[str, int]
+):
+    """A config using AttributeFromSourceNode passes the schema and builds a graph."""
+    tmp_path, config_name = config_file
+    config = DotDict.from_file(str(tmp_path / config_name))
+    config["overwrite"] = True
+    config["nodes"]["test_nodes"]["node_builder"].update(lat_key="latitudes", lon_key="longitudes")
+    config["nodes"]["test_nodes"]["attributes"] = {
+        "uniform": {"_target_": "anemoi.graphs.nodes.attributes.UniformWeights", "norm": "unit-max"}
+    }
+    config["edges"][0]["attributes"] = {
+        "disc_weight": {
+            "_target_": "anemoi.graphs.edges.attributes.AttributeFromSourceNode",
+            "node_attr_name": "uniform",
+        }
+    }
+
+    BaseGraphSchema.model_validate(config)
+    graph = GraphCreator.initialize_from_config(config).create_graph()
+
+    edges = graph[("test_nodes", "to", "test_nodes")]
+    assert edges["disc_weight"].shape[0] == edges.edge_index.shape[1]
