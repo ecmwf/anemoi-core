@@ -71,7 +71,6 @@ def test_constant_scaling_ignores_replicas():
 
 # ---- AutoLRScaling ----
 
-
 @pytest.mark.parametrize(
     "optimizer,expected_factor",
     [
@@ -88,7 +87,7 @@ def test_auto_scaling_selects_rule(optimizer, expected_factor, caplog):
     assert "AutoLRScaling" in caplog.text  # info log records the choice
 
 
-def test_auto_scaling_unknown_optimizer_warns_and_falls_back(caplog):
+def test_auto_scaling_unknown_optimizer_warns_and_falls_back(caplog) -> None:
     with caplog.at_level(logging.WARNING):
         result = AutoLRScaling()(1e-3, 4, "some.custom.Lion")
     assert result == pytest.approx(1e-3 * 4)  # linear fallback
@@ -97,29 +96,28 @@ def test_auto_scaling_unknown_optimizer_warns_and_falls_back(caplog):
 
 # ---- compute_effective_lr helper ----
 
-
-def test_compute_effective_lr_linear():
+def test_compute_effective_lr_linear() -> None:
     # 2 nodes * 4 gpus / 2 per model = 4 replicas
     assert compute_effective_lr(_config(), num_gpus_per_group=2) == pytest.approx(4e-3)
 
 
-def test_compute_effective_lr_sqrt():
+def test_compute_effective_lr_sqrt() -> None:
     cfg = _config(scaling_target="anemoi.training.optimizers.lr_scaling.SqrtLRScaling")
     assert compute_effective_lr(cfg, num_gpus_per_group=2) == pytest.approx(1e-3 * 2)
 
 
-def test_compute_effective_lr_none():
+def test_compute_effective_lr_none() -> None:
     cfg = _config(scaling_target="anemoi.training.optimizers.lr_scaling.ConstantLRScaling")
     assert compute_effective_lr(cfg, num_gpus_per_group=2) == pytest.approx(1e-3)
 
 
-def test_compute_effective_lr_ensemble_group():
+def test_compute_effective_lr_ensemble_group() -> None:
     # ensemble divides by a larger group -> fewer replicas
     cfg = _config()
     assert compute_effective_lr(cfg, num_gpus_per_group=4) == pytest.approx(2e-3)
 
 
-def test_compute_effective_lr_auto_zero_unwraps_inner():
+def test_compute_effective_lr_auto_zero_unwraps_inner() -> None:
     cfg = _config(
         scaling_target="anemoi.training.optimizers.lr_scaling.AutoLRScaling",
         optimizer_target="torch.distributed.optim.ZeroRedundancyOptimizer",
