@@ -599,25 +599,18 @@ def test_a_model_without_a_task_is_refused() -> None:
         TemporalModifier().process(_context(new, old))
 
 
-def test_a_missing_layer_is_an_error_when_strict_and_skipped_otherwise() -> None:
+def test_a_layer_missing_from_the_checkpoint_is_an_error() -> None:
     old, new = _build(2, 1), _build(3, 1)
     state = {k: v for k, v in old.state_dict().items() if "emb_nodes_dst" not in k}
     context = CheckpointContext(model=new, checkpoint_data=_checkpoint(old, state))
     with pytest.raises(CheckpointValidationError, match="emb_nodes_dst"):
         TemporalModifier().process(context)
 
-    before = _graph(new).decoder["dec"].emb_nodes_dst.weight.detach().clone()
-    context = CheckpointContext(model=new, checkpoint_data=_checkpoint(old, state))
-    TemporalModifier(strict=False).process(context)
-    assert torch.equal(_graph(new).decoder["dec"].emb_nodes_dst.weight, before)
-    assert "model.model.encoder_src_projection.enc.a" in context.metadata["modifiers_applied"][0]["layers"]
 
-
-def test_nothing_rebuilt_is_an_error_even_when_not_strict() -> None:
-    new = _build(3, 1)
-    context = CheckpointContext(model=new, checkpoint_data=_checkpoint(_build(2, 1), {"unrelated": torch.zeros(1)}))
-    with pytest.raises(CheckpointConfigError, match="nothing was transferred"):
-        TemporalModifier(strict=False).process(context)
+def test_no_dataset_selected_is_an_error() -> None:
+    old, new = _build(2, 1), _build(3, 1)
+    with pytest.raises(CheckpointConfigError, match="no layer to rebuild"):
+        TemporalModifier(datasets=[]).process(_context(new, old))
 
 
 def test_no_model_or_no_checkpoint_data_is_refused() -> None:

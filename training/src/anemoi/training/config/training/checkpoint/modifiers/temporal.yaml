@@ -16,4 +16,3 @@
   old_input_offsets: null       # e.g. ["-6H", "0H"], only for a checkpoint that does not carry its offsets
   old_output_offsets: null      # e.g. ["6H"]
   datasets: null                # only these datasets (an encoder/decoder is processed with all its datasets)
-  strict: true                  # raise if the checkpoint lacks a layer

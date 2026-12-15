@@ -556,8 +556,8 @@ def checkpoint_offsets(checkpoint_data: Mapping[str, Any]) -> tuple[list[Any], l
     """The input and output offsets of the model that produced a checkpoint, and where they were found.
 
     Looked up in the task config saved in the checkpoint (``hyper_parameters.config.task``), then in the
-    config of older checkpoints (``training.multistep_input`` with ``data.timestep``), then in the explicit
-    offsets of the inference metadata. ``None`` when the checkpoint holds none of them.
+    config of older checkpoints (``training.multistep_input`` with ``data.timestep``). ``None`` when the
+    checkpoint holds neither.
     """
     hyper_parameters = _get(checkpoint_data, "hyper_parameters")
     config = _get(hyper_parameters, "config")
@@ -575,21 +575,7 @@ def checkpoint_offsets(checkpoint_data: Mapping[str, Any]) -> tuple[list[Any], l
             "timestep": timestep,
         }
         return *offsets_from_task_config(legacy), "hyper_parameters.config.training"
-
-    inference = _get(_get(hyper_parameters, "metadata"), "metadata_inference")
-    candidates = [
-        _get(inference, "timesteps"),
-        *(_get(_get(inference, name), "timesteps") for name in _datasets(inference)),
-    ]
-    for node in candidates:
-        if _get(node, "input_offsets") is not None and _get(node, "output_offsets") is not None:
-            return list(node["input_offsets"]), list(node["output_offsets"]), "metadata_inference timesteps"
     return None
-
-
-def _datasets(inference: Any) -> list[str]:
-    names = _get(inference, "dataset_names")
-    return list(names) if names is not None else []
 
 
 def _task_offsets(model: nn.Module) -> tuple[list[datetime.timedelta], list[datetime.timedelta]]:
@@ -830,9 +816,6 @@ class TemporalModifier(ModelModifier):
     datasets : list[str], optional
         Only process these datasets (all by default). An encoder or decoder shared with another dataset is
         processed with all its datasets, so those must be listed too.
-    strict : bool, default True
-        Raise when the checkpoint lacks the weights of a layer; if False, warn and leave that layer alone.
-        A shape that does not fit the offsets is always an error.
     """
 
     def __init__(
@@ -841,7 +824,6 @@ class TemporalModifier(ModelModifier):
         old_input_offsets: Sequence[str] | None = None,
         old_output_offsets: Sequence[str] | None = None,
         datasets: Sequence[str] | None = None,
-        strict: bool = True,
     ) -> None:
         _check_init(init)
         for name, offsets in (("old_input_offsets", old_input_offsets), ("old_output_offsets", old_output_offsets)):
@@ -851,7 +833,6 @@ class TemporalModifier(ModelModifier):
         self.old_input_offsets = None if old_input_offsets is None else list(old_input_offsets)
         self.old_output_offsets = None if old_output_offsets is None else list(old_output_offsets)
         self.datasets = None if datasets is None else list(datasets)
-        self.strict = strict
 
     def _old_offsets(self, checkpoint_data: Mapping[str, Any]) -> tuple[list[Any], list[Any], str]:
         """The offsets of the checkpoint: the options where given, the rest from the checkpoint."""
@@ -860,8 +841,9 @@ class TemporalModifier(ModelModifier):
         found = checkpoint_offsets(checkpoint_data)
         if found is None:
             msg = (
-                "the checkpoint does not say which time offsets its model had (no task config and no offsets in "
-                "its metadata). Give them with the options 'old_input_offsets' and 'old_output_offsets'."
+                "the checkpoint does not say which time offsets its model had (its saved config has neither a "
+                "task nor 'training.multistep_input' with 'data.timestep'). Give them with the options "
+                "'old_input_offsets' and 'old_output_offsets'."
             )
             raise _unsupported(msg)
         found_input, found_output, source = found
@@ -895,7 +877,7 @@ class TemporalModifier(ModelModifier):
             If there is no model, task or checkpoint data on the context, the model is not supported, or the
             offsets of the checkpoint are unknown or have no input offset in common with the new model.
         CheckpointValidationError
-            If the checkpoint shapes do not fit the offsets, or (``strict``) the checkpoint lacks a layer.
+            If the checkpoint shapes do not fit the offsets, or the checkpoint lacks the weights of a layer.
         """
         from anemoi.training.checkpoint.formats import extract_state_dict
         from anemoi.training.checkpoint.loading.base import LoadingStrategy
@@ -934,12 +916,12 @@ class TemporalModifier(ModelModifier):
         )
 
         layers = _collect_layers(graph, datasets, plans)
+        if not layers:
+            msg = f"no layer to rebuild for the datasets {datasets}."
+            raise _unsupported(msg)
         state = extract_state_dict(context.checkpoint_data)
 
-        rebuilt = [item for layer in layers if (item := self._rebuild(layer, graph, prefix, state))]
-        if not rebuilt:
-            msg = "no layer could be rebuilt from the checkpoint, nothing was transferred."
-            raise _unsupported(msg)
+        rebuilt = [self._rebuild(layer, graph, prefix, state) for layer in layers]
 
         with torch.no_grad():
             for item in rebuilt:
@@ -951,18 +933,18 @@ class TemporalModifier(ModelModifier):
         self._record(context, datasets, rebuilt, plans, source)
         return context
 
-    def _rebuild(self, layer: _Layer, graph: nn.Module, prefix: str, state: Mapping[str, Any]) -> _Rebuilt | None:
-        """Rebuild one layer, or return None when ``strict`` is off and the checkpoint lacks it."""
+    def _rebuild(self, layer: _Layer, graph: nn.Module, prefix: str, state: Mapping[str, Any]) -> _Rebuilt:
+        """Rebuild one layer from the checkpoint, without writing it to the model."""
         key = f"{prefix}{layer.path}"
         module = graph.get_submodule(layer.path)
         old_weight = state.get(f"{key}.weight")
         old_bias = state.get(f"{key}.bias") if module.bias is not None else None
         if old_weight is None or (module.bias is not None and old_bias is None):
-            msg = f"the checkpoint has no weights for '{key}'."
-            if self.strict:
-                raise CheckpointValidationError(msg)
-            LOGGER.warning("TemporalModifier: %s Leaving the layer as it is (strict=False).", msg)
-            return None
+            msg = (
+                f"the checkpoint has no weights for '{key}'. If the checkpoint lacks a dataset, restrict the "
+                "transfer with the 'datasets' option."
+            )
+            raise CheckpointValidationError(msg)
 
         if layer.kind == "columns":
             weight = transplant_columns(module.weight, old_weight, layer.blocks)

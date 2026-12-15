@@ -854,8 +854,6 @@ class TemporalModifierSchema(GenericSchema):
     "Output offsets of the checkpoint, when it does not carry them (read from the checkpoint when null)."
     datasets: list[str] | None = None
     "Only transfer these datasets (an encoder or decoder is processed with all its datasets). Null for all."
-    strict: bool = True
-    "Raise when the checkpoint lacks the weights of a layer; if false, warn and leave that layer alone."
 
     @model_validator(mode="after")
     def _check_offsets(self) -> Self:

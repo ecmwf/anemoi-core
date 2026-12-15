@@ -34,7 +34,7 @@ def _preset() -> list:
 
 def test_preset_has_the_documented_keys_and_needs_no_options() -> None:
     (stage_cfg,) = _preset()
-    assert set(stage_cfg) == {"_target_", "init", "old_input_offsets", "old_output_offsets", "datasets", "strict"}
+    assert set(stage_cfg) == {"_target_", "init", "old_input_offsets", "old_output_offsets", "datasets"}
 
     (stage,) = CheckpointPipeline(stages=[stage_cfg]).stages
     assert isinstance(stage, TemporalModifier)
@@ -42,7 +42,6 @@ def test_preset_has_the_documented_keys_and_needs_no_options() -> None:
     assert stage.old_output_offsets is None
     assert stage.init == "zero"
     assert stage.datasets is None
-    assert stage.strict is True
 
 
 def test_preset_instantiates_with_offsets_of_the_checkpoint() -> None:

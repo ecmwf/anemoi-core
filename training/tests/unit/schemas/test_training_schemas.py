@@ -378,7 +378,6 @@ def test_temporal_modifier_schema_valid_and_needs_no_options() -> None:
     assert schema.init == "interpolate"
     assert schema.old_input_offsets == ["-6H", "0H"]
     assert schema.old_output_offsets is None
-    assert schema.strict is True
     assert schema.datasets is None
 
     bare = TemporalModifierSchema(_target_=_TEMPORAL)
@@ -399,6 +398,7 @@ def test_temporal_modifier_schema_accepts_every_init_mode(init: str) -> None:
         ({"init": "ones"}, "init"),
         ({"input_times": ["k"]}, "input_times"),
         ({"step": 2}, "step"),
+        ({"strict": True}, "strict"),
     ],
 )
 def test_temporal_modifier_in_the_pipeline_schema_is_type_checked(kwargs: dict, match: str) -> None:
