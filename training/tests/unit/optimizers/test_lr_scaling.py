@@ -11,7 +11,7 @@ import logging
 import math
 
 import pytest
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, DictConfig
 
 from anemoi.training.optimizers.lr_scaling import (
     AutoLRScaling,
@@ -30,7 +30,7 @@ def _config(
     gpus_per_model: int = 2,
     scaling_target: str = "anemoi.training.optimizers.lr_scaling.LinearLRScaling",
     optimizer_target: str = "torch.optim.AdamW",
-):
+) -> DictConfig:
     return OmegaConf.create(
         {
             "system": {
