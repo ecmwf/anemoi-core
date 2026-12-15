@@ -1,2 +1,1 @@
-_target_: pytorch_lightning.callbacks.StochasticWeightAveraging
-swa_lrs: 1.e-4
+_target_: anemoi.training.diagnostics.callbacks.weight_averaging.SWAWeightAveraging

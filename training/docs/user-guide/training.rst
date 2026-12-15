@@ -937,23 +937,16 @@ dtype; the stored weights keep their own dtype. Its output stays in the chosen d
 ******************
 
 Weight averaging is a technique to improve model generalization by
-averaging model weights during training. Anemoi Training provides its own
-weight-averaging callbacks that wrap PyTorch Lightning's
-``WeightAveraging`` infrastructure with pair parameters and buffers
-*by name* rather than positionally.
+averaging model weights during training. Anemoi Training builds on PyTorch
+Lightning's ``WeightAveraging`` callbacks and sets ``use_buffers: false``
+by default. This copies buffers from the live model at each update and
+works with integer buffers. If you use Lightning's callbacks directly,
+set ``use_buffers: false`` for models with integer buffers.
 
-Using the stock ``pytorch_lightning.callbacks.*WeightAveraging`` classes
-directly will crash or silently mis-pair tensors when used with:
-
--  **Imputers** (e.g. ``ConstantImputer``), which register scratch
-   buffers whose shapes change on the first forward pass.
--  **Custom updating loss scalers**, which can re-register scaler buffers
-   via ``ScaleTensor.update_scaler`` —
-   shuffling the buffer order in the live model relative to the averaged
-   model's snapshot.
-
-A warning will be logged if the stock PyTorch Lightning weight-averaging
-callbacks are used, recommending the anemoi variants instead.
+Validation uses the averaged weights, which are also saved in inference
+checkpoints. A Lightning checkpoint saves the average in ``state_dict``
+and the training weights in ``current_model_state``. On resume, Lightning
+restores the training weights and continues updating the saved average.
 
 The supported methods are:
 

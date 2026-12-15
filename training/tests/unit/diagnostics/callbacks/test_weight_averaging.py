@@ -10,6 +10,7 @@
 """Unit tests for weight averaging callback functionality."""
 
 import omegaconf
+import pytest
 import pytorch_lightning as pl
 import torch
 import yaml
@@ -18,7 +19,6 @@ from anemoi.training.diagnostics.callbacks import _get_weight_averaging_callback
 from anemoi.training.diagnostics.callbacks.weight_averaging import (
     EMAWeightAveraging,
     SWAWeightAveraging,
-    WeightAveraging,
 )
 
 default_config = """
@@ -51,7 +51,7 @@ def test_ema_callback_instantiates() -> None:
     callbacks = _get_weight_averaging_callback(config.training.weight_averaging)
     assert len(callbacks) == 1
     assert isinstance(callbacks[0], EMAWeightAveraging)
-    assert isinstance(callbacks[0], WeightAveraging)
+    assert isinstance(callbacks[0], pl.callbacks.EMAWeightAveraging)
 
 
 def test_swa_callback_instantiates() -> None:
@@ -63,7 +63,7 @@ def test_swa_callback_instantiates() -> None:
     callbacks = _get_weight_averaging_callback(config.training.weight_averaging)
     assert len(callbacks) == 1
     assert isinstance(callbacks[0], SWAWeightAveraging)
-    assert isinstance(callbacks[0], WeightAveraging)
+    assert isinstance(callbacks[0], pl.callbacks.WeightAveraging)
 
 
 def test_weight_averaging_syncs_fixed_buffers_without_averaging_them() -> None:
@@ -80,8 +80,10 @@ def test_weight_averaging_syncs_fixed_buffers_without_averaging_them() -> None:
     assert callback._average_model.module.indices.item() == 1
 
 
-def test_should_update_respects_step_schedule() -> None:
-    callback = EMAWeightAveraging(update_every_n_steps=5, update_starting_at_step=100)
+@pytest.mark.parametrize("callback_class", [EMAWeightAveraging, SWAWeightAveraging])
+def test_should_update_respects_step_schedule(callback_class: type) -> None:
+    """update_every_n_steps and update_starting_at_step gate step updates."""
+    callback = callback_class(update_every_n_steps=5, update_starting_at_step=100)
 
     assert not callback.should_update(step_idx=0)
     assert not callback.should_update(step_idx=95)

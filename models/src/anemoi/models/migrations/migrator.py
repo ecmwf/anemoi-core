@@ -33,6 +33,9 @@ MIGRATION_PATH = Path(__file__).parent / "scripts"
 
 _ckpt_migration_key = "migrations"
 
+# Lightning saves averaged weights in "state_dict" and training weights under this key.
+_training_weights_key = "current_model_state"
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -128,6 +131,30 @@ class MigrationOp:
 
     run: Callable[[CkptType], CkptType]
     migration: Migration
+
+
+def _run_migration(op: MigrationOp, ckpt: CkptType) -> CkptType:
+    """Migrate the checkpoint and any separate training weights.
+
+    Run the migration on a copy with the training weights in ``state_dict``. Keep those
+    migrated weights, then run the migration on the full checkpoint to update everything else.
+    """
+    if _training_weights_key not in ckpt:
+        return op.run(ckpt)
+
+    # Leave the optimizer state out of the copy: it is large and migrations do not read it.
+    rest = {
+        key: value
+        for key, value in ckpt.items()
+        if key not in ("state_dict", _training_weights_key, "optimizer_states")
+    }
+    training_copy = deepcopy(rest)
+    training_copy["state_dict"] = ckpt[_training_weights_key]
+    training_weights = op.run(training_copy)["state_dict"]
+
+    ckpt = op.run(ckpt)
+    ckpt[_training_weights_key] = training_weights
+    return ckpt
 
 
 def _get_code_digest(content: str) -> str:
@@ -614,7 +641,7 @@ class Migrator:
         ckpt = _load_ckpt(path, replace_attrs)
         ckpt["hyper_parameters"]["metadata"].setdefault("migrations", {}).setdefault("history", [])
         for op in ops:
-            ckpt = op.run(ckpt)
+            ckpt = _run_migration(op, ckpt)
             ckpt[_ckpt_migration_key].append(op.migration.serialize())
             ckpt["hyper_parameters"]["metadata"]["migrations"]["history"].append(
                 {"type": "migrate", "name": op.migration.name, "signature": op.migration.signature}
