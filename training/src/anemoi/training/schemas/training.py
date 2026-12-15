@@ -832,6 +832,56 @@ StrategySchemas = BaseDDPStrategySchema | DDPEnsGroupStrategyStrategySchema | Si
 VariableGroupType = dict[str, str | list[str] | dict[str, str | bool | list[str | int]]] | None
 
 
+TEMPORAL_MODIFIER_TARGETS = (
+    "anemoi.training.checkpoint.modifiers.temporal.TemporalModifier",
+    "anemoi.training.checkpoint.modifiers.TemporalModifier",
+)
+
+
+class TemporalModifierSchema(GenericSchema):
+    """Hydra config of the ``TemporalModifier`` checkpoint stage (transfer across a change of multistep)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    input_times: list[str] | None = Field(default=None, example=["add", "keep", "keep"])
+    "What happens to each input time step, oldest first: keep/k, add/a or drop/d. Null leaves the input unchanged."
+    output_times: list[str] | None = Field(default=None, example=["keep", "add"])
+    "What happens to each output time step, oldest first: keep/k, add/a or drop/d. Null leaves the output unchanged."
+    init: Literal["zero", "interpolate", "random"] = "zero"
+    "How the added steps start: zero, a mix of the neighbouring kept steps, or the fresh initialisation."
+    datasets: list[str] | None = None
+    "Only transfer these datasets (an encoder or decoder is processed with all its datasets). Null for all."
+    strict: bool = True
+    "Raise when the checkpoint lacks the weights of a layer; if false, warn and leave that layer alone."
+
+    @model_validator(mode="after")
+    def _check_tokens(self) -> Self:
+        """Check that the tokens are valid and that at least one axis is given."""
+        from anemoi.training.checkpoint.exceptions import CheckpointConfigError
+        from anemoi.training.checkpoint.modifiers.temporal import parse_tokens
+
+        if self.input_times is None and self.output_times is None:
+            msg = "TemporalModifier needs input_times or output_times; with neither it would change nothing."
+            raise ValueError(msg)
+        for name in ("input_times", "output_times"):
+            tokens = getattr(self, name)
+            if tokens is None:
+                continue
+            try:
+                parse_tokens(tokens, name=name)
+            except CheckpointConfigError as error:
+                raise ValueError(error.message) from error
+        return self
+
+    def steps(self) -> tuple[int | None, int | None]:
+        """Number of input and output steps of the new model the tokens describe (None for an unchanged axis)."""
+        from anemoi.training.checkpoint.modifiers.temporal import parse_tokens
+
+        return tuple(
+            None if tokens is None else parse_tokens(tokens).n_new for tokens in (self.input_times, self.output_times)
+        )
+
+
 class CheckpointPipelineSchema(BaseModel):
     """Declarative checkpoint pipeline consumed by ``build_checkpoint_pipeline``.
 
@@ -846,6 +896,27 @@ class CheckpointPipelineSchema(BaseModel):
     "Loading strategy stage (WeightsOnlyLoader / TransferLearningLoader / WarmStartLoader / ColdStartLoader)."
     modifiers: list[GenericSchema] | None = Field(default=None)
     "Ordered model-modifier stages applied after loading (e.g. FreezingModifierStage)."
+
+    @field_validator("modifiers", mode="after")
+    @classmethod
+    def _validate_temporal_modifiers(cls, modifiers: list[GenericSchema] | None) -> list[GenericSchema] | None:
+        """Type-check the arguments of the ``TemporalModifier`` entries; the other modifiers stay generic."""
+        for index, modifier in enumerate(modifiers or []):
+            if modifier.target_ in TEMPORAL_MODIFIER_TARGETS:
+                try:
+                    TemporalModifierSchema.model_validate(modifier.model_dump(by_alias=True))
+                except ValueError as error:
+                    msg = f"training.checkpoint.modifiers[{index}] (TemporalModifier) is invalid: {error}"
+                    raise ValueError(msg) from error
+        return modifiers
+
+    def temporal_modifiers(self) -> list[TemporalModifierSchema]:
+        """The validated ``TemporalModifier`` entries, in order."""
+        return [
+            TemporalModifierSchema.model_validate(modifier.model_dump(by_alias=True))
+            for modifier in self.modifiers or []
+            if modifier.target_ in TEMPORAL_MODIFIER_TARGETS
+        ]
 
 
 class LossGradientScalingSchema(BaseModel):

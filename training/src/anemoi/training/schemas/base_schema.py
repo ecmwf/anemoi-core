@@ -247,6 +247,36 @@ def _find_deprecated_key(data: Any, deprecated: dict[str, str]) -> tuple[str, st
     return None
 
 
+def _task_steps(task: Any) -> tuple[int, int] | None:
+    """Number of input and output steps of the task, or None when the task does not define them."""
+    if hasattr(task, "multistep_input") and hasattr(task, "multistep_output"):
+        return task.multistep_input, task.multistep_output
+    if hasattr(task, "input_offsets") and hasattr(task, "output_offsets"):
+        return len(task.input_offsets), len(task.output_offsets)
+    return None
+
+
+def check_temporal_modifier_steps(checkpoint: Any, task: Any) -> None:
+    """Raise if a TemporalModifier leaves another number of time steps than the task has.
+
+    The tokens that keep or add give the steps of the new model, which are the task's.
+    """
+    modifiers = checkpoint.temporal_modifiers() if checkpoint is not None else []
+    task_steps = _task_steps(task)
+    if not modifiers or task_steps is None:
+        return
+    for number, modifier in enumerate(modifiers, start=1):
+        for axis, tokens_steps, expected in zip(("input", "output"), modifier.steps(), task_steps, strict=True):
+            if tokens_steps is not None and tokens_steps != expected:
+                error = "temporal_modifier_steps_mismatch"
+                msg = (
+                    f"TemporalModifier number {number} in training.checkpoint.modifiers leaves {tokens_steps} "
+                    f"{axis} step(s) with {axis}_times, but the task has {expected}. The tokens that keep or add "
+                    f"must equal the task's {axis} steps."
+                )
+                raise PydanticCustomError(error, msg)
+
+
 class SchemaCommonMixin:
     """Shared logic for schema objects."""
 
@@ -390,6 +420,12 @@ class BaseSchema(SchemaCommonMixin, BaseModel):
             # The message goes in the context: braces in a message template would be read as placeholders.
             error_type, template = "invalid_tendency_reference", "{message}"
             raise PydanticCustomError(error_type, template, {"message": str(error)}) from error
+        return self
+
+    @model_validator(mode="after")
+    def check_temporal_modifier_matches_task_steps(self) -> Self:
+        """Check that the steps a TemporalModifier leaves match the multistep of the task."""
+        check_temporal_modifier_steps(self.training.checkpoint, self.task)
         return self
 
     @model_validator(mode="after")
