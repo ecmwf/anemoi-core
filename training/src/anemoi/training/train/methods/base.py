@@ -38,6 +38,7 @@ from anemoi.training.losses.gradient_scaling import LossGradientScaler
 from anemoi.training.losses.loss import get_metric_ranges
 from anemoi.training.losses.scalers import create_scalers
 from anemoi.training.losses.utils import check_loss_tree_variable_units, print_variable_scaling
+from anemoi.training.optimizers.lr_scaling import compute_effective_lr
 from anemoi.training.train.step_output import TrainingStepOutput
 from anemoi.training.utils.checkpoint import check_node_coordinates_match_checkpoint
 from anemoi.training.utils.enums import TensorDim
@@ -357,12 +358,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         self.is_first_step = True
 
         LOGGER.info("GraphModule with n_step_input=%s and n_step_output=%s", self.n_step_input, self.n_step_output)
-        self.effective_lr = (
-            config.system.hardware.num_nodes
-            * config.system.hardware.num_gpus_per_node
-            * config.training.optimization.lr
-            / config.system.hardware.num_gpus_per_model
-        )
+        self.effective_lr = compute_effective_lr(config, config.system.hardware.num_gpus_per_model)
         self.model_comm_group = None
         self.reader_groups = None
 

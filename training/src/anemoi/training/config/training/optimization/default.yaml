@@ -1,6 +1,7 @@
 defaults:
   - optimizer: adamw
   - lr_scheduler: cosine_scheduler
+  - lr_scaling: linear
   - _self_
 
 lr: 0.625e-4 # local_lr — scaled by hardware config at runtime
