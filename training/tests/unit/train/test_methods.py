@@ -335,6 +335,7 @@ def _projecting_interface() -> AnemoiModelInterface:
                         "spatial_processor": {
                             "_target_": "anemoi.models.preprocessing.cross_grid_projector.CrossGridProjector",
                             "edges_name": ["source", "to", "projected"],
+                            "backend": "torch",
                         },
                     },
                 },

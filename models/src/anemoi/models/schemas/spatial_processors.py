@@ -13,6 +13,7 @@ from typing import Literal, Optional, Union
 
 from pydantic import Field, model_validator
 
+from anemoi.models.layers.projection_backend import ProjectionBackend
 from anemoi.utils.schemas import BaseModel
 
 
@@ -40,6 +41,8 @@ class CrossGridProjectorSchema(BaseModel):
     "If ``True``, each row of the projection matrix is normalised to sum to 1."
     autocast: bool = Field(default=False)
     "Whether to run the sparse matmul under automatic mixed precision."
+    backend: ProjectionBackend = Field(default="triton")
+    "Sparse projection backend: 'triton' (GPU) or 'torch' (any device)."
 
     @model_validator(mode="after")
     def check_source_provided(self) -> CrossGridProjectorSchema:

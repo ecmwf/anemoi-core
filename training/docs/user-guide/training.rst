@@ -146,7 +146,12 @@ The same data and random numbers do not guarantee bitwise identical results. Two
 things can prevent this:
 
 -  Some GPU kernels add up results, such as gradients, in an order that can change
-   between runs.
+   between runs. ``training.deterministic: true`` makes PyTorch's own kernels avoid
+   this. The Triton kernels of the sparse projections and of the multiscale loss
+   smoothing (``backend: triton``, the default) give exact forward results, but their
+   gradients can still differ in the last bits. With ``backend: torch`` the sparse
+   projections multiply with a dense copy of the matrix in this mode and repeat
+   exactly, which needs much more memory for large grids.
 -  With several GPUs, the gradients of all GPUs are summed in an order that can
    change between runs, for example when a run is resumed. The default settings
    ``training.strategy.static_graph: false`` and

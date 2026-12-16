@@ -17,6 +17,7 @@ from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt, model_validator
 
+from anemoi.models.layers.projection_backend import ProjectionBackend
 from anemoi.models.models.base import DatasetFusingStrategy
 from anemoi.models.models.target_features import VALID_TARGET_FEATURES
 from anemoi.models.schemas.schema_utils import DatasetDict
@@ -81,6 +82,9 @@ class Model(BaseModel):
 class SparseProjectorSchema(BaseModel):
     num_chunks: PositiveInt = Field(default=1, examples=[1])
     "Number of chunks to use for sparse projection matmuls."
+    backend: ProjectionBackend = Field(default="triton")
+    """Sparse projection backend: 'triton' (GPU; its gradients can differ in the last bits between runs) or
+    'torch' (any device; exact gradients with ``training.deterministic: true``, at the cost of a dense matrix)."""
 
 
 class TransportConfig(BaseModel):
