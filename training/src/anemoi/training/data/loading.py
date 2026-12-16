@@ -466,10 +466,10 @@ class GroupedMultiDomainLoadingPolicy(MultiDomainLoadingPolicy):
         if isinstance(dataset_groups, str):
             self.dataset_groups = [[dataset_groups]]
         elif isinstance(dataset_groups, Sequence):
-            if isinstance(dataset_groups[0], str):
-                self.dataset_groups = [dataset_groups]
+            if all(isinstance(group, str) for group in dataset_groups):
+                self.dataset_groups = [list(dataset_groups)]
             else:
-                self.dataset_groups = [list(group) for group in dataset_groups]
+                self.dataset_groups = [[group] if isinstance(group, str) else list(group) for group in dataset_groups]
         else:
             msg = f"Dataset_groups must be a sequence of sequences or a string, got {type(dataset_groups)}."
             raise TypeError(msg)
