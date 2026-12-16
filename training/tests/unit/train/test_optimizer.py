@@ -201,12 +201,18 @@ def test_composite_optimizer_resume(mocked_module: BaseTrainingModule, caplog: p
     assert optimizer.param_groups[0]["momentum"] == 0.9
 
 
-def test_composite_optimizer_rejects_unknown_or_missing_child(mocked_module: BaseTrainingModule) -> None:
+def test_composite_optimizer_errors_name_the_group(mocked_module: BaseTrainingModule) -> None:
     rule = {"name": "matrices", "ndim": [2], "optimizer": "muon"}
     with pytest.raises(Exception, match="uses the optimizer 'muon'"):
         _configure(mocked_module, _COMPOSITE_CFG, [rule])
     with pytest.raises(Exception, match="has no default"):
         _configure(mocked_module, {**_COMPOSITE_CFG, "default": None}, [{**rule, "optimizer": "sgd"}])
+    optimizers = {
+        **_COMPOSITE_CFG["optimizers"],
+        "sgd": {"_target_": "torch.optim.SGD", "_partial_": True, "momentum": -1},
+    }
+    with pytest.raises(Exception, match=r"'sgd' refuses the parameter groups \['matrices'\]: Invalid momentum"):
+        _configure(mocked_module, {**_COMPOSITE_CFG, "optimizers": optimizers}, [{**rule, "optimizer": "sgd"}])
 
 
 def test_create_scheduler(mocked_module: BaseTrainingModule) -> None:

@@ -53,10 +53,15 @@ class CompositeOptimizer(Optimizer):
 
         # A child optimizer without parameters is not built: torch optimizers refuse an empty list.
         # The children fill the defaults of their own options into the group dictionaries.
-        self.children = {
-            name: optimizers[name]([group for group in groups if group["optimizer"] == name], lr=lr)
-            for name in dict.fromkeys(group["optimizer"] for group in groups)
-        }
+        self.children = {}
+        for name in dict.fromkeys(group["optimizer"] for group in groups):
+            own = [group for group in groups if group["optimizer"] == name]
+            try:
+                self.children[name] = optimizers[name](own, lr=lr)
+            except ValueError as e:
+                labels = [group.get("name", "default") for group in own]
+                msg = f"The optimizer '{name}' refuses the parameter groups {labels}: {e}"
+                raise ValueError(msg) from e
         if unused := [name for name in optimizers if name not in self.children]:
             LOGGER.warning("CompositeOptimizer: no parameter group uses %s, these optimizers are not created.", unused)
         super().__init__(groups, {"lr": lr})
