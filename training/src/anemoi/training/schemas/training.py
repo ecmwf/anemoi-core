@@ -90,8 +90,8 @@ class ParameterGroupSchema(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    name: str = Field(example="no_decay")
-    """Name of the rule in the logs."""
+    name: str = Field(example="no_decay", pattern=r"^[A-Za-z0-9_-]+$")
+    """Name of the rule in the logs: letters, digits, ``_`` and ``-``, which MLflow keeps in metric names."""
     match: list[str] | None = None
     """Patterns of parameter names, with the wildcards of ``fnmatch``. One of them must match."""
     ndim: list[NonNegativeInt] | None = None

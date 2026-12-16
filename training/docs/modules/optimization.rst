@@ -118,7 +118,8 @@ Every matching rule applies, in the order of the list, and a later rule
 overrides the keys of an earlier one. In the example, the biases of the
 encoder get both ``weight_decay: 0.0`` and ``lr_scale: 0.1``. Parameters
 that match the same rules form one group, named after them
-(``no_decay+encoder``); the others form the group ``default``. The
+(``no_decay.encoder``); the others form the group ``default``. The
+names of the rules can hold letters, digits, ``_`` and ``-``. The
 learning rate monitor logs one series per group. The log lists the
 parameters of each group, with the numbers of the layers replaced by
 ``*``.

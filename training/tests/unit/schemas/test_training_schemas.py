@@ -134,6 +134,8 @@ def test_parameter_group_schema() -> None:
     for bad in ({}, {"ndim": [1], "lr": 0.1}, {"ndim": [1], "lr_scale": 0.0}, {"match": "enc.*"}):
         with pytest.raises(ValidationError):
             ParameterGroupSchema(name="bad", **bad)
+    with pytest.raises(ValidationError, match="pattern"):
+        ParameterGroupSchema(name="a+b", ndim=[1])
 
 
 _MULTISCALE_BASE = {

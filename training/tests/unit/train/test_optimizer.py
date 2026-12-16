@@ -138,14 +138,14 @@ def test_parameter_groups(mocked_module: BaseTrainingModule, caplog: pytest.LogC
     groups = {g["name"]: (g["param_names"], g["lr"], g["weight_decay"]) for g in optimizer.param_groups}
     assert groups == {
         "encoder": (["enc.weight"], pytest.approx(1e-4), 0.3),
-        "encoder+vectors": (["enc.bias"], pytest.approx(1e-4), 0.0),
-        "vectors+norm": (["norm.weight", "norm.bias"], 1e-3, 0.0),
+        "encoder.vectors": (["enc.bias"], pytest.approx(1e-4), 0.0),
+        "vectors.norm": (["norm.weight", "norm.bias"], 1e-3, 0.0),
         "default": (["dec.weight"], 1e-3, 0.1),
     }
     assert all(type(group["betas"]) in (list, tuple) for group in optimizer.param_groups)
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    assert warnings == ["Parameter group 'vectors+norm' sets ['weight_deacy'], which Adam may ignore."]
-    assert "Parameter group 'vectors+norm' holds norm.bias, norm.weight" in caplog.text
+    assert warnings == ["Parameter group 'vectors.norm' sets ['weight_deacy'], which Adam may ignore."]
+    assert "Parameter group 'vectors.norm' holds norm.bias, norm.weight" in caplog.text
 
     for bad_rule, message in (
         ({"name": "typo", "match": ["encoder.*"]}, "matches no parameter"),

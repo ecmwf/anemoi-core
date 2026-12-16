@@ -94,7 +94,7 @@ def build_parameter_groups(
             {
                 "params": list(params.values()),
                 "param_names": list(params),
-                "name": "+".join(names[i] for i in matching) or "default",
+                "name": ".".join(names[i] for i in matching) or "default",
                 "lr": lr * lr_scale,
                 **options,
             },
