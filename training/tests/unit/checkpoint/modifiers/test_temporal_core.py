@@ -44,20 +44,20 @@ def hours(*values: int) -> list[datetime.timedelta]:
     return [datetime.timedelta(hours=v) for v in values]
 
 
-def slots_plan(tokens: list[str]) -> TemporalPlan:
+def slots_plan(slots: list[str]) -> TemporalPlan:
     """Plan of a compact notation: one letter per slot of an hourly timeline.
 
     ``k`` is a slot of both models, ``a`` one only of the new model and ``d`` one only of the old model.
     """
-    old = [datetime.timedelta(hours=i) for i, mark in enumerate(tokens) if mark in "kd"]
-    new = [datetime.timedelta(hours=i) for i, mark in enumerate(tokens) if mark in "ka"]
+    old = [datetime.timedelta(hours=i) for i, mark in enumerate(slots) if mark in "kd"]
+    new = [datetime.timedelta(hours=i) for i, mark in enumerate(slots) if mark in "ka"]
     return plan_from_offsets(old, new)
 
 
 def test_plan_from_offsets_compares_the_offsets_in_time() -> None:
     plan = plan_from_offsets(["-6H", "0H"], ["-12H", "-6H", "0H"])
     assert plan.new_to_old == (None, 0, 1)
-    assert (plan.n_old, plan.n_new, plan.kept, plan.added, plan.dropped) == (2, 3, 2, 1, 0)
+    assert (plan.n_old, plan.n_new, plan.kept) == (2, 3, 2)
 
 
 def test_plan_from_offsets_accepts_strings_timedeltas_and_any_order() -> None:
@@ -69,14 +69,14 @@ def test_plan_from_offsets_matches_by_time_not_by_position() -> None:
     # the model that predicted +3h and +6h, and the hourly one: the common steps are not in the same position
     plan = plan_from_offsets(["3H", "6H"], ["1H", "2H", "3H", "4H", "5H", "6H"])
     assert plan.new_to_old == (None, None, 0, None, None, 1)
-    assert plan_from_offsets(["6H", "12H", "18H"], ["6H", "12H"]).dropped == 1
+    assert plan_from_offsets(["6H", "12H", "18H"], ["6H", "12H"]).new_to_old == (0, 1)
     assert plan_from_offsets(["-6H", "0H"], ["0H"]).new_to_old == (1,)
 
 
 def test_plan_from_offsets_with_nothing_in_common() -> None:
     plan = plan_from_offsets(["6H"], ["1H"])
     assert plan.new_to_old == (None,)
-    assert (plan.kept, plan.added, plan.dropped) == (0, 1, 1)
+    assert (plan.n_old, plan.n_new, plan.kept) == (1, 1, 0)
 
 
 @pytest.mark.parametrize(
@@ -97,7 +97,7 @@ def test_plan_from_offsets_rejects_bad_input(old: object, new: object) -> None:
 
 
 @pytest.mark.parametrize(
-    ("tokens", "new_to_old", "n_old", "added", "dropped"),
+    ("slots", "new_to_old", "n_old", "added", "dropped"),
     [
         ("k", (0,), 1, 0, 0),
         ("akk", (None, 0, 1), 2, 1, 0),
@@ -109,19 +109,18 @@ def test_plan_from_offsets_rejects_bad_input(old: object, new: object) -> None:
     ],
 )
 def test_the_slot_notation_of_these_tests(
-    tokens: str,
+    slots: str,
     new_to_old: tuple[int | None, ...],
     n_old: int,
     added: int,
     dropped: int,
 ) -> None:
-    plan = slots_plan(list(tokens))
+    plan = slots_plan(list(slots))
     assert plan.new_to_old == new_to_old
     assert plan.n_old == n_old
     assert plan.n_new == len(new_to_old)
-    assert plan.added == added
-    assert plan.dropped == dropped
-    assert plan.kept == plan.n_new - added
+    assert plan.n_new - plan.kept == added
+    assert plan.n_old - plan.kept == dropped
 
 
 # --------------------------------------------------------------------------- transplant_columns
@@ -180,11 +179,11 @@ def test_transplant_columns_noop_is_exact_copy() -> None:
 
 
 @pytest.mark.parametrize(
-    "tokens",
+    "slots",
     [["a", "k", "k"], ["k", "k", "a"], ["k", "a", "k"], ["a", "k", "a", "k", "a"]],
 )
-def test_transplant_columns_zero_added_slots_keep_the_output(tokens: list[str]) -> None:
-    plan = slots_plan(tokens)
+def test_transplant_columns_zero_added_slots_keep_the_output(slots: list[str]) -> None:
+    plan = slots_plan(slots)
     blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     old_w = torch.randn(ROWS, 2 * V + 2)
     old_width, new_width = _widths(blocks)
@@ -195,9 +194,9 @@ def test_transplant_columns_zero_added_slots_keep_the_output(tokens: list[str]) 
     assert torch.allclose(_remap_inputs(x_old, blocks) @ out.T, x_old @ old_w.T, atol=1e-6)
 
 
-@pytest.mark.parametrize("tokens", [["d", "k", "k"], ["k", "d", "k"], ["k", "k", "d"], ["d", "k", "a", "k"]])
-def test_transplant_columns_drop_matches_old_with_zeroed_dropped_inputs(tokens: list[str]) -> None:
-    plan = slots_plan(tokens)
+@pytest.mark.parametrize("slots", [["d", "k", "k"], ["k", "d", "k"], ["k", "k", "d"], ["d", "k", "a", "k"]])
+def test_transplant_columns_drop_matches_old_with_zeroed_dropped_inputs(slots: list[str]) -> None:
+    plan = slots_plan(slots)
     blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     old_width, new_width = _widths(blocks)
     old_w = torch.randn(ROWS, old_width)

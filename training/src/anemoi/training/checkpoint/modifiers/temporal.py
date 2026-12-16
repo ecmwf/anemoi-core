@@ -62,7 +62,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import torch
 from omegaconf.errors import OmegaConfBaseException
@@ -81,23 +81,17 @@ LOGGER = logging.getLogger(__name__)
 
 _CONFIG_PATH = "training.checkpoint.modifiers"
 
-INIT_MODES = ("zero", "interpolate", "nearest", "random")
 InitMode = Literal["zero", "interpolate", "nearest", "random"]
+INIT_MODES = get_args(InitMode)
 
 
 @dataclass(frozen=True)
 class TemporalPlan:
     """How the time slots of a layer move from the old model to the new one.
 
-    Parameters
-    ----------
-    old_offsets : tuple[timedelta, ...]
-        The time offsets of the slots of the old model, oldest first.
-    new_offsets : tuple[timedelta, ...]
-        The time offsets of the slots of the new model, oldest first.
-
-    A slot at the same offset in both models is kept, a slot only in the new model is added and a slot only in
-    the old model is dropped.
+    ``old_offsets`` and ``new_offsets`` are the time offsets of the slots of the two models, oldest first. A slot
+    at the same offset in both models is kept, a slot only in the new model is added and a slot only in the old
+    model is dropped.
     """
 
     old_offsets: tuple[datetime.timedelta, ...]
@@ -124,32 +118,21 @@ class TemporalPlan:
         """Number of kept slots."""
         return sum(old is not None for old in self.new_to_old)
 
-    @property
-    def added(self) -> int:
-        """Number of added slots."""
-        return self.n_new - self.kept
-
-    @property
-    def dropped(self) -> int:
-        """Number of dropped slots."""
-        return self.n_old - self.kept
-
 
 @dataclass(frozen=True)
 class ColumnBlock:
     """One block of the input columns of a layer.
 
-    Parameters
-    ----------
-    width : int
-        For a time-dependent block, the number of channels of one time step. For a fixed block
-        (``plan`` is ``None``), the total width of the block.
-    plan : TemporalPlan or None
-        The plan of the time axis the block follows, or ``None`` for a block that does not depend on time.
+    ``plan`` is the plan of the time axis the block follows and ``width`` the number of channels of one time
+    step. A block that does not depend on time has no plan, and ``width`` is its total width.
     """
 
     width: int
     plan: TemporalPlan | None = None
+
+
+_T0 = datetime.timedelta(0)
+_FIXED = TemporalPlan((_T0,), (_T0,))  # a block that does not depend on time moves as one kept slot
 
 
 def _as_timedelta(value: Any, name: str) -> datetime.timedelta:
@@ -197,8 +180,7 @@ def parse_offsets(offsets: Sequence[Any], name: str = "offsets") -> tuple[dateti
 def plan_from_offsets(old: Sequence[Any], new: Sequence[Any], name: str = "offsets") -> TemporalPlan:
     """Compare the time offsets of a checkpoint with those of the new model and give a :class:`TemporalPlan`.
 
-    A slot that has the same offset in both is kept, a slot only in the new model is added and a slot only in
-    the old model is dropped. Offsets are compared exactly.
+    Offsets are compared exactly.
 
     Parameters
     ----------
@@ -226,9 +208,6 @@ def _check_init(init: str) -> None:
     if init not in INIT_MODES:
         msg = f"Unknown init mode {init!r}; allowed: {', '.join(INIT_MODES)}."
         raise CheckpointConfigError(msg, config_path=_CONFIG_PATH)
-
-
-_T0 = datetime.timedelta(0)
 
 
 def _row_mix(plan: TemporalPlan, init: InitMode, t0: bool = False) -> Tensor:
@@ -277,34 +256,22 @@ def _as_old(old: Tensor, like: Tensor) -> Tensor:
     return old.detach().to(device=like.device, dtype=like.dtype)
 
 
-def _column_widths(blocks: Sequence[ColumnBlock]) -> tuple[int, int]:
-    """Total input width of the layer in the old and in the new model."""
-    old_width = 0
-    new_width = 0
-    for block in blocks:
-        if block.plan is None:
-            old_width += block.width
-            new_width += block.width
-        else:
-            old_width += block.width * block.plan.n_old
-            new_width += block.width * block.plan.n_new
-    return old_width, new_width
+def _check_shapes(old: Tensor, new: Tensor, dim: int, sizes: tuple[int, int], more: Sequence[str] = ()) -> None:
+    """Refuse weights whose sizes along ``dim`` (0 rows, 1 columns) are not the old and new ``sizes``.
 
-
-def _check_column_shapes(old_weight: Tensor, new_weight: Tensor, old_width: int, new_width: int) -> None:
-    """Refuse weights whose shapes do not fit the blocks and plans."""
+    The weights must agree along the other dimension; ``more`` are further errors found by the caller.
+    """
+    what, other = ("output rows", "input features") if dim == 0 else ("input columns", "output features")
     errors = []
-    if new_weight.ndim != 2 or old_weight.ndim != 2:
-        errors.append(f"weights must be 2-dimensional, got {tuple(old_weight.shape)} and {tuple(new_weight.shape)}")
+    if new.ndim != 2 or old.ndim != 2:
+        errors.append(f"weights must be 2-dimensional, got {tuple(old.shape)} and {tuple(new.shape)}")
     else:
-        if old_weight.shape[0] != new_weight.shape[0]:
-            errors.append(
-                f"old and new weights differ in output features: {old_weight.shape[0]} vs {new_weight.shape[0]}",
-            )
-        if old_weight.shape[1] != old_width:
-            errors.append(f"old weight has {old_weight.shape[1]} input columns, the plan implies {old_width}")
-        if new_weight.shape[1] != new_width:
-            errors.append(f"new weight has {new_weight.shape[1]} input columns, the plan implies {new_width}")
+        if old.shape[1 - dim] != new.shape[1 - dim]:
+            errors.append(f"old and new weights differ in {other}: {old.shape[1 - dim]} vs {new.shape[1 - dim]}")
+        for label, weight, size in (("old", old, sizes[0]), ("new", new, sizes[1])):
+            if weight.shape[dim] != size:
+                errors.append(f"{label} weight has {weight.shape[dim]} {what}, the plan implies {size}")
+    errors += more
     if errors:
         msg = "The weights do not match the temporal plan."
         raise CheckpointValidationError(msg, validation_errors=errors)
@@ -339,58 +306,22 @@ def transplant_columns(new_weight: Tensor, old_weight: Tensor, blocks: Sequence[
         If the shapes of the weights do not match the blocks and plans (for example, when the old model
         was not trained with the number of slots the plan implies).
     """
-    old_width, new_width = _column_widths(blocks)
-    _check_column_shapes(old_weight, new_weight, old_width, new_width)
-
-    old_weight = _as_old(old_weight, new_weight)
-    out = torch.zeros_like(new_weight, requires_grad=False)
-    old_at = new_at = 0
+    new_columns: list[int] = []
+    old_columns: list[int] = []
+    new_at = old_at = 0
     for block in blocks:
-        width = block.width
-        if block.plan is None:
-            out[:, new_at : new_at + width] = old_weight[:, old_at : old_at + width]
-            old_at, new_at = old_at + width, new_at + width
-            continue
-        for new_slot, old_slot in enumerate(block.plan.new_to_old):
+        plan, width = block.plan or _FIXED, block.width
+        for new_slot, old_slot in enumerate(plan.new_to_old):
             if old_slot is not None:
-                out[:, new_at + new_slot * width : new_at + (new_slot + 1) * width] = old_weight[
-                    :,
-                    old_at + old_slot * width : old_at + (old_slot + 1) * width,
-                ]
-        old_at += width * block.plan.n_old
-        new_at += width * block.plan.n_new
+                new_columns += range(new_at + new_slot * width, new_at + (new_slot + 1) * width)
+                old_columns += range(old_at + old_slot * width, old_at + (old_slot + 1) * width)
+        new_at += width * plan.n_new
+        old_at += width * plan.n_old
+    _check_shapes(old_weight, new_weight, 1, (old_at, new_at))
+
+    out = torch.zeros_like(new_weight)
+    out[:, new_columns] = _as_old(old_weight, new_weight)[:, old_columns]
     return out
-
-
-def _check_row_shapes(
-    new_weight: Tensor,
-    new_bias: Tensor | None,
-    old_weight: Tensor,
-    old_bias: Tensor | None,
-    plan: TemporalPlan,
-    channels: int,
-    t0_channels: Sequence[int],
-) -> None:
-    """Refuse weights, biases and ``t0_channels`` that do not fit the plan and ``channels``."""
-    errors = []
-    if new_weight.ndim != 2 or old_weight.ndim != 2:
-        errors.append(f"weights must be 2-dimensional, got {tuple(old_weight.shape)} and {tuple(new_weight.shape)}")
-    else:
-        if old_weight.shape[0] != plan.n_old * channels:
-            errors.append(f"old weight has {old_weight.shape[0]} output rows, the plan implies {plan.n_old * channels}")
-        if new_weight.shape[0] != plan.n_new * channels:
-            errors.append(f"new weight has {new_weight.shape[0]} output rows, the plan implies {plan.n_new * channels}")
-        if old_weight.shape[1] != new_weight.shape[1]:
-            errors.append(
-                f"old and new weights differ in input features: {old_weight.shape[1]} vs {new_weight.shape[1]}",
-            )
-    if (new_bias is None) != (old_bias is None):
-        errors.append("only one of the old and new layers has a bias")
-    if any(not 0 <= channel < channels for channel in t0_channels):
-        errors.append(f"t0_channels {list(t0_channels)} are not all in 0 .. {channels - 1}")
-    if errors:
-        msg = "The weights do not match the temporal plan."
-        raise CheckpointValidationError(msg, validation_errors=errors)
 
 
 def transplant_rows(
@@ -424,9 +355,8 @@ def transplant_rows(
     channels : int
         Number of output channels of one time step.
     init : {"zero", "interpolate", "nearest", "random"}, default "zero"
-        Start of the added slots: zero, a linear interpolation in time of the old slots around it (the nearest
-        one beyond the ends), a copy of the nearest old slot in time (the older one at a tie), or the fresh
-        initialisation of the new layer.
+        Start of the added slots (see the module docstring); ``random`` keeps the fresh initialisation of the new
+        layer.
     t0_channels : Sequence[int], default ()
         The channels that predict the change since t0. For these, ``nearest`` and ``interpolate`` count the
         offset 0 as an old slot with zero weights and bias.
@@ -445,7 +375,12 @@ def transplant_rows(
         ``t0_channels`` entry is not a channel.
     """
     _check_init(init)
-    _check_row_shapes(new_weight, new_bias, old_weight, old_bias, plan, channels, t0_channels)
+    more = []
+    if (new_bias is None) != (old_bias is None):
+        more.append("only one of the old and new layers has a bias")
+    if any(not 0 <= channel < channels for channel in t0_channels):
+        more.append(f"t0_channels {list(t0_channels)} are not all in 0 .. {channels - 1}")
+    _check_shapes(old_weight, new_weight, 0, (plan.n_old * channels, plan.n_new * channels), more)
 
     plain = _row_mix(plan, init)
     with_t0 = _row_mix(plan, init, t0=True)
@@ -561,25 +496,22 @@ def checkpoint_offsets(checkpoint_data: Mapping[str, Any]) -> tuple[list[Any], l
     """
     hyper_parameters = _get(checkpoint_data, "hyper_parameters")
     config = _get(hyper_parameters, "config")
-
-    found = offsets_from_task_config(_get(config, "task"))
-    if found is not None:
-        return *found, "hyper_parameters.config.task"
-
     training = _get(config, "training")
-    timestep = _get(_get(config, "data"), "timestep")
-    if _get(training, "multistep_input") is not None and timestep is not None:
-        legacy = {
-            "multistep_input": _get(training, "multistep_input"),
-            "multistep_output": _get(training, "multistep_output") or 1,
-            "timestep": timestep,
-        }
-        return *offsets_from_task_config(legacy), "hyper_parameters.config.training"
+    legacy = {
+        "multistep_input": _get(training, "multistep_input"),
+        "multistep_output": _get(training, "multistep_output") or 1,
+        "timestep": _get(_get(config, "data"), "timestep"),
+    }
+    sources = {"hyper_parameters.config.task": _get(config, "task"), "hyper_parameters.config.training": legacy}
+    for source, task in sources.items():
+        found = offsets_from_task_config(task)
+        if found is not None:
+            return *found, source
     return None
 
 
-def _task_offsets(model: nn.Module) -> tuple[list[datetime.timedelta], list[datetime.timedelta]]:
-    """The input and output offsets of the task of the new model."""
+def _task_offsets(model: nn.Module) -> dict[str, list[datetime.timedelta]]:
+    """The input and output offsets of the task of the new model, by axis."""
     task = getattr(model, "task", None)
     if task is None or not hasattr(task, "get_input_offsets"):
         msg = (
@@ -587,7 +519,7 @@ def _task_offsets(model: nn.Module) -> tuple[list[datetime.timedelta], list[date
             "training run, where the LightningModule has the task."
         )
         raise _unsupported(msg)
-    return list(task.get_input_offsets()), list(task.get_output_offsets())
+    return {"input": list(task.get_input_offsets()), "output": list(task.get_output_offsets())}
 
 
 def _axis_plans(
@@ -667,37 +599,29 @@ def _target_feature_blocks(
 ) -> list[ColumnBlock]:
     """Blocks of the decoder target input, one per ``decoders_target_input`` feature, in order."""
     forcings = graph.num_input_channels_forcings[dataset]
-    prognostics = graph.num_input_channels_prognostic[dataset]
+    timed = {
+        "forcings": (forcings, "input"),
+        "target_forcings": (forcings, "output"),
+        "prognostics": (graph.num_input_channels_prognostic[dataset], "input"),
+    }
     blocks: list[ColumnBlock] = []
     for feature in graph.decoders_target_input[decoder].features:
-        if feature.name == "forcings":
-            blocks.append(ColumnBlock(forcings, plans["input"]))
-        elif feature.name == "target_forcings":
-            blocks.append(ColumnBlock(forcings, plans["output"]))
-        elif feature.name == "prognostics":
-            blocks.append(ColumnBlock(prognostics, plans["input"]))
-        elif feature.name == "encoded_data":
-            blocks.extend(_encoded_data_blocks(graph, feature, dataset, plans))
+        if feature.name in timed:
+            width, axis = timed[feature.name]
+            blocks.append(ColumnBlock(width, plans[axis]))
+        elif feature.name == "encoded_data":  # the encoder input, or a fixed latent
+            encoder = graph.dataset2encoder[dataset]
+            latent = getattr(graph, "encoder_src_latent_dim", {}).get(encoder)
+            if latent is not None and not graph._encoder_projects_sources(encoder):
+                blocks.append(ColumnBlock(feature.dim))
+            else:
+                blocks.extend(_encoder_input_blocks(graph, encoder, plans, dataset))
         elif feature.name in ("coordinates", "trainable_parameters"):
             blocks.append(ColumnBlock(feature.dim))
         else:
             msg = f"decoder '{decoder}' has the unknown target feature '{feature.name}'."
             raise _unsupported(msg)
     return blocks
-
-
-def _encoded_data_blocks(
-    graph: nn.Module,
-    feature: Any,
-    dataset: str,
-    plans: Mapping[str, TemporalPlan],
-) -> list[ColumnBlock]:
-    """Blocks of the ``encoded_data`` target feature: the encoder input, or a fixed latent."""
-    encoder = graph.dataset2encoder[dataset]
-    latent = getattr(graph, "encoder_src_latent_dim", {}).get(encoder)
-    if latent is not None and not graph._encoder_projects_sources(encoder):
-        return [ColumnBlock(feature.dim)]
-    return _encoder_input_blocks(graph, encoder, plans, dataset)
 
 
 def _t0_channels(graph: nn.Module, decoder: str) -> tuple[int, ...]:
@@ -787,14 +711,16 @@ def _collect_layers(graph: nn.Module, datasets: list[str], plans: Mapping[str, T
 # --------------------------------------------------------------------------- the modifier
 
 
-@dataclass(frozen=True)
-class _Rebuilt:
-    """A layer rebuilt from the checkpoint, not yet written to the model."""
-
-    key: str
-    module: nn.Linear
-    weight: Tensor
-    bias: Tensor | None
+def _record(metadata: dict[str, Any], entry: dict[str, Any]) -> None:
+    """Add ``entry`` to ``modifiers_applied`` and move its layers from ``skipped_params`` to ``transferred_params``."""
+    skipped = metadata.get("skipped_params")
+    transferred = metadata.get("transferred_params")
+    for name in (f"{key}.{param}" for key in entry["layers"] for param in ("weight", "bias")):
+        if isinstance(skipped, dict):
+            skipped.pop(name, None)
+        if isinstance(transferred, list) and name not in transferred:
+            transferred.append(name)
+    metadata.setdefault("modifiers_applied", []).append(entry)
 
 
 class TemporalModifier(ModelModifier):
@@ -834,10 +760,11 @@ class TemporalModifier(ModelModifier):
         self.old_output_offsets = None if old_output_offsets is None else list(old_output_offsets)
         self.datasets = None if datasets is None else list(datasets)
 
-    def _old_offsets(self, checkpoint_data: Mapping[str, Any]) -> tuple[list[Any], list[Any], str]:
-        """The offsets of the checkpoint: the options where given, the rest from the checkpoint."""
-        if self.old_input_offsets is not None and self.old_output_offsets is not None:
-            return self.old_input_offsets, self.old_output_offsets, "options"
+    def _old_offsets(self, checkpoint_data: Mapping[str, Any]) -> tuple[dict[str, list[Any]], str]:
+        """The offsets of the checkpoint by axis, the options where given and the rest from the checkpoint."""
+        given = {"input": self.old_input_offsets, "output": self.old_output_offsets}
+        if given["input"] is not None and given["output"] is not None:
+            return given, "options"
         found = checkpoint_offsets(checkpoint_data)
         if found is None:
             msg = (
@@ -847,15 +774,9 @@ class TemporalModifier(ModelModifier):
             )
             raise _unsupported(msg)
         found_input, found_output, source = found
-        if self.old_input_offsets is not None:
-            source += " and old_input_offsets"
-        elif self.old_output_offsets is not None:
-            source += " and old_output_offsets"
-        return (
-            self.old_input_offsets if self.old_input_offsets is not None else found_input,
-            self.old_output_offsets if self.old_output_offsets is not None else found_output,
-            source,
-        )
+        overrides = {axis: offsets for axis, offsets in given.items() if offsets is not None}
+        old = {"input": found_input, "output": found_output} | overrides
+        return old, " and ".join([source, *(f"old_{axis}_offsets" for axis in overrides)])
 
     def process(self, context: CheckpointContext) -> CheckpointContext:
         """Rebuild the time-dependent layers of ``context.model`` from ``context.checkpoint_data``.
@@ -897,20 +818,13 @@ class TemporalModifier(ModelModifier):
         datasets = _select_datasets(graph, self.datasets)
         _check_supported(graph, datasets)
 
-        old_input, old_output, source = self._old_offsets(context.checkpoint_data)
-        new_input, new_output = _task_offsets(context.model)
-        plans = _axis_plans(
-            graph,
-            datasets,
-            {"input": old_input, "output": old_output},
-            {"input": new_input, "output": new_output},
-        )
+        old, source = self._old_offsets(context.checkpoint_data)
+        plans = _axis_plans(graph, datasets, old, _task_offsets(context.model))
+        offsets = {axis: {"old": _strings(p.old_offsets), "new": _strings(p.new_offsets)} for axis, p in plans.items()}
         LOGGER.info(
             "Temporal transfer: input offsets %s -> %s, output offsets %s -> %s (checkpoint offsets from %s, init %s)",
-            _strings(plans["input"].old_offsets),
-            _strings(plans["input"].new_offsets),
-            _strings(plans["output"].old_offsets),
-            _strings(plans["output"].new_offsets),
+            *offsets["input"].values(),
+            *offsets["output"].values(),
             source,
             self.init,
         )
@@ -924,17 +838,32 @@ class TemporalModifier(ModelModifier):
         rebuilt = [self._rebuild(layer, graph, prefix, state) for layer in layers]
 
         with torch.no_grad():
-            for item in rebuilt:
-                item.module.weight.copy_(item.weight)
-                if item.bias is not None:
-                    item.module.bias.copy_(item.bias)
-                LOGGER.info("Temporal transfer: rebuilt %s", item.key)
+            for key, module, weight, bias in rebuilt:
+                module.weight.copy_(weight)
+                if bias is not None:
+                    module.bias.copy_(bias)
+                LOGGER.info("Temporal transfer: rebuilt %s", key)
 
-        self._record(context, datasets, rebuilt, plans, source)
+        entry = {
+            "type": "temporal",
+            "init": self.init,
+            "offsets_source": source,
+            "input_offsets": offsets["input"],
+            "output_offsets": offsets["output"],
+            "datasets": datasets,
+            "layers": [key for key, *_ in rebuilt],
+        }
+        _record(context.metadata, entry)
         return context
 
-    def _rebuild(self, layer: _Layer, graph: nn.Module, prefix: str, state: Mapping[str, Any]) -> _Rebuilt:
-        """Rebuild one layer from the checkpoint, without writing it to the model."""
+    def _rebuild(
+        self,
+        layer: _Layer,
+        graph: nn.Module,
+        prefix: str,
+        state: Mapping[str, Any],
+    ) -> tuple[str, nn.Linear, Tensor, Tensor | None]:
+        """Rebuild one layer from the checkpoint: its key, module, weight and bias, not yet written to the model."""
         key = f"{prefix}{layer.path}"
         module = graph.get_submodule(layer.path)
         old_weight = state.get(f"{key}.weight")
@@ -948,68 +877,25 @@ class TemporalModifier(ModelModifier):
 
         if layer.kind == "columns":
             weight = transplant_columns(module.weight, old_weight, layer.blocks)
-            bias = self._copy_bias(module, old_bias)
-        else:
-            weight, bias = transplant_rows(
-                module.weight,
-                module.bias,
-                old_weight,
-                old_bias,
-                layer.plan,
-                layer.channels,
-                self.init,
-                layer.t0_channels,
-            )
-            if layer.t0_channels:
-                LOGGER.info(
-                    "Temporal transfer: t0 point for %d prognostic output channels of %s",
-                    len(layer.t0_channels),
-                    key,
-                )
-        return _Rebuilt(key, module, weight, bias)
+            if old_bias is not None and old_bias.shape != module.bias.shape:  # copied as is: it does not depend on time
+                msg = f"the checkpoint bias has shape {tuple(old_bias.shape)}, the model's {tuple(module.bias.shape)}."
+                raise CheckpointValidationError(msg)
+            return key, module, weight, None if old_bias is None else _as_old(old_bias, module.bias)
 
-    @staticmethod
-    def _copy_bias(module: nn.Linear, old_bias: Tensor | None) -> Tensor | None:
-        """The bias of a layer whose output does not depend on time is the checkpoint's, as is."""
-        if module.bias is None or old_bias is None:
-            return None
-        if old_bias.shape != module.bias.shape:
-            msg = f"the checkpoint bias has shape {tuple(old_bias.shape)}, the model's {tuple(module.bias.shape)}."
-            raise CheckpointValidationError(msg)
-        return old_bias.detach().to(device=module.bias.device, dtype=module.bias.dtype).clone()
-
-    def _record(
-        self,
-        context: CheckpointContext,
-        datasets: list[str],
-        rebuilt: list[_Rebuilt],
-        plans: Mapping[str, TemporalPlan],
-        source: str,
-    ) -> None:
-        """Note what was done in the metadata and drop the recovered layers from ``skipped_params``."""
-        skipped = context.metadata.get("skipped_params")
-        transferred = context.metadata.get("transferred_params")
-        for item in rebuilt:
-            for name in (f"{item.key}.weight", f"{item.key}.bias"):
-                if isinstance(skipped, dict):
-                    skipped.pop(name, None)
-                if isinstance(transferred, list) and name not in transferred:
-                    transferred.append(name)
-
-        context.metadata.setdefault("modifiers_applied", []).append(
-            {
-                "type": "temporal",
-                "init": self.init,
-                "offsets_source": source,
-                "input_offsets": {
-                    "old": _strings(plans["input"].old_offsets),
-                    "new": _strings(plans["input"].new_offsets),
-                },
-                "output_offsets": {
-                    "old": _strings(plans["output"].old_offsets),
-                    "new": _strings(plans["output"].new_offsets),
-                },
-                "datasets": datasets,
-                "layers": [item.key for item in rebuilt],
-            },
+        weight, bias = transplant_rows(
+            module.weight,
+            module.bias,
+            old_weight,
+            old_bias,
+            layer.plan,
+            layer.channels,
+            self.init,
+            layer.t0_channels,
         )
+        if layer.t0_channels:
+            LOGGER.info(
+                "Temporal transfer: t0 point for %d prognostic output channels of %s",
+                len(layer.t0_channels),
+                key,
+            )
+        return key, module, weight, bias
