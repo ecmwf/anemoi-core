@@ -60,6 +60,19 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             n_step_output=n_step_output,
         )
 
+    def __setstate__(self, state: dict) -> None:
+        """Fill in what ensemble models pickled by older anemoi-models versions lack.
+
+        Parameters
+        ----------
+        state : dict
+            The pickled ``__dict__`` of the model.
+        """
+        super().__setstate__(state)
+        # Every dataset had a residual connection in these models.
+        if "_datasets_with_residual" not in self.__dict__:
+            self._datasets_with_residual = set(self.dataset_names)
+
     def _build_networks(
         self,
         model_config: DotDict,
