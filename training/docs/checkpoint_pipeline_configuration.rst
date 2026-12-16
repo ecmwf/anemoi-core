@@ -776,10 +776,9 @@ for each one when it is built:
 Parameters outside the graph model keep the ``requires_grad`` value they had.
 
 Dropout options must be ``0`` when the model is sharded
-(``system.hardware.num_gpus_per_model > 1``). Each method names its dropout
-differently (``lora_dropout``, ``miss_dropout``, ``rank_dropout``,
-``module_dropout``), so the check looks at each option whose name ends in
-``dropout``. The pipeline raises an error when it is built.
+(``system.hardware.num_gpus_per_model > 1``). The processors and mappers
+refuse to train with an active dropout layer on a sharded model, including
+one an adapter adds, and raise an error at the first training step.
 
 Freeze adapters
 ---------------

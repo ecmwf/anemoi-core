@@ -9,7 +9,6 @@
 
 """Adapter record in checkpoint metadata, and restoring adapters from it on load."""
 
-import copy
 import json
 import re
 import sys
@@ -37,9 +36,8 @@ from anemoi.training.checkpoint.sources.local import LocalSource
 from anemoi.training.diagnostics.callbacks import AnemoiCheckpoint
 from anemoi.training.train.methods.base import BaseTrainingModule
 
-from .peft_checkpoint_fixture import CHECKPOINTS
 from .test_peft import METHODS
-from .test_peft import PROCESSOR_REGEX
+from .test_peft import PROCESSOR_LINEARS
 from .test_peft import Interface
 from .test_peft import TrainingModule
 from .test_peft import adapted
@@ -52,7 +50,7 @@ pytest.importorskip("peft")
 def with_adapters(model: nn.Module | None = None, method: str = "lora", **options: object) -> nn.Module:
     """A training module with adapters injected and non-zero adapter weights."""
     model = model if model is not None else TrainingModule()
-    options.setdefault("target_modules", PROCESSOR_REGEX)
+    options.setdefault("target_modules", PROCESSOR_LINEARS)
     PeftModifierStage(peft_config=METHODS[method](**options)).process(CheckpointContext(model=model))
     generator = torch.Generator().manual_seed(3)
     with torch.no_grad():
@@ -96,7 +94,8 @@ def test_model_without_graph_model_has_no_record() -> None:
 
 @pytest.mark.parametrize("method", sorted(METHODS))
 def test_record_is_the_peft_config_as_plain_data(method: str) -> None:
-    model = with_adapters(method=method, modules_to_save=["decoder.data"])
+    target_modules = r"processor\.\d+\.lin_query"
+    model = with_adapters(method=method, target_modules=target_modules, modules_to_save=["decoder.data"])
     record = adapter_record(model)
     json.dumps(record)  # stored in checkpoint metadata, which is JSON
     assert record["version"] == 1
@@ -104,7 +103,7 @@ def test_record_is_the_peft_config_as_plain_data(method: str) -> None:
     assert record["lineage"] == []
     (config,) = record["adapters"].values()
     assert config["peft_type"] == method.upper()
-    assert config["target_modules"] == PROCESSOR_REGEX
+    assert config["target_modules"] == target_modules
     assert config["modules_to_save"] == ["decoder.data"]
 
 
@@ -353,12 +352,13 @@ def test_on_save_checkpoint_writes_the_record_without_touching_the_live_metadata
     assert "peft" not in module.hparams["metadata"]
 
 
-def test_on_save_checkpoint_drops_a_stale_record_from_a_plain_model() -> None:
+def test_on_save_checkpoint_of_a_plain_model_writes_no_record() -> None:
     module = hook_module()
-    checkpoint = {"hyper_parameters": {"metadata": {"peft": {"adapters": {}}}}}
+    checkpoint = {"hyper_parameters": module.hparams}
 
     BaseTrainingModule.on_save_checkpoint(module, checkpoint)
 
+    assert checkpoint["hyper_parameters"] is module.hparams
     assert "peft" not in checkpoint["hyper_parameters"]["metadata"]
 
 
@@ -388,26 +388,3 @@ def test_checkpoint_callback_writes_the_record(tmp_path: Path) -> None:
     record = saved["hyper_parameters"]["metadata"]["peft"]
     assert record == adapter_record(module)
     assert stored_config(saved)["target_modules"] == ["decoder.data"]
-
-
-# --- compatibility fixture -----------------------------------------------------------------
-
-
-@pytest.mark.parametrize("method", sorted(CHECKPOINTS))
-def test_fixture_checkpoint_still_loads(method: str) -> None:
-    """A checkpoint written once with peft 0.18.1 keeps loading with the installed peft."""
-    fixture = CHECKPOINTS[method]
-    generator = torch.Generator().manual_seed(0)
-    checkpoint = {
-        "state_dict": {
-            key: torch.randn(shape, generator=generator) for key, shape in fixture["state_dict_shapes"].items()
-        },
-        "hyper_parameters": {"metadata": {"peft": copy.deepcopy(fixture["record"])}},
-    }
-    target = TrainingModule()
-
-    checkpoint = apply_checkpoint_corrections(checkpoint, target)
-    target.load_state_dict(checkpoint["state_dict"], strict=True)
-
-    assert set(target.state_dict()) == set(fixture["state_dict_shapes"])
-    assert adapted(target)

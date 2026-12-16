@@ -39,6 +39,8 @@ from abc import abstractmethod
 from typing import TYPE_CHECKING, Any
 
 from anemoi.training.checkpoint.base import PipelineStage
+from anemoi.training.checkpoint.modifiers.peft import checkpoint_has_adapters
+from anemoi.training.checkpoint.modifiers.peft import restore_checkpoint_adapters
 
 if TYPE_CHECKING:
     import torch.nn as nn
@@ -278,8 +280,9 @@ def apply_checkpoint_corrections(
        (see :func:`_chunking_fix_applicable`);
     2. ``trainable_edge_perm_fix`` — takes the live model;
     3. :func:`~anemoi.training.checkpoint.modifiers.peft.restore_checkpoint_adapters`
-       — rebuilds the PEFT adapters the checkpoint's metadata records on the live
-       model, so the strict load that follows matches every key.
+       — only when the checkpoint holds PEFT adapters; rebuilds the adapters the
+       checkpoint's metadata records on the live model, so the strict load that
+       follows matches every key.
 
     Each migration's return value is the checkpoint the next step works on.
     Both migrations change only old-format entries, so running them on a
@@ -314,9 +317,8 @@ def apply_checkpoint_corrections(
         )
     checkpoint = _trainable_edge_perm_fix(checkpoint, model)
 
-    from anemoi.training.checkpoint.modifiers.peft import restore_checkpoint_adapters
-
-    restore_checkpoint_adapters(checkpoint, model)
+    if checkpoint_has_adapters(checkpoint):
+        restore_checkpoint_adapters(checkpoint, model)
     return checkpoint
 
 

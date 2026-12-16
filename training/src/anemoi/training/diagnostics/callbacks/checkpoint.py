@@ -19,6 +19,9 @@ from pytorch_lightning.callbacks.model_checkpoint import ModelCheckpoint
 from pytorch_lightning.utilities import rank_zero_only
 from pytorch_lightning.utilities.types import STEP_OUTPUT
 
+from anemoi.training.checkpoint.modifiers.peft import adapter_record
+from anemoi.training.checkpoint.modifiers.peft import has_adapters
+from anemoi.training.checkpoint.modifiers.peft import merged_copy_on_cpu
 from anemoi.training.utils.checkpoint import check_classes
 from anemoi.utils.checkpoints import save_metadata
 
@@ -190,9 +193,7 @@ class AnemoiCheckpoint(ModelCheckpoint):
 
             # The training checkpoint's adapter record is written by the training module's
             # on_save_checkpoint; the inference copy below needs it to say "merged".
-            from anemoi.training.checkpoint.modifiers.peft import adapter_record
-
-            peft_record = adapter_record(trainer.lightning_module)
+            peft_record = adapter_record(trainer.lightning_module) if has_adapters(model) else None
 
             Path(lightning_checkpoint_filepath).parent.mkdir(parents=True, exist_ok=True)
 
@@ -219,8 +220,6 @@ class AnemoiCheckpoint(ModelCheckpoint):
             inference_model = model
             if peft_record is not None:
                 # Inference checkpoints carry merged weights, so loading them needs no peft.
-                from anemoi.training.checkpoint.modifiers.peft import merged_copy_on_cpu
-
                 inference_model = merged_copy_on_cpu(model)
                 metadata["peft"] = {**peft_record, "merged": True}
             torch.save(inference_model, inference_checkpoint_filepath)

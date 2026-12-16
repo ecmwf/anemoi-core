@@ -7,13 +7,19 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 import pytest
+import pytorch_lightning as pl
+import torch
 from omegaconf import DictConfig, open_dict
+from pytorch_lightning.utilities.types import STEP_OUTPUT
 
 from anemoi.models.layers.processor import PointWiseMLPProcessor
 from anemoi.training.train.train import AnemoiTrainer
+from anemoi.utils.checkpoints import load_metadata
 from anemoi.utils.testing import GetTestArchive, GetTestData, skip_if_offline
 from tests.integration.helpers import assert_keys_exist
 
@@ -377,3 +383,193 @@ def test_training_cycle_offset_forecaster_tendency_transport(
     assert trainer.metadata["metadata_inference"]["data"]["timesteps"]["input_offsets"] == ["-12h", "0h"]
     assert trainer.metadata["metadata_inference"]["data"]["timesteps"]["output_offsets"] == ["6h", "12h"]
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
+
+
+# --- PEFT adapters through real training runs ----------------------------------------------
+
+PEFT_STAGE = "anemoi.training.checkpoint.modifiers.peft.PeftModifierStage"
+LOCAL_SOURCE = "anemoi.training.checkpoint.sources.local.LocalSource"
+RUN_SOURCE = "anemoi.training.checkpoint.sources.run.RunIdSource"
+WEIGHTS_ONLY = "anemoi.training.checkpoint.loading.strategies.WeightsOnlyLoader"
+
+# Every linear layer of the graph model, then all but the processor's excluded: the same
+# target names for both architectures. PEFT matches each pattern against the whole name.
+PROCESSOR_ONLY = {"target_modules": "all-linear", "exclude_modules": r"(?!processor\.).*"}
+
+
+def peft_stage(method: str = "peft.LoraConfig", **options: object) -> dict:
+    """Return a PeftModifierStage config; with no options, LoRA rank 4 on the processor."""
+    options = options or {"r": 4, "lora_alpha": 8, **PROCESSOR_ONLY}
+    return {"_target_": PEFT_STAGE, "peft_config": {"_target_": method, **options}}
+
+
+class _Record(pl.Callback):
+    """Record the step a run starts at and its training losses."""
+
+    def __init__(self) -> None:
+        self.start_step: int | None = None
+        self.losses: list[float] = []
+
+    def on_train_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        del pl_module
+        self.start_step = trainer.global_step
+
+    def on_train_batch_end(
+        self,
+        trainer: pl.Trainer,
+        pl_module: pl.LightningModule,
+        outputs: STEP_OUTPUT,
+        batch: object,
+        batch_idx: int,
+    ) -> None:
+        del trainer, pl_module, batch, batch_idx
+        loss = outputs["loss"] if isinstance(outputs, dict) else outputs
+        self.losses.append(float(loss.detach().cpu()))
+
+
+def _train(cfg: DictConfig, checkpoint: dict, max_epochs: int = 1) -> tuple[AnemoiTrainer, _Record]:
+    """Train a copy of ``cfg`` with the given ``training.checkpoint`` block."""
+    cfg = deepcopy(cfg)
+    with open_dict(cfg):
+        cfg.training.checkpoint = checkpoint
+        cfg.training.max_epochs = max_epochs
+    trainer = AnemoiTrainer(cfg)
+    record = _Record()
+    trainer.callbacks.append(record)
+    trainer.train()
+    return trainer, record
+
+
+def _run_dir(cfg: DictConfig, trainer: AnemoiTrainer) -> Path:
+    """Return the checkpoint directory of the trainer's run."""
+    return Path(cfg.system.output.root + "/" + cfg.system.output.checkpoints.root) / trainer.run_id
+
+
+def _load(path: Path) -> dict:
+    """Load a checkpoint file onto the CPU."""
+    return torch.load(path, map_location="cpu", weights_only=False)
+
+
+def _prepare_peft(cfg: DictConfig) -> tuple[DictConfig, Path, dict]:
+    """Short runs, and the staged pretrained checkpoint the fixture wrote."""
+    pretrained_path = Path(cfg.system.output.root + "/" + cfg.system.output.checkpoints.root) / "dummy_id" / "last.ckpt"
+    pretrained = _load(pretrained_path)["state_dict"]
+    with open_dict(cfg):
+        cfg.training.seed = 42
+        cfg.dataloader.limit_batches.training = 4
+        cfg.dataloader.limit_batches.validation = 1
+        cfg.diagnostics.plot.callbacks = []
+    return cfg, pretrained_path, pretrained
+
+
+def _base_changes(state_dict: dict, pretrained: dict) -> list[str]:
+    """Graph-model weights that differ from the pretrained checkpoint (adapter weights have no original)."""
+    changed = []
+    for key, value in state_dict.items():
+        original = key.replace(".base_layer.", ".")
+        in_base = key.startswith("model.model.") and original in pretrained
+        if in_base and not torch.equal(value, pretrained[original]):
+            changed.append(key)
+    return changed
+
+
+@skip_if_offline
+@pytest.mark.slow
+def test_training_cycle_lora_fine_tune_resume_reload_continue_and_stack(
+    global_config_with_checkpoint: tuple[DictConfig, str],
+    get_test_archive: GetTestArchive,
+) -> None:
+    pytest.importorskip("peft")
+    cfg, url = global_config_with_checkpoint
+    get_test_archive(url)
+    cfg, pretrained_path, pretrained = _prepare_peft(cfg)
+
+    # Fine-tune: pretrained weights, LoRA on the processor.
+    fine_tune, _ = _train(
+        cfg,
+        {
+            "source": {"_target_": LOCAL_SOURCE, "path": str(pretrained_path)},
+            "loading": {"_target_": WEIGHTS_ONLY},
+            "modifiers": [peft_stage()],
+        },
+    )
+    run_dir = _run_dir(cfg, fine_tune)
+    l_ckpt = _load(run_dir / "last.ckpt")
+    record = l_ckpt["hyper_parameters"]["metadata"]["peft"]
+    lora_keys = [key for key in l_ckpt["state_dict"] if ".lora_" in key]
+    assert record["adapters"]["default"]["peft_type"] == "LORA"
+    assert lora_keys
+    assert all(key.startswith("model.model.processor.") for key in lora_keys)
+    assert _base_changes(l_ckpt["state_dict"], pretrained) == []
+    assert any(l_ckpt["state_dict"][key].abs().sum() > 0 for key in lora_keys if ".lora_B." in key)
+
+    # The inference checkpoint holds merged weights and says so.
+    inference_path = run_dir / "inference-last.ckpt"
+    inference = _load(inference_path)
+    assert not any(type(m).__module__.startswith("peft") for m in inference.modules())
+    assert load_metadata(inference_path)["peft"]["merged"] is True
+
+    # Resume the run through Lightning: the run's own stage rebuilds the adapters.
+    _, resumed = _train(
+        cfg,
+        {"source": {"_target_": RUN_SOURCE, "run_id": run_dir.name, "fork": False}, "modifiers": [peft_stage()]},
+        max_epochs=2,
+    )
+    assert resumed.start_step == l_ckpt["global_step"]
+    assert _base_changes(_load(run_dir / "last.ckpt")["state_dict"], pretrained) == []
+
+    # Someone else loads L with no PEFT config and keeps training its adapters.
+    l_path = run_dir / "last.ckpt"
+    continued, _ = _train(
+        cfg,
+        {"source": {"_target_": LOCAL_SOURCE, "path": str(l_path)}, "loading": {"_target_": WEIGHTS_ONLY}},
+    )
+    continued_ckpt = _load(_run_dir(cfg, continued) / "last.ckpt")
+    assert continued_ckpt["hyper_parameters"]["metadata"]["peft"]["adapters"] == record["adapters"]
+
+    # And stacks new adapters on top: L's are merged, one adapter level remains.
+    stacked, _ = _train(
+        cfg,
+        {
+            "source": {"_target_": LOCAL_SOURCE, "path": str(l_path)},
+            "loading": {"_target_": WEIGHTS_ONLY},
+            "modifiers": [peft_stage(r=4, lora_alpha=8, target_modules="all-linear")],
+        },
+    )
+    stacked_ckpt = _load(_run_dir(cfg, stacked) / "last.ckpt")
+    assert stacked_ckpt["hyper_parameters"]["metadata"]["peft"]["lineage"] == [record["adapters"]]
+    assert not any(".base_layer.base_layer." in key for key in stacked_ckpt["state_dict"])
+
+
+@skip_if_offline
+@pytest.mark.slow
+def test_training_cycle_miss_fine_tune_trains_only_the_adapters(
+    global_config_with_checkpoint: tuple[DictConfig, str],
+    get_test_archive: GetTestArchive,
+) -> None:
+    """A method other than LoRA, chosen by its config class, on the integration model.
+
+    PEFT sets the trainable parameters of the graph model only. Nothing outside it may
+    train either, or the fine-tune would update weights no adapter config names.
+    """
+    pytest.importorskip("peft")
+    cfg, url = global_config_with_checkpoint
+    get_test_archive(url)
+    cfg, pretrained_path, pretrained = _prepare_peft(cfg)
+
+    trainer, record = _train(
+        cfg,
+        {
+            "source": {"_target_": LOCAL_SOURCE, "path": str(pretrained_path)},
+            "loading": {"_target_": WEIGHTS_ONLY},
+            "modifiers": [peft_stage("peft.MissConfig", r=4, **PROCESSOR_ONLY)],
+        },
+    )
+
+    trainable = [name for name, p in trainer.model.named_parameters() if p.requires_grad]
+    assert trainable
+    assert all(name.startswith("model.model.processor.") and ".miss_block." in name for name in trainable)
+    assert all(torch.isfinite(torch.tensor(record.losses)))
+    ckpt = _load(_run_dir(cfg, trainer) / "last.ckpt")
+    assert ckpt["hyper_parameters"]["metadata"]["peft"]["adapters"]["default"]["peft_type"] == "MISS"
+    assert _base_changes(ckpt["state_dict"], pretrained) == []

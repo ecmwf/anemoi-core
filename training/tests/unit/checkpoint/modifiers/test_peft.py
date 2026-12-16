@@ -19,7 +19,6 @@ import torch.nn as nn
 from omegaconf import OmegaConf
 
 from anemoi.training.checkpoint.base import CheckpointContext
-from anemoi.training.checkpoint.builder import build_checkpoint_pipeline
 from anemoi.training.checkpoint.exceptions import CheckpointConfigError
 from anemoi.training.checkpoint.modifiers.base import ModelModifier
 from anemoi.training.checkpoint.modifiers.freezing import FreezingModifierStage
@@ -40,8 +39,6 @@ PROCESSOR_LINEARS = [
     "processor.1.mlp.2",
 ]
 ALL_LINEARS = sorted(["decoder.data", "encoder.data", *PROCESSOR_LINEARS])
-# A PEFT regex is matched in full against module names in the graph model.
-PROCESSOR_REGEX = r"processor\.\d+\.(lin_query|lin_value|mlp\.0|mlp\.2)"
 
 
 class Block(nn.Module):
@@ -127,19 +124,6 @@ def test_missing_peft_raises_with_install_hint() -> None:
         PeftModifierStage(peft_config=config)
 
 
-def test_missing_peft_in_a_config_raises_with_install_hint() -> None:
-    # From a config, Hydra imports the peft_config target before the stage exists.
-    stage_config = {
-        "_target_": "anemoi.training.checkpoint.modifiers.peft.PeftModifierStage",
-        "peft_config": {"_target_": "peft.LoraConfig", "r": 2, "target_modules": "all-linear"},
-    }
-    with (
-        patch.dict(sys.modules, {"peft": None}),
-        pytest.raises(CheckpointConfigError, match=r"needs the peft package.*anemoi-training\[peft\]"),
-    ):
-        CheckpointPipeline([stage_config])
-
-
 def test_a_mapping_is_not_a_peft_config() -> None:
     with pytest.raises(CheckpointConfigError, match="_target_"):
         PeftModifierStage(peft_config={"r": 4, "target_modules": "all-linear"})
@@ -179,53 +163,6 @@ def test_default_options_do_not_warn(method: str, caplog: pytest.LogCaptureFixtu
     assert not caplog.records
 
 
-def run_config(peft_config: dict, gpus_per_model: int) -> object:
-    return OmegaConf.create(
-        {
-            "system": {"hardware": {"num_gpus_per_model": gpus_per_model}},
-            "training": {
-                "checkpoint": {
-                    "modifiers": [
-                        {
-                            "_target_": "anemoi.training.checkpoint.modifiers.peft.PeftModifierStage",
-                            "peft_config": peft_config,
-                        },
-                    ],
-                },
-            },
-        },
-    )
-
-
-LORA = {"_target_": "peft.LoraConfig", "r": 2, "target_modules": "all-linear"}
-MISS = {"_target_": "peft.MissConfig", "r": 2, "target_modules": "all-linear"}
-LOHA = {"_target_": "peft.LoHaConfig", "r": 2, "target_modules": "all-linear"}
-
-
-@pytest.mark.parametrize(
-    ("peft_config", "option"),
-    [
-        ({**LORA, "lora_dropout": 0.1}, "lora_dropout"),
-        ({**MISS, "miss_dropout": 0.1}, "miss_dropout"),
-        ({**LOHA, "module_dropout": 0.1}, "module_dropout"),
-    ],
-)
-def test_adapter_dropout_with_model_sharding_raises_when_the_pipeline_is_built(peft_config: dict, option: str) -> None:
-    # The builder owns this check: it reads system.hardware.num_gpus_per_model from the run
-    # config, so the error comes before training starts, not at the first sharded forward.
-    with pytest.raises(CheckpointConfigError, match=option):
-        build_checkpoint_pipeline(run_config(peft_config, gpus_per_model=2))
-
-
-@pytest.mark.parametrize(
-    ("peft_config", "gpus"),
-    [({**LORA, "lora_dropout": 0.1}, 1), ({**LORA, "lora_dropout": 0.0}, 2), (MISS, 2)],
-)
-def test_adapter_dropout_allowed_without_sharding_or_at_zero(peft_config: dict, gpus: int) -> None:
-    pipeline = build_checkpoint_pipeline(run_config(peft_config, gpus_per_model=gpus))
-    assert [type(stage) for stage in pipeline.stages] == [PeftModifierStage]
-
-
 # --- what PEFT adapts and trains ----------------------------------------------------------------
 
 
@@ -263,8 +200,9 @@ def test_adapted_layer_output_is_unchanged_at_injection(method: str) -> None:
     [
         (["lin_query"], ["processor.0.lin_query", "processor.1.lin_query"]),  # PEFT matches names by suffix
         (["processor.0.lin_query", "decoder.data"], ["decoder.data", "processor.0.lin_query"]),
+        # A PEFT regex is matched in full against module names in the graph model.
         (r"processor\.\d+\.lin_(query|value)", [p for p in PROCESSOR_LINEARS if "lin_" in p]),
-        (PROCESSOR_REGEX, PROCESSOR_LINEARS),
+        (r"processor\.\d+\.(lin_query|lin_value|mlp\.0|mlp\.2)", PROCESSOR_LINEARS),
     ],
 )
 def test_target_modules_follow_peft_matching_within_the_graph_model(
@@ -299,7 +237,7 @@ def test_bias_all_trains_the_base_biases() -> None:
 
 @pytest.mark.parametrize("method", sorted(METHODS))
 def test_modules_to_save_train_a_copy_of_the_module(method: str) -> None:
-    config = METHODS[method](target_modules=PROCESSOR_REGEX, modules_to_save=["decoder.data"])
+    config = METHODS[method](target_modules=PROCESSOR_LINEARS, modules_to_save=["decoder.data"])
     model = apply(PeftModifierStage(peft_config=config)).model
     assert "decoder.data" in adapted(model)
     names = trainable(model)
@@ -326,7 +264,7 @@ def test_metadata_records_the_adapters() -> None:
 
 
 def test_freezing_after_peft_freezes_the_named_adapters() -> None:
-    peft_stage = PeftModifierStage(peft_config=lora(target_modules=PROCESSOR_REGEX))
+    peft_stage = PeftModifierStage(peft_config=lora(target_modules=PROCESSOR_LINEARS))
     freezing = FreezingModifierStage(submodules_to_freeze=["model.model.processor.0"])
     result = CheckpointPipeline(stages=[peft_stage, freezing]).execute(CheckpointContext(model=TrainingModule()))
 

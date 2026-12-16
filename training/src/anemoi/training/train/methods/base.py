@@ -32,7 +32,7 @@ from anemoi.training.checkpoint.loading.base import (
     extract_checkpoint_variables_metadata,
     preserve_anemoi_metadata,
 )
-from anemoi.training.checkpoint.modifiers.peft import write_adapter_record
+from anemoi.training.checkpoint.modifiers.peft import has_adapters, write_adapter_record
 from anemoi.training.losses import get_loss_function
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.gradient_scaling import LossGradientScaler
@@ -552,9 +552,10 @@ class BaseTrainingModule(pl.LightningModule, ABC):
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         checkpoint["task_state"] = self.task.training_runtime_state_dict()
-        # Every Lightning save records the PEFT adapters the model holds, so any later
+        # Every Lightning save of a model with PEFT adapters records them, so any later
         # load or resume can rebuild them (restore_checkpoint_adapters).
-        write_adapter_record(checkpoint, self)
+        if has_adapters(self):
+            write_adapter_record(checkpoint, self)
 
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         # The task's training runtime state (e.g. rollout step) is resume state the

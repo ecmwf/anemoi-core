@@ -407,9 +407,11 @@ older ``data_indices`` format.
 
 **What it means:** the pipeline needs the
 parameter-efficient fine-tuning (PEFT) library, and ``peft`` is not
-installed. The first message comes from building a ``PeftModifierStage``,
-from the configuration or in Python. The second comes from loading a
-checkpoint that has PEFT adapters.
+installed. The first message comes from building a ``PeftModifierStage``
+in Python. The second comes from loading a checkpoint that has PEFT adapters.
+From a configuration, Hydra builds the ``peft_config`` object before the
+stage, so a missing ``peft`` shows up as Hydra's error that it cannot
+locate ``peft.LoraConfig`` (or the config class you named).
 
 **How to fix it:** ``pip install anemoi-training[peft]``. Inference
 checkpoints never need it, because their adapters are merged into the base
@@ -473,18 +475,17 @@ Adapter dropout with a sharded model
 
 .. code:: text
 
-   CheckpointConfigError: Adapter dropout {'lora_dropout': 0.1} is not
-   supported when the model is sharded
-   (system.hardware.num_gpus_per_model=2). Set it to 0.
+   ValueError: Dropout is not supported when the model is sharded across 2 GPUs
 
-**What it means:** with the model sharded across GPUs, dropout inside the
-adapters would make the ranks draw different masks for the same nodes. The
-check looks at each option of ``peft_config`` whose name ends in ``dropout``,
-such as ``lora_dropout``, ``rank_dropout``, or ``module_dropout``. The
-pipeline raises the error when it is built, before training starts.
+**What it means:** ranks in a model group share a random seed, so dropout on
+sharded data draws correlated masks. Every processor and mapper refuses to
+train with an active dropout layer when the model is sharded, and that
+includes the dropout layers PEFT adds with the adapters, such as LoRA's
+``lora_dropout``. The error comes from the first training step, not from
+building the pipeline.
 
-**How to fix it:** set the options the message names to ``0.0``, or train on
-one GPU per model.
+**How to fix it:** set the adapter's dropout options in ``peft_config`` to
+``0.0``, or train on one GPU per model.
 
 Adapter weights without an adapter record
 =========================================

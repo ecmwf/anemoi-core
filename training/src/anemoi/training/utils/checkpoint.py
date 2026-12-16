@@ -21,6 +21,8 @@ from pytorch_lightning import Callback, LightningModule, Trainer
 
 from anemoi.models.migrations import Migrator
 from anemoi.models.preprocessing.imputer import BaseImputer
+from anemoi.training.checkpoint.modifiers.peft import has_adapters
+from anemoi.training.checkpoint.modifiers.peft import merged_copy_on_cpu
 from anemoi.utils.checkpoints import save_metadata
 
 LOGGER = logging.getLogger(__name__)
@@ -117,12 +119,8 @@ def save_inference_checkpoint(
     """
     inference_filepath = Path(save_path)
 
-    from anemoi.training.checkpoint.modifiers.peft import has_adapters
-
     if has_adapters(model):
         # Inference checkpoints carry merged weights, so loading them needs no peft.
-        from anemoi.training.checkpoint.modifiers.peft import merged_copy_on_cpu
-
         model = merged_copy_on_cpu(model)
         if "peft" in metadata:
             metadata = {**metadata, "peft": {**metadata["peft"], "merged": True}}

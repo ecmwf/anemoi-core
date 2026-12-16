@@ -35,8 +35,6 @@ LOGGER = logging.getLogger(__name__)
 _CONFIG_PATH = "training.checkpoint.modifiers"
 _GRAPH_MODEL = "model.model"
 _INSTALL_HINT = "pip install anemoi-training[peft]"
-# Raised when the stage is built without peft, here or by the pipeline from a config.
-MISSING_PEFT_MESSAGE = f"PeftModifierStage needs the peft package. Install it with: {_INSTALL_HINT}"
 
 # Where a checkpoint records the adapters it holds: hyper_parameters["metadata"][_RECORD_KEY].
 _RECORD_KEY = "peft"
@@ -84,7 +82,7 @@ class PeftModifierStage(ModelModifier):
         try:
             from peft import PeftConfig
         except ImportError as e:
-            self._raise(MISSING_PEFT_MESSAGE, cause=e)
+            self._raise(f"PeftModifierStage needs the peft package. Install it with: {_INSTALL_HINT}", cause=e)
 
         if not isinstance(peft_config, PeftConfig):
             self._raise(
@@ -290,11 +288,63 @@ def _without_provenance(adapters: Mapping[str, Mapping[str, Any]]) -> dict[str, 
     }
 
 
+def _checkpoint_record(checkpoint: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Return the adapter record in the checkpoint's metadata, or ``None``.
+
+    Parameters
+    ----------
+    checkpoint : Mapping
+        The loaded checkpoint dict.
+
+    Returns
+    -------
+    Mapping or None
+        ``hyper_parameters["metadata"]["peft"]`` when present.
+    """
+    metadata = (checkpoint.get("hyper_parameters") or {}).get("metadata") or {}
+    return metadata.get(_RECORD_KEY)
+
+
+def _adapter_keys(checkpoint: Mapping[str, Any]) -> list[str]:
+    """Return the state-dict keys that only exist while adapters are injected and unmerged.
+
+    Parameters
+    ----------
+    checkpoint : Mapping
+        The loaded checkpoint dict.
+
+    Returns
+    -------
+    list of str
+        The matching keys, sorted.
+    """
+    state_dict = checkpoint.get("state_dict") or {}
+    return sorted(key for key in state_dict if any(part in key for part in _ADAPTER_KEY_PARTS))
+
+
+def checkpoint_has_adapters(checkpoint: Mapping[str, Any]) -> bool:
+    """Whether ``checkpoint`` records PEFT adapters or holds adapter weights.
+
+    Parameters
+    ----------
+    checkpoint : Mapping
+        The loaded checkpoint dict.
+
+    Returns
+    -------
+    bool
+        ``True`` when the metadata has an adapter record or the state dict has
+        adapter keys; :func:`restore_checkpoint_adapters` then has work to do.
+    """
+    return _checkpoint_record(checkpoint) is not None or bool(_adapter_keys(checkpoint))
+
+
 def restore_checkpoint_adapters(checkpoint: Mapping[str, Any], model: nn.Module | None) -> None:
     """Make the model hold the adapters the checkpoint records, before a strict load.
 
-    Called from :func:`~anemoi.training.checkpoint.loading.base.apply_checkpoint_corrections`,
-    so the pipeline loaders and the Lightning resume hook rebuild adapters the same way.
+    Called from :func:`~anemoi.training.checkpoint.loading.base.apply_checkpoint_corrections`
+    when :func:`checkpoint_has_adapters` is true, so the pipeline loaders and the
+    Lightning resume hook rebuild adapters the same way.
     Each recorded config is rebuilt with ``PeftConfig.from_peft_type`` and injected,
     so PEFT re-matches the targets and re-marks the trainable parameters. If that
     yields other modules than the checkpoint holds, the strict load that follows
@@ -317,11 +367,9 @@ def restore_checkpoint_adapters(checkpoint: Mapping[str, Any], model: nn.Module 
     """
     from anemoi.training.checkpoint.exceptions import CheckpointIncompatibleError
 
-    metadata = (checkpoint.get("hyper_parameters") or {}).get("metadata") or {}
-    record = metadata.get(_RECORD_KEY)
+    record = _checkpoint_record(checkpoint)
     if record is None:
-        state_dict = checkpoint.get("state_dict") or {}
-        adapter_keys = sorted(key for key in state_dict if any(part in key for part in _ADAPTER_KEY_PARTS))
+        adapter_keys = _adapter_keys(checkpoint)
         if adapter_keys:
             msg = (
                 "The checkpoint holds PEFT adapter weights but no adapter record in its metadata, so the "
@@ -456,11 +504,11 @@ def has_adapters(module: nn.Module) -> bool:
 def write_adapter_record(checkpoint: dict[str, Any], model: nn.Module) -> None:
     """Record the adapters ``model`` holds in ``checkpoint["hyper_parameters"]["metadata"]``.
 
-    Called by ``BaseTrainingModule.on_save_checkpoint``, so every Lightning save
-    carries the record, whichever callback or call triggered it. The record is
-    derived from the live model (see :func:`adapter_record`); a model without
-    adapters drops any stale record. Lightning hands the hook the live
-    hyper-parameters, so the containers are copied rather than changed in place.
+    Called by ``BaseTrainingModule.on_save_checkpoint`` when :func:`has_adapters` is
+    true, so every Lightning save of an adapted model carries the record, whichever
+    callback or call triggered it. The record is derived from the live model (see
+    :func:`adapter_record`). Lightning hands the hook the live hyper-parameters, so
+    the containers are copied rather than changed in place.
 
     Parameters
     ----------
@@ -470,18 +518,12 @@ def write_adapter_record(checkpoint: dict[str, Any], model: nn.Module) -> None:
         The training module.
     """
     hyper_parameters = checkpoint.get("hyper_parameters")
-    if hyper_parameters is None:
-        return
     record = adapter_record(model)
-    metadata = hyper_parameters.get("metadata") or {}
-    if record is None and _RECORD_KEY not in metadata:
+    if hyper_parameters is None or record is None:
         return
 
-    metadata = dict(metadata)
-    if record is None:
-        metadata.pop(_RECORD_KEY, None)
-    else:
-        metadata[_RECORD_KEY] = record
+    metadata = dict(hyper_parameters.get("metadata") or {})
+    metadata[_RECORD_KEY] = record
     hyper_parameters = copy.copy(hyper_parameters)
     hyper_parameters["metadata"] = metadata
     checkpoint["hyper_parameters"] = hyper_parameters
