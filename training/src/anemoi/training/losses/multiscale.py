@@ -13,6 +13,7 @@ import logging
 import math
 import weakref
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,7 +27,7 @@ from torch_geometric.data import HeteroData
 from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
 from anemoi.models.distributed.graph import all_to_all_transpose
 from anemoi.models.distributed.shapes import ShardSizes, get_shard_sizes
-from anemoi.models.layers.gaussian_smoothing import CompiledGaussianSmoothing, gaussian_smooth
+from anemoi.models.layers.gaussian_smoothing import gaussian_smooth
 from anemoi.models.layers.graph_provider import NeighbourListProvider, ProjectionGraphProvider
 from anemoi.models.layers.projection_backend import ProjectionBackend
 from anemoi.models.layers.sparse_projector import SparseProjector
@@ -52,6 +53,16 @@ def shared_neighbour_list(graph_data: HeteroData, data_node_name: str, num_neigh
     return _NEIGHBOUR_LISTS[key]
 
 
+@dataclass(frozen=True)
+class _ChannelSharding:
+    """How to return the smoothed fields from channel shards to grid shards."""
+
+    group: ProcessGroup | None
+    grid_shard_sizes: list[int] | tuple[int, ...]
+    channel_shard_sizes_pred: list[int]
+    channel_shard_sizes_y: list[int]
+
+
 class NeighbourSmoothingScale:
     """One scale: Gaussian smoothing of width ``sigma`` on a shared neighbour list."""
 
@@ -59,16 +70,22 @@ class NeighbourSmoothingScale:
         self.neighbour_list = neighbour_list
         self.sigma = sigma
         self.backend = backend
-        self.compiled: CompiledGaussianSmoothing | None = None
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         neighbours, unit_vectors = self.neighbour_list.get_neighbours(device=x.device)
-        return gaussian_smooth(x, neighbours, unit_vectors, self.sigma, backend=self.backend, compiled=self.compiled)
+        return gaussian_smooth(
+            x,
+            neighbours,
+            unit_vectors,
+            self.sigma,
+            backend=self.backend,
+            reverse_neighbours=lambda: self.neighbour_list.get_reverse_neighbours(device=x.device),
+        )
 
     def __repr__(self) -> str:
         return (
             f"NeighbourSmoothingScale(sigma={self.sigma}, neighbours={self.neighbour_list.num_neighbours}, "
-            f"backend={self.backend!r}, compiled={self.compiled is not None})"
+            f"backend={self.backend!r})"
         )
 
 
@@ -186,20 +203,15 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         yield self
 
     def compile_for_training(self, **options) -> None:
-        """Compile the per-scale loss and the torch neighbour-list smoothing; hook for ``model.compile``.
+        """Compile only the per-scale loss; hook for ``model.compile``.
 
-        The Triton kernels and the file-mode matrices are left as they are.
+        The smoothing (Triton kernels or torch) and the file-mode projections are not compiled.
         """
         compile_loss = getattr(self.loss, "compile_for_training", None)
         if compile_loss is not None:
             compile_loss(**options)
         else:
             self.loss.compile(**options)
-        scales = [s for s in self.smoothers if isinstance(s, NeighbourSmoothingScale) and s.backend == "torch"]
-        if scales:
-            compiled = CompiledGaussianSmoothing(**options)
-            for scale in scales:
-                scale.compiled = compiled
 
     def _build_smoothers(
         self,
@@ -392,34 +404,37 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         y_pred_ens_for_smooth: torch.Tensor,
         y_for_smooth: torch.Tensor,
         i: int,
-        layout: dict,
+        sharding: _ChannelSharding | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Smooth at scale ``i`` and return in the layout the per-scale loss expects."""
+        """Smooth at scale ``i`` and return in the layout the per-scale loss expects.
+
+        If ``sharding`` is not None, the fields are channel-sharded. They go back to grid shards.
+        """
         y_pred_ens_tmp, y_tmp = self._smooth_for_loss(y_pred_ens_for_smooth, y_for_smooth, i)
-        if layout["is_model_sharded"]:
+        if sharding is not None:
             # channel-sharded -> grid-sharded: reverse the all-to-all
             y_pred_ens_tmp = all_to_all_transpose(
                 y_pred_ens_tmp,
                 -2,
-                layout["grid_shard_sizes"],
+                sharding.grid_shard_sizes,
                 -1,
-                layout["channel_shard_sizes_pred"],
-                layout["group"],
+                sharding.channel_shard_sizes_pred,
+                sharding.group,
             )
             y_tmp = all_to_all_transpose(
                 y_tmp,
                 -2,
-                layout["grid_shard_sizes"],
+                sharding.grid_shard_sizes,
                 -1,
-                layout["channel_shard_sizes_y"],
-                layout["group"],
+                sharding.channel_shard_sizes_y,
+                sharding.group,
             )
         return y_pred_ens_tmp, y_tmp
 
     def _scale_loss(
         self,
         i: int,
-        layout: dict,
+        sharding: _ChannelSharding | None,
         score: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         y_pred_ens_for_smooth: torch.Tensor,
         y_for_smooth: torch.Tensor,
@@ -428,9 +443,9 @@ class MultiscaleLossWrapper(BaseLossWrapper):
 
         Scale ``i`` is the field smoothed at its own width minus the field at the next wider one.
         """
-        y_pred_ens_tmp, y_tmp = self._scale_fields(y_pred_ens_for_smooth, y_for_smooth, i, layout)
+        y_pred_ens_tmp, y_tmp = self._scale_fields(y_pred_ens_for_smooth, y_for_smooth, i, sharding)
         if i > 0:
-            wider_y_pred_ens, wider_y = self._scale_fields(y_pred_ens_for_smooth, y_for_smooth, i - 1, layout)
+            wider_y_pred_ens, wider_y = self._scale_fields(y_pred_ens_for_smooth, y_for_smooth, i - 1, sharding)
             y_pred_ens_tmp = y_pred_ens_tmp - wider_y_pred_ens
             y_tmp = y_tmp - wider_y
         return score(y_pred_ens_tmp, y_tmp)
@@ -456,8 +471,6 @@ class MultiscaleLossWrapper(BaseLossWrapper):
                 f"datasets such as {y_pred_ens.name!r}. Use a pointwise loss."
             )
             raise NotImplementedError(msg)
-        channel_shard_sizes_pred = None
-        channel_shard_sizes_y = None
         # Smoothing a NaN target spreads the NaN over the filter stencil, so the per-scale loss
         # would mask a halo around every missing point. So we put 0 in the target and, at the same
         # points, in every ensemble member of the prediction before smoothing, so both sides are
@@ -470,8 +483,8 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         else:
             pred_data = y_pred_ens.values.masked_fill(target_nan_mask, 0.0)
             y_data = y.values.masked_fill(target_nan_mask, 0.0)
-        is_model_sharded = grid_shard_sizes is not None
-        if is_model_sharded:
+        sharding = None
+        if grid_shard_sizes is not None:
             # go to full sequence dimension for smoothing
             (
                 y_pred_ens_for_smooth,
@@ -484,17 +497,11 @@ class MultiscaleLossWrapper(BaseLossWrapper):
                 group,
                 grid_shard_sizes,
             )
+            sharding = _ChannelSharding(group, grid_shard_sizes, channel_shard_sizes_pred, channel_shard_sizes_y)
         else:
             y_pred_ens_for_smooth = pred_data
             y_for_smooth = y_data
 
-        layout = {
-            "is_model_sharded": is_model_sharded,
-            "group": group,
-            "grid_shard_sizes": grid_shard_sizes,
-            "channel_shard_sizes_pred": channel_shard_sizes_pred,
-            "channel_shard_sizes_y": channel_shard_sizes_y,
-        }
         # sharding kwargs - only pass if the loss needs them
         sharding_kwargs = (
             {"grid_shard_sizes": grid_shard_sizes, "grid_dim": grid_dim} if self.loss.needs_shard_layout_info else {}
@@ -535,14 +542,14 @@ class MultiscaleLossWrapper(BaseLossWrapper):
                 # pass by running the whole loss again. Kept as they are, only the scale is recomputed.
                 with saved_tensors_hooks(_keep_as_is, _keep_as_is):
                     scale_loss = torch.utils.checkpoint.checkpoint(
-                        functools.partial(self._scale_loss, i, layout, score),
+                        functools.partial(self._scale_loss, i, sharding, score),
                         y_pred_ens_for_smooth,
                         y_for_smooth,
                         use_reentrant=False,
                     )
             else:
                 # smooth the predictions and the truth for loss computation
-                current_y_pred_ens, current_y = self._scale_fields(y_pred_ens_for_smooth, y_for_smooth, i, layout)
+                current_y_pred_ens, current_y = self._scale_fields(y_pred_ens_for_smooth, y_for_smooth, i, sharding)
                 y_pred_ens_tmp, y_tmp = current_y_pred_ens, current_y
                 if prev_y_pred_ens is not None:  # assumption, resol 0 < 1 < 2 < ... < n
                     y_pred_ens_tmp = y_pred_ens_tmp - prev_y_pred_ens

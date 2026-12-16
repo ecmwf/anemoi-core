@@ -15,18 +15,24 @@
 in the forward and the backward pass. No weights are stored, so one neighbour list
 (:class:`anemoi.models.layers.graph_provider.NeighbourListProvider`) serves any ``sigma``.
 
-Backends: ``"triton"`` (:mod:`anemoi.models.triton.gaussian_smoothing`) and ``"torch"``, which
-runs on any device, eagerly in small bands or compiled (:class:`CompiledGaussianSmoothing`).
+Backends: ``"triton"`` (:mod:`anemoi.models.triton.gaussian_smoothing`, GPU only) and ``"torch"``,
+which runs on any device, in bands of rows to limit the memory.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 from torch import Tensor
 
-from anemoi.models.layers.projection_backend import PROJECTION_BACKENDS, ProjectionBackend, accumulation_dtype
+from anemoi.models.layers.projection_backend import (
+    PROJECTION_BACKENDS,
+    ProjectionBackend,
+    accumulation_dtype,
+    check_triton_backend,
+)
 
 # Neighbour values gathered at once by the eager torch backend; bounds its extra memory.
 _TORCH_GATHER_ELEMENTS = 2**26
@@ -93,98 +99,13 @@ class _TorchGaussianSmoothing(torch.autograd.Function):
         return grad_x.to(ctx.dtype), None, None, None
 
 
-def _band_weights(band_neighbours: Tensor, band_vectors: Tensor, unit_vectors: Tensor, scale: Tensor) -> Tensor:
-    """Unnormalised weights for a band of points; ``scale`` is ``1 / (2 * sigma**2)``."""
-    return torch.exp(-_squared_angles(band_vectors, unit_vectors[band_neighbours.long()], scale.dtype) * scale)
-
-
-def _smooth_band(
-    x: Tensor, band_neighbours: Tensor, band_vectors: Tensor, unit_vectors: Tensor, scale: Tensor
-) -> Tensor:
-    """Compiled forward pass for one band of points."""
-    weights = _band_weights(band_neighbours, band_vectors, unit_vectors, scale)
-    gathered = x[:, band_neighbours.long()].to(scale.dtype)  # (batch, band points, neighbours, channels)
-    sums = (weights[None, :, :, None] * gathered).sum(dim=2)
-    return (sums / weights.sum(dim=1)[None, :, None]).to(x.dtype)
-
-
-def _smooth_band_backward(
-    grad_x: Tensor,
-    grad_band: Tensor,
-    band_neighbours: Tensor,
-    band_vectors: Tensor,
-    unit_vectors: Tensor,
-    scale: Tensor,
-) -> None:
-    """Compiled backward pass for one band of points; adds into ``grad_x``."""
-    weights = _band_weights(band_neighbours, band_vectors, unit_vectors, scale)
-    scaled = grad_band.to(scale.dtype) / weights.sum(dim=1)[None, :, None]
-    sent = weights[None, :, :, None] * scaled[:, :, None, :]
-    grad_x.index_add_(1, band_neighbours.long().reshape(-1), sent.flatten(1, 2))
-
-
-# Points per call of a compiled pass. A whole O1280 grid in one call fails in torch.compile
-# ("XBLOCK too large"), and the band also bounds the temporary weights.
-_COMPILED_BAND_POINTS = 2**19
-
-
-class CompiledGaussianSmoothing:
-    """Compiled forward and backward passes for the torch backend.
-
-    The gather is fused into the weighted sum, so the gathered values are never stored. ``sigma``
-    is passed as a tensor, so all scales share one compiled graph.
-
-    Parameters
-    ----------
-    **compile_options
-        Passed to ``torch.compile``.
-    """
-
-    def __init__(self, **compile_options) -> None:
-        self.forward = torch.compile(_smooth_band, **compile_options)
-        self.backward = torch.compile(_smooth_band_backward, **compile_options)
-
-
-class _CompiledTorchGaussianSmoothing(torch.autograd.Function):
-    """Torch backend with the passes of :class:`CompiledGaussianSmoothing`."""
-
-    @staticmethod
-    def forward(
-        ctx, x: Tensor, neighbours: Tensor, unit_vectors: Tensor, sigma: float, passes: CompiledGaussianSmoothing
-    ) -> Tensor:
-        acc_dtype = accumulation_dtype(x.dtype)
-        scale = torch.full((), 1.0 / (2.0 * sigma**2), dtype=acc_dtype, device=x.device)
-        out = torch.empty_like(x)
-        if x.numel() > 0:
-            for start in range(0, x.shape[1], _COMPILED_BAND_POINTS):
-                band = slice(start, start + _COMPILED_BAND_POINTS)
-                out[:, band] = passes.forward(x, neighbours[band], unit_vectors[band], unit_vectors, scale)
-        ctx.save_for_backward(neighbours, unit_vectors, scale)
-        ctx.passes = passes
-        ctx.dtype = x.dtype
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: Tensor) -> tuple[Tensor, None, None, None, None]:
-        neighbours, unit_vectors, scale = ctx.saved_tensors
-        grad_out = grad_out.contiguous()
-        grad_x = torch.zeros(grad_out.shape, dtype=scale.dtype, device=grad_out.device)
-        if grad_x.numel() > 0:
-            for start in range(0, grad_out.shape[1], _COMPILED_BAND_POINTS):
-                band = slice(start, start + _COMPILED_BAND_POINTS)
-                ctx.passes.backward(
-                    grad_x, grad_out[:, band], neighbours[band], unit_vectors[band], unit_vectors, scale
-                )
-        return grad_x.to(ctx.dtype), None, None, None, None
-
-
 def gaussian_smooth(
     x: Tensor,
     neighbours: Tensor,
     unit_vectors: Tensor,
     sigma: float,
     backend: ProjectionBackend = "triton",
-    compiled: CompiledGaussianSmoothing | None = None,
+    reverse_neighbours: Callable[[], tuple[Tensor, Tensor]] | None = None,
 ) -> Tensor:
     """Smooth ``x`` with a Gaussian of width ``sigma`` over each point's neighbours.
 
@@ -200,13 +121,20 @@ def gaussian_smooth(
         Width of the Gaussian, in radians.
     backend : str
         ``"triton"`` (GPU) or ``"torch"`` (any device).
-    compiled : CompiledGaussianSmoothing, optional
-        Compiled passes for the torch backend; eager if not given.
+    reverse_neighbours : Callable, optional
+        For the triton backend: returns the reverse neighbour table for the backward pass, see
+        :meth:`~anemoi.models.layers.graph_provider.NeighbourListProvider.get_reverse_neighbours`.
+        If not given, the backward pass makes the table again on every call.
 
     Returns
     -------
     Tensor
         The smoothed field, with the shape and dtype of ``x``.
+
+    Raises
+    ------
+    RuntimeError
+        If the backend is ``"triton"`` and ``x`` is not on a GPU, or Triton is not installed.
     """
     if backend not in PROJECTION_BACKENDS:
         raise ValueError(f"Gaussian smoothing backend must be one of {PROJECTION_BACKENDS}, got '{backend}'.")
@@ -223,11 +151,18 @@ def gaussian_smooth(
     # Explicit sizes so that a field with zero channels reshapes too.
     flat = x.reshape(math.prod(shape[:-2]), shape[-2], shape[-1]).contiguous()
     if backend == "triton":
+        check_triton_backend(x, "Gaussian smoothing")
         from anemoi.models.triton.gaussian_smoothing import gaussian_smooth_triton
 
-        out = gaussian_smooth_triton(flat, neighbours, unit_vectors, float(sigma))
-    elif compiled is not None:
-        out = _CompiledTorchGaussianSmoothing.apply(flat, neighbours, unit_vectors, float(sigma), compiled)
+        if reverse_neighbours is None:
+
+            def reverse_neighbours() -> tuple[Tensor, Tensor]:
+                from anemoi.models.layers.graph_provider import transpose_table
+
+                readers, _, counts = transpose_table(neighbours, num_points)
+                return readers, counts
+
+        out = gaussian_smooth_triton(flat, neighbours, unit_vectors, float(sigma), reverse_neighbours)
     else:
         out = _TorchGaussianSmoothing.apply(flat, neighbours, unit_vectors, float(sigma))
     return out.reshape(shape)

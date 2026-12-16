@@ -83,8 +83,8 @@ class SparseProjectorSchema(BaseModel):
     num_chunks: PositiveInt = Field(default=1, examples=[1])
     "Number of chunks to use for sparse projection matmuls."
     backend: ProjectionBackend = Field(default="triton")
-    """Sparse projection backend: 'triton' (GPU; its gradients can differ in the last bits between runs) or
-    'torch' (any device; exact gradients with ``training.deterministic: true``, at the cost of a dense matrix)."""
+    """Sparse projection backend: 'triton' (GPU; results and gradients repeat exactly) or 'torch' (any device;
+    exact gradients only with ``training.deterministic: true``, at the cost of a dense matrix)."""
 
 
 class TransportConfig(BaseModel):

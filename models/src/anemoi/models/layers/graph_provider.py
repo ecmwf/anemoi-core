@@ -92,6 +92,85 @@ def csr_to_table(matrix: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     return neighbours, weights, row_lengths.to(torch.int32)
 
 
+def transpose_table(
+    neighbours: Tensor,
+    num_columns: int,
+    row_lengths: Optional[Tensor] = None,
+    weights: Optional[Tensor] = None,
+) -> tuple[Tensor, Optional[Tensor], Tensor]:
+    """Transpose a padded table: for each column, the rows that read it.
+
+    The backward pass of a sum over the table is the same sum over its transpose. In each row of
+    the result, the original rows are in increasing order, so the sums have a fixed order.
+
+    Parameters
+    ----------
+    neighbours : Tensor
+        Column of each entry, shape ``(rows, width)``.
+    num_columns : int
+        Number of columns, that is, rows of the result.
+    row_lengths : Tensor, optional
+        Stored entries of each row; all ``width`` entries if not given.
+    weights : Tensor, optional
+        Weight of each entry, shape ``(rows, width)``.
+
+    Returns
+    -------
+    tuple[Tensor, Tensor | None, Tensor]
+        Rows (``int32``) and weights (``float32``, or ``None`` without ``weights``), both
+        ``(num_columns, longest column)`` and padded with row 0 and weight 0, and the number of
+        entries of each column (``int32``). On the device of ``neighbours``.
+
+    Raises
+    ------
+    ValueError
+        If the result would have more than ``_MAX_TABLE_ENTRIES`` entries.
+    """
+    device = neighbours.device
+    num_rows, width = neighbours.shape
+    if row_lengths is None:
+        row_lengths = torch.full((num_rows,), width, dtype=torch.int64, device=device)
+    row_lengths = row_lengths.to(torch.int64)
+    slots = torch.arange(width, device=device)
+    rows_per_band = max(1, _TABLE_BAND_ENTRIES // max(1, width))
+    bands = [slice(start, min(num_rows, start + rows_per_band)) for start in range(0, num_rows, rows_per_band)]
+
+    def band_entries(band: slice) -> tuple[Tensor, Tensor]:
+        """Mask of the stored entries of a band, and their columns, row by row."""
+        stored = slots[None, :] < row_lengths[band, None]
+        return stored, neighbours[band][stored].long()
+
+    counts = torch.zeros(num_columns, dtype=torch.int64, device=device)
+    for band in bands:
+        counts += torch.bincount(band_entries(band)[1], minlength=num_columns)
+    longest = max(1, int(counts.max())) if num_columns else 1
+    if num_columns * longest > _MAX_TABLE_ENTRIES:
+        raise ValueError(
+            f"The transposed table is too large: its {num_columns} rows padded to the longest row of {longest} "
+            f"entries would make a table of {num_columns * longest} entries, more than {_MAX_TABLE_ENTRIES}. "
+            "Use the 'torch' backend."
+        )
+
+    # Less padding would save memory: index unpadded rows as start[row] + k instead of row * width + k.
+    rows_t = torch.zeros(num_columns, longest, dtype=torch.int32, device=device)
+    weights_t = None if weights is None else torch.zeros(num_columns, longest, dtype=torch.float32, device=device)
+    filled = torch.zeros(num_columns, dtype=torch.int64, device=device)
+    for band in bands:
+        stored, columns = band_entries(band)
+        rows = torch.arange(band.start, band.stop, device=device).repeat_interleave(row_lengths[band])
+        # A stable sort keeps the rows of each column in increasing order.
+        order = torch.argsort(columns, stable=True)
+        columns = columns[order]
+        band_counts = torch.bincount(columns, minlength=num_columns)
+        first_of_column = torch.cumsum(band_counts, 0) - band_counts
+        slot = filled[columns] + torch.arange(len(columns), device=device) - first_of_column[columns]
+        rows_t[columns, slot] = rows[order].to(torch.int32)
+        if weights is not None:
+            weights_t[columns, slot] = weights[band][stored][order].to(torch.float32)
+        filled += band_counts
+    return rows_t, weights_t, counts.to(torch.int32)
+
+
 def create_graph_provider(
     graph: Optional[HeteroData] = None,
     edge_builders: Optional[list[dict[str, dict]]] = None,
@@ -841,6 +920,7 @@ class ProjectionGraphProvider(BaseGraphProvider):
         self.backend = backend
         self.projection_matrix: Optional[Tensor] = None
         self.projection_table: Optional[tuple[Tensor, Tensor, Tensor]] = None
+        self.transposed_table: Optional[tuple[Tensor, Tensor, Tensor]] = None
 
         if (file_path is None and edges_name is None) or (file_path is not None and edges_name is not None):
             raise ValueError("Exactly one of file_path or edges_name must be provided.")
@@ -861,6 +941,26 @@ class ProjectionGraphProvider(BaseGraphProvider):
                 graph, edges_name, edge_weight_attribute, src_node_weight_attribute, edge_mask, row_normalize
             )
 
+    def __setstate__(self, state: dict) -> None:
+        """Fill in what providers pickled by older anemoi-models versions lack.
+
+        Inference checkpoints pickle the whole model, so unpickling skips ``__init__``.
+        Providers pickled before the triton backend existed hold only the CSR matrix. They
+        get the torch backend, which reads that matrix, and their ``shape``.
+
+        Parameters
+        ----------
+        state : dict
+            The pickled ``__dict__`` of the provider.
+        """
+        super().__setstate__(state)
+        if "backend" not in self.__dict__:
+            self.backend = "torch"
+            self.projection_table = None
+            self.shape = tuple(self.projection_matrix.shape)
+        # Providers pickled before the transposed table existed build it when it is first needed.
+        self.__dict__.setdefault("transposed_table", None)
+
     def __deepcopy__(self, memo: dict) -> "ProjectionGraphProvider":
         """Deepcopy that shares the static projection matrix by reference.
 
@@ -868,7 +968,8 @@ class ProjectionGraphProvider(BaseGraphProvider):
         be deepcopied (``NotImplementedError: Cannot access storage of
         SparseCsrTensorImpl``), which breaks ``copy.deepcopy(pl_module.loss)``
         during validation/plotting. It is a constant lookup table, so sharing it
-        by reference is safe and avoids the copy. ``projection_table`` is shared the same way.
+        by reference is safe and avoids the copy. ``projection_table`` and ``transposed_table``
+        are shared the same way.
         """
         cls = self.__class__
         new = cls.__new__(cls)
@@ -877,6 +978,8 @@ class ProjectionGraphProvider(BaseGraphProvider):
             memo[id(self.projection_matrix)] = self.projection_matrix
         if self.projection_table is not None:
             memo[id(self.projection_table)] = self.projection_table
+        if self.transposed_table is not None:
+            memo[id(self.transposed_table)] = self.transposed_table
         for key, value in self.__dict__.items():
             new.__dict__[key] = copy.deepcopy(value, memo)
         return new
@@ -1070,6 +1173,33 @@ class ProjectionGraphProvider(BaseGraphProvider):
                 self.projection_table = tuple(table.to(device) for table in self.projection_table)
         return self.projection_table
 
+    def get_transposed_table(self, device: Optional[torch.device] = None) -> tuple[Tensor, Tensor, Tensor]:
+        """Return the transposed table (see :func:`transpose_table`) for the backward pass.
+
+        It is made from the padded table when first needed, on the device of the padded table, so
+        a model that is not trained never holds it.
+
+        Parameters
+        ----------
+        device : torch.device, optional
+            Device to move the tables to.
+
+        Returns
+        -------
+        tuple[Tensor, Tensor, Tensor]
+            Target nodes, weights and the number of target nodes of each source node.
+        """
+        neighbours, weights, row_lengths = self.get_table(device=device)
+        if self.transposed_table is None or self.transposed_table[0].device != neighbours.device:
+            # Outside inference mode, so that a table first made during validation can be used in training.
+            with torch.inference_mode(False):
+                self.transposed_table = transpose_table(neighbours, self.shape[1], row_lengths, weights)
+            LOGGER.info(
+                "Transposed projection table: %d source nodes, %d entries per row.",
+                *self.transposed_table[0].shape,
+            )
+        return self.transposed_table
+
     def use_torch_backend(self) -> None:
         """Switch to the torch backend, e.g. to run on a CPU.
 
@@ -1085,6 +1215,7 @@ class ProjectionGraphProvider(BaseGraphProvider):
             row_starts, neighbours[stored].long(), weights[stored], size=self.shape
         )
         self.projection_table = None
+        self.transposed_table = None
         self.backend = "torch"
 
     @classmethod
@@ -1233,6 +1364,7 @@ class NeighbourListProvider:
         )
         self.nodes_name = nodes_name
         self.num_neighbours = num_neighbours
+        self.reverse_neighbours: Optional[tuple[Tensor, Tensor]] = None
 
     def __deepcopy__(self, memo: dict) -> "NeighbourListProvider":
         """Deep copy that shares the (constant) tables."""
@@ -1241,6 +1373,8 @@ class NeighbourListProvider:
         memo[id(self)] = new
         memo[id(self.neighbours)] = self.neighbours
         memo[id(self.unit_vectors)] = self.unit_vectors
+        if self.reverse_neighbours is not None:
+            memo[id(self.reverse_neighbours)] = self.reverse_neighbours
         for key, value in self.__dict__.items():
             new.__dict__[key] = copy.deepcopy(value, memo)
         return new
@@ -1253,6 +1387,26 @@ class NeighbourListProvider:
                 self.neighbours = self.neighbours.to(device)
                 self.unit_vectors = self.unit_vectors.to(device)
         return self.neighbours, self.unit_vectors
+
+    def get_reverse_neighbours(self, device: Optional[torch.device] = None) -> tuple[Tensor, Tensor]:
+        """For each node, the nodes that have it as a neighbour, and their number (:func:`transpose_table`).
+
+        The triton backend of the smoothing uses this table in the backward pass. It is made from
+        the neighbour table when first needed, so it is not held unless the smoothing is trained.
+        """
+        neighbours, _ = self.get_neighbours(device=device)
+        if self.reverse_neighbours is None or self.reverse_neighbours[0].device != neighbours.device:
+            # Outside inference mode, so that a table first made during validation can be used in training.
+            with torch.inference_mode(False):
+                rows, _, counts = transpose_table(neighbours, neighbours.shape[0])
+            self.reverse_neighbours = (rows, counts)
+            LOGGER.info(
+                "Reverse neighbour table: %d nodes, up to %d nodes have the same neighbour (%d on average).",
+                rows.shape[0],
+                rows.shape[1],
+                self.num_neighbours,
+            )
+        return self.reverse_neighbours
 
     def typical_reach(self, num_samples: int = 10_000) -> float:
         """Median distance (radians) to the farthest neighbour, over up to ``num_samples`` nodes."""

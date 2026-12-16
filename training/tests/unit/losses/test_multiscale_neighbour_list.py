@@ -25,11 +25,11 @@ from anemoi.graphs.utils import FORCE_CPU_ENV_VAR
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources.gridded import GriddedSource
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
+from anemoi.models.layers.reduced_grid import ReducedGrid
 from anemoi.training.losses import CRPS, multiscale
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.multiscale import _NEIGHBOUR_LISTS, MultiscaleLossWrapper, NeighbourSmoothingScale
 from anemoi.training.schemas.training import MultiscaleConfigNeighbourListSchema
-from tests.unit.grids import octahedral_graph
 
 
 class RecordingLoss(BaseLoss):
@@ -47,6 +47,13 @@ class RecordingLoss(BaseLoss):
 
 SIGMAS = (0.08, 0.04)  # widest first
 NEIGHBOUR_LIST_CONFIG = {"num_nearest_neighbours": 9, "sigmas": list(SIGMAS)}
+
+
+def octahedral_graph(n: int) -> HeteroData:
+    """Graph with the O``n`` grid points as ``data`` nodes."""
+    graph = HeteroData()
+    graph["data"].x = ReducedGrid.octahedral(n).coords.float()
+    return graph
 
 
 def _view(data: torch.Tensor) -> GriddedSource:
@@ -234,24 +241,14 @@ def test_neighbour_list_scales_use_the_backend_of_the_loss(backend: str) -> None
     assert [scale.backend for scale in wrapper.smoothers[:-1]] == [backend] * len(SIGMAS)
 
 
-@pytest.mark.parametrize("backend", ["triton", "torch"])
-def test_compile_for_training_compiles_the_per_scale_loss_and_the_torch_smoothing(
-    backend: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    wrapper = _wrapper(octahedral_graph(4), NEIGHBOUR_LIST_CONFIG, sparse_projector_backend=backend)
+def test_compile_for_training_compiles_only_the_per_scale_loss(monkeypatch: pytest.MonkeyPatch) -> None:
+    wrapper = _wrapper(octahedral_graph(4), NEIGHBOUR_LIST_CONFIG)
     compile_calls = []
     monkeypatch.setattr(wrapper.loss, "compile", lambda **options: compile_calls.append(options))
 
     wrapper.compile_for_training(mode="default")
 
     assert compile_calls == [{"mode": "default"}]
-    compiled = [scale.compiled for scale in wrapper.smoothers[:-1]]
-    if backend == "torch":
-        assert all(passes is not None for passes in compiled)
-        assert len({id(passes) for passes in compiled}) == 1
-    else:
-        assert all(passes is None for passes in compiled)
 
 
 def test_scales_share_one_neighbour_list_per_graph() -> None:

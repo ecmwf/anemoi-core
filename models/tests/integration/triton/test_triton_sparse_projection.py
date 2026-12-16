@@ -71,6 +71,22 @@ PROVIDERS = {
 }
 
 
+@pytest.fixture(scope="module")
+def providers():
+    """Build each provider in ``PROVIDERS`` once per module; most of the cost of a test is the KNN search.
+
+    The tests only read the providers. The providers keep their tables on the GPU after the first test.
+    """
+    built = {}
+
+    def get(name: str, backend: str = "triton") -> ProjectionGraphProvider:
+        if (name, backend) not in built:
+            built[name, backend] = PROVIDERS[name](backend)
+        return built[name, backend]
+
+    return get
+
+
 def table_as_dense(provider: ProjectionGraphProvider) -> torch.Tensor:
     """The matrix held in the padded table that the kernels read."""
     columns, weights, _ = provider.get_table()
@@ -88,8 +104,8 @@ def forward_backward(project, x: torch.Tensor, grad: torch.Tensor) -> tuple[torc
 @pytest.mark.parametrize("provider_name", PROVIDERS)
 @pytest.mark.parametrize("channels", [5, 70, 130])
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
-def test_triton_matches_the_matrix(provider_name: str, channels: int, dtype: torch.dtype) -> None:
-    provider = PROVIDERS[provider_name]("triton")
+def test_triton_matches_the_matrix(providers, provider_name: str, channels: int, dtype: torch.dtype) -> None:
+    provider = providers(provider_name)
     num_targets, num_sources = provider.shape
     generator = torch.Generator(device="cuda").manual_seed(0)
     x = torch.randn(2, 3, num_sources, channels, device="cuda", dtype=dtype, generator=generator)
@@ -134,18 +150,18 @@ def test_triton_spreads_nan_only_through_stored_entries() -> None:
     assert not bool(grad_t[:, 0].isnan().any())
 
 
-def test_triton_matches_torch_backend_in_chunks() -> None:
-    provider = gaussian_provider(16, 40, 32, "triton")
+def test_triton_matches_torch_backend_in_chunks(providers) -> None:
+    provider = providers("gaussian_o16_o40_k32")
     x = torch.randn(6, provider.shape[1], 40, device="cuda")
 
-    expected = SparseProjector()(x, gaussian_provider(16, 40, 32, "torch"))
+    expected = SparseProjector()(x, providers("gaussian_o16_o40_k32", "torch"))
     out = SparseProjector(num_chunks=4)(x, provider)
 
     torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
 
 
-def test_triton_keeps_the_input_dtype_and_reads_float32_weights() -> None:
-    provider = gaussian_provider(16, 40, 32, "triton")
+def test_triton_keeps_the_input_dtype_and_reads_float32_weights(providers) -> None:
+    provider = providers("gaussian_o16_o40_k32")
     x = torch.randn(2, provider.shape[1], 40, device="cuda")
 
     expected = SparseProjector()(x, provider)
@@ -156,8 +172,8 @@ def test_triton_keeps_the_input_dtype_and_reads_float32_weights() -> None:
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
 
 
-def test_triton_projection_of_a_field_with_zero_channels() -> None:
-    provider = gaussian_provider(16, 40, 32, "triton")
+def test_triton_projection_of_a_field_with_zero_channels(providers) -> None:
+    provider = providers("gaussian_o16_o40_k32")
     x = torch.randn(2, provider.shape[1], 0, device="cuda", requires_grad=True)
 
     out = SparseProjector()(x, provider)
@@ -192,18 +208,19 @@ def deterministic_algorithms():
 @pytest.mark.usefixtures("deterministic_algorithms")
 @pytest.mark.parametrize("requires_grad", [False, True])
 def test_deterministic_mode_keeps_the_kernel(requires_grad: bool) -> None:
-    """The kernel runs as usual and adds up each output in a fixed order, so the forward result repeats exactly."""
+    """The kernel runs as usual and adds up each output in a fixed order, so the result repeats exactly."""
     provider = uneven_provider(3000, 2000, seed=0, backend="triton")
     x = torch.randn(4, provider.shape[1], 70, device="cuda").requires_grad_(requires_grad)
 
+    grad = torch.randn(4, provider.shape[0], 70, device="cuda")
     first = SparseProjector(num_chunks=2)(x, provider)
     second = SparseProjector(num_chunks=2)(x, provider)
     if requires_grad:
-        # The backward pass runs too, with its atomic adds.
-        first.sum().backward()
+        # The backward pass is a sum in a fixed order too, so the gradients repeat exactly.
+        first_grad, second_grad = (torch.autograd.grad(out, x, grad)[0] for out in (first, second))
+        assert torch.equal(first_grad, second_grad)
     torch.use_deterministic_algorithms(False)
     outside = SparseProjector(num_chunks=2)(x, provider)
 
     assert torch.equal(first, second)
     assert torch.equal(first, outside)
-    assert x.grad is not None if requires_grad else x.grad is None
