@@ -7,11 +7,10 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Tests of the temporal modifier on a stand-in graph model with the layers and attributes it reads.
+"""Tests of the temporal modifier on a stand-in graph model.
 
-The stand-in has the real layer paths and layouts of ``AnemoiModelEncProcDec`` (encoder embedding, decoder
-embedding of the target features, output extractor) but no graph and no forward pass; the layers are applied
-to hand-built inputs. A real model is covered by the integration test.
+They cover what the real model of ``test_temporal_model.py`` cannot easily show: refusals and errors, the
+metadata, all-or-nothing, the sources of the old offsets and when the t0 point applies.
 """
 
 import datetime
@@ -189,70 +188,6 @@ def _graph(model: LightningLike) -> AnemoiModelEncProcDec:
 # --------------------------------------------------------------------------- the transfer itself
 
 
-def test_sequential_encoder_zero_transfer_keeps_the_outputs_of_the_kept_steps() -> None:
-    old, new = _build(2, 1), _build(3, 2)
-    context = _context(new, old)
-
-    TemporalModifier().process(context)
-
-    n = 7
-    # encoder embedding: [steps (V_IN each) | coordinates and trainable]; the added step is the oldest
-    x_old = torch.randn(n, 2 * V_IN + COORDS + TRAINABLE)
-    x_new = torch.cat([torch.randn(n, V_IN), x_old], dim=1)
-    torch.testing.assert_close(
-        _graph(new).encoder_src_projection["enc"]["a"](x_new),
-        _graph(old).encoder_src_projection["enc"]["a"](x_old),
-    )
-
-    # decoder embedding: forcings (in) | target forcings (out) | prognostics (in) | coordinates | trainable
-    f, tf, p, rest = 2 * V_FORCE, V_FORCE, 2 * V_PROG, COORDS + TRAINABLE
-    d_old = torch.randn(n, f + tf + p + rest)
-    xf, xtf, xp, xrest = d_old.split([f, tf, p, rest], dim=1)
-    d_new = torch.cat(
-        [
-            torch.cat([torch.randn(n, V_FORCE), xf], dim=1),  # added oldest forcing step
-            torch.cat([xtf, torch.randn(n, V_FORCE)], dim=1),  # added later output step
-            torch.cat([torch.randn(n, V_PROG), xp], dim=1),
-            xrest,
-        ],
-        dim=1,
-    )
-    torch.testing.assert_close(
-        _graph(new).decoder["dec"].emb_nodes_dst(d_new),
-        _graph(old).decoder["dec"].emb_nodes_dst(d_old),
-    )
-
-    # output extractor: the first output step is the old one, the added one starts at zero
-    h = torch.randn(n, HIDDEN)
-    y_old = _graph(old).decoder["dec"].node_data_extractor[1](h)
-    y_new = _graph(new).decoder["dec"].node_data_extractor[1](h)
-    torch.testing.assert_close(y_new[:, :V_OUT], y_old)
-    assert torch.count_nonzero(y_new[:, V_OUT:]) == 0
-
-
-@pytest.mark.parametrize("strategy", ["none", "concat_channels"])
-def test_mapper_embedding_encoders_follow_their_input_layout(strategy: str) -> None:
-    datasets = ("a", "b") if strategy == "concat_channels" else ("a",)
-    old = _build(2, 1, strategy=strategy, datasets=datasets)
-    new = _build(3, 1, strategy=strategy, datasets=datasets)
-
-    TemporalModifier().process(_context(new, old))
-
-    n = 5
-    # one block per dataset, in order: its steps, then its fixed rest (coordinates only on the first)
-    parts_old, parts_new = [], []
-    for dataset in datasets:
-        rest = TRAINABLE + (COORDS if dataset == datasets[0] or strategy != "concat_channels" else 0)
-        steps = torch.randn(n, 2 * V_IN)
-        fixed = torch.randn(n, rest)
-        parts_old.append(torch.cat([steps, fixed], dim=1))
-        parts_new.append(torch.cat([torch.randn(n, V_IN), steps, fixed], dim=1))
-    torch.testing.assert_close(
-        _graph(new).encoder["enc"].emb_nodes_src(torch.cat(parts_new, dim=1)),
-        _graph(old).encoder["enc"].emb_nodes_src(torch.cat(parts_old, dim=1)),
-    )
-
-
 def test_dropping_an_input_step_matches_the_old_model_with_that_step_zeroed() -> None:
     old, new = _build(3, 1), _build(2, 1)
 
@@ -269,34 +204,6 @@ def test_dropping_an_input_step_matches_the_old_model_with_that_step_zeroed() ->
     )
 
 
-def test_an_axis_without_tokens_is_copied_unchanged() -> None:
-    old, new = _build(2, 2), _build(3, 2)
-
-    TemporalModifier().process(_context(new, old))
-
-    old_extractor = _graph(old).decoder["dec"].node_data_extractor[1]
-    new_extractor = _graph(new).decoder["dec"].node_data_extractor[1]
-    assert torch.equal(new_extractor.weight, old_extractor.weight)
-    assert torch.equal(new_extractor.bias, old_extractor.bias)
-
-
-def test_the_biases_and_the_other_weights_are_not_touched() -> None:
-    old, new = _build(2, 1), _build(3, 2)
-    context = _context(new, old)
-    layer_norm = _graph(new).decoder["dec"].node_data_extractor[0].weight.detach().clone()
-    mapper_weight = _graph(new).encoder["enc"].emb_nodes_src.weight.detach().clone()
-
-    TemporalModifier().process(context)
-
-    assert torch.equal(
-        _graph(new).encoder_src_projection["enc"]["a"].bias,
-        _graph(old).encoder_src_projection["enc"]["a"].bias,
-    )
-    assert torch.equal(_graph(new).decoder["dec"].emb_nodes_dst.bias, _graph(old).decoder["dec"].emb_nodes_dst.bias)
-    assert torch.equal(_graph(new).decoder["dec"].node_data_extractor[0].weight, layer_norm)
-    assert torch.equal(_graph(new).encoder["enc"].emb_nodes_src.weight, mapper_weight)
-
-
 def test_the_parameters_are_updated_in_place() -> None:
     old, new = _build(2, 1), _build(3, 1)
     parameter = _graph(new).decoder["dec"].emb_nodes_dst.weight
@@ -306,35 +213,6 @@ def test_the_parameters_are_updated_in_place() -> None:
 
     assert _graph(new).decoder["dec"].emb_nodes_dst.weight is parameter
     assert not parameter.requires_grad
-
-
-def test_encoded_data_feature_follows_the_encoder_input() -> None:
-    features = (*FEATURES, "encoded_data")
-    old = _build(2, 1, strategy="none", features=features)
-    new = _build(3, 1, strategy="none", features=features)
-
-    TemporalModifier().process(_context(new, old))
-
-    n = 4
-    enc_steps, enc_fixed = torch.randn(n, 2 * V_IN), torch.randn(n, COORDS + TRAINABLE)
-    other_dims = [2 * V_FORCE, V_FORCE, 2 * V_PROG, COORDS + TRAINABLE]
-    f, tf, p, rest = (torch.randn(n, w) for w in other_dims)
-    d_old = torch.cat([f, tf, p, rest, enc_steps, enc_fixed], dim=1)
-    d_new = torch.cat(
-        [
-            torch.cat([torch.randn(n, V_FORCE), f], dim=1),
-            tf,
-            torch.cat([torch.randn(n, V_PROG), p], dim=1),
-            rest,
-            torch.cat([torch.randn(n, V_IN), enc_steps], dim=1),
-            enc_fixed,
-        ],
-        dim=1,
-    )
-    torch.testing.assert_close(
-        _graph(new).decoder["dec"].emb_nodes_dst(d_new),
-        _graph(old).decoder["dec"].emb_nodes_dst(d_old),
-    )
 
 
 def test_a_latent_encoded_data_feature_is_not_time_dependent() -> None:
@@ -436,22 +314,6 @@ def test_a_checkpoint_that_does_not_fit_its_offsets_changes_nothing() -> None:
 
 
 # --------------------------------------------------------------------------- the offsets
-
-
-def test_the_offsets_follow_the_time_not_the_position() -> None:
-    # the model that predicted +3h and +6h to the hourly one: the common steps are not in the same position
-    old = _build(1, 2, input_offsets=_hours(0), output_offsets=_hours(3, 6))
-    new = _build(1, 6, input_offsets=_hours(0), output_offsets=_hours(1, 2, 3, 4, 5, 6))
-
-    TemporalModifier().process(_context(new, old))
-
-    h = torch.randn(4, HIDDEN)
-    y_old = _graph(old).decoder["dec"].node_data_extractor[1](h).reshape(4, 2, V_OUT)
-    y_new = _graph(new).decoder["dec"].node_data_extractor[1](h).reshape(4, 6, V_OUT)
-    torch.testing.assert_close(y_new[:, 2], y_old[:, 0])  # +3h
-    torch.testing.assert_close(y_new[:, 5], y_old[:, 1])  # +6h
-    for added in (0, 1, 3, 4):
-        assert torch.count_nonzero(y_new[:, added]) == 0
 
 
 def test_nearest_starts_the_added_steps_from_the_nearest_old_step_in_time() -> None:

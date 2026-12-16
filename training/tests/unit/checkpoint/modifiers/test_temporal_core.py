@@ -44,7 +44,7 @@ def hours(*values: int) -> list[datetime.timedelta]:
     return [datetime.timedelta(hours=v) for v in values]
 
 
-def tokens_plan(tokens: list[str]) -> TemporalPlan:
+def slots_plan(tokens: list[str]) -> TemporalPlan:
     """Plan of a compact notation: one letter per slot of an hourly timeline.
 
     ``k`` is a slot of both models, ``a`` one only of the new model and ``d`` one only of the old model.
@@ -108,14 +108,14 @@ def test_plan_from_offsets_rejects_bad_input(old: object, new: object) -> None:
         ("dkak", (1, None, 2), 3, 1, 1),
     ],
 )
-def test_tokens_plan_notation_of_these_tests(
+def test_the_slot_notation_of_these_tests(
     tokens: str,
     new_to_old: tuple[int | None, ...],
     n_old: int,
     added: int,
     dropped: int,
 ) -> None:
-    plan = tokens_plan(list(tokens))
+    plan = slots_plan(list(tokens))
     assert plan.new_to_old == new_to_old
     assert plan.n_old == n_old
     assert plan.n_new == len(new_to_old)
@@ -171,7 +171,7 @@ def _widths(blocks: list[ColumnBlock]) -> tuple[int, int]:
 
 
 def test_transplant_columns_noop_is_exact_copy() -> None:
-    plan = tokens_plan(["k", "k"])
+    plan = slots_plan(["k", "k"])
     blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     old_w = torch.randn(ROWS, 2 * V + 2)
     new_w = torch.randn(ROWS, 2 * V + 2)
@@ -184,7 +184,7 @@ def test_transplant_columns_noop_is_exact_copy() -> None:
     [["a", "k", "k"], ["k", "k", "a"], ["k", "a", "k"], ["a", "k", "a", "k", "a"]],
 )
 def test_transplant_columns_zero_added_slots_keep_the_output(tokens: list[str]) -> None:
-    plan = tokens_plan(tokens)
+    plan = slots_plan(tokens)
     blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     old_w = torch.randn(ROWS, 2 * V + 2)
     old_width, new_width = _widths(blocks)
@@ -197,7 +197,7 @@ def test_transplant_columns_zero_added_slots_keep_the_output(tokens: list[str]) 
 
 @pytest.mark.parametrize("tokens", [["d", "k", "k"], ["k", "d", "k"], ["k", "k", "d"], ["d", "k", "a", "k"]])
 def test_transplant_columns_drop_matches_old_with_zeroed_dropped_inputs(tokens: list[str]) -> None:
-    plan = tokens_plan(tokens)
+    plan = slots_plan(tokens)
     blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     old_width, new_width = _widths(blocks)
     old_w = torch.randn(ROWS, old_width)
@@ -209,7 +209,7 @@ def test_transplant_columns_drop_matches_old_with_zeroed_dropped_inputs(tokens: 
 
 
 def test_transplant_columns_two_time_axes_and_fixed_blocks() -> None:
-    in_plan, out_plan = tokens_plan(["a", "k"]), tokens_plan(["k", "a", "a"])
+    in_plan, out_plan = slots_plan(["a", "k"]), slots_plan(["k", "a", "a"])
     blocks = [ColumnBlock(2, in_plan), ColumnBlock(1), ColumnBlock(2, out_plan), ColumnBlock(3)]
     old_width, new_width = _widths(blocks)
     assert (old_width, new_width) == (2 + 1 + 2 + 3, 4 + 1 + 6 + 3)
@@ -224,7 +224,7 @@ def test_transplant_columns_two_time_axes_and_fixed_blocks() -> None:
 
 
 def test_transplant_columns_does_not_modify_its_inputs() -> None:
-    plan = tokens_plan(["a", "k"])
+    plan = slots_plan(["a", "k"])
     blocks = [ColumnBlock(V, plan)]
     old_w = torch.randn(ROWS, V)
     new_w = torch.randn(ROWS, 2 * V)
@@ -235,7 +235,7 @@ def test_transplant_columns_does_not_modify_its_inputs() -> None:
 
 
 def test_transplant_columns_rejects_shapes_that_do_not_match_the_plan() -> None:
-    plan = tokens_plan(["a", "k"])
+    plan = slots_plan(["a", "k"])
     blocks = [ColumnBlock(V, plan)]
     new_w = torch.randn(ROWS, 2 * V)
     # an old weight of two slots, where the plan says the old model had one
@@ -250,7 +250,7 @@ def test_transplant_columns_rejects_shapes_that_do_not_match_the_plan() -> None:
 
 
 def test_transplant_columns_added_slots_are_always_zero() -> None:
-    plan = tokens_plan(["a", "k", "a", "k"])
+    plan = slots_plan(["a", "k", "a", "k"])
     blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
     old_w = torch.randn(ROWS, 2 * V + 2)
     new_w = torch.randn(ROWS, 4 * V + 2)
@@ -271,7 +271,7 @@ IN = 5
 
 
 def test_transplant_rows_noop_is_exact_copy() -> None:
-    plan = tokens_plan(["k", "k"])
+    plan = slots_plan(["k", "k"])
     old_w, old_b = torch.randn(2 * C, IN), torch.randn(2 * C)
     w, b = transplant_rows(torch.randn(2 * C, IN), torch.randn(2 * C), old_w, old_b, plan, C)
     assert torch.equal(w, old_w)
@@ -279,7 +279,7 @@ def test_transplant_rows_noop_is_exact_copy() -> None:
 
 
 def test_transplant_rows_zero_added_steps_start_at_zero_and_kept_steps_are_unchanged() -> None:
-    plan = tokens_plan(["a", "k", "a"])
+    plan = slots_plan(["a", "k", "a"])
     old_w, old_b = torch.randn(C, IN), torch.randn(C)
     w, b = transplant_rows(torch.randn(3 * C, IN), torch.randn(3 * C), old_w, old_b, plan, C, init="zero")
 
@@ -292,7 +292,7 @@ def test_transplant_rows_zero_added_steps_start_at_zero_and_kept_steps_are_uncha
 
 
 def test_transplant_rows_drop_keeps_the_kept_steps() -> None:
-    plan = tokens_plan(["d", "k"])
+    plan = slots_plan(["d", "k"])
     old_w, old_b = torch.randn(2 * C, IN), torch.randn(2 * C)
     w, b = transplant_rows(torch.randn(C, IN), torch.randn(C), old_w, old_b, plan, C)
     assert torch.equal(w, old_w[C:])
@@ -307,7 +307,7 @@ def test_transplant_rows_interpolate_inner_and_boundary() -> None:
         torch.randn(3 * C),
         old_w,
         old_b,
-        tokens_plan(["k", "a", "k"]),
+        slots_plan(["k", "a", "k"]),
         C,
         init="interpolate",
     )
@@ -321,7 +321,7 @@ def test_transplant_rows_interpolate_inner_and_boundary() -> None:
         torch.randn(3 * C),
         old_w,
         old_b,
-        tokens_plan(["k", "k", "a"]),
+        slots_plan(["k", "k", "a"]),
         C,
         init="interpolate",
     )
@@ -337,7 +337,7 @@ def test_transplant_rows_nearest_copies_the_closest_kept_step_without_rescaling(
         torch.randn(4 * C),
         old_w,
         old_b,
-        tokens_plan(["a", "k", "a", "k"]),
+        slots_plan(["a", "k", "a", "k"]),
         C,
         init="nearest",
     )
@@ -348,7 +348,7 @@ def test_transplant_rows_nearest_copies_the_closest_kept_step_without_rescaling(
 
 
 def test_transplant_rows_random_keeps_the_fresh_values_in_added_steps() -> None:
-    plan = tokens_plan(["a", "k"])
+    plan = slots_plan(["a", "k"])
     old_w, old_b = torch.randn(C, IN), torch.randn(C)
     new_w, new_b = torch.randn(2 * C, IN), torch.randn(2 * C)
     w, b = transplant_rows(new_w, new_b, old_w, old_b, plan, C, init="random")
@@ -359,7 +359,7 @@ def test_transplant_rows_random_keeps_the_fresh_values_in_added_steps() -> None:
 
 
 def test_transplant_rows_without_bias() -> None:
-    plan = tokens_plan(["a", "k"])
+    plan = slots_plan(["a", "k"])
     old_w = torch.randn(C, IN)
     w, b = transplant_rows(torch.randn(2 * C, IN), None, old_w, None, plan, C)
     assert b is None
@@ -367,7 +367,7 @@ def test_transplant_rows_without_bias() -> None:
 
 
 def test_transplant_rows_rejects_bad_shapes_and_bias_mismatch() -> None:
-    plan = tokens_plan(["a", "k"])
+    plan = slots_plan(["a", "k"])
     old_w, old_b = torch.randn(C, IN), torch.randn(C)
     with pytest.raises(CheckpointValidationError, match="plan implies"):
         transplant_rows(torch.randn(2 * C, IN), torch.randn(2 * C), torch.randn(2 * C, IN), old_b, plan, C)
@@ -465,6 +465,6 @@ def test_transplant_rows_zero_with_nothing_in_common_is_all_zero() -> None:
 
 
 def test_transplant_rows_rejects_t0_channels_out_of_range() -> None:
-    plan = tokens_plan(["a", "k"])
+    plan = slots_plan(["a", "k"])
     with pytest.raises(CheckpointValidationError, match="t0_channels"):
         transplant_rows(torch.randn(2 * C, IN), None, torch.randn(C, IN), None, plan, C, t0_channels=(C,))
