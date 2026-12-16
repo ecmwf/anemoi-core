@@ -26,7 +26,7 @@ from anemoi.models.layers.mapper import (
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.utils.config import DotDict
 from tests.distributed._distributed_runner import _run_distributed_test
-from tests.distributed._graph_fixtures import build_mapper_graph_inputs, mapper_loss_data
+from tests.distributed._graph_fixtures import build_mapper_graph_inputs, mapper_loss_data, validate_mapper_graph_inputs
 
 
 class ConcreteGraphTransformerBaseMapper(GraphTransformerBaseMapper):
@@ -442,16 +442,9 @@ def _test_graphtransformer_mapper_matches_unsharded_rank(
     """
     torch.set_num_threads(1)
     edge_attr, edge_index, src_splits, dst_splits = build_mapper_graph_inputs(world_size, device)
-    src_start, src_stop = sum(src_splits[:rank]), sum(src_splits[: rank + 1])
-    dst_start, dst_stop = sum(dst_splits[:rank]), sum(dst_splits[: rank + 1])
-    # Guard the graph properties that make this a communication/parallel-edge regression.
-    assert (edge_index[1].diff() >= 0).all(), "Mapper edges must be destination-sorted"
-    assert torch.equal(edge_index[:, 0], edge_index[:, 2]), "Missing parallel remote edge"
-    assert not torch.equal(edge_attr[0], edge_attr[2]), "Parallel edges need distinct features"
-    sources = edge_index[0, (edge_index[1] >= dst_start) & (edge_index[1] < dst_stop)]
-    owned = (sources >= src_start) & (sources < src_stop)
-    assert (~owned).any(), f"Missing remote source dependency for rank {rank}"
-    assert sources[owned].unique().numel() > 1, f"Insufficient owned source variation for rank {rank}"
+    src_start, src_stop, dst_start, dst_stop = validate_mapper_graph_inputs(
+        edge_attr, edge_index, src_splits, dst_splits, rank
+    )
     is_forward_mapper = mapper_kind == "forward"
     src_channels, dst_channels = (5, 3) if is_forward_mapper else (8, 5)
     generator = torch.Generator().manual_seed(53)
