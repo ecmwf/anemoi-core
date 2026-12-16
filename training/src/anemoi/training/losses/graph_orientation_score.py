@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Energy score of which way small-scale structure runs, from differences between neighbouring grid points."""
+"""Ensemble energy score for the orientation and steepness of fine structure on a spherical grid."""
 
 from collections.abc import Mapping
 from typing import Any, Literal
@@ -19,17 +19,23 @@ from omegaconf import OmegaConf
 from torch.autograd.function import FunctionCtx
 from torch_geometric.data import HeteroData
 
+from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
+from anemoi.models.data import TensorLayout
 from anemoi.training.losses.energy_score import NORM_EPSILON, pointwise_energy_score
 from anemoi.training.losses.graph_score_base import BaseGraphScoreLoss
+from anemoi.training.utils.enums import TensorDim
 
 DEFAULT_DIFFERENCE_EDGES = {"_target_": "anemoi.graphs.edges.KNNEdges", "num_nearest_neighbours": 16}
 DEFAULT_POOLING_EDGES = {"_target_": "anemoi.graphs.edges.KNNEdges", "num_nearest_neighbours": 128}
-# The averaging weights fall to zero this much beyond the farthest point a grid point averages over.
+# The pooling weights taper to zero at 1.05 times the distance to the farthest neighbour.
 POOLING_REACH = 1.05
-# With the squared fit, the small term under the root of the determinant, relative to the total steepness. It keeps
-# the slope finite for perfectly straight edges, whose averaged matrix has determinant 0, and limits how much larger
-# it gets there than elsewhere. Such an edge gets about 1 % more steepness and 2 % less direction strength.
+# In the squared fit, adding (ROOT_FLOOR * trace)^2 to the determinant limits the derivative
+# of the square root at straight edges. For a tensor of rank one, this increases total steepness
+# by about 1% and reduces the ratio of directional amplitude to total steepness by about 2%.
 ROOT_FLOOR = 1e-2
+# The local fits are refused where the smallest eigenvalue of their normal matrix falls below this fraction of
+# the largest, as rounding errors then dominate the fitted numbers.
+SMALLEST_FIT_EIGENVALUE = 1e-6
 
 
 def neighbour_lists(
@@ -39,16 +45,19 @@ def neighbour_lists(
     *,
     drop_self: bool,
 ) -> np.ndarray:
-    """Neighbours ``[point, slot]`` of each data node from an anemoi-graphs edge builder, padded with -1.
+    """Return the source indices of incoming edges as an array of shape ``[point, slot]``.
 
-    The builder connects the data nodes to themselves; the sources of the edges into a point are its neighbours.
+    The edge builder uses the data grid for both source and target nodes. Within each row, indices
+    are sorted and padded with -1. Set ``drop_self`` to exclude edges from a point to itself.
     """
     from anemoi.graphs.create import GraphCreator
 
     if OmegaConf.is_config(edge_builder):
         edge_builder = OmegaConf.to_container(edge_builder, resolve=True)
     subgraph = HeteroData()
-    subgraph[data_node_name].x = graph_data[data_node_name].x
+    # Every attribute of the data nodes comes along, so that edge builders can use node masks.
+    for key, value in graph_data[data_node_name].items():
+        subgraph[data_node_name][key] = value
     subgraph[data_node_name].num_nodes = graph_data[data_node_name].num_nodes
     config = {
         "nodes": {},
@@ -56,7 +65,7 @@ def neighbour_lists(
             {"source_name": data_node_name, "target_name": data_node_name, "edge_builders": [dict(edge_builder)]},
         ],
     }
-    subgraph = GraphCreator(OmegaConf.create(config)).update_graph(subgraph)
+    GraphCreator.initialize_from_config(OmegaConf.create(config)).update_graph(subgraph)
     source, target = subgraph[data_node_name, "to", data_node_name].edge_index.cpu().long().numpy()
     if drop_self:
         source, target = source[source != target], target[source != target]
@@ -72,76 +81,61 @@ def neighbour_lists(
 
 
 class GraphOrientationScoreLoss(BaseGraphScoreLoss):
-    """Energy score of the local direction of edges in a field, from differences between neighbouring points.
+    """Score the local orientation and steepness of edges in an ensemble of fields.
 
-    For each field and each grid point:
+    For each variable, the energy score compares the ensemble of orientation vectors with the target
+    vector at each grid point. A field with crests running north to south, for example, varies most
+    rapidly from east to west. Averaging over several wavelengths makes the score less sensitive to
+    the exact positions of the crests.
 
-    1. The absolute differences to its difference neighbours, divided by their distances, give the steepness of
-       the field towards each neighbour. A least-squares fit turns them into a symmetric 2 x 2 matrix J in the
-       local east and north directions, whose value along a unit direction h, h^T J h, is the steepness that way.
-       With ``steepness_fit: squared`` the fit takes the squares of these steepnesses instead, see below.
-    2. J is averaged over the point's pooling neighbours, with weights that fall smoothly to zero just beyond the
-       farthest of them. Averaging over several wavelengths of the structure removes where exactly its crests
-       sit, and keeps how steep it is and which way it runs. The average is taken of J written in three
-       dimensions, which has no special direction at the poles, and read off in the local east and north
-       directions afterwards.
-    3. The averaged J gives the vector (J_ee - J_nn, 2 J_en, w (J_ee + J_nn)), with w = ``steepness_weight``. The
-       angle of its first two components is twice the angle from east of the direction in which the field changes
-       fastest, and their length is the steepness times how strongly the edges share that direction: 0 when no
-       direction is preferred. The third component is the total steepness, whatever its direction, so that too
-       many or too sharp edges cost something even where they cancel out in the first two.
+    **Local fit and averaging**
 
-    The steepness of absolute differences changes with the direction h like |cos|, which the three numbers of J
-    cannot follow exactly. With few neighbour directions, a straight edge then gets a direction strength that
-    depends on how it lies relative to the grid. ``steepness_fit: squared`` fits the squared steepnesses, whose
-    profile cos^2 the three numbers follow exactly, and after step 2 replaces the averaged J by its matrix square
-    root, so that the vector still grows in proportion to the size of the field. For a field that changes linearly,
-    the direction strength is then exactly 1 and the total steepness is the size of the gradient, whatever the
-    direction. A fitted Q need not have eigenvalues of at least 0, so those below 0 are set to 0 first. The square
-    root of a symmetric 2 x 2 matrix Q with eigenvalues of at least 0 is (Q + sqrt(det Q) I) / s,
-    s = sqrt(trace Q + 2 sqrt(det Q)), so the vector becomes ((Q_ee - Q_nn) / s, 2 Q_en / s, w s); a small term under
-    the inner root, ``ROOT_FLOOR`` times the trace, keeps its slope finite for perfectly straight edges.
+    For each neighbour, project the displacement onto the local tangent plane. Let d be its length,
+    h its unit direction and L the mean of d over all difference edges on the grid. The directional
+    steepness is ``L |x_neighbour - x_centre| / d``, in the same units as the field x.
 
-    J holds only the part of the steepness that repeats every half turn, one preferred direction. Edges in several
-    directions at once cancel in it: those of square blocks (repeating every quarter turn) and those of triangles
-    and hexagons (every sixth of a turn). ``fold_weights`` adds such parts, for example ``{4: 1.0, 6: 1.0}``. For
-    each order n, the local gradient g of the field is fitted by least squares to the plain (signed) differences
-    to the difference neighbours, and |g| (cos n a, sin n a), with a the angle of g from east, is averaged over the
-    pooling neighbours like J. The average is large where the edges keep to n directions spaced evenly around the
-    turn, and turns with them. These parts are angles in the local east and north directions: when a neighbour's
-    part is added into a point's average, it is first turned by n times the angle between the two points' east
-    directions. The vector gets each average times the order's weight, 8 / (3 pi) and the typical distance to the
-    difference neighbours, which puts it on the scale of the first two components: for a single straight edge
-    every order's part is then as long as the direction part, so weight 1 gives an order the same say.
+    The default fit approximates steepness by h^T J h, where J is a symmetric 2 x 2 tensor in local
+    east and north coordinates. A least squares fit determines its three independent entries. Each
+    neighbour has its own tangent plane, so the loss averages the tensors in a common 3D Cartesian
+    frame and projects the mean onto the tangent plane at the centre. This avoids a preferred axis
+    at the poles.
 
-    The gradient fit is unbiased however the neighbours lie, so the grid's own arrangement of points does not
-    show up in these parts; the differences in J are absolute so that steepness at the scale of the grid counts,
-    which a gradient would average away. Orders with weight 0 are left out, so without ``fold_weights`` the loss
-    is the one of steps 1 to 3. The Triton kernels take at most two orders.
+    With J denoting the pooled tensor and w = ``steepness_weight``, the score vector is
+    (J_ee - J_nn, 2 J_en, w (J_ee + J_nn)). The angle of the first pair is twice the angle of fastest
+    variation, measured from east towards north. Its magnitude is the difference between the eigenvalues
+    of J and vanishes for an isotropic tensor. The trace measures total steepness, so sharp edges can
+    still contribute when their orientations cancel. Euclidean distances between vectors give equal
+    weight to all orientations. Scaling and reduction follow the CRPS.
 
-    Each member's vector is scored against the truth's with the energy score, which depends only on distances
-    between vectors and so treats every direction alike. The scores are then scaled and reduced like the CRPS.
+    **Squared fit**
 
-    Both neighbourhoods come from anemoi-graphs edge builders run on the data nodes, such as
-    ``anemoi.graphs.edges.KNNEdges`` or ``anemoi.graphs.edges.CutOffEdges``, so the number of neighbours may
-    differ between points. These builders count a point among its own neighbours; its difference to itself is
-    left out, and in the average it has the largest weight. The model graph needs no extra edges.
+    For a linear field, absolute steepness varies as ``|cos(a)|`` with the angle a between h and the gradient.
+    A quadratic form can only approximate this dependence, and the error depends on the available neighbour
+    directions. With ``steepness_fit: squared``, the angular dependence is cos(a)^2 and the local fit recovers
+    Q = L^2 g g^T exactly for a constant tangent gradient g and a full rank fit. Taking the matrix square root
+    after averaging restores the field units. For Q of rank one, the exact square root has directional
+    amplitude and trace equal to ``L |g|``. The method ``square_root`` clips negative eigenvalues
+    and regularises the derivative at straight edges.
 
-    Differences between neighbouring points respond mostly to the finest scales the grid holds. For other scales,
-    use the loss inside ``MultiscaleLossWrapper``; the averaging then spans enough wavelengths only for scales a
-    few times the grid spacing, so give the coarse scales weight 0. Steepness is measured per typical distance to
-    the difference neighbours, so its size matches a difference between neighbouring points.
+    **Higher harmonics**
 
-    Only the neighbour lists and a few numbers per point are kept. The fit, the local directions and the
-    averaging weights are worked out from the positions of the points whenever they are needed.
+    Perpendicular edges of equal strength cancel in the first two components. ``fold_weights`` can add a
+    pair of components for each angular harmonic of order n. Order 4 detects square patterns and order 6
+    detects triangular and hexagonal patterns. For each order, gradient directions separated by 360 / n
+    degrees reinforce one another.
 
-    Two backends work the score out. ``backend: torch`` writes it with plain PyTorch operations and leaves the
-    backward pass to autograd: simple and obviously right, it runs anywhere and is the reference the kernels are
-    tested against, but it keeps every neighbour difference for the backward pass, so it needs much memory.
-    ``backend: triton`` uses the kernels in ``graph_orientation_kernels`` on the GPU, which have their backward
-    pass written out and never write out the neighbour averages. Their backward pass adds the contributions of
-    different points into the same place in whatever order the GPU runs them, so the gradients can differ from
-    run to run in the last bits. ``chunk_variables`` sets how many variables are worked on at once.
+    A separate least squares fit to signed differences recovers the gradient g of a linear field even
+    when neighbour directions are unevenly spaced. The fit for J retains variations at the grid scale
+    that can cancel in g. For a gradient at angle a from east, the harmonic is ``|g| (cos(n a), sin(n a))``.
+    Each pair rotates by n times the angle of the neighbour's east axis in the centre's tangent plane
+    before averaging. The mean is scaled by the configured weight and 8 L / (3 pi). For a straight edge
+    and unit weight this gives roughly the directional amplitude of the absolute fit.
+
+    **Choice of scale**
+
+    Neighbour differences emphasise the finest resolved scales. When using ``MultiscaleLossWrapper``,
+    choose a pooling neighbourhood that spans several wavelengths. With the defaults this limits the
+    useful wavelengths to a few grid spacings. Give coarser scales zero weight.
     """
 
     needs_data_node_name: bool = True
@@ -149,7 +143,7 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
     def __init__(
         self,
         graph_data: HeteroData,
-        data_node_name: str = "data",
+        data_node_name: str = DEFAULT_DATASET_NAME,
         difference_edges: Mapping[str, Any] | None = None,
         pooling_edges: Mapping[str, Any] | None = None,
         fair: bool = True,
@@ -161,42 +155,45 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         no_autocast: bool = True,
         ignore_nans: bool = False,
     ) -> None:
-        """Build the neighbourhoods from the coordinates of the data nodes.
+        """Build the difference and pooling neighbourhoods on the data grid.
+
+        Both neighbourhoods use anemoi-graphs edge builders such as ``anemoi.graphs.edges.KNNEdges``
+        or ``anemoi.graphs.edges.CutOffEdges``. Each point uses the sources of its incoming edges, so
+        neighbour counts can vary across the grid. The loss builds these edges independently of the model graph.
 
         Parameters
         ----------
         graph_data : HeteroData
-            Graph whose ``data_node_name`` nodes hold the grid coordinates (latitude, longitude, in radians).
+            Graph with data node coordinates (latitude, longitude) in radians.
         data_node_name : str
-            Node type of the data grid.
+            Node type for the data grid.
         difference_edges : Mapping, optional
-            anemoi-graphs edge builder (``_target_`` and its arguments) whose edges into a point give the
-            neighbours whose differences set the steepness in each direction. Every point needs at least 3 besides
-            itself. Defaults to the 16 nearest points, the point itself among them.
+            Edge builder configuration (``_target_`` and arguments) for the local fit. The default selects
+            the 16 nearest points including the centre. The fit excludes the centre and requires at least
+            three neighbours with enough distinct directions to determine all three entries of J.
         pooling_edges : Mapping, optional
-            Edge builder whose edges into a point give the points over which the steepness is averaged. Defaults to
-            the 128 nearest points.
+            Edge builder configuration for the weighted mean. The default selects the 128 nearest points
+            including the centre, which has the largest weight. Weights taper smoothly with distance.
         fair : bool
-            Use the fair energy score, as for ``GraphVariogramScoreLoss``.
+            Use the fair energy score. Set to False for the standard score. Both require at least two members.
         steepness_weight : float
-            Weight of the total steepness J_ee + J_nn in the scored vector, next to the two direction components.
-            0 scores the direction components alone.
+            Nonnegative multiplier for the trace of J. Set to zero to score orientation components alone.
         steepness_fit : {"absolute", "squared"}
-            "absolute" fits J to the absolute steepnesses; "squared" fits it to their squares and scores the
-            matrix square root of the averaged J, see the class description.
+            Fit the tensor to absolute or squared directional steepness. The squared fit uses the matrix
+            square root of the pooled tensor.
         fold_weights : Mapping[int, float], optional
-            Weight of the part of the steepness that repeats n times per turn, for each even order n of at least 4,
-            such as ``{4: 1.0, 6: 1.0}`` for square blocks and for triangles and hexagons. Orders with weight 0 are
-            left out. The Triton kernels take at most two orders.
+            Nonnegative weights for even orders n >= 4, for example ``{4: 1.0, 6: 1.0}``. Only positive
+            weights add components. The default adds none. Triton supports at most two active orders.
         chunk_variables : int, optional
-            Number of variables worked on at once in both passes. None works on all of them together.
+            Number of variables per chunk in the forward and backward passes. Defaults to all variables.
         backend : {"torch", "triton"}
-            "torch" works the score out with plain PyTorch operations and autograd, which needs much memory;
-            "triton" with the kernels in ``graph_orientation_kernels``, on the GPU only, which need little.
+            The PyTorch reference implementation retains neighbour differences for autograd. The Triton
+            kernels use less memory on the GPU by recomputing geometry and fusing pooling with scoring.
+            Atomic additions in the backward pass can cause small differences in gradients between runs.
         no_autocast : bool
-            Compute the score without autocast.
+            Disable autocast while computing the score.
         ignore_nans : bool
-            Must be False: the neighbourhood averages cannot handle missing values.
+            Must be False. Neighbourhood averages require complete fields.
         """
         if ignore_nans:
             msg = "GraphOrientationScoreLoss cannot handle missing values; ignore_nans must be False."
@@ -212,7 +209,6 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
             if order < 4 or order % 2 or weight < 0:
                 msg = f"fold_weights needs even orders of at least 4 and weights of at least 0, got {fold_weights}."
                 raise ValueError(msg)
-        # Only the orders that count are fitted.
         self.fold_orders = sorted(order for order, weight in fold_weights.items() if weight > 0)
         if len(self.fold_orders) > 2 and backend == "triton":
             msg = f"The Triton kernels take at most two orders in fold_weights, got {self.fold_orders}."
@@ -248,36 +244,39 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         east = np.stack([-np.sin(lon), np.cos(lon), np.zeros_like(lon)], axis=-1)
         north = np.cross(points, east)
 
-        # Steepness is measured per typical distance to the difference neighbours, along the local tangent plane.
+        # The mean projected distance over all difference edges sets the length unit for steepness.
         valid = difference_index >= 0
         step = points[np.where(valid, difference_index, 0)] - points[:, None]
         length = np.hypot(np.einsum("pnc, pc -> pn", step, east), np.einsum("pnc, pc -> pn", step, north))[valid]
         if length.min() <= 0.0:
             msg = "Some difference neighbours sit on the same place as their point; their direction is undefined."
             raise ValueError(msg)
+        self._check_fit(valid, step, east, north)
 
-        # Averaging weights (1 - (d / reach)^2)^2, with d the straight-line distance between the points and the
-        # reach just beyond the farthest point averaged over, divided by their sum.
+        # Use chord distance d for pooling. Normalise (1 - (d / reach)^2)^2 over each neighbourhood.
         in_pool = pooling_index >= 0
         distance_squared = np.where(
             in_pool,
             ((points[np.where(in_pool, pooling_index, 0)] - points[:, None]) ** 2).sum(-1),
             0.0,
         )
-        inverse_reach_squared = 1.0 / (POOLING_REACH**2 * distance_squared.max(1))
+        farthest_squared = distance_squared.max(1)
+        if farthest_squared.min() <= 0.0:
+            msg = "Some points have no pooling neighbour besides themselves; pooling_edges must give them others."
+            raise ValueError(msg)
+        inverse_reach_squared = 1.0 / (POOLING_REACH**2 * farthest_squared)
         taper = np.where(in_pool, np.clip(1.0 - distance_squared * inverse_reach_squared[:, None], 0.0, None) ** 2, 0)
 
-        # Per point: its position on the unit sphere, the x and y parts of its east direction (the z part is 0),
-        # the inverse square of the distance at which its averaging weights reach zero, and the inverse of their
-        # sum before normalising.
+        # Store the unit position, east_x, east_y, 1 / reach^2 and the reciprocal sum of taper weights.
+        # East has zero z component. The cross product of position and east gives north.
         geometry = np.concatenate(
             [points, east[:, :2], inverse_reach_squared[:, None], 1.0 / taper.sum(1, keepdims=True)],
             axis=-1,
         )
         self.register_buffer("difference_index", torch.from_numpy(difference_index), persistent=False)
         self.register_buffer("pooling_index", torch.from_numpy(pooling_index), persistent=False)
-        # For each point, the points whose average it is part of, grouped by that point: the reverse of
-        # pooling_index, for the backward pass of the Triton kernels.
+        # For each source point, list the centres whose averages include it. The Triton backward pass
+        # uses these lists to sum gradient contributions from all such centres.
         entries = np.flatnonzero(in_pool.ravel())
         averaged = pooling_index.ravel()[entries]
         order = np.argsort(averaged, kind="stable")
@@ -287,17 +286,45 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         self.register_buffer("reverse_pooling", torch.from_numpy(reverse_pooling), persistent=False)
         self.register_buffer("geometry", torch.from_numpy(geometry), persistent=False)  # [point, 7], float64
         self.register_buffer("typical_length", torch.tensor([length.mean()], dtype=torch.float64), persistent=False)
-        # Puts each n-fold part on the scale of the direction components, see the class description.
+        # For a linear field, 8 / (3 pi) is the directional amplitude of the absolute fit with
+        # uniformly sampled angles, relative to L |g|.
         self.fold_scales = [8.0 / (3.0 * np.pi) * float(length.mean()) * weight for weight in self.fold_weights]
 
+    def _check_fit(self, valid: np.ndarray, step: np.ndarray, east: np.ndarray, north: np.ndarray) -> None:
+        """Make sure the difference neighbours of every point determine the fits.
+
+        J needs three independent rows (u_e^2, u_n^2, 2 u_e u_n) among the unit directions u to the
+        neighbours, and the gradient of the n-fold parts needs two directions that are not parallel. Four
+        neighbours along two grid lines, as on a regular latitude-longitude grid, fail the first.
+        """
+        step_east = np.einsum("pnc, pc -> pn", step, east)
+        step_north = np.einsum("pnc, pc -> pn", step, north)
+        length = np.where(valid, np.hypot(step_east, step_north), 1.0)
+        u_e, u_n = step_east / length * valid, step_north / length * valid
+        fits = {"J": np.stack([u_e**2, u_n**2, 2.0 * u_e * u_n], axis=-1)}
+        if self.fold_orders:
+            fits["the gradient of the n-fold parts"] = np.stack([u_e, u_n], axis=-1)
+        for name, rows in fits.items():
+            eigenvalues = np.linalg.eigvalsh(np.einsum("pni, pnj -> pij", rows, rows))
+            worst = int(np.argmin(eigenvalues[:, 0] / eigenvalues[:, -1]))
+            if eigenvalues[worst, 0] < SMALLEST_FIT_EIGENVALUE * eigenvalues[worst, -1]:
+                msg = (
+                    f"The difference neighbours of point {worst} (and maybe others) lie in too few directions to "
+                    f"determine {name}; use more of them or a different difference_edges builder."
+                )
+                raise ValueError(msg)
+
     def _frames(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Position, east and north direction of each point, ``[point, 3]`` each."""
+        """Return the radial, east and north unit vectors, each of shape ``[point, 3]``."""
         points = self.geometry[:, :3]
         east = torch.cat([self.geometry[:, 3:5], torch.zeros_like(self.geometry[:, :1])], dim=-1)
         return points, east, torch.linalg.cross(points, east)
 
     def _steps(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Neighbour of each slot (the point itself for empty slots), and the east and north parts of the step to it."""
+        """Return neighbour indices, validity mask and east and north displacements, each ``[point, slot]``.
+
+        Padded slots point to the centre and have zero displacement.
+        """
         points, east, north = self._frames()
         rows = torch.arange(points.shape[0], device=points.device)
         valid = self.difference_index >= 0
@@ -306,9 +333,10 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         return near, valid, torch.einsum("pnc, pc -> pn", step, east), torch.einsum("pnc, pc -> pn", step, north)
 
     def _design(self) -> torch.Tensor:
-        """Rows of the least-squares fit of J, ``[point, neighbour, 3]``.
+        """Build the design matrix for J with shape ``[point, neighbour, 3]``.
 
-        For the unit direction u towards each neighbour: u_e^2, u_n^2 and 2 u_e u_n. Empty slots have rows of zeros.
+        Each unit direction u contributes (u_e^2, u_n^2, 2 u_e u_n) to fit (J_ee, J_nn, J_en).
+        Padded rows are zero.
         """
         _, valid, step_east, step_north = self._steps()
         length_squared = torch.where(valid, step_east**2 + step_north**2, 1.0)
@@ -325,16 +353,17 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
     def needs_full_grid(self) -> bool:
         return True
 
-    def _validate_graph_grid_size(self, y_pred_ens: torch.Tensor) -> None:
-        grid_size = y_pred_ens.shape[-2]
+    def _validate_graph_grid_size(self, y_pred_ens: torch.Tensor, layout: TensorLayout) -> None:
+        grid_size = y_pred_ens.shape[layout.axis(TensorDim.GRID)]
         if grid_size != self.geometry.shape[0]:
             msg = f"{self.__class__.__name__} is built for {self.geometry.shape[0]} grid points, got {grid_size}."
             raise ValueError(msg)
 
     def tables(self, dtype: torch.dtype) -> dict[str, torch.Tensor]:
-        """Fit, local directions and averaging matrix, worked out from the positions of the points.
+        """Build the fit coefficients, basis transformations and sparse pooling matrices for PyTorch.
 
-        The plain PyTorch operations use these; the Triton kernels work the same numbers out as they go.
+        Compute the geometry in float64 and cast the weights to ``dtype``. The Triton kernels derive
+        these weights directly from the grid coordinates and the pooling normalisation factors.
         """
         geometry = self.geometry
         device = geometry.device
@@ -346,15 +375,14 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         length = torch.where(valid, (step_east**2 + step_north**2).sqrt(), 1.0)
         design = self._design()
         scale = torch.where(valid, self.typical_length / length, 0.0)
-        # The squared fit takes the squared differences, so the factor per neighbour is squared as well.
+        # The distance factor L / d enters twice in the squared steepness.
         if self.squared:
             scale = scale**2
         fit = torch.linalg.solve(design.mT @ design, design.mT) * scale[:, None, :]  # [point, 3, neighbour]
 
-        # J in three dimensions from (J_ee, J_nn, J_en), as the six distinct entries of a symmetric 3 x 3 matrix,
-        # and the weights that read the scored vector (J_ee - J_nn, 2 J_en, w (J_ee + J_nn)) back from those entries.
-        # With the squared fit they read (J_ee - J_nn, 2 J_en, J_ee + J_nn), from which ``square_root`` makes the
-        # scored vector.
+        # Store the Cartesian tensor in the order xx, yy, zz, xy, xz, yz. The projection back to
+        # the tangent plane counts off-diagonal entries twice. For the squared fit, square_root
+        # applies the trace weight after taking the root.
         trace_weight = 1.0 if self.squared else self.steepness_weight
         first = torch.tensor([0, 1, 2, 0, 0, 1], device=device)
         second = torch.tensor([0, 1, 2, 1, 2, 2], device=device)
@@ -375,15 +403,14 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         distance_squared = ((points[sources] - points[:, None]) ** 2).sum(-1)
         taper = (1.0 - distance_squared * geometry[:, 5:6]).clamp(min=0.0) ** 2
         weights = torch.where(in_pool, taper * geometry[:, 6:7], 0.0)
-        row_starts = torch.arange(0, sources.numel() + 1, sources.shape[1], device=device)
+        # The matrices hold the real neighbours only. Each row lists them in increasing order, as
+        # neighbour_lists sorts them.
+        counts = in_pool.sum(1)
+        row_starts = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
+        columns = self.pooling_index[in_pool].long()
 
         def averaging(values: torch.Tensor) -> torch.Tensor:
-            return torch.sparse_csr_tensor(
-                row_starts,
-                sources.reshape(-1),
-                values.reshape(-1).to(dtype),
-                size=(n_points, n_points),
-            )
+            return torch.sparse_csr_tensor(row_starts, columns, values[in_pool].to(dtype), size=(n_points, n_points))
 
         tables = {
             "near": near,
@@ -398,11 +425,10 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
             "fold_turned": [],
         }
         if self.fold_orders:
-            # Least-squares gradient (east, north) from the plain differences to the difference neighbours.
+            # Fit the east and north gradient components to signed differences.
             steps = torch.stack([step_east, step_north], dim=-1) * valid[..., None]
             tables["gradient_fit"] = torch.linalg.solve(steps.mT @ steps, steps.mT).to(dtype)  # [point, 2, neighbour]
-            # The angle by which each averaged point's east direction is turned from the averaging point's, in the
-            # averaging point's tangent plane.
+            # Measure the neighbour's east axis from local east in the tangent plane at the centre.
             east_there = east[sources]
             flattened = east_there - torch.einsum("pqc, pc -> pq", east_there, points)[..., None] * points[:, None]
             turn = torch.atan2(
@@ -417,23 +443,24 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
 
     @staticmethod
     def _average(matrix: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-        """Averages ``matrix @ values`` over the grid axis of ``[..., grid, variable]``."""
+        """Apply the sparse pooling matrix along the grid axis of ``[..., grid, variable]``."""
         columns = values.movedim(-2, 0)
         averaged = torch.sparse.mm(matrix, columns.reshape(columns.shape[0], -1))
         return averaged.reshape(columns.shape).movedim(0, -2)
 
     @staticmethod
     def direction(values: torch.Tensor, tables: dict[str, torch.Tensor]) -> torch.Tensor:
-        """Vectors ``[..., grid, component, variable]`` of fields ``[..., grid, variable]``, with plain operations.
+        """Compute orientation vectors of shape ``[..., grid, component, variable]`` in PyTorch.
 
-        The components are J_ee - J_nn, 2 J_en and the weighted total steepness, then (c, s) of each fitted order;
-        with the squared fit, the first three are those of the square root of J.
+        For each field in ``[..., grid, variable]``, the first three components are J_ee - J_nn,
+        2 J_en and the weighted trace. For the squared fit, J denotes the regularised matrix square root.
+        Each active harmonic adds a cosine and sine pair in ascending order of n.
         """
         differences = values[..., tables["near"], :] - values[..., :, None, :]  # [..., grid, neighbour, v]
         steepness = differences**2 if tables["squared"] else differences.abs()
         local = torch.einsum("pcn, ...pnv -> ...pcv", tables["fit"], steepness)
         full = torch.einsum("...pcv, pce -> ...pev", local[..., :3, :], tables["basis"])  # [..., grid, 6, v]
-        # Grid first and everything else side by side, as the sparse product needs.
+        # Pool all six tensor entries and all fields in one sparse matrix product.
         columns = full.movedim(-3, 0)
         averaged = torch.sparse.mm(tables["average"], columns.reshape(columns.shape[0], -1))
         averaged = averaged.reshape(columns.shape).movedim(0, -3)
@@ -444,8 +471,7 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
             return vector
         gradient = torch.einsum("pcn, ...pnv -> ...pcv", tables["gradient_fit"], differences)
         gradient = torch.complex(gradient[..., 0, :], gradient[..., 1, :])  # east + i north, [..., grid, v]
-        # |g| with a tiny amount added under the root, and the unit direction g / |g|, so that both stay finite
-        # and have a finite slope where the gradient is zero.
+        # Regularise the norm so that g / |g| and its derivative stay finite in flat regions.
         size = (gradient.real**2 + gradient.imag**2 + NORM_EPSILON).sqrt()
         unit = gradient / size
         unit_square = unit * unit
@@ -453,13 +479,13 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         average = GraphOrientationScoreLoss._average
         folds = zip(tables["fold_turned"], tables["fold_orders"], tables["fold_scales"], strict=True)
         for (turned_cos, turned_sin), order, scale in folds:
-            # |g| (cos n a, sin n a) = |g| (g / |g|)^n, the power multiplied out so that its slope at 0 is 0.
+            # Repeated multiplication gives a zero derivative at g = 0 for each even power.
             power = unit_square
             for _ in range(order // 2 - 1):
                 power = power * unit_square
             part = size * power
             c, s = part.real, part.imag
-            # Each neighbour's part turned into the averaging point's directions, then averaged.
+            # The pooling matrices include the rotation into the local frame at the centre.
             c_averaged = average(turned_cos, c) - average(turned_sin, s)
             s_averaged = average(turned_sin, c) + average(turned_cos, s)
             parts.append(scale * torch.stack([c_averaged, s_averaged], dim=-2))
@@ -467,20 +493,29 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
 
     @staticmethod
     def square_root(vector: torch.Tensor, steepness_weight: float) -> torch.Tensor:
-        """Vector of the square root of Q from (Q_ee - Q_nn, 2 Q_en, Q_ee + Q_nn), all ``[..., grid, 3, v]``.
+        """Return the orientation vector of the regularised matrix square root of the pooled tensor Q.
 
-        Q has the eigenvalues (trace +- spread) / 2, spread = |(Q_ee - Q_nn, 2 Q_en)|; those below 0 are set to 0,
-        which scales (Q_ee - Q_nn, 2 Q_en) by (larger - smaller) / spread of the eigenvalues kept. The vector of the
-        square root is then ((Q_ee - Q_nn) / s, 2 Q_en / s, w s) of that matrix, see the class description.
+        Input and output have shape ``[..., grid, 3, variable]``. The input is (a, b, t) with
+        a = Q_ee - Q_nn, b = 2 Q_en and t = trace(Q). The eigenvalues are (t +/- hypot(a, b)) / 2.
+        Clip negative eigenvalues to zero and rescale (a, b) by the ratio of the new to the original
+        eigenvalue difference to preserve the principal axes.
+
+        For the clipped tensor, sqrt(Q) = (Q + r I) / s with r = sqrt(det Q) and s = sqrt(trace(Q) + 2 r).
+        The output is (a / s, b / s, steepness_weight * s) using the rescaled a and b. Adding
+        (ROOT_FLOOR * trace(Q))^2 to the determinant limits the derivative at a straight edge.
+        ``NORM_EPSILON`` keeps the denominators positive for flat fields.
         """
         a, b, trace = vector.unbind(-2)
         spread = (a**2 + b**2 + NORM_EPSILON).sqrt()
         larger = ((trace + spread) / 2.0).clamp(min=0.0)
         smaller = ((trace - spread) / 2.0).clamp(min=0.0)
+        # Where both eigenvalues are kept, their difference is the spread itself. Taking it directly keeps its
+        # size and slope for nearly isotropic tensors, where the two eigenvalues agree to float32 precision.
+        difference = torch.where(trace >= spread, spread, larger)
         both = larger + smaller
         root = (larger * smaller + (ROOT_FLOOR * both) ** 2 + NORM_EPSILON).sqrt()
         s = (both + 2.0 * root + NORM_EPSILON).sqrt()
-        strength = (larger - smaller) / (s * spread)
+        strength = difference / (s * spread)
         return torch.stack([strength * a, strength * b, steepness_weight * s], dim=-2)
 
     def variable_chunks(self, n_variables: int) -> list[slice]:
@@ -497,9 +532,7 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
         edge_weights: torch.Tensor | None,  # noqa: ARG002
     ) -> torch.Tensor:
         if y_target.shape[-1] == 0:
-            # With more ranks than variables, some ranks score none. Their empty scores still come from the
-            # prediction, so these ranks take part in the exchange of slopes between ranks in the backward pass.
-            return y_pred_ens[:, :, 0]
+            return _NoVariables.apply(y_pred_ens)
         if self.backend == "triton":
             return _OrientationScore.apply(y_pred_ens, y_target, self)
         alpha = 1.0 if self.fair else 0.0
@@ -513,12 +546,12 @@ class GraphOrientationScoreLoss(BaseGraphScoreLoss):
 
 
 class _OrientationScore(torch.autograd.Function):
-    """Orientation score at each point from the Triton kernels, which have their backward pass written out.
+    """Evaluate the Triton score and propagate gradients to the ensemble forecasts.
 
-    Ensembles ``[b, t, e, grid, v]`` and truths ``[b, t, grid, v]`` give scores ``[b, t, grid, v]``. The forward
-    pass keeps the slope of each score with respect to each member's vector, three numbers per member and
-    point, and the backward pass takes the incoming slope back to the fields from there. No slope is taken with
-    respect to the truth.
+    Predictions have shape ``[batch, time, member, grid, variable]``. Targets and scores have shape
+    ``[batch, time, grid, variable]``. The forward pass saves the predictions and three score derivatives
+    per member, point and field, plus two per active harmonic. The backward pass uses these derivatives
+    to compute the prediction gradient. The target is treated as constant.
     """
 
     @staticmethod
@@ -532,15 +565,17 @@ class _OrientationScore(torch.autograd.Function):
 
         alpha = 1.0 if loss.fair else 0.0
         scores, slopes = [], []
-        for chunk in loss.variable_chunks(pred.shape[-1]):
-            score, slope = orientation_forward(
-                loss,
-                pred[..., chunk].contiguous(),
-                target[..., chunk].contiguous(),
-                alpha,
-            )
-            scores.append(score)  # [b, t, v, grid]
-            slopes.append(slope)
+        # Triton launches on the current CUDA device, which need not be the one holding the fields.
+        with torch.cuda.device(pred.device):
+            for chunk in loss.variable_chunks(pred.shape[-1]):
+                score, slope = orientation_forward(
+                    loss,
+                    pred[..., chunk].contiguous(),
+                    target[..., chunk].contiguous(),
+                    alpha,
+                )
+                scores.append(score)  # [b, t, v, grid]
+                slopes.append(slope)
         ctx.loss = loss
         ctx.save_for_backward(pred, *slopes)
         return einops.rearrange(torch.cat(scores, dim=2), "b t v p -> b t p v")
@@ -552,6 +587,32 @@ class _OrientationScore(torch.autograd.Function):
         loss = ctx.loss
         pred, *slopes = ctx.saved_tensors
         grad_pred = torch.empty_like(pred)
-        for chunk, slope in zip(loss.variable_chunks(pred.shape[-1]), slopes, strict=True):
-            grad_pred[..., chunk] = orientation_backward(loss, pred[..., chunk].contiguous(), grad[..., chunk], slope)
+        with torch.cuda.device(pred.device):
+            for chunk, slope in zip(loss.variable_chunks(pred.shape[-1]), slopes, strict=True):
+                grad_pred[..., chunk] = orientation_backward(
+                    loss,
+                    pred[..., chunk].contiguous(),
+                    grad[..., chunk],
+                    slope,
+                )
         return grad_pred, None, None
+
+
+class _NoVariables(torch.autograd.Function):
+    """Empty score ``[batch, time, grid, 0]`` for a rank that holds none of the variables.
+
+    Such a rank still takes part in the exchanges between ranks, in the forward pass and again in the
+    backward pass. Under gradient checkpointing, a rank reruns its forward pass, exchanges included, only when
+    the backward pass asks for a tensor saved in it. The ranks with variables always save some, so this one
+    saves its empty prediction to rerun its forward pass with them.
+    """
+
+    @staticmethod
+    def forward(ctx: FunctionCtx, pred: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(pred)
+        return pred.new_empty(pred.shape[:2] + pred.shape[3:])
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:  # noqa: ARG004
+        (pred,) = ctx.saved_tensors
+        return torch.zeros_like(pred)

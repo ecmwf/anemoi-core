@@ -7,44 +7,46 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-# Triton kernels take untyped pointers and name their compile-time constants in capitals.
+# Triton infers pointer types and uses uppercase names for compile-time constants.
 # ruff: noqa: ANN001, ANN202, N803
 
-"""Triton kernels for the graph orientation score, forward and backward.
+"""Triton kernels for the graph orientation score and its gradient with respect to the forecasts.
 
-The fields of a chunk are laid out point by point, ``[point, group, member]``, where a group is one (batch, time,
-variable) and, in the forward pass, the truth is the last member. Each program handles a block of points, and
-the fields sit side by side in a second axis. The kernels keep only the neighbour lists and the geometry table
-of ``GraphOrientationScoreLoss``; the fit, the local east and north directions and the averaging weights are
-worked out from the positions of the points as they go, in float64. The kernels are:
+Each chunk has shape ``[point, group, member]``. A group is one combination of batch index, time
+and variable. The forward pass appends the target as the last member. The fit kernels flatten group
+and member into a single field axis. Each program processes a block of grid points and either a block
+of fields or one group.
 
-1. ``_fit_forward``: for each point, the least-squares fit of the steepness towards its difference neighbours,
-   written in three dimensions as the six entries of a symmetric matrix. The fit solves the 3 x 3 normal
-   equations of the point, built in the same pass over its neighbours as the differences.
-2. ``_average_forward``: for each point, the weighted average of those entries over its pooling neighbours, read
-   off as the vector of the score, and the energy score of the members' vectors against the truth's with its slope
-   with respect to each member's vector. Nothing between the average and the score is written out.
-3. ``_average_slope``: for each point, the slope with respect to its six averaged entries.
-4. ``_average_backward``: for each point, the slope with respect to its own six entries, gathered from every point
-   whose average it is part of (a reverse list of the pooling neighbours), read back to its three fitted numbers.
-5. ``_fit_backward``: for each point, the slope with respect to the three fitted numbers, taken back through the
-   normal equations to its differences, and added into its own value and its neighbours' values.
+The kernels reconstruct tangent frames, normal matrices and pooling weights in float64 from the
+neighbour lists and grid geometry. Field values and their sums use the input precision (float32 or
+float64).
 
-With ``steepness_fit: squared``, kernel 1 fits the squared steepnesses, and kernel 2 replaces the averaged matrix by
-its square root before the score; it then keeps the slope of the score with respect to the averaged numbers that go
-into the square root, so kernel 3 reads them as they are. Kernel 5 takes the slope of a squared steepness back to
-the difference.
+**Forward pass**
 
-With ``fold_weights``, each kernel also handles up to two n-fold parts. Kernel 1 fits the local gradient g to the
-plain differences, in the same pass, and writes |g| (cos n a, sin n a) for each order n; kernel 2 averages these
-parts, each turned into the averaging point's east and north directions, and scores them with the rest of the
-vector; kernels 3 to 5 take the slope back the same way. The turn needs no angles: its cosine and sine are the
-averaged point's east direction measured along the averaging point's east and north directions, and the turn by n
-times the angle is their complex power. Without n-fold parts none of this is compiled in.
+1. ``_fit_forward`` accumulates the 3 x 3 normal equations for directional steepness in one pass
+   over the difference neighbours. It solves for the three local tensor components and writes the
+   six independent entries of the tensor in Cartesian coordinates.
+2. ``_average_forward`` pools these entries, projects the mean onto the local tangent plane and
+   computes the energy score and its derivatives for each ensemble member. The pooled tensors stay
+   within the kernel. For ``steepness_fit: squared``, the fit uses squared steepness and the score
+   uses the matrix square root of the mean. The kernel differentiates through the square root before
+   storing the derivatives.
 
-Kernel 5 adds into places that other programs add into as well, so the order of those sums, and the last bits of
-the gradients, can change from run to run. Every other sum is taken by one program in a fixed order. Loads and
-sums of fields use their precision, float32 or float64.
+**Backward pass**
+
+1. ``_average_slope`` combines the incoming loss gradient with the saved score derivatives to get
+   gradients for the six pooled entries. It also applies the pooling normalisation.
+2. ``_average_backward`` gathers contributions from every pooling neighbourhood that contains
+   the point and projects the gradient back onto the three local tensor components.
+3. ``_fit_backward`` differentiates the fit and the absolute or squared differences. Each difference
+   contributes equal and opposite gradients at its endpoints. Atomic additions can vary in order
+   between runs, affecting the last few bits of the result. The other sums use a fixed order.
+
+With ``fold_weights``, the same kernels handle up to two angular harmonics. The fit also estimates
+the gradient g from signed differences and stores ``|g| (cos(n a), sin(n a))`` for each order n, where
+a is the gradient angle from east. Pooling rotates these pairs into the local frame before including
+them in the score. The backward pass applies the transpose rotation and differentiates the gradient fit.
+Triton omits this calculation when all harmonic weights are zero.
 """
 
 import einops
@@ -56,15 +58,15 @@ from anemoi.training.losses.energy_score import NORM_EPSILON
 from anemoi.training.losses.graph_orientation_score import ROOT_FLOOR
 
 _BLOCK_POINTS = 32
-# Columns of the geometry table: position (3), east direction x and y (2), inverse squared reach, inverse sum.
+# Each row holds x, y, z, east_x, east_y, 1 / reach^2 and 1 / sum of taper weights.
 _GEOMETRY = tl.constexpr(7)
 
 
 def _members_padded(members: int) -> int:
-    """Size of a member axis in the kernels: a power of two, at least 4.
+    """Return the padded member count as a power of two. The kernels mask unused entries.
 
-    Member axes of length 2 in three-dimensional blocks gave wrong sums in an earlier kernel (Triton 3.5.1), so
-    the axis is padded to at least 4, with the extra entries masked.
+    The minimum of four avoids incorrect sums in Triton 3.5.1 for three-dimensional blocks
+    with a member axis of length two.
     """
     return max(4, triton.next_power_of_2(members))
 
@@ -84,7 +86,7 @@ def _position(geometry, p, mask):
 
 @triton.jit
 def _frame(geometry, p, mask):
-    """Position, east direction (whose z part is 0) and north direction, the position crossed with east."""
+    """Return the unit position, east (x, y only) and north (position crossed with east)."""
     x, y, z = _position(geometry, p, mask)
     east_x = tl.load(geometry + p * _GEOMETRY + 3, mask=mask, other=0.0)
     east_y = tl.load(geometry + p * _GEOMETRY + 4, mask=mask, other=0.0)
@@ -93,10 +95,11 @@ def _frame(geometry, p, mask):
 
 @triton.jit
 def _design(geometry, x, y, z, east_x, east_y, north_x, north_y, north_z, q, valid, typical_length):
-    """Fit row, factor 1 / distance and step towards neighbour q.
+    """Return the design row, distance scale and tangent displacement to neighbour q.
 
-    The fit row is (u_e^2, u_n^2, 2 u_e u_n) for the unit direction u towards q, and the step is given by its east and
-    north parts. All are 0 where ``valid`` is False.
+    For a displacement of length d in unit direction u, the row is (u_e^2, u_n^2, 2 u_e u_n).
+    The scale is ``typical_length / d``. The last two values are the east and north displacements.
+    All six values are zero for padded neighbours.
     """
     qx, qy, qz = _position(geometry, q, valid)
     step_x, step_y, step_z = qx - x, qy - y, qz - z
@@ -116,7 +119,7 @@ def _design(geometry, x, y, z, east_x, east_y, north_x, north_y, north_z, q, val
 
 @triton.jit
 def _power(re, im, ORDER: tl.constexpr):
-    """(re + i im) to an even power ORDER of at least 2, multiplied out."""
+    """Return the real and imaginary parts of (re + i im)^ORDER for even ORDER >= 2."""
     square_re = re * re - im * im
     square_im = 2.0 * re * im
     out_re = square_re
@@ -128,21 +131,23 @@ def _power(re, im, ORDER: tl.constexpr):
 
 @triton.jit
 def _turn(east_x, east_y, east_x_there, east_y_there, north_x, north_y, ORDER: tl.constexpr):
-    """Cosine and sine of ORDER times the turn from this point's east direction to the east direction ``there``.
+    """Return cos(ORDER a) and sin(ORDER a) for the rotation between local frames.
 
-    The turn is measured in this point's tangent plane; east directions have no z part.
+    Project the neighbour's east axis onto the tangent plane at the centre. Its normalised east
+    and north components give cos(a) and sin(a) directly, so a complex power gives the rotation
+    for the harmonic. Both east axes have zero z component.
     """
     along_east = east_x_there * east_x + east_y_there * east_y
     along_north = east_x_there * north_x + east_y_there * north_y
     length = tl.sqrt(along_east * along_east + along_north * along_north)
-    # Empty slots load zeros; they get no turn rather than 0 / 0, and their weight is 0 anyway.
+    # Padded neighbours have zero length and contribute zero to both components.
     inverse = tl.where(length > 0.0, 1.0 / length, 0.0)
     return _power(along_east * inverse, along_north * inverse, ORDER)
 
 
 @triton.jit
 def _gradient_inverse(h00, h01, h11, mask):
-    """Inverse of the symmetric 2 x 2 normal matrices of the gradient fit, as (k00, k01, k11); 0 outside ``mask``."""
+    """Invert the 2 x 2 gradient normal matrix. Return (k00, k01, k11), with zeros outside ``mask``."""
     determinant = h00 * h11 - h01 * h01
     scale = tl.where(mask, 1.0 / tl.where(mask, determinant, 1.0), 0.0)
     return h11 * scale, -h01 * scale, h00 * scale
@@ -150,7 +155,7 @@ def _gradient_inverse(h00, h01, h11, mask):
 
 @triton.jit
 def _inverse(g00, g11, g22, g01, g02, g12, mask):
-    """Inverse of the symmetric 3 x 3 matrices with these entries, as the same six entries; 0 outside ``mask``."""
+    """Invert the symmetric 3 x 3 normal matrix in input entry order. Return zeros outside ``mask``."""
     a00 = g11 * g22 - g12 * g12
     a11 = g00 * g22 - g02 * g02
     a22 = g00 * g11 - g01 * g01
@@ -164,17 +169,18 @@ def _inverse(g00, g11, g22, g01, g02, g12, mask):
 
 @triton.jit
 def _pick(i, x, y, z):
-    """``[point, entry]`` array with x, y or z of each point, for coordinate index i of each entry."""
+    """Select x, y or z by coordinate index i for each tensor entry. The result has shape ``[point, entry]``."""
     return tl.where(i[None, :] == 0, x[:, None], tl.where(i[None, :] == 1, y[:, None], z[:, None]))
 
 
 @triton.jit
 def _entry_weights(east_x, east_y, north_x, north_y, north_z):
-    """Weights ``[point, entry]`` over the six distinct entries (a, b) of a symmetric 3 x 3 matrix M.
+    """Return weights of shape ``[point, entry]`` for the local and Cartesian tensor transformations.
 
-    The entries are (0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2), padded to 8 with zeros. ``basis_*`` give M
-    from (J_ee, J_nn, J_en): M = J_ee e e^T + J_nn n n^T + J_en (e n^T + n e^T). ``vector_*`` read J_ee - J_nn,
-    2 J_en and the total steepness J_ee + J_nn back from the entries, counting each off-diagonal entry twice.
+    For east and north unit vectors e and n, the first three arrays map the local tensor J to
+    M = J_ee e e^T + J_nn n n^T + J_en (e n^T + n e^T). The entry order is xx, yy, zz, xy, xz, yz
+    with two zeros for padding. The last three arrays recover J_ee - J_nn, 2 J_en and J_ee + J_nn
+    from M, counting each off-diagonal entry twice.
     """
     e = tl.arange(0, 8)
     first = tl.where(e < 3, e, tl.where(e < 5, 0, 1))
@@ -194,7 +200,7 @@ def _entry_weights(east_x, east_y, north_x, north_y, north_z):
 
 @triton.jit
 def _pooling_weight(geometry, x, y, z, inverse_reach_squared, inverse_total, q, valid):
-    """Weight of neighbour q in the average of the point at (x, y, z); 0 where ``valid`` is False."""
+    """Return the taper weight of q at (x, y, z) times ``inverse_total``, or zero for padding."""
     qx, qy, qz = _position(geometry, q, valid)
     distance_squared = (qx - x) * (qx - x) + (qy - y) * (qy - y) + (qz - z) * (qz - z)
     taper = tl.maximum(1.0 - distance_squared * inverse_reach_squared, 0.0)
@@ -208,7 +214,7 @@ def _fit_forward(
     geometry,  # [point, _GEOMETRY], float64
     typical_length,  # [1], float64
     full,  # [point, 6, field]
-    folds,  # [point, 2 FOLDS, field]: (c, s) of each n-fold part; unused without them
+    folds,  # [point, 2 * FOLDS, field], cosine and sine components for each active harmonic
     constants,  # [6], see _constants
     n_points,
     n_fields,
@@ -230,15 +236,16 @@ def _fit_forward(
     typical = tl.load(typical_length)
     x_p = tl.load(x + p64[:, None] * n_fields + f[None, :], mask=mask, other=0.0)
     dtype = x_p.dtype
-    # Normal equations of the gradient fit, sum of s s^T over the steps s to the neighbours, and sum of s times the
-    # plain difference.
+    # Fit the gradient g to signed differences dx. For tangent steps s, solve H g = sum(s dx)
+    # with H = sum(s s^T) over the difference neighbours.
     h00 = tl.zeros([BLOCK_P], dtype=tl.float64)
     h01 = tl.zeros_like(h00)
     h11 = tl.zeros_like(h00)
     along_east = tl.zeros_like(x_p)
     along_north = tl.zeros_like(x_p)
 
-    # Normal equations of the fit, G = sum of d d^T over the fit rows d, and the right-hand sides sum of d s.
+    # Fit the tensor entries to steepness y. Each design vector d contributes d d^T to G and d y
+    # to the right hand side. All fields at a point share G.
     g00 = tl.zeros([BLOCK_P], dtype=tl.float64)
     g11 = tl.zeros_like(g00)
     g22 = tl.zeros_like(g00)
@@ -323,8 +330,8 @@ def _fit_forward(
 
 @triton.jit
 def _average_forward(
-    full,  # [point, 6, group, member + 1], the truth last
-    folds,  # [point, 2 FOLDS, group, member + 1]; unused without n-fold parts
+    full,  # [point, 6, group, member + 1], target last
+    folds,  # [point, 2 * FOLDS, group, member + 1], target last
     pooling_index,  # [point, ROW], -1 for empty slots
     geometry,  # [point, _GEOMETRY], float64
     score,  # [point, group]
@@ -334,12 +341,12 @@ def _average_forward(
     constants,  # [6], see _constants
     ROW: tl.constexpr,
     MEMBERS: tl.constexpr,
-    MEMBERS_P2: tl.constexpr,  # padded size of member + truth
+    MEMBERS_P2: tl.constexpr,  # padded length including the target
     BLOCK_P: tl.constexpr,
     FOLDS: tl.constexpr,
     ORDER_0: tl.constexpr,
     ORDER_1: tl.constexpr,
-    COMPONENTS: tl.constexpr,  # 3 + 2 FOLDS
+    COMPONENTS: tl.constexpr,  # 3 + 2 * FOLDS
     SQUARED: tl.constexpr,
 ):
     p = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -357,15 +364,15 @@ def _average_forward(
     inverse_reach_squared = tl.load(geometry + p64 * _GEOMETRY + 5, mask=in_points, other=0.0)
     inverse_total = tl.load(geometry + p64 * _GEOMETRY + 6, mask=in_points, other=0.0)
 
-    # Weighted average of the six entries over the pooling neighbours, [point, entry, member], and of the n-fold
-    # parts, each turned into this point's directions first, [point, member].
+    # Pool the Cartesian entries in [point, entry, member]. Rotate each harmonic into the
+    # centre's frame before accumulating its cosine and sine components in [point, member].
     averaged = tl.zeros([BLOCK_P, 8, MEMBERS_P2], dtype=dtype)
     fold_c0 = tl.zeros([BLOCK_P, MEMBERS_P2], dtype=dtype)
     fold_s0 = tl.zeros_like(fold_c0)
     fold_c1 = tl.zeros_like(fold_c0)
     fold_s1 = tl.zeros_like(fold_c0)
-    # Each order's scale goes onto the weights inside the sums, as the steepness weight below: with Triton 3.5.1,
-    # scaling the sums afterwards gave slopes off by about 1e-8 in float64, though the score was right.
+    # Include each harmonic scale in the pooling weights. With Triton 3.5.1, scaling the final
+    # sum can introduce errors of about 1e-8 in float64 gradients even when the score is accurate.
     scale_0 = tl.load(constants + 3)
     scale_1 = tl.load(constants + 4)
     for k in range(ROW):
@@ -400,13 +407,13 @@ def _average_forward(
     norm_epsilon = tl.load(constants + 1)
     steepness_weight = tl.load(constants + 2)
 
-    # Vectors (J_ee - J_nn, 2 J_en, weighted J_ee + J_nn) of the members and the truth, [point, member].
+    # Project the pooled tensor onto local east and north for each member and the target.
     _, _, _, weights_0, weights_1, weights_2 = _entry_weights(east_x, east_y, north_x, north_y, north_z)
     v_0 = tl.sum(weights_0.to(dtype)[:, :, None] * averaged, axis=1)
     v_1 = tl.sum(weights_1.to(dtype)[:, :, None] * averaged, axis=1)
     if SQUARED:
-        # The averages are (a, b, t) = (Q_ee - Q_nn, 2 Q_en, Q_ee + Q_nn) of the squared fit, and the vector is that
-        # of the square root of Q with its eigenvalues below 0 set to 0, see GraphOrientationScoreLoss.square_root.
+        # For (a, b, trace) = (Q_ee - Q_nn, 2 Q_en, Q_ee + Q_nn), clip negative eigenvalues
+        # and take the regularised square root as in GraphOrientationScoreLoss.square_root.
         root_floor = tl.load(constants + 5)
         a = v_0
         b = v_1
@@ -416,24 +423,27 @@ def _average_forward(
         both_rise = trace - spread >= 0.0
         larger = tl.where(rises, 0.5 * (trace + spread), 0.0)
         smaller = tl.where(both_rise, 0.5 * (trace - spread), 0.0)
+        # Where both eigenvalues are kept, their difference is the spread itself. Taking it directly keeps its
+        # size and slope for nearly isotropic tensors, where the two eigenvalues agree to float32 precision.
+        difference = tl.where(both_rise, spread, larger)
         eigenvalue_sum = larger + smaller
         floor_squared = root_floor * root_floor
         root = tl.sqrt(larger * smaller + floor_squared * eigenvalue_sum * eigenvalue_sum + norm_epsilon)
         s = tl.sqrt(eigenvalue_sum + 2.0 * root + norm_epsilon)
-        strength = (larger - smaller) / (s * spread)
+        strength = difference / (s * spread)
         v_0 = strength * a
         v_1 = strength * b
         v_2 = steepness_weight * s
     else:
-        # The weight goes onto the entry weights before the sum: with Triton 3.5.1, scaling the sum itself gave
-        # slopes of this component that were off by about 1e-6 in float64, though the score was right.
+        # Weight the trace before summing. Scaling the sum in Triton 3.5.1 can introduce errors
+        # of about 1e-6 in the float64 trace gradient even when the score is accurate.
         v_2 = tl.sum((steepness_weight * weights_2.to(dtype))[:, :, None] * averaged, axis=1)
     is_truth = (m == MEMBERS)[None, :]
     t_0 = tl.sum(tl.where(is_truth, v_0, 0.0), axis=1)
     t_1 = tl.sum(tl.where(is_truth, v_1, 0.0), axis=1)
     t_2 = tl.sum(tl.where(is_truth, v_2, 0.0), axis=1)
 
-    # Energy score and its slope with respect to each member's vector.
+    # The energy score uses distances to the target and between pairs of ensemble members.
     d_0 = v_0 - t_0[:, None]
     d_1 = v_1 - t_1[:, None]
     d_2 = v_2 - t_2[:, None]
@@ -442,7 +452,7 @@ def _average_forward(
     pair_1 = v_1[:, :, None] - v_1[:, None, :]
     pair_2 = v_2[:, :, None] - v_2[:, None, :]
     pair_squared = pair_0 * pair_0 + pair_1 * pair_1 + pair_2 * pair_2
-    # The n-fold parts of the vectors: the turned averages, already times each order's scale.
+    # The pooled harmonics already include the rotation and scale for each order.
     v_3 = fold_c0
     v_4 = fold_s0
     v_5 = fold_c1
@@ -473,21 +483,20 @@ def _average_forward(
         tl.sum(tl.where((is_member[:, None] & is_member[None, :])[None, :, :] & upper, distance, 0.0), axis=2),
         axis=1,
     )
-    # Pairs of two different members. A member paired with itself is left out of the slopes: its difference is 0
-    # in exact arithmetic, but the compiled kernel may work a member's vector out twice with rounding that differs in
-    # the last bit, and such a difference divided by the tiny length it gives is not small.
+    # Exclude diagonal pairs from the gradient. Two evaluations of the same member can differ by
+    # a rounding error, which division by the near-zero distance can amplify.
     both = (is_member[:, None] & is_member[None, :] & (m[:, None] != m[None, :]))[None, :, :]
     slope_0 -= coefficient * tl.sum(tl.where(both, pair_0 / distance, 0.0), axis=2)
     slope_1 -= coefficient * tl.sum(tl.where(both, pair_1 / distance, 0.0), axis=2)
     slope_2 -= coefficient * tl.sum(tl.where(both, pair_2 / distance, 0.0), axis=2)
     if SQUARED:
-        # From the slopes with respect to the vector (share a / spread, share b / spread, w s), where share is the
-        # difference of the two eigenvalues divided by s, to those with respect to (a, b, t): through the unit
-        # direction (a, b) / spread, through share and s to the two eigenvalues, and from those to t and the spread.
-        share = (larger - smaller) / s
+        # Differentiate (share * a / spread, share * b / spread, w * s) with respect to (a, b, trace).
+        # The first two components depend on both the direction (a, b) / spread and the amplitude
+        # share = (larger - smaller) / s. Only unclipped eigenvalues contribute to the derivative.
+        share = difference / s
         slope_m = (slope_0 * a + slope_1 * b) / spread
         slope_s = steepness_weight * slope_2 - slope_m * share / s
-        # The slopes of s with respect to the larger and the smaller eigenvalue.
+        # Partial derivatives of s include the trace term in the regularised determinant.
         s_larger = (1.0 + (smaller + 2.0 * floor_squared * eigenvalue_sum) / root) / (2.0 * s)
         s_smaller = (1.0 + (larger + 2.0 * floor_squared * eigenvalue_sum) / root) / (2.0 * s)
         slope_larger = slope_s * s_larger + slope_m / s
@@ -522,11 +531,11 @@ def _average_forward(
 
 @triton.jit
 def _average_slope(
-    grad,  # [point, group]: slope of the loss with respect to each point's score
+    grad,  # [point, group], loss gradient with respect to the pointwise score
     slope,  # [point, group, member, COMPONENTS]
     geometry,  # [point, _GEOMETRY], float64
     averaged_slope,  # [point, 6, group, member]
-    fold_slope,  # [point, 2 FOLDS, group, member]: slope with respect to the turned averages; unused without them
+    fold_slope,  # [point, 2 * FOLDS, group, member], gradients of pooled harmonics
     n_points,
     n_groups,
     constants,  # [6], see _constants
@@ -547,15 +556,15 @@ def _average_slope(
     dtype = grad.dtype.element_ty
     _, _, _, east_x, east_y, north_x, north_y, north_z = _frame(geometry, p64, in_points)
 
-    # Slope with respect to the six averaged entries, divided by the sum of the averaging weights so that the
-    # backward kernel needs only the weights before normalising.
+    # Divide the incoming gradient by the sum of taper weights once per centre.
+    # _average_backward can then use the unnormalised taper for every neighbour.
     inverse_total = tl.load(geometry + p64 * _GEOMETRY + 6, mask=in_points, other=0.0)
     g = tl.load(grad + p64 * n_groups + group, mask=in_points, other=0.0) * inverse_total.to(dtype)
     where = ((p64[:, None] * n_groups + group) * MEMBERS + m[None, :]) * COMPONENTS
     member_mask = in_points[:, None] & is_member[None, :]
     g_0 = g[:, None] * tl.load(slope + where, mask=member_mask, other=0.0)
     g_1 = g[:, None] * tl.load(slope + where + 1, mask=member_mask, other=0.0)
-    # The squared fit keeps the slope with respect to the total steepness itself, the weight already applied.
+    # For the squared fit, the saved trace derivative already includes steepness_weight.
     if SQUARED:
         g_2 = g[:, None] * tl.load(slope + where + 2, mask=member_mask, other=0.0)
     else:
@@ -598,12 +607,12 @@ def _average_slope(
 @triton.jit
 def _average_backward(
     averaged_slope,  # [point, 6, group, member], from _average_slope
-    fold_slope,  # [point, 2 FOLDS, group, member], from _average_slope; unused without n-fold parts
-    reverse_start,  # [point + 1]: where each point's list of the points that average over it starts
-    reverse_pooling,  # [entries]: those points
+    fold_slope,  # [point, 2 * FOLDS, group, member], from _average_slope
+    reverse_start,  # [point + 1], offsets into reverse_pooling
+    reverse_pooling,  # [entries], pooling centres grouped by source point
     geometry,  # [point, _GEOMETRY], float64
     grad_local,  # [point, 3, group, member]
-    grad_folds,  # [point, 2 FOLDS, group, member]: slope with respect to this point's n-fold parts
+    grad_folds,  # [point, 2 * FOLDS, group, member], gradients of local harmonics
     n_points,
     n_groups,
     MEMBERS: tl.constexpr,
@@ -627,8 +636,8 @@ def _average_backward(
     count = tl.load(reverse_start + q64 + 1, mask=in_points, other=0) - start
     longest = tl.max(count, axis=0)
 
-    # Slope with respect to this point's six entries, gathered from every point p that averages over it, and with
-    # respect to its n-fold parts, turned back from each p's directions.
+    # Gather gradients at q from every centre p whose neighbourhood contains q.
+    # Apply the transpose of each rotation to bring the harmonic gradients back to q.
     accumulated = tl.zeros([BLOCK_P, 8, MEMBERS_P2], dtype=dtype)
     fold_c0 = tl.zeros([BLOCK_P, MEMBERS_P2], dtype=dtype)
     fold_s0 = tl.zeros_like(fold_c0)
@@ -638,7 +647,7 @@ def _average_backward(
         valid = in_points & (j < count)
         p = tl.load(reverse_pooling + start + j, mask=valid, other=0).to(tl.int64)
         inverse_reach_squared = tl.load(geometry + p * _GEOMETRY + 5, mask=valid, other=0.0)
-        # The weight before normalising; _average_slope has divided by the sum already.
+        # Use the reach at p. The normalisation at p is included in _average_slope.
         w = _pooling_weight(geometry, qx, qy, qz, inverse_reach_squared, 1.0, p, valid).to(dtype)
         values = tl.load(
             averaged_slope
@@ -665,7 +674,7 @@ def _average_backward(
                 fold_c1 += w[:, None] * (cos.to(dtype)[:, None] * slope_c + sin.to(dtype)[:, None] * slope_s)
                 fold_s1 += w[:, None] * (cos.to(dtype)[:, None] * slope_s - sin.to(dtype)[:, None] * slope_c)
 
-    # Slope with respect to the three fitted numbers of this point.
+    # Map the six Cartesian derivatives back to derivatives with respect to J_ee, J_nn and J_en.
     basis_0, basis_1, basis_2, _, _, _ = _entry_weights(east_x, east_y, north_x, north_y, north_z)
     out = (q64[:, None] * 3 * n_groups + group) * MEMBERS + m[None, :]
     out_mask = in_points[:, None] & is_member[None, :]
@@ -695,16 +704,17 @@ def _fold_gradient_slope(
     ORDER: tl.constexpr,
     K: tl.constexpr,
 ):
-    """Slope with respect to the gradient (east, north) from that with respect to the K-th n-fold part |g| u^n.
+    """Differentiate harmonic K of order n with respect to the east and north components of g.
 
-    With P = |g| u^n: dP/dg_e = (1 - n) u_e u^n + n u^(n - 1) and dP/dg_n = (1 - n) u_n u^n + i n u^(n - 1), both
-    bounded where g is 0.
+    Write P = r u^n, where r is the regularised gradient magnitude and u = (g_e + i g_n) / r.
+    Then dP/dg_e = (1 - n) u_e u^n + n u^(n - 1) and dP/dg_n = (1 - n) u_n u^n + i n u^(n - 1).
+    Both derivatives vanish at g = 0.
     """
     where = (p64[:, None] * 2 * FOLDS + 2 * K) * n_fields + f[None, :]
     slope_c = tl.load(grad_folds + where, mask=mask, other=0.0)
     slope_s = tl.load(grad_folds + where + n_fields, mask=mask, other=0.0)
     before_re, before_im = _power(unit_east, unit_north, ORDER - 2)
-    # The powers n - 1 and n of u.
+    # Form the two powers in the derivatives from the common factor u^(n - 2).
     lower_re = before_re * unit_east - before_im * unit_north
     lower_im = before_re * unit_north + before_im * unit_east
     full_re = lower_re * unit_east - lower_im * unit_north
@@ -720,12 +730,12 @@ def _fold_gradient_slope(
 def _fit_backward(
     x,  # [point, field], members only
     grad_local,  # [point, 3, field]
-    grad_folds,  # [point, 2 FOLDS, field]; unused without n-fold parts
+    grad_folds,  # [point, 2 * FOLDS, field], one pair of derivatives per active harmonic
     difference_index,  # [point, NEIGHBOURS], -1 for empty slots
     geometry,  # [point, _GEOMETRY], float64
     typical_length,  # [1], float64
     constants,  # [6], see _constants
-    grad_x,  # [point, field], zero on entry; the kernel adds into it
+    grad_x,  # [point, field], initialised to zero for atomic accumulation
     n_points,
     n_fields,
     NEIGHBOURS: tl.constexpr,
@@ -750,7 +760,8 @@ def _fit_backward(
     local_1 = tl.load(grad_local + (p64[:, None] * 3 + 1) * n_fields + f[None, :], mask=mask, other=0.0)
     local_2 = tl.load(grad_local + (p64[:, None] * 3 + 2) * n_fields + f[None, :], mask=mask, other=0.0)
 
-    # Through the normal equations: the fitted numbers are G^-1 times the right-hand sides, and G is symmetric.
+    # Rebuild the normal matrices. Their symmetry lets the backward pass use the same inverses
+    # as the forward fits.
     g00 = tl.zeros([BLOCK_P], dtype=tl.float64)
     g11 = tl.zeros_like(g00)
     g22 = tl.zeros_like(g00)
@@ -798,9 +809,9 @@ def _fit_backward(
     h_1 = i01.to(dtype)[:, None] * local_0 + i11.to(dtype)[:, None] * local_1 + i12.to(dtype)[:, None] * local_2
     h_2 = i02.to(dtype)[:, None] * local_0 + i12.to(dtype)[:, None] * local_1 + i22.to(dtype)[:, None] * local_2
 
-    # Through the n-fold parts |g| u^n, u = g / |g|, to the gradient g, and through its fit, g = K times the sum of
-    # the steps times the plain differences, with K the inverse normal matrix: slope (m_e, m_n) = K times the slope
-    # with respect to g, which each step passes on to the difference towards its neighbour.
+    # Sum the harmonic contributions to dLoss/dg for the fitted gradient g.
+    # With K = H^-1 and m = K (dLoss/dg), a step s contributes s^T m to the derivative
+    # with respect to its signed field difference.
     m_e = tl.zeros_like(x_p)
     m_n = tl.zeros_like(x_p)
     if FOLDS > 0:
@@ -840,8 +851,8 @@ def _fit_backward(
         m_e = k00.to(dtype)[:, None] * slope_east + k01.to(dtype)[:, None] * slope_north
         m_n = k01.to(dtype)[:, None] * slope_east + k11.to(dtype)[:, None] * slope_north
 
-    # Each difference passes its slope to the neighbour's value and, with the opposite sign, to this one: that of
-    # |x_q - x_p| scale is sign(x_q - x_p) scale, that of (x_q - x_p)^2 scale^2 is 2 (x_q - x_p) scale^2.
+    # For dx = x_q - x_p, differentiate steepness using scale * sign(dx) for the absolute fit
+    # and 2 * scale^2 * dx for the squared fit. Add the derivative at q and subtract it at p.
     own = tl.zeros_like(x_p)
     for n in tl.static_range(NEIGHBOURS):
         q = tl.load(difference_index + p64 * NEIGHBOURS + n, mask=in_points, other=-1)
@@ -880,12 +891,11 @@ def _field_block(n_fields: int) -> int:
 
 
 def _constants(loss, alpha: float, members: int, reference: torch.Tensor) -> torch.Tensor:
-    """Numbers the kernels take from a tensor.
+    """Pack the six kernel constants in the precision of ``reference``.
 
-    They are the weight of the member pairs, the small term inside each length, the weight of the total steepness,
-    the scales of the two n-fold parts (0 for parts that are left out) and the small term under the root of the
-    determinant for the squared fit. Scalar arguments reach the kernels in float32, so these come in a tensor in the
-    precision of ``reference``.
+    The entries are the member pair coefficient, ``NORM_EPSILON``, the trace weight, two harmonic
+    scales (zero for unused orders) and ``ROOT_FLOOR`` for the squared fit. Passing them in a tensor
+    preserves float64 precision when Triton would pass floating point scalars as float32.
     """
     coefficient = alpha / (members * (members - 1)) + (1.0 - alpha) / members**2
     scales = [*loss.fold_scales, 0.0, 0.0][:2]
@@ -897,13 +907,13 @@ def _constants(loss, alpha: float, members: int, reference: torch.Tensor) -> tor
 
 
 def _fold_settings(loss) -> dict[str, int]:
-    """Number of n-fold parts and their orders, as compile-time constants (2 for an order that is not used)."""
+    """Return the active harmonic count and orders for compilation. Unused orders default to 2."""
     orders = [*loss.fold_orders, 2, 2]
     return {"FOLDS": len(loss.fold_orders), "ORDER_0": orders[0], "ORDER_1": orders[1]}
 
 
 def _fold_buffer(n_points: int, width: int, *others: int, reference: torch.Tensor) -> torch.Tensor:
-    """Buffer ``[point, width, ...]`` for the n-fold parts, or a single placeholder entry without them."""
+    """Allocate ``[point, width, ...]`` for harmonic pairs, or one placeholder element when width is zero."""
     if width == 0:
         return torch.empty(1, device=reference.device, dtype=reference.dtype)
     return torch.empty(n_points, width, *others, device=reference.device, dtype=reference.dtype)
@@ -915,9 +925,14 @@ def orientation_forward(
     target: torch.Tensor,
     alpha: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Scores ``[b, t, v, grid]`` and slopes ``[grid, (b t v), e, component]`` of ensembles ``[b, t, e, grid, v]``.
+    """Compute pointwise scores and save their derivatives for the backward pass.
 
-    ``loss`` is a ``GraphOrientationScoreLoss``; ``target`` has shape ``[b, t, grid, v]``.
+    ``loss`` supplies the ``GraphOrientationScoreLoss`` geometry and settings. The ensemble ``pred``
+    has shape ``[b, t, e, grid, v]`` with at least two members and ``target`` has shape ``[b, t, grid, v]``.
+    ``alpha`` weights the fair score as in ``pointwise_energy_score``.
+
+    Return scores of shape ``[b, t, v, grid]`` and derivatives of shape ``[grid, (b t v), e, component]``.
+    Each member has three derivatives for the tensor and two per active harmonic.
     """
     batch, times, members, n_points, variables = pred.shape
     if members < 2:
@@ -979,9 +994,10 @@ def orientation_forward(
 
 
 def orientation_backward(loss, pred: torch.Tensor, grad: torch.Tensor, slope: torch.Tensor) -> torch.Tensor:
-    """Slope with respect to ``pred`` ``[b, t, e, grid, v]`` from that with respect to the scores ``[b, t, grid, v]``.
+    """Return the loss gradient with respect to ``pred``, of shape ``[b, t, e, grid, v]``.
 
-    ``slope`` is the slope of each score with respect to the members' vectors, from ``orientation_forward``.
+    ``grad`` is the incoming score gradient in ``[b, t, grid, v]`` order. ``slope`` holds the
+    derivatives from ``orientation_forward`` for the same chunk of variables.
     """
     batch, times, members, n_points, variables = pred.shape
     dtype = pred.dtype

@@ -382,26 +382,30 @@ class GraphVariogramScoreLossSchema(GraphScoreLossSchema):
 
 
 class GraphOrientationScoreLossSchema(GraphScoreLossSchema):
-    """Energy score of local edge directions from neighbour differences, see ``GraphOrientationScoreLoss``."""
+    """Configure ``GraphOrientationScoreLoss`` to score local edge orientation and steepness."""
 
     target_: Literal["anemoi.training.losses.GraphOrientationScoreLoss"] = Field(..., alias="_target_")
     difference_edges: KNNEdgeSchema | CutoffEdgeSchema | None = None
-    "Edge builder whose edges into a point give its difference neighbours. None takes the 16 nearest points."
+    """Incoming edges select neighbours for the local fit. The default selects the 16 nearest points,
+    including the centre. The fit excludes the centre and needs at least three other points."""
     pooling_edges: KNNEdgeSchema | CutoffEdgeSchema | None = None
-    "Edge builder whose edges into a point give the points averaged over. None takes the 128 nearest points."
+    """Incoming edges select the points to average over. The default uses the 128 nearest points,
+    including the centre."""
     fair: bool = True
+    "Use the fair energy score. Set to False for the standard score."
     steepness_weight: NonNegativeFloat = 1.0
-    "Weight of the total steepness J_ee + J_nn next to the two direction components. 0 leaves it out."
+    "Weight of total steepness (J_ee + J_nn) in the score vector. Set to zero to omit this term."
     steepness_fit: Literal["absolute", "squared"] = "absolute"
-    """Fit J to the absolute steepnesses, or to their squares and score the square root of the averaged J, which
-    treats every direction of a straight edge alike."""
+    """Fit the local tensor to absolute or squared differences per unit distance. The squared fit
+    uses the matrix square root after averaging to reduce sensitivity to grid orientation."""
     fold_weights: dict[PositiveInt, NonNegativeFloat] | None = None
-    """Weight of the part repeating n times per turn, for even orders n of at least 4, e.g. {4: 1.0, 6: 1.0} for
-    square blocks and for triangles and hexagons. None leaves them out. The Triton kernels take at most two."""
+    """Weights for even angular harmonics of order 4 and above. For example, ``{4: 1.0, 6: 1.0}``
+    captures square and triangular or hexagonal patterns. ``None`` disables all harmonics beyond order 2.
+    Triton supports at most two orders with positive weights."""
     chunk_variables: PositiveInt | None = None
-    "Number of variables worked on at once in both passes. None works on all of them together."
+    "Number of variables per chunk in the forward and backward passes. None processes all variables together."
     backend: Literal["torch", "triton"] = "torch"
-    "PyTorch operations, or the Triton kernels on the GPU."
+    "Use PyTorch with autograd (torch) or the Triton kernels on a GPU (triton)."
 
 
 class GraphEdgeCRPSLossSchema(GraphScoreLossSchema):

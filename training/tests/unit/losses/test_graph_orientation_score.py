@@ -16,6 +16,8 @@ from pydantic import TypeAdapter, ValidationError
 from scipy.spatial import cKDTree
 from torch_geometric.data import HeteroData
 
+from anemoi.models.data import TensorLayout
+from anemoi.models.data.sources.gridded import GriddedSource
 from anemoi.models.layers.spectral_helpers import legendre_gauss_weights
 from anemoi.models.schemas.schema_utils import DatasetDict
 from anemoi.training.losses import CombinedLoss, GraphOrientationScoreLoss, MultiscaleLossWrapper, get_loss_function
@@ -34,6 +36,17 @@ NLAT = 32
 LONS_PER_LAT = octahedral_lons_per_lat(NLAT)
 LONS_PER_LAT_O64 = octahedral_lons_per_lat(64)
 EARTH_RADIUS_KM = 6371.0
+
+
+def _view(data: torch.Tensor) -> GriddedSource:
+    return GriddedSource(
+        name="data",
+        values=data,
+        variables=[f"v{i}" for i in range(data.shape[-1])],
+        statistics={},
+        coordinates=torch.zeros(data.shape[-2], 2, device=data.device),
+        layout=TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4),
+    )
 
 
 def knn(neighbours: int) -> dict:
@@ -127,7 +140,7 @@ def test_score_is_the_energy_score_of_the_directions_for_each_variable() -> None
             target_direction.movedim(-1, -2),
             alpha=1.0,
         )
-    torch.testing.assert_close(loss(pred, target, squash=False), expected.sum(dim=(0, 1, 2)))
+    torch.testing.assert_close(loss(_view(pred), _view(target), squash=False), expected.sum(dim=(0, 1, 2)))
 
 
 def reference_scores(loss: GraphOrientationScoreLoss, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -358,7 +371,7 @@ def squared_score_gradient(base: np.ndarray, nlat: int = 32) -> torch.Tensor:
     loss = make_loss(nlat, difference_edges=knn(17), pooling_edges=knn(64), steepness_fit="squared")
     pred, target = noisy_ensemble(base)
     pred.requires_grad_()
-    loss(pred, target).backward()
+    loss(_view(pred), _view(target)).backward()
     return pred.grad
 
 
@@ -377,7 +390,7 @@ def test_squared_fit_has_gradients_of_normal_size_at_straight_edges_and_flat_fie
 def test_squared_fit_has_finite_gradients_for_constant_fields() -> None:
     n_points = sum(LONS_PER_LAT)
     pred = torch.zeros(1, 1, 3, n_points, 1, requires_grad=True)
-    make_loss(steepness_fit="squared")(pred, torch.zeros(1, 1, 1, n_points, 1)).backward()
+    make_loss(steepness_fit="squared")(_view(pred), _view(torch.zeros(1, 1, 1, n_points, 1))).backward()
     assert torch.isfinite(pred.grad).all()
 
 
@@ -514,7 +527,7 @@ def test_fold_parts_pass_gradcheck() -> None:
 def test_fold_parts_have_finite_gradients_for_flat_fields() -> None:
     n_points = sum(LONS_PER_LAT)
     pred = torch.zeros(1, 1, 3, n_points, 1, requires_grad=True)
-    make_loss(fold_weights={4: 1.0, 6: 1.0})(pred, torch.zeros(1, 1, 1, n_points, 1)).backward()
+    make_loss(fold_weights={4: 1.0, 6: 1.0})(_view(pred), _view(torch.zeros(1, 1, 1, n_points, 1))).backward()
     assert torch.isfinite(pred.grad).all()
 
 
@@ -772,7 +785,7 @@ def test_triton_with_the_squared_fit_has_finite_gradients_for_constant_fields() 
     loss = make_loss(64, steepness_fit="squared", backend="triton").cuda()
     n_points = loss.geometry.shape[0]
     pred = torch.zeros(1, 1, 3, n_points, 2, device="cuda", requires_grad=True)
-    loss(pred, torch.zeros(1, 1, 1, n_points, 2, device="cuda")).backward()
+    loss(_view(pred), _view(torch.zeros(1, 1, 1, n_points, 2, device="cuda"))).backward()
     assert torch.isfinite(pred.grad).all()
 
 
@@ -846,14 +859,17 @@ def test_a_perfect_ensemble_scores_zero() -> None:
     lat, lon = grid()
     field = torch.from_numpy(np.sin(6 * lon) * np.cos(lat))[None, None, None, :, None]
     loss = make_loss()
-    torch.testing.assert_close(loss(field.expand(-1, -1, 3, -1, -1), field), torch.zeros((), dtype=torch.float64))
+    torch.testing.assert_close(
+        loss(_view(field.expand(-1, -1, 3, -1, -1)), _view(field)),
+        torch.zeros((), dtype=torch.float64),
+    )
 
 
 def test_gradients_are_finite_for_flat_fields() -> None:
     """Equal neighbours have no direction; the slope of the score must still be finite."""
     n_points = sum(LONS_PER_LAT)
     pred = torch.zeros(1, 1, 3, n_points, 1, requires_grad=True)
-    make_loss()(pred, torch.zeros(1, 1, 1, n_points, 1)).backward()
+    make_loss()(_view(pred), _view(torch.zeros(1, 1, 1, n_points, 1))).backward()
     assert torch.isfinite(pred.grad).all()
 
 
@@ -881,7 +897,7 @@ def test_builds_inside_the_multiscale_wrapper() -> None:
     generator = torch.Generator().manual_seed(1)
     n_points = sum(LONS_PER_LAT)
     pred = torch.randn(1, 1, 2, n_points, 1, generator=generator, requires_grad=True)
-    value = loss(pred, torch.randn(1, 1, 1, n_points, 1, generator=generator))
+    value = loss(_view(pred), _view(torch.randn(1, 1, 1, n_points, 1, generator=generator)))
     value.backward()
     assert torch.isfinite(value)
     assert torch.isfinite(pred.grad).all()
@@ -913,7 +929,7 @@ def test_builds_next_to_the_crps_in_a_combined_loss() -> None:
     generator = torch.Generator().manual_seed(2)
     n_points = sum(LONS_PER_LAT)
     pred = torch.randn(1, 1, 2, n_points, 1, generator=generator, requires_grad=True)
-    value = loss(pred, torch.randn(1, 1, 1, n_points, 1, generator=generator))
+    value = loss(_view(pred), _view(torch.randn(1, 1, 1, n_points, 1, generator=generator)))
     value.backward()
     assert torch.isfinite(value)
     assert torch.isfinite(pred.grad).all()
@@ -946,3 +962,79 @@ def test_schema_checks_the_edge_builders() -> None:
             _target_="anemoi.training.losses.GraphOrientationScoreLoss",
             pooling_edges={"_target_": "anemoi.graphs.edges.CutOffEdges", "max_num_neighbours": 64},
         )
+
+
+def test_rejects_points_that_pool_over_themselves_alone() -> None:
+    with pytest.raises(ValueError, match="no pooling neighbour besides themselves"):
+        make_loss(pooling_edges=knn(1))
+
+
+def test_rejects_difference_neighbours_in_too_few_directions() -> None:
+    """On a regular latitude-longitude grid, the four nearest points at the equator lie along two lines."""
+    lat, lon = np.meshgrid(np.radians(np.arange(-60.0, 61.0, 10.0)), np.radians(np.arange(0.0, 360.0, 10.0)))
+    graph = HeteroData()
+    graph["data"].x = torch.from_numpy(np.stack([lat.ravel(), lon.ravel()], axis=-1)).float()
+    graph["data"].num_nodes = lat.size
+    with pytest.raises(ValueError, match="too few directions to determine J"):
+        GraphOrientationScoreLoss(graph_data=graph, difference_edges=knn(5), pooling_edges=knn(32))
+
+
+def test_pooling_matrices_hold_only_real_neighbours() -> None:
+    """With cut-off edges the neighbour counts differ; PyTorch's checks of sparse matrices must still pass."""
+    loss = make_loss(fold_weights={4: 1.0, 6: 1.0}, **CUTOFF)
+    with torch.sparse.check_sparse_tensor_invariants():
+        tables = loss.tables(torch.float64)
+        matrices = [tables["average"], *(matrix for pair in tables["fold_turned"] for matrix in pair)]
+        for matrix in matrices:
+            torch.sparse_csr_tensor(matrix.crow_indices(), matrix.col_indices(), matrix.values(), matrix.shape)
+    assert tables["average"].values().numel() == int((loss.pooling_index >= 0).sum())
+
+
+@pytest.mark.parametrize("a", [0.0, 1e-4])
+def test_square_root_keeps_the_direction_slope_of_nearly_isotropic_tensors_in_float32(a: float) -> None:
+    """The two eigenvalues agree to float32 precision there, so their difference must not come from subtracting them."""
+    slopes = {}
+    for dtype in (torch.float32, torch.float64):
+        vector = torch.tensor([[a], [0.0], [1.0]], dtype=dtype, requires_grad=True)  # (a, b, trace) of one field
+        GraphOrientationScoreLoss.square_root(vector, 1.0)[0, 0].backward()
+        slopes[dtype] = vector.grad[0, 0].item()
+    assert slopes[torch.float64] == pytest.approx(2**-0.5, rel=1e-3)
+    assert slopes[torch.float32] == pytest.approx(slopes[torch.float64], rel=1e-5)
+
+
+def test_edge_builders_can_use_node_masks() -> None:
+    """A mask attribute of the data nodes reaches the edge builders."""
+    graph = graph_data()
+    graph["data"].land = graph["data"].x[:, 0] > -0.3
+    pooling_edges = {**knn(32), "source_mask_attr_name": "land"}
+    GraphOrientationScoreLossSchema(
+        _target_="anemoi.training.losses.GraphOrientationScoreLoss",
+        pooling_edges=pooling_edges,
+    )
+    loss = GraphOrientationScoreLoss(graph_data=graph, difference_edges=knn(9), pooling_edges=pooling_edges)
+    pooled = loss.pooling_index[loss.pooling_index >= 0].long()
+    assert graph["data"].land[pooled].all()
+    n_points = loss.geometry.shape[0]
+    pred = torch.randn(1, 1, 3, n_points, 1, generator=torch.Generator().manual_seed(5), requires_grad=True)
+    value = loss(_view(pred), _view(torch.zeros(1, 1, 1, n_points, 1)))
+    value.backward()
+    assert torch.isfinite(value)
+    assert torch.isfinite(pred.grad).all()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_triton_runs_on_a_gpu_that_is_not_the_current_one() -> None:
+    n_points = sum(LONS_PER_LAT)
+    generator = torch.Generator().manual_seed(6)
+    pred = torch.randn(1, 1, 3, n_points, 2, generator=generator)
+    target = torch.randn(1, 1, 1, n_points, 2, generator=generator)
+    results = []
+    for device in ("cuda:0", "cuda:1"):
+        with torch.cuda.device(0):
+            loss = make_loss(steepness_fit="squared", fold_weights={4: 1.0}, backend="triton").to(device)
+            x = pred.to(device).requires_grad_()
+            value = loss(_view(x), _view(target.to(device)))
+            value.backward()
+        results.append((value.cpu(), x.grad.cpu()))
+    torch.testing.assert_close(results[1][0], results[0][0])
+    torch.testing.assert_close(results[1][1], results[0][1], rtol=1e-5, atol=1e-7)

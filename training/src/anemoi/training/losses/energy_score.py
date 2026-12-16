@@ -32,32 +32,32 @@ _TENSOR_DIMENSIONS = {
 }
 _TENSOR_ORDER = {dimension: position for position, dimension in enumerate(_TENSOR_DIMENSIONS)}
 
-# Keeps the slope of a vector length finite where two vectors are equal.
+# Adding this to the squared norm keeps the gradient finite when two vectors coincide.
 NORM_EPSILON = 1e-20
 
 
 def pointwise_energy_score(pred: torch.Tensor, target: torch.Tensor, alpha: float) -> torch.Tensor:
-    """Kernel energy score of a small vector at each point, for use inside other losses.
+    """Compute the ensemble energy score for one vector at each grid point.
 
-    The score of ``EnergyScoreLoss`` with ``norm_over: variables`` and unit weights, if the vector's components were
-    the variables, but as a plain function: the vector axis is chosen freely, nothing is scaled or reduced, and
-    ``alpha`` mixes the fair and the standard score as for ``CRPS`` (1 is ``fair: true``, 0 is ``fair: false``).
-    Each length has ``NORM_EPSILON`` added inside its square root, so its slope stays finite where two vectors
-    are equal.
+    The score is the mean distance to the target minus a weighted sum of distances between distinct
+    members. The Euclidean norm gives each component unit weight, as in ``EnergyScoreLoss`` with
+    ``norm_over: [variables]``. For a single component this gives the kernel CRPS. Each distance
+    includes ``NORM_EPSILON`` under the square root.
 
     Parameters
     ----------
     pred : torch.Tensor
-        Ensemble ``[..., member, vector, grid]``.
+        Ensemble of shape ``[..., member, vector, grid]`` with at least two members.
     target : torch.Tensor
-        Truth ``[..., vector, grid]``.
+        Verifying vectors of shape ``[..., vector, grid]``.
     alpha : float
-        Mix of fair and standard score, as for ``CRPS``. For one-dimensional vectors the score is the kernel CRPS.
+        Weight of the fair score in a linear blend with the standard score, as in ``CRPS``.
+        Use 1 for the fair score and 0 for the standard score.
 
     Returns
     -------
     torch.Tensor
-        ``[..., grid]``.
+        Scores of shape ``[..., grid]`` before scaling or reduction over grid points or leading dimensions.
     """
 
     def length(x: torch.Tensor) -> torch.Tensor:
