@@ -78,6 +78,14 @@ with `accuracy_reference_id` set to its run ID, before committing it.
 
 Changes to the benchmark tests (`test_benchmark.py`) and their configurations (`benchmark/`). Also documents performance changes from underlying model optimisations.
 
+### 2026-12-16 - reference update, no performance degradation
+
+- Commit: 461ffc3dd0f2ad14757bae0848feab2518d274a1
+- Benchmark changed: Yes
+- Performance changed: No
+- Reason: The reference for the edm reference was reset to the latest run on main since the previous update didn't succeed.
+  The change is in line with the performance logged in the 2026-12-14 entry.
+
 ### 2026-12-14 — edm\_diffusion\_tendency config change
 
 - Commit: fb06c04b2f04fba0f98031cb489ae8729c87917f
