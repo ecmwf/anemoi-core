@@ -133,28 +133,24 @@ class MigrationOp:
     migration: Migration
 
 
-def _run_migration(op: MigrationOp, ckpt: CkptType) -> CkptType:
-    """Migrate the checkpoint and any separate training weights.
+def _training_weights_checkpoint(ckpt: CkptType) -> CkptType | None:
+    """Build a second checkpoint with the training weights in ``state_dict``, or None if there are none.
 
-    Run the migration on a copy with the training weights in ``state_dict``. Keep those
-    migrated weights, then run the migration on the full checkpoint to update everything else.
+    Migrations rewrite ``state_dict``. Running each one on this second checkpoint as well migrates
+    the training weights. Everything else is copied once, so each checkpoint is migrated on its own.
+    The optimizer state is left out of the copy: it is large and migrations do not read it.
     """
     if _training_weights_key not in ckpt:
-        return op.run(ckpt)
+        return None
 
-    # Leave the optimizer state out of the copy: it is large and migrations do not read it.
     rest = {
         key: value
         for key, value in ckpt.items()
         if key not in ("state_dict", _training_weights_key, "optimizer_states")
     }
-    training_copy = deepcopy(rest)
-    training_copy["state_dict"] = ckpt[_training_weights_key]
-    training_weights = op.run(training_copy)["state_dict"]
-
-    ckpt = op.run(ckpt)
-    ckpt[_training_weights_key] = training_weights
-    return ckpt
+    training_ckpt = deepcopy(rest)
+    training_ckpt["state_dict"] = ckpt[_training_weights_key]
+    return training_ckpt
 
 
 def _get_code_digest(content: str) -> str:
@@ -640,12 +636,17 @@ class Migrator:
         # Force reloading checkpoint without obfuscating import issues.
         ckpt = _load_ckpt(path, replace_attrs)
         ckpt["hyper_parameters"]["metadata"].setdefault("migrations", {}).setdefault("history", [])
+        training_ckpt = _training_weights_checkpoint(ckpt) if ops else None
         for op in ops:
-            ckpt = _run_migration(op, ckpt)
+            ckpt = op.run(ckpt)
+            if training_ckpt is not None:
+                training_ckpt = op.run(training_ckpt)
             ckpt[_ckpt_migration_key].append(op.migration.serialize())
             ckpt["hyper_parameters"]["metadata"]["migrations"]["history"].append(
                 {"type": "migrate", "name": op.migration.name, "signature": op.migration.signature}
             )
+        if training_ckpt is not None:
+            ckpt[_training_weights_key] = training_ckpt["state_dict"]
         return old_ckpt, ckpt, ops
 
     def inspect(self, path: str | PathLike) -> tuple[list[Migration], list[Migration], list[str]]:

@@ -7,6 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import itertools
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,26 +27,47 @@ LOGGER = logging.getLogger(__name__)
 
 def _average_is_ready(callback: _PLWeightAveraging) -> bool:
     """Whether the average has had an update and Lightning has not yet moved it into the model when training ended."""
-    return (
-        callback._average_model is not None
-        and callback._average_model.n_averaged > 0
-        and not getattr(callback, "_weights_finalized", False)
-    )
+    if callback._average_model is None or getattr(callback, "_weights_finalized", False):
+        return False
+    return int(callback._average_model.n_averaged) > 0
 
 
-class _ValidateOnAverageOnceReady:
-    """Validate on the training weights until the first averaging update, as Lightning does after 2.6."""
+class _LightningAveragingFixes:
+    """Two corrections to the weight averaging callback of Lightning 2.6.
 
-    def on_validation_epoch_start(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
-        if _average_is_ready(self):
-            super().on_validation_epoch_start(trainer, pl_module)
+    Each one can be deleted once the oldest supported Lightning version handles its case itself.
 
-    def on_validation_epoch_end(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
-        if _average_is_ready(self):
-            super().on_validation_epoch_end(trainer, pl_module)
+    - Until the first averaging update, the averaged model is kept equal to the training model.
+      Lightning reads the averaged model in validation and in checkpoints whether or not it has had
+      an update. Delete this once Lightning leaves a never-updated average out of both.
+    - When training ends, the model keeps its training weights. Lightning copies the average into
+      the model at that point, and a checkpoint written afterwards loses the training weights.
+      Delete this once Lightning keeps the training weights for such a checkpoint.
+    """
+
+    def on_train_batch_end(
+        self,
+        trainer: "pl.Trainer",
+        pl_module: "pl.LightningModule",
+        outputs: Any,
+        batch: Any,
+        batch_idx: int,
+    ) -> None:
+        super().on_train_batch_end(trainer, pl_module, outputs, batch, batch_idx)
+        if self._average_model is None or int(self._average_model.n_averaged) > 0:
+            return
+        # No averaging update yet: copy the training model over, parameters first, then buffers.
+        averaged = self._average_model.module
+        averaged_tensors = itertools.chain(averaged.parameters(), averaged.buffers())
+        training_tensors = itertools.chain(pl_module.parameters(), pl_module.buffers())
+        for averaged_tensor, training_tensor in zip(averaged_tensors, training_tensors, strict=True):
+            averaged_tensor.data.copy_(training_tensor.data)
+
+    def on_train_end(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
+        """Leave the training weights in the model; the average stays in the averaged model."""
 
 
-class EMAWeightAveraging(_ValidateOnAverageOnceReady, _PLEMAWeightAveraging):
+class EMAWeightAveraging(_LightningAveragingFixes, _PLEMAWeightAveraging):
     """Maintain an exponential moving average of the model weights.
 
     With the default ``use_buffers=False``, each update copies buffers from the live model.
@@ -56,7 +78,7 @@ class EMAWeightAveraging(_ValidateOnAverageOnceReady, _PLEMAWeightAveraging):
         super().__init__(use_buffers=use_buffers, **kwargs)
 
 
-class SWAWeightAveraging(_ValidateOnAverageOnceReady, _PLWeightAveraging):
+class SWAWeightAveraging(_LightningAveragingFixes, _PLWeightAveraging):
     """Keep a running mean of the model weights, giving each update equal weight.
 
     Use the same update schedule as :class:`EMAWeightAveraging`. By default, each update

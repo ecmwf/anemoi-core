@@ -945,10 +945,31 @@ set ``use_buffers: false`` for models with integer buffers.
 
 Validation uses the averaged weights, which are also saved in inference
 checkpoints. A Lightning checkpoint saves the average in ``state_dict``
-and the training weights in ``current_model_state``. On resume, Lightning
-restores the training weights and continues updating the saved average.
-Warm start and transfer learning read ``state_dict``, so they start from
-the averaged weights.
+and the training weights in ``current_model_state``. On resume (the
+``warm_start`` loading strategy), Lightning restores the training weights
+and continues updating the saved average. The ``weights_only``,
+``cold_start`` and ``transfer_learning`` loading strategies read
+``state_dict``, so they start from the averaged weights.
+
+There is no average before the first averaging update. Until then, with
+the Anemoi callbacks, validation runs on the training weights, and
+inference checkpoints and ``state_dict`` hold the training weights.
+
+When training ends, the model in memory keeps its training weights. The
+averaged weights are in the checkpoints.
+
+If a run resumes a checkpoint written with weight averaging and has no
+``weight_averaging`` in its config, it logs a warning and continues from
+the training weights. The saved average is left unused.
+
+These options control when the average is updated:
+
+-  ``update_starting_at_step`` and ``update_every_n_steps`` select the
+   training steps after which the average is updated. With
+   ``update_starting_at_step: null`` the updates begin at the first step.
+-  ``update_starting_at_epoch`` adds one update at the end of every epoch
+   from that epoch on. The step updates keep their own schedule, so use
+   ``update_starting_at_step`` to delay the start of the averaging.
 
 The supported methods are:
 

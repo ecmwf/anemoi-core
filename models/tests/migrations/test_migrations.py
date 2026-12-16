@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -80,23 +81,34 @@ def test_migrate_recent_model(migrator: Migrator, recent_ckpt: Path):
     assert migrated_model.get("after", None) == "after"
 
 
-def _rename_weight(ckpt: CkptType) -> CkptType:
-    """Rename a weight and increment a counter in the checkpoint's hyperparameters."""
-    ckpt["state_dict"]["new.weight"] = ckpt["state_dict"].pop("old.weight")
-    ckpt["hyper_parameters"]["times_migrated"] = ckpt["hyper_parameters"].get("times_migrated", 0) + 1
-    return ckpt
+def _rename_weight(old: str, new: str) -> Callable[[CkptType], CkptType]:
+    """Build a migration that renames a weight and counts its runs in the checkpoint's hyperparameters."""
+
+    def migrate(ckpt: CkptType) -> CkptType:
+        ckpt["state_dict"][new] = ckpt["state_dict"].pop(old)
+        ckpt["hyper_parameters"]["times_migrated"] = ckpt["hyper_parameters"].get("times_migrated", 0) + 1
+        return ckpt
+
+    return migrate
 
 
-def test_migration_also_updates_training_weights(save_ckpt: SaveCkpt):
-    """Check that migration updates both sets of weights and changes the rest of the checkpoint once."""
+def test_migrations_also_update_training_weights(save_ckpt: SaveCkpt):
+    """Check that two migrations in a row update both sets of weights and the rest of the checkpoint once each."""
+    metadata = MigrationMetadata(versions={"migration": "1.0.0", "anemoi-models": "x.x.x"})
     migrator = Migrator(
         [
             Migration(
-                name="rename_weight",
-                metadata=MigrationMetadata(versions={"migration": "1.0.0", "anemoi-models": "x.x.x"}),
-                signature="rename_weight",
-                migrate=_rename_weight,
-            )
+                name="rename_old_to_mid",
+                metadata=metadata,
+                signature="rename_old_to_mid",
+                migrate=_rename_weight("old.weight", "mid.weight"),
+            ),
+            Migration(
+                name="rename_mid_to_new",
+                metadata=metadata,
+                signature="rename_mid_to_new",
+                migrate=_rename_weight("mid.weight", "new.weight"),
+            ),
         ]
     )
     path = save_ckpt(
@@ -112,5 +124,5 @@ def test_migration_also_updates_training_weights(save_ckpt: SaveCkpt):
 
     assert migrated["state_dict"] == {"new.weight": torch.tensor(1.0)}
     assert migrated["current_model_state"] == {"new.weight": torch.tensor(2.0)}
-    assert migrated["hyper_parameters"]["times_migrated"] == 1
+    assert migrated["hyper_parameters"]["times_migrated"] == 2
     assert migrated["optimizer_states"] == [{"state": {}}]

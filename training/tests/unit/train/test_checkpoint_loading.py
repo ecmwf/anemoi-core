@@ -142,32 +142,48 @@ def test_on_load_checkpoint_applies_corrections_regardless_of_weights_initialize
     assert module._ckpt_model_name_to_index == {"data": DummyIndex().name_to_index}
 
 
-def test_on_load_checkpoint_warns_when_averaged_weights_are_dropped(caplog: pytest.LogCaptureFixture) -> None:
-    state_dict = {f"model.{key}": value.clone() for key, value in DummyModel(offset=1.0).state_dict().items()}
-    checkpoint = {
-        "state_dict": state_dict,
-        "current_model_state": dict(state_dict),
+def _averaged_checkpoint() -> dict:
+    """A checkpoint written with weight averaging: the average and the training weights differ."""
+    return {
+        "state_dict": {"weight": torch.tensor(1.0)},
+        "current_model_state": {"weight": torch.tensor(2.0)},
         "averaging_state": {"n_averaged": torch.tensor(3)},
         "hyper_parameters": _resume_hyper_parameters(),
     }
-    module = _make_dummy_module(DummyModel(offset=1.0))
 
+
+def test_resume_without_weight_averaging_continues_from_training_weights(caplog: pytest.LogCaptureFixture) -> None:
+    module = _make_dummy_module(DummyModel(offset=1.0))
     fitting = SimpleNamespace(fn=TrainerFn.FITTING)
+
+    checkpoint = _averaged_checkpoint()
     module._trainer = SimpleNamespace(callbacks=[], datamodule=None, state=fitting)
     with caplog.at_level(logging.WARNING):
         BaseTrainingModule.on_load_checkpoint(module, checkpoint)
     assert "weight averaging" in caplog.text
+    assert checkpoint["state_dict"]["weight"].item() == 2.0
 
-    caplog.clear()
-    module._trainer = SimpleNamespace(callbacks=[EMAWeightAveraging()], datamodule=None, state=fitting)
+
+@pytest.mark.parametrize(
+    ("callbacks", "trainer_fn"),
+    [([EMAWeightAveraging()], TrainerFn.FITTING), ([], TrainerFn.VALIDATING)],
+    ids=["resume-with-averaging", "evaluation"],
+)
+def test_on_load_checkpoint_keeps_the_average_in_state_dict(
+    callbacks: list,
+    trainer_fn: TrainerFn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module = _make_dummy_module(DummyModel(offset=1.0))
+    checkpoint = _averaged_checkpoint()
+    module._trainer = SimpleNamespace(callbacks=callbacks, datamodule=None, state=SimpleNamespace(fn=trainer_fn))
+
     with caplog.at_level(logging.WARNING):
         BaseTrainingModule.on_load_checkpoint(module, checkpoint)
-    assert "weight averaging" not in caplog.text
 
-    module._trainer = SimpleNamespace(callbacks=[], datamodule=None, state=SimpleNamespace(fn=TrainerFn.VALIDATING))
-    with caplog.at_level(logging.WARNING):
-        BaseTrainingModule.on_load_checkpoint(module, checkpoint)
     assert "weight averaging" not in caplog.text
+    assert checkpoint["state_dict"]["weight"].item() == 1.0
+    assert checkpoint["current_model_state"]["weight"].item() == 2.0
 
 
 def test_on_load_checkpoint_corrects_both_weight_copies(monkeypatch: pytest.MonkeyPatch) -> None:

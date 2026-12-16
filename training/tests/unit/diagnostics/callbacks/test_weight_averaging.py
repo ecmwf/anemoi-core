@@ -95,23 +95,62 @@ def test_should_update_respects_step_schedule(callback_class: type) -> None:
     assert callback.should_update(step_idx=105)
 
 
+def _train_one_batch(callback: pl.Callback, model: pl.LightningModule, global_step: int) -> None:
+    """Call the callback as Lightning does after the optimizer step that brings the run to ``global_step``."""
+    callback.on_train_batch_end(SimpleNamespace(global_step=global_step), model, None, None, 0)
+
+
 @pytest.mark.parametrize("callback_class", [EMAWeightAveraging, SWAWeightAveraging])
-def test_validation_uses_training_weights_before_first_update(callback_class: type) -> None:
+def test_averaged_model_follows_training_model_until_first_update(callback_class: type) -> None:
+    model = _ModelWithIntegerBuffer()
+    callback = callback_class(update_starting_at_step=2)
+    callback.setup(None, model, "fit")
+    averaged = callback._average_model
+
+    model.weight.data.fill_(2.0)
+    model.indices.fill_(7)
+    _train_one_batch(callback, model, global_step=1)
+    assert averaged.n_averaged == 0
+    assert averaged.module.weight.item() == 2.0
+    assert averaged.module.indices.item() == 7
+
+    # Validation and checkpoints read the averaged model: before the first update they get the training weights.
+    callback.on_validation_epoch_start(None, model)
+    assert model.weight.item() == 2.0
+    callback.on_validation_epoch_end(None, model)
+    checkpoint = {"state_dict": model.state_dict()}
+    callback.on_save_checkpoint(None, model, checkpoint)
+    assert checkpoint["state_dict"]["weight"].item() == 2.0
+    assert checkpoint["current_model_state"]["weight"].item() == 2.0
+
+    # The update after step index 2 starts the average. From then on the averaged model keeps its own weights.
+    model.weight.data.fill_(3.0)
+    _train_one_batch(callback, model, global_step=3)
+    assert averaged.n_averaged == 1
+    model.weight.data.fill_(5.0)
+    _train_one_batch(callback, model, global_step=4)
+    assert averaged.n_averaged == 2
+    average = averaged.module.weight.item()
+    assert 3.0 <= average < 5.0
+
+    callback.on_validation_epoch_start(None, model)
+    assert model.weight.item() == average
+    callback.on_validation_epoch_end(None, model)
+    assert model.weight.item() == 5.0
+
+
+@pytest.mark.parametrize("callback_class", [EMAWeightAveraging, SWAWeightAveraging])
+def test_model_keeps_training_weights_when_training_ends(callback_class: type) -> None:
     model = _ModelWithIntegerBuffer()
     callback = callback_class()
     callback.setup(None, model, "fit")
+    callback._average_model.update_parameters(model)
     model.weight.data.fill_(2.0)
 
-    callback.on_validation_epoch_start(None, model)
-    assert model.weight.item() == 2.0
-    callback.on_validation_epoch_end(None, model)
+    callback.on_train_end(None, model)
 
-    callback._average_model.update_parameters(model)
-    model.weight.data.fill_(3.0)
-    callback.on_validation_epoch_start(None, model)
     assert model.weight.item() == 2.0
-    callback.on_validation_epoch_end(None, model)
-    assert model.weight.item() == 3.0
+    assert callback._average_model.module.weight.item() == 1.0
 
 
 def test_averaged_weights_does_not_swap_after_lightning_finalized_the_weights() -> None:

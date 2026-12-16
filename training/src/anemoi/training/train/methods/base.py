@@ -487,20 +487,29 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             **kwargs,
         )
 
-    def _warn_if_averaged_weights_are_dropped(self, checkpoint: dict[str, Any]) -> None:
-        """Warn when a weight-averaged checkpoint is resumed without a weight-averaging callback."""
+    def _resume_from_training_weights_without_averaging(self, checkpoint: dict[str, Any]) -> None:
+        """Resume from the training weights when the checkpoint has an average and this run does no weight averaging.
+
+        A checkpoint written with weight averaging holds the average in ``state_dict`` and the training
+        weights in ``current_model_state``. The optimizer state belongs to the training weights, so a
+        resumed run without a weight-averaging callback continues from those.
+        """
+        if "averaging_state" not in checkpoint or "current_model_state" not in checkpoint:
+            return
         trainer = getattr(self, "_trainer", None)
-        if "averaging_state" not in checkpoint or trainer is None or trainer.state.fn != TrainerFn.FITTING:
+        if trainer is None or trainer.state.fn != TrainerFn.FITTING:
             return
         if any(isinstance(callback, pl.callbacks.WeightAveraging) for callback in trainer.callbacks):
             return
 
         LOGGER.warning(
             "Resuming a checkpoint that was written with weight averaging, but no "
-            "'training.weight_averaging' callback is configured. The model will start from the "
-            "averaged weights instead of the training weights, and the averaging state is discarded. "
-            "Keep the weight averaging config to resume the run as it was trained.",
+            "'training.weight_averaging' callback is configured. Training continues from the training "
+            "weights and the saved average is left unused. Keep the weight averaging config to continue "
+            "the average.",
         )
+        # Lightning loads ``state_dict`` into the model after this hook returns.
+        checkpoint["state_dict"] = checkpoint["current_model_state"]
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         checkpoint["task_state"] = self.task.training_runtime_state_dict()
@@ -526,7 +535,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             checkpoint["current_model_state"] = apply_checkpoint_corrections(training_weights, self)["state_dict"]
 
         check_node_coordinates_match_checkpoint(self, checkpoint)
-        self._warn_if_averaged_weights_are_dropped(checkpoint)
+        self._resume_from_training_weights_without_averaging(checkpoint)
 
         # Checkpoint conversion loads the module without creating a Trainer; only a
         # training run that continues from the checkpoint takes over its seed.

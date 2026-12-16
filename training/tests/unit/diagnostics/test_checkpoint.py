@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
-from pytorch_lightning import Trainer
+from pytorch_lightning import Trainer, seed_everything
 from pytorch_lightning.demos.boring_classes import BoringModel
 from torch import nn
 
@@ -237,26 +237,39 @@ class TrainedDummyModule(DummyModule):
 
 
 @pytest.mark.parametrize(
-    ("update_starting_at_step", "expected_weights"),
-    [(None, "state_dict"), (100, "current_model_state")],
+    "update_starting_at_step",
+    [None, 100],
     ids=["averaged", "before-first-update"],
 )
-def test_inference_checkpoint_holds_averaged_weights(
+def test_checkpoint_written_when_training_ends(
     tmp_path: str,
     metadata: dict,
     config: DictConfig,
+    checkpoint_settings: dict,
     update_starting_at_step: int | None,
-    expected_weights: str,
 ) -> None:
-    dirpath = Path(tmp_path) / f"averaged_inference_{expected_weights}"
-    steps = 4
-    callback = AnemoiCheckpoint(dirpath=str(dirpath), filename="{step}", save_last=True, every_n_train_steps=steps)
+    """The last checkpoint keeps the training weights, and its inference checkpoint matches ``state_dict``.
+
+    Training ends two steps after the last save of the step interval, so the checkpoint callback
+    writes the last checkpoint when training ends.
+    """
+    averaging_started = update_starting_at_step is None
+    dirpath = Path(tmp_path) / f"train_end_{update_starting_at_step}"
+    callback = AnemoiCheckpoint(
+        **{**checkpoint_settings, "dirpath": str(dirpath)},
+        filename="{step}",
+        save_last=True,
+        every_n_train_steps=4,
+        save_top_k=-1,
+        monitor="step",
+        mode="max",
+    )
 
     trainer = Trainer(
         default_root_dir=str(dirpath),
         accelerator="cpu",
         callbacks=[EMAWeightAveraging(decay=0.9, update_starting_at_step=update_starting_at_step), callback],
-        max_steps=steps,
+        max_steps=6,
         limit_train_batches=2,
         limit_val_batches=0,
         num_sanity_val_steps=0,
@@ -264,10 +277,62 @@ def test_inference_checkpoint_holds_averaged_weights(
         enable_progress_bar=False,
         enable_model_summary=False,
     )
-    trainer.fit(TrainedDummyModule(config=config, metadata=metadata))
+    module = TrainedDummyModule(config=config, metadata=metadata)
+    initial = module.model.fc1.weight.detach().clone()
+    trainer.fit(module)
 
     saved = torch.load(dirpath / "last.ckpt", weights_only=False)
-    assert not torch.equal(saved["state_dict"]["model.fc1.weight"], saved["current_model_state"]["model.fc1.weight"])
+    assert saved["global_step"] == 6
+    averaged = saved["state_dict"]["model.fc1.weight"]
+    training = saved["current_model_state"]["model.fc1.weight"]
+    assert not torch.equal(training, initial)
+    # Until the first averaging update the training weights stand in for the average.
+    assert torch.equal(averaged, training) != averaging_started
 
     inference_model = torch.load(dirpath / "inference-last.ckpt", weights_only=False)
-    assert torch.equal(inference_model.fc1.weight, saved[expected_weights]["model.fc1.weight"])
+    assert torch.equal(inference_model.fc1.weight, averaged)
+
+    assert torch.equal(module.model.fc1.weight, training)
+
+
+def test_resume_before_averaging_starts_matches_uninterrupted_run(
+    tmp_path: str,
+    metadata: dict,
+    config: DictConfig,
+) -> None:
+    """A run stopped before the first averaging update and resumed ends with the average of the uninterrupted run."""
+
+    def fit(name: str, max_steps: int, ckpt_path: Path | None = None) -> dict:
+        seed_everything(0)
+        dirpath = Path(tmp_path) / name
+        trainer = Trainer(
+            default_root_dir=str(dirpath),
+            accelerator="cpu",
+            callbacks=[
+                EMAWeightAveraging(decay=0.9, update_starting_at_step=5),
+                AnemoiCheckpoint(dirpath=str(dirpath), filename="{step}", save_last=True, every_n_train_steps=4),
+            ],
+            max_steps=max_steps,
+            limit_train_batches=2,
+            limit_val_batches=0,
+            num_sanity_val_steps=0,
+            logger=False,
+            enable_progress_bar=False,
+            enable_model_summary=False,
+        )
+        trainer.fit(TrainedDummyModule(config=config, metadata=metadata), ckpt_path=ckpt_path, weights_only=False)
+        return torch.load(dirpath / "last.ckpt", weights_only=False)
+
+    uninterrupted = fit("uninterrupted", max_steps=8)
+    stopped = fit("resumed", max_steps=4)
+    assert stopped["averaging_state"]["n_averaged"] == 0
+    resumed = fit("resumed", max_steps=8, ckpt_path=Path(tmp_path) / "resumed" / "last.ckpt")
+
+    assert resumed["averaging_state"]["n_averaged"] == uninterrupted["averaging_state"]["n_averaged"] > 0
+    for weights in ("state_dict", "current_model_state"):
+        for name, value in uninterrupted[weights].items():
+            assert torch.equal(resumed[weights][name], value), f"{weights}: {name} differs"
+    assert not torch.equal(
+        resumed["state_dict"]["model.fc1.weight"],
+        resumed["current_model_state"]["model.fc1.weight"],
+    )
