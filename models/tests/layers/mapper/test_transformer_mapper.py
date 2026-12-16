@@ -12,6 +12,7 @@ from typing import Optional
 
 import pytest
 import torch
+from torch import nn
 
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
 from anemoi.models.layers.mapper import TransformerBackwardMapper, TransformerBaseMapper, TransformerForwardMapper
@@ -190,7 +191,8 @@ class TestTransformerBackwardMapper:
 
     @pytest.fixture
     def mapper_init(self):
-        return MapperConfig()
+        # The source features are the processed latent, at the mapper's width.
+        return MapperConfig(in_channels_src=MapperConfig.num_channels)
 
     @pytest.fixture
     def mapper(self, mapper_init, device):
@@ -198,6 +200,18 @@ class TestTransformerBackwardMapper:
             **asdict(mapper_init),
             out_channels_dst=self.OUT_CHANNELS_DST,
         ).to(device)
+
+    def test_source_features_of_another_width_are_projected(self, mapper_init, device):
+        config = {**asdict(mapper_init), "in_channels_src": 3}
+        mapper = TransformerBackwardMapper(**config, out_channels_dst=self.OUT_CHANNELS_DST).to(device)
+        x_src = torch.rand(self.NUM_SRC_NODES, 3, device=device)
+        x_dst = torch.rand(self.NUM_DST_NODES, mapper_init.in_channels_dst, device=device)
+
+        x_src, _ = mapper.pre_process((x_src, x_dst))
+        assert x_src.shape == (self.NUM_SRC_NODES, mapper_init.num_channels)
+
+    def test_source_features_at_the_mappers_width_pass_unchanged(self, mapper):
+        assert isinstance(mapper.emb_nodes_src, nn.Identity)
 
     def test_custom_attn_channels(self, mapper_init, device):
         config = asdict(mapper_init)

@@ -246,9 +246,9 @@ def test_encoder_and_decoder_in_bands_match_the_whole_grid(
     family, data, hidden, encoder_kernel, decoder_kernel = MAPPER_CASES[case]
     batch = 2
 
-    def mapper_kwargs(num_bands, kernel_size):
+    def mapper_kwargs(num_bands, kernel_size, in_channels_src):
         return dict(
-            in_channels_src=5,
+            in_channels_src=in_channels_src,
             in_channels_dst=6,
             num_channels=NUM_CHANNELS,
             num_chunks=1,
@@ -263,14 +263,14 @@ def test_encoder_and_decoder_in_bands_match_the_whole_grid(
 
     def make_encoder(num_bands):
         return TransformerForwardMapper(
-            **mapper_kwargs(num_bands, encoder_kernel),
+            **mapper_kwargs(num_bands, encoder_kernel, 5),
             src_node_coords=grid_coords(data),
             dst_node_coords=grid_coords(hidden),
         )
 
     def make_decoder(num_bands):
         return TransformerBackwardMapper(
-            **mapper_kwargs(num_bands, decoder_kernel),
+            **mapper_kwargs(num_bands, decoder_kernel, NUM_CHANNELS),
             out_channels_dst=4,
             src_node_coords=grid_coords(hidden),
             dst_node_coords=grid_coords(data),

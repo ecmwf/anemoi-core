@@ -55,6 +55,7 @@ class _SharedEncoderModel(AnemoiModelEncProcDec):
         self.encoder2datasets = {"shared": self.input_datasets}
         self.encoder_fusing_strategy = {"shared": "sequential"}
         self.dataset2hidden = {"dataset_a": "hidden", "dataset_b": "hidden"}
+        self.is_dataset_static = {"dataset_a": True, "dataset_b": True}
         self.input_dim_latent = 4
         self.node_attributes = _HiddenAttributes()
         self.encoder_graph_provider = nn.ModuleDict(
