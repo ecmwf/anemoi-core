@@ -36,8 +36,8 @@ class EdgeAttributeFromNodeSchema(BaseModel):
         "anemoi.graphs.edges.attributes.AttributeFromTargetNode",
     ] = Field(..., alias="_target_")
     "Edge attributes from node attribute"
-    norm: ImplementedNormalisationSchema = Field(example="unit-std")
-    "Normalisation method applied to the edge attribute."
+    node_attr_name: str = Field(example="uniform")
+    "Name of the node attribute to copy to the edges."
 
 
 class EdgeDirectionSchema(BaseModel):
