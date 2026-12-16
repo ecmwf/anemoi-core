@@ -17,14 +17,12 @@ from torch import nn
 from torch_geometric.data import HeteroData
 
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.layers.graph_provider import BaseGraphProvider
-from anemoi.models.layers.graph_provider import create_graph_provider
+from anemoi.models.layers.graph_provider import BaseGraphProvider, create_graph_provider
 from anemoi.models.layers.mapper import GNNBackwardMapper, GNNBaseMapper, GNNForwardMapper
 from anemoi.models.layers.utils import load_layer_kernels
 from anemoi.utils.config import DotDict
 from tests.distributed._distributed_runner import _run_distributed_test
-from tests.distributed._graph_fixtures import build_mapper_graph_inputs
-from tests.distributed._graph_fixtures import mapper_loss_data
+from tests.distributed._graph_fixtures import build_mapper_graph_inputs, mapper_loss_data
 
 
 class ConcreteGNNBaseMapper(GNNBaseMapper):

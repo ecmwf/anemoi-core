@@ -24,8 +24,7 @@ checkpointing is disabled; graph providers retain their normal checkpoint behavi
 import pytest
 import torch
 import torch.distributed as dist
-from omegaconf import DictConfig
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from torch_geometric.data import HeteroData
 
 from anemoi.models.data import Batch, TensorLayout
