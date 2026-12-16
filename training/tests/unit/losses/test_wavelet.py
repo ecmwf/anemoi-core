@@ -21,11 +21,14 @@ from pydantic import TypeAdapter
 from pydantic import ValidationError
 from torch_geometric.data import HeteroData
 
+from anemoi.models.data.sources import GriddedSource
 from anemoi.training.losses import DTCWT2DLoss
 from anemoi.training.losses.loss import get_loss_function
+from anemoi.training.losses.wavelet import DTCWT_LAYOUT
 from anemoi.training.schemas.training import DTCWT2DLossSchema
 from anemoi.training.schemas.training import ImplementedLossesUsingBaseLossSchema
 from anemoi.training.schemas.training import LossSchemas
+from anemoi.training.utils.enums import TensorDim
 
 pytest.importorskip("pytorch_wavelets")
 
@@ -55,6 +58,21 @@ def _data(
     generator = torch.Generator().manual_seed(29)
     dims = (batch, time, ensemble, shape[0] * shape[1], variables)
     return torch.randn(dims, generator=generator), torch.randn(dims, generator=generator)
+
+
+def _view(data: torch.Tensor) -> GriddedSource:
+    return GriddedSource(
+        name="data",
+        values=data,
+        variables=[f"v{i}" for i in range(data.shape[-1])],
+        statistics={},
+        coordinates=torch.zeros(data.shape[-2], 2),
+        layout=DTCWT_LAYOUT,
+    )
+
+
+def _score(loss: DTCWT2DLoss, pred: torch.Tensor, target: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+    return loss(_view(pred), _view(target), **kwargs)
 
 
 def test_public_dtcwt_2d_name_and_factory_target() -> None:
@@ -94,8 +112,8 @@ def test_combined_transform_detaches_target_without_changing_prediction_gradient
         return original_score_pyramid(pred_pyramid, target_pyramid, coefficient_validity, valid_grid)
 
     monkeypatch.setattr(combined_loss, "_score_pyramid", check_detached_target)
-    combined_score = combined_loss(combined_pred, target, squash=False)
-    separate_score = separate_loss(separate_pred, target, squash=False)
+    combined_score = _score(combined_loss, combined_pred, target, squash=False)
+    separate_score = _score(separate_loss, separate_pred, target, squash=False)
     combined_gradient = torch.autograd.grad(combined_score.sum(), combined_pred)[0]
     separate_gradient = torch.autograd.grad(separate_score.sum(), separate_pred)[0]
 
@@ -107,10 +125,10 @@ def test_variable_selection_precedes_transform_and_preserves_weighted_gradients(
     pred, target = _data(batch=2, time=2, ensemble=2, variables=4)
     pred.requires_grad_()
     loss = DTCWT2DLoss([8, 10], J=2)
-    loss.add_scaler(4, torch.tensor([1.0, 2.0, 3.0, 4.0]), name="variable")
-    loss.add_scaler(1, torch.tensor([0.25, 0.75]), name="time")
+    loss.add_scaler(TensorDim.VARIABLE, torch.tensor([1.0, 2.0, 3.0, 4.0]), name="variable")
+    loss.add_scaler(TensorDim.TIME, torch.tensor([0.25, 0.75]), name="time")
     selected_variables = torch.tensor([3, 1])
-    expected_scores = loss(pred, target, squash=False)[..., selected_variables]
+    expected_scores = _score(loss, pred, target, squash=False)[..., selected_variables]
     expected = expected_scores.mean()
     transformed_fields = []
 
@@ -118,7 +136,7 @@ def test_variable_selection_precedes_transform_and_preserves_weighted_gradients(
         transformed_fields.append(inputs[0].shape[0])
 
     with loss.wavelet_transform.register_forward_pre_hook(record_transform):
-        actual = loss(pred, target, scaler_indices=(..., selected_variables))
+        actual = _score(loss, pred, target, scaler_indices=(..., selected_variables))
 
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual, pred)[0], torch.autograd.grad(expected, pred)[0])
@@ -130,11 +148,13 @@ def test_batch_selection_preserves_scaler_alignment() -> None:
     pred, target = _data(batch=3, time=2)
     pred.requires_grad_()
     loss = DTCWT2DLoss([8, 10], J=2)
-    loss.add_scaler((0, 4), torch.arange(1, 7).reshape(3, 2).float(), name="batch_variable")
+    loss.add_scaler(
+        (TensorDim.BATCH_SIZE, TensorDim.VARIABLE), torch.arange(1, 7).reshape(3, 2).float(), name="batch_variable"
+    )
     selected_batches = torch.tensor([2, 0])
     scores = loss._scale_scores(loss._compute_fields(pred, target), None)
-    expected = loss.reduce(scores.index_select(0, selected_batches))
-    actual = loss(pred, target, scaler_indices=(selected_batches,))
+    expected = loss.reduce(scores.index_select(0, selected_batches), layout=DTCWT_LAYOUT)
+    actual = _score(loss, pred, target, scaler_indices=(selected_batches,))
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual, pred)[0], torch.autograd.grad(expected, pred)[0])
     assert loss.scaler.tensors["batch_variable"][1].shape == (3, 2)
@@ -162,8 +182,8 @@ def test_field_gathering_and_fp32_casting_are_chunk_local(monkeypatch: pytest.Mo
         return result
 
     monkeypatch.setattr(loss, "_chunk_inputs", record)
-    actual = loss(pred, target)
-    expected = DTCWT2DLoss([7, 9], J=2)(pred[:, :, :, 5:68].float(), target[:, :, :, 5:68].float())
+    actual = _score(loss, pred, target)
+    expected = _score(DTCWT2DLoss([7, 9], J=2), pred[:, :, :, 5:68].float(), target[:, :, :, 5:68].float())
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual, pred)[0], torch.autograd.grad(expected, pred)[0])
     assert chunk_sizes == [5, 5, 5, 5, 5, 5, 5, 5, 4, 4]
@@ -173,12 +193,12 @@ def test_ignore_nans_masks_affected_coefficients_and_preserves_gradients() -> No
     pred, target = _data(variables=1)
     ordinary_loss = DTCWT2DLoss([8, 10], J=2)
     nan_aware_loss = DTCWT2DLoss([8, 10], J=2, ignore_nans=True)
-    torch.testing.assert_close(nan_aware_loss(pred, target), ordinary_loss(pred, target))
+    torch.testing.assert_close(_score(nan_aware_loss, pred, target), _score(ordinary_loss, pred, target))
 
     missing_location = (0, 0, 0, 35, 0)
     pred[missing_location] = float("nan")
     pred.requires_grad_()
-    score = nan_aware_loss(pred, target)
+    score = _score(nan_aware_loss, pred, target)
     assert torch.isfinite(score)
     pred_gradient = torch.autograd.grad(score, pred)[0]
     assert torch.isfinite(pred_gradient).all()
@@ -189,8 +209,8 @@ def test_ignore_nans_masks_target_and_all_missing_fields() -> None:
     pred, target = _data(variables=1)
     target[..., 0, :] = float("nan")
     loss = DTCWT2DLoss([8, 10], J=2, ignore_nans=True)
-    assert torch.isfinite(loss(pred, target))
-    all_missing_score = loss(torch.full_like(pred, float("nan")), torch.full_like(target, float("nan")))
+    assert torch.isfinite(_score(loss, pred, target))
+    all_missing_score = _score(loss, torch.full_like(pred, float("nan")), torch.full_like(target, float("nan")))
     torch.testing.assert_close(all_missing_score, torch.zeros_like(all_missing_score))
 
 
@@ -199,8 +219,8 @@ def test_pooled_nan_handling_uses_fractional_support_and_preserves_gradients() -
     pooled_loss = DTCWT2DLoss([8, 10], J=2, nan_handling="pooled")
     ordinary_loss = DTCWT2DLoss([8, 10], J=2)
     torch.testing.assert_close(
-        pooled_loss(complete_pred, complete_target),
-        ordinary_loss(complete_pred, complete_target),
+        _score(pooled_loss, complete_pred, complete_target),
+        _score(ordinary_loss, complete_pred, complete_target),
     )
 
     pred, target = _data(variables=1)
@@ -222,7 +242,7 @@ def test_pooled_nan_handling_uses_fractional_support_and_preserves_gradients() -
     support = loss._pooled_coefficient_support(valid_grid, pyramid)
     assert any(torch.any((level > 0) & (level < 1)) for level in (*support.highpasses, support.lowpass))
 
-    score = loss(pred, target)
+    score = _score(loss, pred, target)
     assert torch.isfinite(score)
     gradient = torch.autograd.grad(score, pred)[0]
     assert torch.isfinite(gradient).all()
@@ -234,22 +254,22 @@ def test_ignore_nans_does_not_mask_infinities(field: str) -> None:
     pred, target = _data()
     (pred if field == "pred" else target)[..., 1, 0] = float("inf")
     loss = DTCWT2DLoss([8, 10], J=2, ignore_nans=True)
-    assert not torch.isfinite(loss(pred, target))
+    assert not torch.isfinite(_score(loss, pred, target))
 
 
 def test_nan_inputs_propagate_without_nan_handling() -> None:
     pred, target = _data()
     pred[..., 1, 0] = float("nan")
     loss = DTCWT2DLoss([8, 10], J=2)
-    assert not torch.isfinite(loss(pred, target))
+    assert not torch.isfinite(_score(loss, pred, target))
 
 
 def test_subgrid_matches_explicitly_sliced_input() -> None:
     pred, target = _data((9, 10), time=2, ensemble=2, variables=3)
     loss = DTCWT2DLoss([8, 10], J=2, subgrid=(5, 85))
     reference = DTCWT2DLoss([8, 10], J=2)
-    expected = reference(pred[:, :, :, 5:85], target[:, :, :, 5:85], squash=False)
-    actual = loss(pred, target, squash=False)
+    expected = _score(reference, pred[:, :, :, 5:85], target[:, :, :, 5:85], squash=False)
+    actual = _score(loss, pred, target, squash=False)
     torch.testing.assert_close(actual, expected)
 
 
@@ -260,7 +280,7 @@ def test_selected_grid_size_must_match_grid_shape_without_projection(
     pred, target = _data((9, 10))
     loss = DTCWT2DLoss([8, 10], J=2, subgrid=subgrid)
     with pytest.raises(ValueError, match="Selected input grid size") as error:
-        loss(pred, target)
+        _score(loss, pred, target)
     assert f"({pred[:, :, :, loss.subgrid].shape[3]})" in str(error.value)
     assert "(80) for grid_shape=(8, 10)" in str(error.value)
 
@@ -270,7 +290,7 @@ def test_identical_and_zero_fields_have_stable_gradients(value: float) -> None:
     pred = torch.full((1, 1, 1, 80, 1), value, requires_grad=True)
     target = pred.detach().clone()
     loss = DTCWT2DLoss([8, 10], J=2)
-    out = loss(pred, target)
+    out = _score(loss, pred, target)
     assert torch.isfinite(out) and out >= -1e-6
     assert torch.isfinite(torch.autograd.grad(out, pred)[0]).all()
     assert out < 1e-5
@@ -335,8 +355,15 @@ def test_scale_weight_count_matches_wavelet_levels() -> None:
         DTCWT2DLoss([8, 10], J=2, scale_weights=[1])
 
 
-@pytest.mark.parametrize("dimension", [3, (1, 3), (0, 2, 3, 4)])
-def test_area_scalers_are_rejected_on_add_and_update(dimension: int | tuple[int, ...]) -> None:
+@pytest.mark.parametrize(
+    "dimension",
+    [
+        TensorDim.GRID,
+        (TensorDim.TIME, TensorDim.GRID),
+        (TensorDim.BATCH_SIZE, TensorDim.ENSEMBLE_DIM, TensorDim.GRID, TensorDim.VARIABLE),
+    ],
+)
+def test_area_scalers_are_rejected_on_add_and_update(dimension: str | tuple[str, ...]) -> None:
     loss = DTCWT2DLoss([8, 10], J=2)
     with pytest.raises(ValueError, match=r"Scaler 'area'.*does not support area weights"):
         loss.add_scaler(dimension, torch.ones(80), name="area")
@@ -354,11 +381,11 @@ def test_area_scalers_are_rejected_on_add_and_update(dimension: int | tuple[int,
             {"area": (dimension, torch.ones(80))},
         )
 
-    loss.scaler.add_scaler(dimension=3, scaler=torch.ones(80), name="legacy_area")
+    loss.scaler.add_scaler(dimension=TensorDim.GRID, scaler=torch.ones(80), name="legacy_area")
     with pytest.raises(ValueError, match=r"Scaler 'legacy_area'.*does not support area weights"):
         loss.update_scaler("legacy_area", torch.ones(80))
     with pytest.raises(ValueError, match=r"Scaler 'legacy_area'.*does not support area weights"):
-        loss(*_data(), without_scalers=["legacy_area"])
+        _score(loss, *_data(), without_scalers=["legacy_area"])
 
     with pytest.raises(TypeError, match="target_grid_weights"):
         DTCWT2DLoss([8, 10], J=2, target_grid_weights=[1.0] * 80)
@@ -382,12 +409,19 @@ def test_area_scalers_are_rejected_on_add_and_update(dimension: int | tuple[int,
 def test_grid_scaler_errors_include_removal_guidance(name: str | None, hint: str) -> None:
     loss = DTCWT2DLoss([8, 10], J=2)
     with pytest.raises(ValueError, match="does not support area weights") as error:
-        loss.add_scaler(3, torch.ones(80), name=name)
+        loss.add_scaler(TensorDim.GRID, torch.ones(80), name=name)
     assert hint in str(error.value)
 
 
-@pytest.mark.parametrize(("dimension", "message"), [(5, "five-dimensional"), ((1, 4), "incompatible")])
-def test_invalid_scaler_dimensions_include_name(dimension: int | tuple[int, ...], message: str) -> None:
+@pytest.mark.parametrize(
+    ("dimension", "message"),
+    [
+        (4, "TensorDim names"),
+        ("bogus", "TensorDim names"),
+        ((TensorDim.TIME, TensorDim.VARIABLE), "incompatible"),
+    ],
+)
+def test_invalid_scaler_dimensions_include_name(dimension: str | tuple[str, ...], message: str) -> None:
     loss = DTCWT2DLoss([8, 10], J=2)
     with pytest.raises(ValueError, match=rf"Scaler 'invalid'.*{message}"):
         loss.add_scaler(dimension, torch.ones(2), name="invalid")
@@ -422,7 +456,7 @@ def test_variable_selection_precedes_projection(
 ) -> None:
     graph, config = _projection_graph(_projection_matrix())
     pred, target = _data((1, 13), batch=2, time=2, ensemble=2, variables=4)
-    target = target[:, :, :1].squeeze(2)
+    target = target[:, :, :1]
     if nan_handling is not None:
         target[..., 3, 0] = float("nan")
     pred.requires_grad_()
@@ -435,17 +469,17 @@ def test_variable_selection_precedes_projection(
         transform_field_chunk_size=3,
     )
     weights = torch.arange(1, 17).reshape(2, 2, 4).float()
-    loss.add_scaler((0, 1, 4), weights, name="batch_time_variable")
-    loss.add_scaler(4, torch.tensor([0.5]), name="shared")
+    loss.add_scaler((TensorDim.BATCH_SIZE, TensorDim.TIME, TensorDim.VARIABLE), weights, name="batch_time_variable")
+    loss.add_scaler(TensorDim.VARIABLE, torch.tensor([0.5]), name="shared")
     selected_variables = torch.tensor([3, 0, 3])
-    expected = loss(pred, target, squash=False)[selected_variables].mean()
+    expected = _score(loss, pred, target, squash=False)[selected_variables].mean()
     projected_fields = []
 
     def record_projection(_module: torch.nn.Module, inputs: tuple[torch.Tensor, ...]) -> None:
         projected_fields.append(inputs[0].shape[0])
 
     with loss.projector.register_forward_pre_hook(record_projection):
-        actual = loss(pred, target, scaler_indices=(..., selected_variables))
+        actual = _score(loss, pred, target, scaler_indices=(..., selected_variables))
 
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual, pred)[0], torch.autograd.grad(expected, pred)[0])
@@ -473,8 +507,8 @@ def test_projection_uses_the_selected_subgrid_source_nodes() -> None:
     subgrid_loss = DTCWT2DLoss(**options, subgrid=(2, 15))
     reference_loss = DTCWT2DLoss(**options)
 
-    actual = subgrid_loss(pred, target, squash=False)
-    expected = reference_loss(pred[:, :, :, 2:15], target[:, :, :, 2:15], squash=False)
+    actual = _score(subgrid_loss, pred, target, squash=False)
+    expected = _score(reference_loss, pred[:, :, :, 2:15], target[:, :, :, 2:15], squash=False)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(
         torch.autograd.grad(actual.sum(), pred, retain_graph=True)[0],
@@ -482,7 +516,7 @@ def test_projection_uses_the_selected_subgrid_source_nodes() -> None:
     )
 
     with pytest.raises(ValueError, match="selected input grid size"):
-        DTCWT2DLoss(**options, subgrid=(2, 14))(pred, target, squash=False)
+        _score(DTCWT2DLoss(**options, subgrid=(2, 14)), pred, target, squash=False)
 
 
 @pytest.mark.parametrize("nan_handling", ["strict", "pooled"])
@@ -501,7 +535,7 @@ def test_projection_nan_handling_propagates_source_validity(nan_handling: str) -
         transform_field_chunk_size=2,
     )
 
-    score = loss(pred, target, squash=False)
+    score = _score(loss, pred, target, squash=False)
     assert torch.isfinite(score).all()
     pred_gradient = torch.autograd.grad(score.sum(), pred)[0]
     assert torch.isfinite(pred_gradient).all()
@@ -523,8 +557,9 @@ def test_projection_identity_and_permutation_preserve_target_order(permuted: boo
     )
     pred, target = _data((6, 8))
     pred.requires_grad_()
-    actual = loss(pred, target)
-    expected = DTCWT2DLoss([6, 8], J=2)(
+    actual = _score(loss, pred, target)
+    expected = _score(
+        DTCWT2DLoss([6, 8], J=2),
         pred.flip(3) if permuted else pred,
         target.flip(3) if permuted else target,
     )
@@ -558,7 +593,7 @@ def test_projection_knn_target_builder_schema_and_factory() -> None:
         data_node_name="source",
     )
     pred, target = _data((1, 4), variables=1)
-    assert torch.isfinite(loss(pred, target))
+    assert torch.isfinite(_score(loss, pred, target))
 
 
 def test_projection_gathering_and_projection_stay_chunk_local(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -596,7 +631,7 @@ def test_projection_gathering_and_projection_stay_chunk_local(monkeypatch: pytes
     monkeypatch.setattr(loss.projector, "forward", checked_project)
     monkeypatch.setattr(loss, "_flat_fields", checked_gather)
     monkeypatch.setattr(torch.Tensor, "to_dense", no_dense)
-    assert torch.isfinite(loss(pred, target))
+    assert torch.isfinite(_score(loss, pred, target))
     assert chunks == [5, 5] * 4 + [4, 4]
 
 
@@ -696,7 +731,7 @@ def _distributed_projection_worker(
             graph_data=graph,
             transform_field_chunk_size=1,
         )
-        loss.add_scaler(4, torch.arange(1, variables + 1).float(), name="variable")
+        loss.add_scaler(TensorDim.VARIABLE, torch.arange(1, variables + 1).float(), name="variable")
         pred, target = _data((1, 13), variables=variables, ensemble=2)
         sizes = [5, 8]
         start = sum(sizes[:rank])
@@ -712,12 +747,12 @@ def _distributed_projection_worker(
             "scaler_indices": None if selected_variables is None else (..., selected_variables),
         }
         if nonfinite:
-            actual = loss(local_pred, local_target, **kwargs)
+            actual = _score(loss, local_pred, local_target, **kwargs)
             assert not torch.isfinite(actual).all()
             torch.distributed.barrier()
         else:
             full_pred = pred.clone().requires_grad_()
-            full_scores = loss(full_pred, target, squash=False)
+            full_scores = _score(loss, full_pred, target, squash=False)
             expected = (
                 full_scores.mean() if selected_variables is None else full_scores[list(selected_variables)].mean()
             )
@@ -728,7 +763,7 @@ def _distributed_projection_worker(
                 transformed_fields.append(inputs[0].shape[0])
 
             with loss.wavelet_transform.register_forward_pre_hook(record_transform):
-                actual = loss(local_pred, local_target, **kwargs)
+                actual = _score(loss, local_pred, local_target, **kwargs)
 
             field_count = torch.tensor(sum(transformed_fields))
             torch.distributed.all_reduce(field_count)

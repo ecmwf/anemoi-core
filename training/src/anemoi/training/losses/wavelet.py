@@ -21,6 +21,9 @@ from torch.distributed.distributed_c10d import ProcessGroup
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
+from anemoi.models.data import TensorLayout
+from anemoi.models.data.sources import Source
+from anemoi.models.data.utils import apply_pairwise
 from anemoi.models.distributed.graph import all_to_all_transpose
 from anemoi.models.distributed.graph import gather_tensor
 from anemoi.models.distributed.shapes import get_shard_sizes
@@ -30,9 +33,15 @@ from anemoi.models.layers.wavelet_transforms import DTCWT2D
 from anemoi.models.layers.wavelet_transforms import WaveletPyramid
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.base import Squash_mode
+from anemoi.training.losses.scaler_tensor import reshape_scaler
 from anemoi.training.schemas.training import WaveletProjectionConfigSchema
 from anemoi.training.utils.compile import subset_tensor
 from anemoi.training.utils.enums import TensorDim
+
+# This is the usual gridded layout; the constant is a guard against other shapes. The field 
+# gathering, rearranging and shard transposes below index axes by position, so inputs must arrive 
+# as [batch, time, ensemble, grid, variables]; other layouts are rejected rather than mis-indexed
+DTCWT_LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
 
 
 class WaveletCoefficientValidity(NamedTuple):
@@ -220,7 +229,7 @@ class DTCWT2DLoss(BaseLoss):
 
     @staticmethod
     def _validate_scaler_dimensions(
-        dimension: int | tuple[int, ...],
+        dimension: str | tuple[str, ...],
         scaler: torch.Tensor,
         *,
         name: str | None = None,
@@ -232,13 +241,11 @@ class DTCWT2DLoss(BaseLoss):
         scalers can be applied meaningfully.
         """
         scaler_label = f"Scaler {name!r}" if name is not None else "Scaler"
-        scaler_dimensions = (
-            tuple(range(dimension, dimension + scaler.ndim)) if isinstance(dimension, int) else dimension
-        )
-        if any(dim < -5 or dim >= 5 for dim in scaler_dimensions):
-            msg = f"{scaler_label} dimensions must index the five-dimensional input layout"
+        scaler_dimensions = (dimension,) if isinstance(dimension, int | str) else tuple(dimension)
+        valid_dimensions = {dim.value for dim in TensorDim}
+        if any(dim not in valid_dimensions for dim in scaler_dimensions):
+            msg = f"{scaler_label} dimensions must be TensorDim names; got {scaler_dimensions}"
             raise ValueError(msg)
-        scaler_dimensions = tuple(dim % 5 for dim in scaler_dimensions)
         if TensorDim.GRID in scaler_dimensions:
             removal_hint = (
                 f"Remove {name!r} from this loss's configured scalers list."
@@ -253,7 +260,7 @@ class DTCWT2DLoss(BaseLoss):
 
     def add_scaler(
         self,
-        dimension: int | tuple[int, ...],
+        dimension: str | tuple[str, ...],
         scaler: torch.Tensor,
         *,
         name: str | None = None,
@@ -297,20 +304,20 @@ class DTCWT2DLoss(BaseLoss):
         if group is None:
             msg = "Sharded wavelet inputs require a process group"
             raise ValueError(msg)
-        variable_shard_sizes = get_shard_sizes(pred, TensorDim.VARIABLE, group)
+        variable_shard_sizes = get_shard_sizes(pred, DTCWT_LAYOUT.variables, group)
         pred = all_to_all_transpose(
             pred,
-            TensorDim.VARIABLE,
+            DTCWT_LAYOUT.variables,
             variable_shard_sizes,
-            TensorDim.GRID,
+            DTCWT_LAYOUT.grid,
             grid_shard_sizes,
             group,
         )
         target = all_to_all_transpose(
             target,
-            TensorDim.VARIABLE,
+            DTCWT_LAYOUT.variables,
             variable_shard_sizes,
-            TensorDim.GRID,
+            DTCWT_LAYOUT.grid,
             grid_shard_sizes,
             group,
         )
@@ -321,6 +328,7 @@ class DTCWT2DLoss(BaseLoss):
         scores: torch.Tensor,
         without_scalers: list[str] | list[int] | None,
         *,
+        layout: TensorLayout = DTCWT_LAYOUT,
         input_shape: torch.Size | None = None,
         subset_index: torch.Tensor | None = None,
         subset_dim: int | None = None,
@@ -328,10 +336,10 @@ class DTCWT2DLoss(BaseLoss):
         """Apply non-spatial scalers to the collapsed wavelet scores.
 
         ``BaseLoss.scale`` requires a GRID scaler, but wavelet scores have
-        already collapsed that dimension. Use ``ScaleTensor`` directly on the
-        retained batch/time/ensemble/variable axes, after gathering variable
-        shards so variable scalers remain globally aligned. Validate scalers
-        against the original input shape, then select matching weights.
+        already collapsed that dimension. Align each scaler to the retained
+        batch/time/ensemble/variable axes, after gathering variable shards so
+        variable scalers remain globally aligned. Validate scalers against the
+        original input shape, then select the weights matching ``subset_index``.
         """
         scaler_specs = self.scaler.tensors
         for name, (scaler_dimensions, scaler) in scaler_specs.items():
@@ -339,28 +347,19 @@ class DTCWT2DLoss(BaseLoss):
         if not scaler_specs:
             return scores
 
-        scalers = self.scaler.resolve(scores.ndim)
+        scalers = self.scaler
         if without_scalers:
             scalers = scalers.without(without_scalers)
-        scalers = scalers.to(device=scores.device, dtype=scores.dtype)
         scaler_shape = scores.shape if input_shape is None else input_shape
         for name, (scaler_dimensions, scaler) in scalers.tensors.items():
-            scaler_dimensions = tuple(int(dim) % scores.ndim for dim in scaler_dimensions)
-            if len(scaler_dimensions) != scaler.ndim or len(set(scaler_dimensions)) != len(scaler_dimensions):
-                msg = f"Scaler {name!r} has incompatible dimensions {scaler_dimensions} and shape {scaler.shape}"
-                raise ValueError(msg)
-            if any(
-                scaler_size not in (1, scaler_shape[dimension])
-                for dimension, scaler_size in zip(scaler_dimensions, scaler.shape, strict=True)
-            ):
+            aligned = reshape_scaler(scaler_dimensions, scaler.to(device=scores.device, dtype=scores.dtype), layout)
+            if any(size not in (1, scaler_shape[axis]) for axis, size in enumerate(aligned.shape)):
                 msg = f"Scaler {name!r} does not broadcast to the wavelet score dimensions"
                 raise ValueError(msg)
-            if subset_index is not None and subset_dim is not None and subset_dim % scores.ndim in scaler_dimensions:
-                scaler_axis = scaler_dimensions.index(subset_dim % scores.ndim)
-                if scaler.shape[scaler_axis] != 1:
-                    scaler = torch.index_select(scaler, scaler_axis, subset_index)
-                    scalers.update_scaler(name, scaler, override=True)
-        return scalers.scale_iteratively(scores)
+            if subset_index is not None and subset_dim is not None and aligned.shape[subset_dim % scores.ndim] != 1:
+                aligned = torch.index_select(aligned, subset_dim % scores.ndim, subset_index)
+            scores = scores * aligned
+        return scores
 
     def _band_score(
         self,
@@ -609,10 +608,37 @@ class DTCWT2DLoss(BaseLoss):
 
     def forward(
         self,
-        pred: torch.Tensor,
-        target: torch.Tensor,
+        pred: Source,
+        target: Source,
         squash: bool = True,
         *,
+        scaler_indices: tuple[int, ...] | None = None,
+        without_scalers: list[str] | list[int] | None = None,
+        grid_shard_slice: slice | None = None,
+        group: ProcessGroup | None = None,
+        squash_mode: Squash_mode = "avg",
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        """Dispatch to the tensor-level ``_forward_impl`` via the source view's layout."""
+        return apply_pairwise(
+            pred,
+            target,
+            self._forward_impl,
+            squash=squash,
+            scaler_indices=scaler_indices,
+            without_scalers=without_scalers,
+            grid_shard_slice=grid_shard_slice,
+            group=group,
+            squash_mode=squash_mode,
+            **kwargs,
+        )
+
+    def _forward_impl(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        layout: TensorLayout,
+        squash: bool = True,
         scaler_indices: tuple[int, ...] | None = None,
         without_scalers: list[str] | list[int] | None = None,
         grid_shard_slice: slice | None = None,
@@ -620,6 +646,7 @@ class DTCWT2DLoss(BaseLoss):
         grid_dim: int | None = None,
         group: ProcessGroup | None = None,
         squash_mode: Squash_mode = "avg",
+        **_kwargs: Any,
     ) -> torch.Tensor:
         """Compute the wavelet score with optional projection, scalers and final reduction.
 
@@ -627,15 +654,16 @@ class DTCWT2DLoss(BaseLoss):
         Gathers variable scores before applying aligned non-spatial scalers and
         the BaseLoss reduction.
         """
-        if grid_dim not in (None, 3, -2):
+        if layout != DTCWT_LAYOUT:
+            msg = f"DTCWT2DLoss requires the [batch, time, ensemble, grid, variables] layout; got {layout!r}"
+            raise ValueError(msg)
+        if grid_dim not in (None, DTCWT_LAYOUT.grid, -2):
             msg = "DTCWT2DLoss requires grid_dim=3 for [B,T,E,G,V] inputs"
             raise ValueError(msg)
         if scaler_indices is not None and not isinstance(scaler_indices, tuple):
             msg = "scaler_indices must be a tuple"
             raise TypeError(msg)
         input_shape = pred.shape
-        if target.ndim == 4:
-            target = target.unsqueeze(2)
         target = target.detach().expand_as(pred)
         pred, subset_index, subset_dim = subset_tensor(pred, scaler_indices)
         target, _, _ = subset_tensor(target, scaler_indices)
@@ -674,12 +702,13 @@ class DTCWT2DLoss(BaseLoss):
                 projection_matrix,
             )
         if variable_shard_sizes is not None:
-            result = gather_tensor(result, 4, variable_shard_sizes, group)
+            result = gather_tensor(result, DTCWT_LAYOUT.variables, variable_shard_sizes, group)
         result = self._scale_scores(
             result,
             without_scalers,
+            layout=layout,
             input_shape=input_shape,
             subset_index=subset_index,
             subset_dim=subset_dim,
         )
-        return self.reduce(result, squash=squash, squash_mode=squash_mode)
+        return self.reduce(result, layout=layout, squash=squash, squash_mode=squash_mode)
