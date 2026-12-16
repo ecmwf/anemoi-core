@@ -171,13 +171,13 @@ training:
   max_epochs: null
   max_steps: 4 # reduced for CI/CD test.
   optimization:
-    lr: 0.0001
+    learning_rate: 0.0001
+    learning_rate_minimum: 3.0e-8
     optimizer:
       _target_: torch.optim.AdamW # or anemoi.training.optimizers.AdEMAMix.AdEMAMix
       betas: [0.9, 0.95]
     lr_scheduler:
       _target_: timm.scheduler.CosineLRScheduler
-      lr_min: 3.0e-8
       t_initial: ${training.max_steps}
       warmup_t: 1 # reduced for CI/CD test.
       t_in_epochs: false
