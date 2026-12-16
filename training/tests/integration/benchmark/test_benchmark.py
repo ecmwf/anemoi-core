@@ -16,12 +16,12 @@ import psutil
 import pytest
 from hydra.utils import instantiate
 from omegaconf import DictConfig
-from torch.cuda import empty_cache
-from torch.cuda import reset_peak_memory_stats
+from torch.cuda import empty_cache, reset_peak_memory_stats
 
-from anemoi.training.diagnostics.benchmark_server import benchmark
-from anemoi.training.diagnostics.benchmark_server import get_benchmark_store
-from anemoi.training.diagnostics.benchmark_server import track_dataloader_benchmark_results
+from anemoi.training.diagnostics.benchmark_server import (
+    benchmark,
+    track_dataloader_benchmark_results,
+)
 from anemoi.training.train.profiler import AnemoiProfiler
 from anemoi.training.utils import seeding
 from anemoi.training.utils.seeding import choose_base_seed
@@ -41,10 +41,12 @@ def get_tree_rss_mib() -> float:
 
 
 @pytest.mark.multigpu
+@pytest.mark.mlflow
 @pytest.mark.slow
 def test_benchmark_training_dataloader(
     benchmark_config: tuple[DictConfig, str],  # cfg, benchmarkTestCase,
     monkeypatch: pytest.MonkeyPatch,
+    pytestconfig: pytest.Config,
 ) -> None:
     """Runs a benchmark for dataloader performance, testing MultiDataset batch sampling speed."""
     from anemoi.training.data.datamodule import AnemoiDatasetsDataModule
@@ -84,7 +86,8 @@ def test_benchmark_training_dataloader(
         # Log first batch structure
         if batch_idx == 0:
             LOGGER.info("First batch structure:")
-            for dataset_name, data in batch.items():
+            for dataset_name, source in batch.items():
+                data = source.values
                 size_mb = data.nelement() * data.element_size() / (1024 * 1024)
                 LOGGER.info(
                     "  Dataset '%s': shape %s, dtype %s, size %.2f MB",
@@ -112,15 +115,25 @@ def test_benchmark_training_dataloader(
     LOGGER.info("  Process tree RSS before: %.2f MiB", rss_before)
     LOGGER.info("  Process tree RSS after:  %.2f MiB", rss_after)
     LOGGER.info("  Process tree RSS delta:  %.2f MiB", rss_after - rss_before)
-    track_dataloader_benchmark_results(test_case, batches_per_second)
+    mlflow_cfg = cfg.diagnostics.log.mlflow
+    track_dataloader_benchmark_results(
+        test_case,
+        batches_per_second,
+        tracking_uri=mlflow_cfg.tracking_uri,
+        authentication=mlflow_cfg.authentication,
+        experiment_name=mlflow_cfg.experiment_name,
+        update_reference=pytestconfig.getoption("update_reference"),
+    )
 
 
 @pytest.mark.multigpu
+@pytest.mark.mlflow
 @pytest.mark.slow
 def test_benchmark_training_cycle(
     benchmark_config: tuple[DictConfig, str],  # cfg, benchmarkTestCase, task
+    pytestconfig: pytest.Config,
 ) -> None:
-    """Runs a benchmark and then compares them against the values stored on a server."""
+    """Runs a benchmark and then compares the results against a reference run in MLflow."""
     cfg, test_case = benchmark_config
     LOGGER.info("Benchmarking the configuration: %s", test_case)
 
@@ -130,11 +143,9 @@ def test_benchmark_training_cycle(
     reset_peak_memory_stats()
     empty_cache()
     gc.collect()
-    # Run model with profiler
-    AnemoiProfiler(cfg).profile()
+    # Run model with profiler. The run, its profiler reports and the memory snapshot
+    # are logged to MLflow.
+    profiler = AnemoiProfiler(cfg)
+    profiler.profile()
 
-    # determine store from benchmark config (per-kind, so benchmark artefacts
-    # land under the 'benchmarks' subdirectory on the server)
-    store = get_benchmark_store("benchmarks")
-
-    benchmark(cfg, test_case, store)
+    benchmark(cfg, test_case, run_id=profiler.run_id, update_reference=pytestconfig.getoption("update_reference"))

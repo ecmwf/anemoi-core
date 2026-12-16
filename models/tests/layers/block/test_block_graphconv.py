@@ -8,18 +8,17 @@
 # nor does it submit to any jurisdiction.
 
 
-from hypothesis import given
-from hypothesis import settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from anemoi.models.layers.block import MLP
-from anemoi.models.layers.block import GraphConvMapperBlock
-from anemoi.models.layers.block import GraphConvProcessorBlock
+from anemoi.models.layers.block import MLP, GraphConvMapperBlock, GraphConvProcessorBlock
 from anemoi.models.layers.conv import GraphConv
 from anemoi.models.layers.utils import load_layer_kernels
 
 
 class TestGraphConvProcessorBlock:
+    """Tests for the GraphConvProcessorBlock."""
+
     @given(
         in_channels=st.integers(min_value=1, max_value=100),
         out_channels=st.integers(min_value=1, max_value=100),
@@ -60,6 +59,8 @@ class TestGraphConvProcessorBlock:
 
 
 class TestGraphConvMapperBlock:
+    """Tests for the GraphConvMapperBlock."""
+
     @given(
         in_channels=st.integers(min_value=1, max_value=100),
         out_channels=st.integers(min_value=1, max_value=100),

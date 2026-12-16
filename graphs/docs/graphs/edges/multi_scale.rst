@@ -62,9 +62,9 @@ included in the edge computation:
  HEALPix Multi-scale connections
 *********************************
 
-A similar edge builder is available for the HEALPix grid when using the
-``HEALPixNodes`` builder.
+A similar edge connection builder is available for the HEALPix grid
+when using the ``HEALPixNodes`` builder.
 
-This edge builder, ``HEALPixMultiScaleEdges``, uses the same parameters
-as the multi-scale edge builder, except for ``x_hops``, which is
+This edge connection builder, ``HEALPixMultiScaleEdges``, uses the same
+parameters as ``MultiScaleEdges``, except for ``x_hops``, which is
 currently always set to 1, and cannot be changed.

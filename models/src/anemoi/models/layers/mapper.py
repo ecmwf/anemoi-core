@@ -10,36 +10,37 @@
 
 import logging
 import os
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from typing import Optional
 
 import torch
-from torch import Tensor
-from torch import nn
+from torch import Tensor, nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import offload_wrapper
 from torch.distributed.distributed_c10d import ProcessGroup
-from torch_geometric.typing import Adj
-from torch_geometric.typing import PairTensor
+from torch_geometric.typing import Adj, PairTensor
 
-from anemoi.models.distributed.graph import ensure_sharded
-from anemoi.models.distributed.graph import gather_tensor
-from anemoi.models.distributed.khop_edges import GraphPartition
-from anemoi.models.distributed.khop_edges import build_graph_partition
-from anemoi.models.distributed.khop_edges import build_graph_partition_from_shard_info
-from anemoi.models.distributed.khop_edges import ensure_edges_are_dst_sorted
-from anemoi.models.distributed.khop_edges import shard_edges_1hop
-from anemoi.models.distributed.khop_edges import shard_graph_to_local
+from anemoi.models.distributed.graph import ensure_sharded, gather_tensor
+from anemoi.models.distributed.khop_edges import (
+    GraphPartition,
+    build_graph_partition,
+    build_graph_partition_from_shard_info,
+    ensure_edges_are_dst_sorted,
+    shard_edges_1hop,
+    shard_graph_to_local,
+)
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
-from anemoi.models.layers.block import GraphConvMapperBlock
-from anemoi.models.layers.block import GraphTransformerMapperBlock
-from anemoi.models.layers.block import TransformerMapperBlock
-from anemoi.models.layers.mlp import MLP
-from anemoi.models.layers.mlp import MLPImplementation
-from anemoi.models.layers.utils import compute_mlp_hidden_dim
-from anemoi.models.layers.utils import load_layer_kernels
-from anemoi.models.layers.utils import maybe_checkpoint
-from anemoi.models.layers.utils import refuse_dropout_when_sharded
+from anemoi.models.layers.block import GraphConvMapperBlock, GraphTransformerMapperBlock, TransformerMapperBlock
+from anemoi.models.layers.mlp import MLP, MLPImplementation
+from anemoi.models.layers.neighbourhood_attention import LayerSplit, NeighbourhoodBand, build_grid_neighbourhood
+from anemoi.models.layers.spherical_rotary import build_spherical_rotary
+from anemoi.models.layers.utils import (
+    compute_mlp_hidden_dim,
+    load_layer_kernels,
+    maybe_checkpoint,
+    refuse_dropout_when_sharded,
+    run_in_precision,
+)
+from anemoi.models.schemas.decoder import ComputePrecision
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -55,6 +56,11 @@ class BaseMapper(nn.Module, ABC):
     Subclasses must implement pre_process() and post_process() methods
     specialized for their mapper type.
     """
+
+    # Whether ``forward`` returns the updated source-node latent (width ``num_channels``) rather
+    # than passing the source input through. It sets the width of the ``encoded_data`` decoder
+    # target feature.
+    returns_src_latent: bool = False
 
     def __init__(
         self,
@@ -131,6 +137,9 @@ class BaseMapper(nn.Module, ABC):
             is expected to already have the right edges for its local destination nodes.
         **kwargs : dict
             Additional keyword arguments passed to the mapper implementation.
+            When supported, ``cond=(cond_src, cond_dst)`` must have the same node
+            ordering and sharding as ``x``. The mapper transforms conditioning
+            alongside its corresponding node features.
 
         Returns
         -------
@@ -360,7 +369,7 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
         )
 
         out_channels = self.out_channels_dst if self.out_channels_dst is not None else self.hidden_dim
-        out_type = torch.get_autocast_gpu_dtype() if torch.is_autocast_enabled() else x_dst.dtype
+        out_type = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else x_dst.dtype
         out_dst = torch.empty((*x_dst.shape[:-1], out_channels), device=x_dst.device, dtype=out_type)
 
         for chunk_id in range(chunk_partition.num_parts):
@@ -396,6 +405,7 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
         model_comm_group: Optional[ProcessGroup] = None,
         keep_x_dst_sharded: bool = False,
         edges_are_dst_sorted: bool = True,
+        cond: Optional[tuple[Tensor, Tensor]] = None,
         **kwargs,
     ) -> PairTensor:
         x_src, x_dst = x
@@ -413,6 +423,10 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
         x_src, shard_sizes_src = ensure_sharded(x_src, 0, shard_sizes_src, model_comm_group)
         x_dst, shard_sizes_dst = ensure_sharded(x_dst, 0, shard_sizes_dst, model_comm_group)
         edge_attr, shard_sizes_edges = ensure_sharded(edge_attr, 0, shard_sizes_edges, model_comm_group)
+        if cond is not None:
+            cond_src, _ = ensure_sharded(cond[0], 0, shard_info.src_nodes, model_comm_group)
+            cond_dst, _ = ensure_sharded(cond[1], 0, shard_info.dst_nodes, model_comm_group)
+            cond = (cond_src, cond_dst)
         size = (sum(shard_sizes_src), sum(shard_sizes_dst))
 
         # update ShardInfo
@@ -433,6 +447,7 @@ class GraphTransformerBaseMapper(BaseMapper, ABC):
             size=size,
             model_comm_group=model_comm_group,
             edges_are_dst_sorted=edges_are_dst_sorted,
+            cond=cond,
             **kwargs,
         )
 
@@ -602,6 +617,8 @@ class GraphTransformerForwardMapper(GraphTransformerBaseMapper):
 class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
     """Graph Transformer Mapper from hidden -> data."""
 
+    data_extractor_precision: ComputePrecision = "autocast"
+
     def __init__(
         self,
         *,
@@ -617,6 +634,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         qk_norm: bool = False,
         mlp_implementation: MLPImplementation = "mlp",
         initialise_data_extractor_zero: bool = False,
+        data_extractor_precision: ComputePrecision = "autocast",
         cpu_offload: bool = False,
         layer_kernels: DotDict = None,
         shard_strategy: str = "edges",
@@ -655,6 +673,9 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
             Implementation of feed-forward blocks in mapper layers.
         initialise_data_extractor_zero : bool, default False:
             Whether to initialise the data extractor to zero
+        data_extractor_precision : ComputePrecision, default "autocast"
+            Precision the data extractor runs in. "autocast" follows the surrounding
+            autocast; a dtype name runs it in that dtype with autocast switched off.
         cpu_offload : bool, optional
             Whether to offload processing to CPU, by default False
         layer_kernels : DotDict, optional
@@ -698,6 +719,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         self.node_data_extractor = nn.Sequential(
             nn.LayerNorm(self.hidden_dim), nn.Linear(self.hidden_dim, self.out_channels_dst)
         )
+        self.data_extractor_precision = data_extractor_precision
         if initialise_data_extractor_zero:
             for module in self.node_data_extractor.modules():
                 if isinstance(module, nn.Linear):
@@ -712,7 +734,7 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
         return x_src, x_dst
 
     def post_process(self, x_dst):
-        return self.node_data_extractor(x_dst)
+        return run_in_precision(self.node_data_extractor, x_dst, self.data_extractor_precision)
 
 
 class GNNBaseMapper(BaseMapper, ABC):
@@ -875,6 +897,8 @@ class GNNBaseMapper(BaseMapper, ABC):
 class GNNForwardMapper(GNNBaseMapper):
     """Graph Neural Network Mapper data -> hidden."""
 
+    returns_src_latent = True
+
     def __init__(
         self,
         *,
@@ -980,6 +1004,8 @@ class GNNForwardMapper(GNNBaseMapper):
 class GNNBackwardMapper(GNNBaseMapper):
     """Graph Neural Network Mapper from hidden -> data."""
 
+    data_extractor_precision: ComputePrecision = "autocast"
+
     def __init__(
         self,
         *,
@@ -992,6 +1018,7 @@ class GNNBackwardMapper(GNNBaseMapper):
         edge_dim: int,
         mlp_hidden_ratio: float = 1.0,
         mlp_implementation: MLPImplementation = "mlp",
+        data_extractor_precision: ComputePrecision = "autocast",
         cpu_offload: bool = False,
         layer_kernels: DotDict,
         **kwargs,
@@ -1018,6 +1045,9 @@ class GNNBackwardMapper(GNNBaseMapper):
             Ratio of MLP hidden dimension to hidden_dim. Default 1.0 preserves existing behaviour.
         mlp_implementation: MLPImplementation
             Implementation of feed-forward blocks in mapper layers.
+        data_extractor_precision : ComputePrecision, default "autocast"
+            Precision the data extractor runs in. "autocast" follows the surrounding
+            autocast; a dtype name runs it in that dtype with autocast switched off.
         cpu_offload : bool
             Whether to offload processing to CPU, by default False
         layer_kernels : DotDict
@@ -1064,13 +1094,27 @@ class GNNBackwardMapper(GNNBaseMapper):
             final_activation=False,
             mlp_implementation=mlp_implementation,
         )
+        self.data_extractor_precision = data_extractor_precision
+
+        self.emb_nodes_dst = None
+        if in_channels_dst != num_channels:
+            self.emb_nodes_dst = MLP(
+                in_features=in_channels_dst,
+                hidden_dim=mlp_hidden_dim,
+                out_features=num_channels,
+                layer_kernels=self.layer_factory,
+                n_extra_layers=mlp_extra_layers + 1,
+                mlp_implementation=mlp_implementation,
+            )
 
     def pre_process(self, x):
         x_src, x_dst = x
+        if self.emb_nodes_dst is not None:
+            x_dst = self.emb_nodes_dst(x_dst)
         return x_src, x_dst
 
     def post_process(self, x_dst):
-        return self.node_data_extractor(x_dst)
+        return run_in_precision(self.node_data_extractor, x_dst, self.data_extractor_precision)
 
     def forward(
         self,
@@ -1226,6 +1270,8 @@ class PointWiseForwardMapper(PointWiseMapper):
 class PointWiseBackwardMapper(PointWiseMapper):
     """PointWise Mapper from hidden -> data."""
 
+    data_extractor_precision: ComputePrecision = "autocast"
+
     def __init__(
         self,
         *,
@@ -1234,6 +1280,7 @@ class PointWiseBackwardMapper(PointWiseMapper):
         num_channels: int,
         out_channels_dst: int,
         initialise_data_extractor_zero: bool = False,
+        data_extractor_precision: ComputePrecision = "autocast",
         cpu_offload: bool = False,
         gradient_checkpointing: bool = True,
         layer_kernels: dict | None = None,
@@ -1255,6 +1302,7 @@ class PointWiseBackwardMapper(PointWiseMapper):
             LayerNorm(normalized_shape=self.hidden_dim),
             Linear(self.hidden_dim, self.out_channels_dst),
         )
+        self.data_extractor_precision = data_extractor_precision
         if initialise_data_extractor_zero:
             for module in self.node_data_extractor.modules():
                 if isinstance(module, nn.Linear):
@@ -1267,7 +1315,7 @@ class PointWiseBackwardMapper(PointWiseMapper):
         return x_src
 
     def post_process(self, x_dst):
-        return self.node_data_extractor(x_dst)
+        return run_in_precision(self.node_data_extractor, x_dst, self.data_extractor_precision)
 
 
 class TransformerBaseMapper(BaseMapper, ABC):
@@ -1289,11 +1337,12 @@ class TransformerBaseMapper(BaseMapper, ABC):
         qk_norm: bool = False,
         mlp_implementation: MLPImplementation = "mlp",
         attention_implementation: str = "scaled_dot_product_attention",
-        softcap: Optional[float] = None,
-        use_alibi_slopes: bool = False,
-        use_rotary_embeddings: bool = False,
         cpu_offload: bool = False,
         layer_kernels: DotDict,
+        neighbourhood: Optional[dict] = None,
+        rotary_embeddings: Optional[dict] = None,
+        src_node_coords: Optional[Tensor] = None,
+        dst_node_coords: Optional[Tensor] = None,
         **kwargs,
     ) -> None:
         """Initialize TransformerBaseMapper.
@@ -1324,10 +1373,6 @@ class TransformerBaseMapper(BaseMapper, ABC):
         attention_implementation: str
             A predefined string which selects which underlying attention
             implementation, by default "scaled_dot_product_attention"
-        softcap : float, optional
-            Anything > 0 activates softcapping flash attention, by default 0
-        use_alibi_slopes : bool
-            Use aLiBI option, only used for flash attention, by default False
         window_size: int, optional
             1/2 size of shifted window for attention computation, by default None
         cpu_offload : bool
@@ -1335,6 +1380,15 @@ class TransformerBaseMapper(BaseMapper, ABC):
         layer_kernels : DotDict
             A dict of layer implementations e.g. layer_kernels.Linear = "torch.nn.Linear"
             Defined in config/models/<model>.yaml
+        neighbourhood : dict, optional
+            Settings of attention_implementation "neighbourhood"; see
+            :func:`anemoi.models.layers.neighbourhood_attention.build_grid_neighbourhood`
+        rotary_embeddings : dict, optional
+            Rotary position embeddings; see :func:`anemoi.models.layers.spherical_rotary.build_spherical_rotary`
+        src_node_coords : Tensor, optional
+            Latitude and longitude of the source nodes in radians
+        dst_node_coords : Tensor, optional
+            Latitude and longitude of the destination nodes in radians
         """
         super().__init__(
             in_channels_src=in_channels_src,
@@ -1347,6 +1401,9 @@ class TransformerBaseMapper(BaseMapper, ABC):
             **kwargs,
         )
 
+        grid_neighbourhood = build_grid_neighbourhood(
+            attention_implementation, neighbourhood, src_node_coords, query_coords=dst_node_coords
+        )
         self.proc = TransformerMapperBlock(
             num_channels=num_channels,
             hidden_dim=compute_mlp_hidden_dim(num_channels, mlp_hidden_ratio),
@@ -1358,9 +1415,15 @@ class TransformerBaseMapper(BaseMapper, ABC):
             qk_norm=qk_norm,
             mlp_implementation=mlp_implementation,
             attention_implementation=attention_implementation,
-            softcap=softcap,
-            use_alibi_slopes=use_alibi_slopes,
-            use_rotary_embeddings=use_rotary_embeddings,
+            neighbourhood=grid_neighbourhood,
+            rotary=build_spherical_rotary(
+                rotary_embeddings, (attn_channels or num_channels) // num_heads, dst_node_coords, src_node_coords
+            ),
+        )
+
+        # How neighbourhood attention splits the work into bands, or None (see forward_in_bands).
+        self.split: Optional[LayerSplit] = (
+            None if grid_neighbourhood is None else grid_neighbourhood.layer_split(cpu_offload)
         )
 
         self.offload_layers(cpu_offload)
@@ -1382,6 +1445,10 @@ class TransformerBaseMapper(BaseMapper, ABC):
         # Ensure src and dst are sharded
         x_src, shard_sizes_src = ensure_sharded(x_src, 0, shard_sizes_src, model_comm_group)
         x_dst, shard_sizes_dst = ensure_sharded(x_dst, 0, shard_sizes_dst, model_comm_group)
+        if cond is not None:
+            cond_src, _ = ensure_sharded(cond[0], 0, shard_info.src_nodes, model_comm_group)
+            cond_dst, _ = ensure_sharded(cond[1], 0, shard_info.dst_nodes, model_comm_group)
+            cond = (cond_src, cond_dst)
 
         shard_info = BipartiteGraphShardInfo(
             src_nodes=shard_sizes_src,
@@ -1419,6 +1486,11 @@ class TransformerBaseMapper(BaseMapper, ABC):
         **kwargs,
     ) -> PairTensor:
         refuse_dropout_when_sharded(self, model_comm_group)
+        sharded = model_comm_group is not None and model_comm_group.size() > 1
+        if self.split is not None and self.split.used(sharded):
+            return self.forward_in_bands(
+                x, batch_size, shard_info, model_comm_group, keep_x_dst_sharded, cond=kwargs.get("cond")
+            )
         return maybe_checkpoint(
             self.mapper_forward,
             self.gradient_checkpointing,
@@ -1429,6 +1501,76 @@ class TransformerBaseMapper(BaseMapper, ABC):
             keep_x_dst_sharded=keep_x_dst_sharded,
             **kwargs,
         )
+
+    def forward_in_bands(
+        self,
+        x: PairTensor,
+        batch_size: int,
+        shard_info: BipartiteGraphShardInfo,
+        model_comm_group: Optional[ProcessGroup] = None,
+        keep_x_dst_sharded: bool = False,
+        cond: Optional[tuple[Tensor, Tensor]] = None,
+    ) -> Tensor:
+        """Run the mapper band by band, with one checkpoint per band, to save memory.
+
+        Each band runs the whole mapper for its destination points. Across GPUs, each GPU first
+        fetches the points its bands need, then runs them without communication. The output is
+        gathered onto every GPU unless ``keep_x_dst_sharded``.
+        """
+        x_src, x_dst = x
+        sharded = model_comm_group is not None and model_comm_group.size() > 1
+        if sharded:
+            assert batch_size == 1, "Only batch size of 1 is supported when model is sharded across GPUs"
+            if cond is not None:
+                cond = (
+                    ensure_sharded(cond[0], 0, shard_info.src_nodes, model_comm_group)[0],
+                    ensure_sharded(cond[1], 0, shard_info.dst_nodes, model_comm_group)[0],
+                )
+            x_src, src_sizes = ensure_sharded(x_src, 0, shard_info.src_nodes, model_comm_group)
+            x_dst, dst_sizes = ensure_sharded(x_dst, 0, shard_info.dst_nodes, model_comm_group)
+        else:
+            src_sizes = dst_sizes = None
+        work = self.split.work(
+            batch_size,
+            x_src.device,
+            model_comm_group if sharded else None,
+            query_shard_sizes=dst_sizes,
+            key_shard_sizes=src_sizes,
+        )
+
+        x_src, x_dst = work.gather_keys(x_src), work.gather_queries(x_dst)
+        if cond is not None:
+            cond = (work.gather_keys(cond[0]), work.gather_queries(cond[1]))
+
+        out = None
+        for band in work.bands:
+            band_cond = None if cond is None else (work.keys_of(cond[0], band), work.queries_of(cond[1], band))
+            out_band = maybe_checkpoint(
+                self.forward_band,
+                self.gradient_checkpointing,
+                work.keys_of(x_src, band),
+                work.queries_of(x_dst, band),
+                band,
+                band_cond,
+            )
+            out = work.keep(out, out_band, band)
+        out = out.view(batch_size * work.num_own_queries, -1)
+
+        if sharded and not keep_x_dst_sharded:
+            out = gather_tensor(out, 0, dst_sizes, model_comm_group)
+        return out
+
+    def forward_band(
+        self,
+        x_src: Tensor,
+        x_dst: Tensor,
+        band: NeighbourhoodBand,
+        cond: Optional[tuple[Tensor, Tensor]] = None,
+    ) -> Tensor:
+        """The mapper for one band: embeddings, transformer block and output layer."""
+        x_src, x_dst = self.pre_process((x_src, x_dst))
+        x_dst = self.proc.forward_band((x_src, x_dst), band, cond=cond)
+        return self.post_process(x_dst)
 
 
 class TransformerForwardMapper(TransformerBaseMapper):
@@ -1449,11 +1591,8 @@ class TransformerForwardMapper(TransformerBaseMapper):
         dropout_p: float = 0.0,
         mlp_implementation: MLPImplementation = "mlp",
         attention_implementation: str = "scaled_dot_product_attention",
-        softcap: float = None,
-        use_alibi_slopes: bool = False,
         cpu_offload: bool = False,
         window_size: Optional[int] = None,
-        use_rotary_embeddings: bool = False,
         layer_kernels: DotDict,
         **kwargs,  # accept not needed extra arguments like subgraph etc.
     ) -> None:
@@ -1485,10 +1624,6 @@ class TransformerForwardMapper(TransformerBaseMapper):
         attention_implementation: str
             A predefined string which selects which underlying attention
             implementation, by default "scaled_dot_product_attention"
-        softcap : float, optional
-            Anything > 0 activates softcapping flash attention, by default 0
-        use_alibi_slopes : bool
-            Use aLiBI option, only used for flash attention, by default False
         window_size: int, optional
             1/2 size of shifted window for attention computation, by default None
         cpu_offload : bool
@@ -1513,9 +1648,6 @@ class TransformerForwardMapper(TransformerBaseMapper):
             qk_norm=qk_norm,
             mlp_implementation=mlp_implementation,
             attention_implementation=attention_implementation,
-            softcap=softcap,
-            use_alibi_slopes=use_alibi_slopes,
-            use_rotary_embeddings=use_rotary_embeddings,
             **kwargs,
         )
 
@@ -1557,6 +1689,8 @@ class TransformerForwardMapper(TransformerBaseMapper):
 class TransformerBackwardMapper(TransformerBaseMapper):
     """Graph Transformer Mapper from hidden -> data."""
 
+    data_extractor_precision: ComputePrecision = "autocast"
+
     def __init__(
         self,
         *,
@@ -1572,11 +1706,9 @@ class TransformerBackwardMapper(TransformerBaseMapper):
         dropout_p: float = 0.0,
         mlp_implementation: MLPImplementation = "mlp",
         attention_implementation: str = "scaled_dot_product_attention",
-        softcap: float = None,
-        use_alibi_slopes: bool = False,
         cpu_offload: bool = False,
         window_size: Optional[int] = None,
-        use_rotary_embeddings: bool = False,
+        data_extractor_precision: ComputePrecision = "autocast",
         layer_kernels: DotDict,
         **kwargs,  # accept not needed extra arguments like subgraph etc.
     ) -> None:
@@ -1608,14 +1740,13 @@ class TransformerBackwardMapper(TransformerBaseMapper):
         attention_implementation: str
             A predefined string which selects which underlying attention
             implementation, by default "scaled_dot_product_attention"
-        softcap : float, optional
-            Anything > 0 activates softcapping flash attention, by default 0
-        use_alibi_slopes : bool
-            Use aLiBI option, only used for flash attention, by default False
         window_size: int, optional
             1/2 size of shifted window for attention computation, by default None
         cpu_offload : bool
             Whether to offload processing to CPU, by default False
+        data_extractor_precision : ComputePrecision, default "autocast"
+            Precision the data extractor runs in. "autocast" follows the surrounding
+            autocast; a dtype name runs it in that dtype with autocast switched off.
         layer_kernels : DotDict
             A dict of layer implementations e.g. layer_kernels.Linear = "torch.nn.Linear"
             Defined in config/models/<model>.yaml
@@ -1636,15 +1767,13 @@ class TransformerBackwardMapper(TransformerBaseMapper):
             qk_norm=qk_norm,
             mlp_implementation=mlp_implementation,
             attention_implementation=attention_implementation,
-            softcap=softcap,
-            use_alibi_slopes=use_alibi_slopes,
-            use_rotary_embeddings=use_rotary_embeddings,
             **kwargs,
         )
 
         self.node_data_extractor = nn.Sequential(
             nn.LayerNorm(self.hidden_dim), nn.Linear(self.hidden_dim, self.out_channels_dst)
         )
+        self.data_extractor_precision = data_extractor_precision
 
     def pre_process(self, x):
         x_src, x_dst = x
@@ -1652,4 +1781,4 @@ class TransformerBackwardMapper(TransformerBaseMapper):
         return x_src, x_dst
 
     def post_process(self, x_dst):
-        return self.node_data_extractor(x_dst)
+        return run_in_precision(self.node_data_extractor, x_dst, self.data_extractor_precision)

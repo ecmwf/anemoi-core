@@ -68,9 +68,11 @@ to build connections only between subsets of nodes. See the
 The ``edges`` section in the recipe file defines the edges between the
 nodes through which information will flow. These connections are defined
 between pairs of `nodes` sets (source and target, specified by
-`source_name` and `target_name`). There are several methods to build
-these edges, including cutoff (`CutOffEdges`) or nearest neighbours
-(`KNNEdges`).
+`source_name` and `target_name`). Each entry is an edge builder, which
+lists in ``edge_builders`` one or more edge connection builders that
+compute the connections. There are several methods to build these
+connections, including cutoff (`CutOffEdges`) or nearest neighbours
+(`KNNEdges`). See the :ref:`edges <graphs-edges>` page for more details.
 
 For an encoder-processor-decoder graph you will need to build two sets
 of `edges`. The first set of edges will connect the `data` nodes with

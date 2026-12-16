@@ -19,10 +19,7 @@ from anemoi.utils.schemas import BaseModel
 
 class ImplementedEdgeAttributeSchema(str, Enum):
     edge_length = "anemoi.graphs.edges.attributes.EdgeLength"
-    edge_dirs = "anemoi.graphs.edges.attributes.EdgeDirection"
-    directional_harmonics = "anemoi.graphs.edges.attributes.DirectionalHarmonics"
     azimuth = "anemoi.graphs.edges.attributes.Azimuth"
-    gaussian_weights = "anemoi.graphs.edges.attributes.GaussianDistanceWeights"
     radial_basis_features = "anemoi.graphs.edges.attributes.RadialBasisFeatures"
 
 
@@ -39,6 +36,18 @@ class EdgeAttributeFromNodeSchema(BaseModel):
         "anemoi.graphs.edges.attributes.AttributeFromTargetNode",
     ] = Field(..., alias="_target_")
     "Edge attributes from node attribute"
+    node_attr_name: str = Field(example="uniform")
+    "Name of the node attribute to copy to the edges."
+
+
+class EdgeDirectionSchema(BaseModel):
+    target_: Literal["anemoi.graphs.edges.attributes.EdgeDirection"] = Field(..., alias="_target_")
+    "Edge direction as a 2D unit vector at the target node"
+    legacy: bool = Field(
+        default=True,
+        description="True uses the old behaviour, where the vector turns with target longitude. "
+        "False uses the new behaviour, with east and north at the target.",
+    )
     norm: ImplementedNormalisationSchema = Field(example="unit-std")
     "Normalisation method applied to the edge attribute."
 
@@ -47,6 +56,11 @@ class DirectionalHarmonicsSchema(BaseModel):
     target_: Literal["anemoi.graphs.edges.attributes.DirectionalHarmonics"] = Field(..., alias="_target_")
     "Directional harmonics from edge directions"
     order: int = Field(default=3, description="Maximum order of harmonics to compute")
+    legacy: bool = Field(
+        default=True,
+        description="True uses the old behaviour, based on the old edge direction. "
+        "False uses the new behaviour, with the compass bearing as the angle.",
+    )
     norm: ImplementedNormalisationSchema | None = Field(default=None, description="Normalization method")
     dtype: str = Field(default="float32", description="Data type for computations")
 
@@ -61,6 +75,31 @@ class RadialBasisFeaturesSchema(BaseModel):
     dtype: str = Field(default="float32", description="Data type for computations")
 
 
+class TimedeltasSchema(BaseModel):
+    target_: Literal["anemoi.graphs.edges.attributes.Timedeltas"] = Field(..., alias="_target_")
+    "Runtime timedelta edge attribute."
+    node_axis: Literal["source", "target"]
+    "Endpoint from which timedeltas are propagated."
+    scale_seconds: float = Field(default=3600.0, gt=0, allow_inf_nan=False)
+    "Number of input seconds per scaled unit."
+    dtype: str = Field(default="float32")
+    "Torch floating-point output dtype."
+
+
+class GaussianDistanceWeightsSchema(BaseModel):
+    target_: Literal["anemoi.graphs.edges.attributes.GaussianDistanceWeights"] = Field(..., alias="_target_")
+    "Gaussian weights of the edge length, normalised per target node"
+    sigma: float = Field(default=1.0, gt=0, description="Standard deviation of the Gaussian function")
+    norm: ImplementedNormalisationSchema = Field(default="l1")
+    "Normalisation method applied to the edge attribute."
+
+
 EdgeAttributeSchema = (
-    BaseEdgeAttributeSchema | EdgeAttributeFromNodeSchema | DirectionalHarmonicsSchema | RadialBasisFeaturesSchema
+    BaseEdgeAttributeSchema
+    | EdgeAttributeFromNodeSchema
+    | EdgeDirectionSchema
+    | DirectionalHarmonicsSchema
+    | RadialBasisFeaturesSchema
+    | TimedeltasSchema
+    | GaussianDistanceWeightsSchema
 )

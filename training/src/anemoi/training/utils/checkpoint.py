@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 
+import copy
 import io
 import logging
 import pickle
@@ -15,14 +16,9 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from pytorch_lightning import Callback
-from pytorch_lightning import LightningModule
-from pytorch_lightning import Trainer
+from omegaconf import open_dict
+from pytorch_lightning import Callback, LightningModule, Trainer
 
-from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
-from anemoi.graphs.projection_helpers import uses_fused_dataset_graph
-from anemoi.graphs.utils import load_graph_from_file
-from anemoi.graphs.utils import validate_loaded_graph
 from anemoi.models.migrations import Migrator
 from anemoi.models.preprocessing.imputer import BaseImputer
 from anemoi.utils.checkpoints import save_metadata
@@ -49,9 +45,10 @@ def load_and_prepare_model(
     lightning_checkpoint_path : str
         path to lightning checkpoint.
     graph_path : Path | str | None, optional
-        path to a graph file. If given, it is used instead of the ``graph_data`` stored in the
-        checkpoint (which is then not required). The graph is not checked against the checkpoint
-        beyond the presence of the required dataset nodes.
+        path to a graph file. The model builds its graph from the training config; if given, it loads
+        this graph instead (``system.input.graph`` is set to it and ``graph.nodes`` cleared), e.g. when
+        the datasets the config builds the graph from are not available. Gridded datasets only. The
+        graph is not checked against the checkpoint beyond the presence of the required nodes.
 
     Returns
     -------
@@ -59,7 +56,7 @@ def load_and_prepare_model(
         pytorch model, metadata.
 
     """
-    from hydra.utils import get_class
+    from hydra.utils import get_class, instantiate
 
     # memory-mapped: only the hyperparameters are needed here, not the weights
     hyper_parameters = torch.load(
@@ -69,21 +66,20 @@ def load_and_prepare_model(
         weights_only=False,
     )["hyper_parameters"]
 
+    config = hyper_parameters["config"]
     overrides = {}
     if graph_path is not None:
-        dataset_names = list(hyper_parameters["data_indices"])
-        graph = load_graph_from_file(graph_path)
-        fused = uses_fused_dataset_graph(graph, dataset_names)
-        validate_loaded_graph(graph, dataset_names if fused else [DEFAULT_DATASET_NAME])
-        overrides["graph_data"] = graph
-    elif "graph_data" not in hyper_parameters:
-        msg = (
-            f"The checkpoint {lightning_checkpoint_path} does not contain the hyperparameter 'graph_data'. "
-            "Supply a graph with --graph."
-        )
-        raise ValueError(msg)
+        # Existing-graph mode: with no nodes in the graph config, the model loads system.input.graph
+        config = copy.deepcopy(config)
+        with open_dict(config):
+            config.system.input.graph = str(graph_path)
+            config.graph.nodes = None
+        overrides["config"] = config
+    # The task is not stored with the hyperparameters (it holds runtime objects): build it from the
+    # config, as the trainer does.
+    overrides["task"] = instantiate(config.task)
 
-    training_method_cls = get_class(hyper_parameters["config"].training.method._target_)
+    training_method_cls = get_class(config.training.method._target_)
 
     module = training_method_cls.load_from_checkpoint(lightning_checkpoint_path, weights_only=False, **overrides)
     model = module.model
@@ -121,7 +117,6 @@ def save_inference_checkpoint(
     """
     inference_filepath = Path(save_path)
 
-    clear_imputer_runtime_state(model)
     torch.save(model, inference_filepath)
     save_metadata(inference_filepath, metadata, supporting_arrays=supporting_arrays)
     return inference_filepath
@@ -143,6 +138,102 @@ def check_classes(model: torch.nn.Module) -> None:
     pickle.dump(model, buffer)
     buffer.seek(0)
     _ = LoggingUnpickler(buffer).load()
+
+
+def _checkpoint_node_coordinates(graph_data: Any) -> dict[str, torch.Tensor]:
+    """Return the node coordinates of the graph stored in a checkpoint, by node set.
+
+    Checkpoints saved before anemoi-training 0.18.1 store the graph as the ``graph_data``
+    hyperparameter. It is one fused ``HeteroData``, or one ``HeteroData`` for each dataset.
+    In a graph for one dataset, the node set ``data`` is the grid of that dataset.
+    """
+    from torch_geometric.data import HeteroData
+
+    if isinstance(graph_data, HeteroData):
+        graphs = {None: graph_data}
+    elif isinstance(graph_data, dict) and graph_data and all(isinstance(g, HeteroData) for g in graph_data.values()):
+        graphs = graph_data
+    else:
+        return {}
+
+    coordinates = {}
+    for dataset_name, graph in graphs.items():
+        for node_name in graph.node_types:
+            x = getattr(graph[node_name], "x", None)
+            if not isinstance(x, torch.Tensor):
+                continue
+            name = dataset_name if dataset_name is not None and node_name == "data" else node_name
+            coordinates.setdefault(name, x)
+    return coordinates
+
+
+def check_node_coordinates_match_checkpoint(model: torch.nn.Module, checkpoint: dict[str, Any]) -> None:
+    """Raise if the model's graph has its nodes in a different order from the checkpoint's graph.
+
+    The trainable node and edge tensors load from the checkpoint, but the model builds
+    its graph again from the config. If the new graph has the same nodes in a different
+    order, the tensors load without an error and the model is incorrect. For example,
+    graphs built before anemoi-graphs used a stable sort have a different order of
+    icosahedral nodes.
+
+    Only checkpoints that store the graph (the ``graph_data`` hyperparameter, before
+    anemoi-training 0.18.1) can be checked. For other checkpoints, this function does
+    nothing.
+
+    A node set with a different number of nodes is a different mesh, not a different
+    order. This function ignores it. The load skips or rejects the tensors with a
+    different shape.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        The training module, built from the current graph.
+    checkpoint : dict[str, Any]
+        The checkpoint that loads into the model.
+
+    Raises
+    ------
+    CheckpointIncompatibleError
+        If the node coordinates of one or more node sets are different.
+    """
+    stored_coordinates = _checkpoint_node_coordinates(checkpoint.get("hyper_parameters", {}).get("graph_data"))
+    if not stored_coordinates:
+        return
+
+    geometry = next(
+        (m.static_graph_geometry for m in model.modules() if hasattr(m, "static_graph_geometry")),
+        None,
+    )
+    if geometry is None:
+        return
+
+    mismatched = []
+    for name, stored in stored_coordinates.items():
+        try:
+            current = geometry.coordinates(name)
+        except KeyError:
+            continue
+        if stored.shape != current.shape:
+            continue
+        stored_f64 = stored.detach().cpu().to(torch.float64)
+        current_f64 = current.detach().cpu().to(torch.float64)
+        n_rows = int((~torch.isclose(stored_f64, current_f64, atol=1e-6).all(dim=-1)).sum())
+        if n_rows:
+            mismatched.append(f"{name}: {n_rows}/{current.shape[0]} nodes differ")
+
+    if mismatched:
+        from anemoi.training.checkpoint.exceptions import CheckpointIncompatibleError
+
+        msg = (
+            "The nodes of the graph are different from the nodes of the graph stored in the checkpoint:\n  "
+            + "\n  ".join(mismatched)
+            + "\nThe graph was probably built again with a different node order. Set `system.input.graph` to "
+            "the graph file that the checkpoint was trained with, and do not set `graph.overwrite`. To get "
+            "the graph file from the checkpoint, do this:\n"
+            "    ckpt = torch.load(<checkpoint>, weights_only=False, map_location='cpu')\n"
+            "    torch.save(ckpt['hyper_parameters']['graph_data'], <graph file>)"
+        )
+        raise CheckpointIncompatibleError(msg, details={"mismatched_node_coordinates": mismatched})
 
 
 class RegisterMigrations(Callback):

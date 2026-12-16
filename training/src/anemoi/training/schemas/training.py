@@ -10,21 +10,20 @@
 import math
 from enum import StrEnum
 from functools import partial
-from typing import Annotated
-from typing import Any
-from typing import Literal
-from typing import Self
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import AfterValidator
-from pydantic import ConfigDict
-from pydantic import Discriminator
-from pydantic import Field
-from pydantic import NonNegativeFloat
-from pydantic import NonNegativeInt
-from pydantic import PositiveInt
-from pydantic import Tag
-from pydantic import field_validator
-from pydantic import model_validator
+from pydantic import (
+    AfterValidator,
+    ConfigDict,
+    Discriminator,
+    Field,
+    NonNegativeFloat,
+    NonNegativeInt,
+    PositiveInt,
+    Tag,
+    field_validator,
+    model_validator,
+)
 
 from anemoi.models.schemas.schema_utils import DatasetDict
 from anemoi.training.utils.enums import EnergyScoreDimension
@@ -143,12 +142,6 @@ class VariableMaskingScalerSchema(BaseModel):
     "Flag to invert the variable mask."
 
 
-class NaNMaskScalerSchema(BaseModel):
-    target_: Literal["anemoi.training.losses.scalers.NaNMaskScaler"] = Field(..., alias="_target_")
-    use_processors_tendencies: bool = Field(default=False)
-    "Flag to include processors for tendencies when building the loss mask."
-
-
 class TendencyScalerTargets(StrEnum):
     stdev = "anemoi.training.losses.scalers.StdevTendencyScaler"
     var = "anemoi.training.losses.scalers.VarTendencyScaler"
@@ -253,7 +246,6 @@ ScalerSchema = (
     | VariableLevelScalerSchema
     | VariableMaskingScalerSchema
     | TendencyScalerSchema
-    | NaNMaskScalerSchema
     | GraphNodeAttributeScalerSchema
     | TimeStepScalerSchema
     | UniformTimeStepScalerSchema
@@ -267,10 +259,11 @@ class ImplementedLossesUsingBaseLossSchema(StrEnum):
     crps = "anemoi.training.losses.CRPS"
     rmse = "anemoi.training.losses.RMSELoss"
     mse = "anemoi.training.losses.MSELoss"
-    weighted_mse = "anemoi.training.losses.WeightedMSELoss"
     mae = "anemoi.training.losses.MAELoss"
     logcosh = "anemoi.training.losses.LogCoshLoss"
     huber = "anemoi.training.losses.HuberLoss"
+    bce = "anemoi.training.losses.BinaryCrossEntropyLoss"
+    cross_entropy = "anemoi.training.losses.CrossEntropyLoss"
     fcl = "anemoi.training.losses.FourierCorrelationLoss"
     lsd = "anemoi.training.losses.LogSpectralDistance"
     logfft2d = "anemoi.training.losses.LogFFT2Distance"
@@ -308,6 +301,8 @@ class BaseLossSchema(BaseModel):
     "Scalers to include in loss calculation"
     ignore_nans: bool = False
     "Allow nans in the loss and apply methods ignoring nans for measuring the loss."
+    gradient_checkpointing: bool = False
+    "Recompute this loss in the backward pass instead of keeping its intermediate results."
     predicted_variables: list[str] | None = None
     target_variables: list[str] | None = None
     check_variables_compatibility: CheckVariablesCompatibilitySchema = Field(
@@ -354,6 +349,8 @@ class EnsembleScoreLossSchema(BaseModel):
 
     scalers: list[str] = Field(default_factory=list, example=["variable"])
     ignore_nans: bool = False
+    gradient_checkpointing: bool = False
+    "Recompute this loss in the backward pass instead of keeping its intermediate results."
     predicted_variables: list[str] | None = None
     target_variables: list[str] | None = None
     check_variables_compatibility: CheckVariablesCompatibilitySchema = Field(
@@ -397,6 +394,11 @@ class GraphEdgeEnergyScoreLossSchema(GraphScoreLossSchema):
     fair: bool = True
 
 
+class GraphLaplacianSmoothnessLossSchema(GraphScoreLossSchema):
+    target_: Literal["anemoi.training.losses.GraphLaplacianSmoothnessLoss"] = Field(..., alias="_target_")
+    loss_graph: GraphScoreGraphSchema
+
+
 class MultiscaleConfigDiskSchema(BaseModel):
     """File-based multiscale config: smoothing matrices loaded from .npz files."""
 
@@ -438,6 +440,21 @@ class MultiscaleConfigOnTheFlySchema(BaseModel):
         return self
 
 
+def _check_wrapper_ignore_nans(wrapper: str, ignore_nans: bool, inner: BaseModel) -> None:
+    """Reject ``ignore_nans`` on a loss wrapper whose inner loss does not ignore NaNs.
+
+    Mirrors ``BaseLossWrapper``: the wrapper's effective ``ignore_nans`` is its own value or-ed with
+    the inner loss's, and a wrapper that ignores NaNs around an inner loss that does not is an error.
+    The flag is not passed down, so set it on the inner loss.
+    """
+    if ignore_nans and not inner.ignore_nans:
+        msg = (
+            f"{wrapper} sets 'ignore_nans: true' but its inner loss does not. "
+            "Set 'ignore_nans: true' on the inner loss too (the wrapper does not pass it down)."
+        )
+        raise ValueError(msg)
+
+
 class TimeAggregateLossWrapperSchema(BaseModel):
     """Schema for TimeAggregateLossWrapper used inside CombinedLoss."""
 
@@ -448,6 +465,10 @@ class TimeAggregateLossWrapperSchema(BaseModel):
     "Inner loss function applied to each time-aggregated output."
     scalers: list[str] | None = None
     "Scalers to apply to the wrapped loss (delegated to inner loss_fn)."
+    ignore_nans: bool = False
+    "Allow nans in the loss. Or-ed with ``loss_fn.ignore_nans``; ``true`` requires it on ``loss_fn`` too."
+    gradient_checkpointing: bool = False
+    "Recompute this loss in the backward pass instead of keeping its intermediate results."
 
     @field_validator("loss_fn", mode="before")
     @classmethod
@@ -467,6 +488,11 @@ class TimeAggregateLossWrapperSchema(BaseModel):
                     v["scalers"] = []
         return v
 
+    @model_validator(mode="after")
+    def check_ignore_nans_matches_inner(self) -> Self:
+        _check_wrapper_ignore_nans("TimeAggregateLossWrapper", self.ignore_nans, self.loss_fn)
+        return self
+
 
 class MultiScaleLossSchema(BaseModel):
     target_: Literal["anemoi.training.losses.MultiscaleLossWrapper"] = Field(..., alias="_target_")
@@ -483,6 +509,10 @@ class MultiScaleLossSchema(BaseModel):
     weights: list[float]
     multiscale_config: MultiscaleConfigDiskSchema | MultiscaleConfigOnTheFlySchema | None = None
     sparse_projector_num_chunks: PositiveInt = 1
+    ignore_nans: bool = False
+    "Allow nans in the loss. Or-ed with ``per_scale_loss.ignore_nans``; ``true`` requires it there too."
+    gradient_checkpointing: bool = False
+    "Recompute this loss in the backward pass instead of keeping its intermediate results."
     # Deprecated: pass inside multiscale_config instead.
     loss_matrices_path: str | None = None
     loss_matrices: list[str | None] | None = None
@@ -506,6 +536,11 @@ class MultiScaleLossSchema(BaseModel):
         return v
 
     @model_validator(mode="after")
+    def check_ignore_nans_matches_inner(self) -> Self:
+        _check_wrapper_ignore_nans("MultiscaleLossWrapper", self.ignore_nans, self.per_scale_loss)
+        return self
+
+    @model_validator(mode="after")
     def check_no_deprecated_mixed_with_on_the_fly(self) -> Self:
         if isinstance(self.multiscale_config, MultiscaleConfigOnTheFlySchema) and (
             self.loss_matrices is not None or self.loss_matrices_path is not None
@@ -522,6 +557,26 @@ class MultiScaleLossSchema(BaseModel):
 class HuberLossSchema(BaseLossSchema):
     delta: float = 1.0
     "Threshold for Huber loss."
+
+
+class BinaryCrossEntropyLossSchema(BaseLossSchema):
+    focal_gamma: float = Field(default=0.0, ge=0.0)
+    "Focusing parameter of the focal term, 0 gives the plain binary cross-entropy."
+    alpha: float | None = Field(default=None, ge=0.0, le=1.0)
+    "Weight alpha on positives and 1 - alpha on negatives, no class balancing if not set."
+    pos_weight: float = Field(default=1.0, gt=0.0)
+    "Extra factor on the positive term."
+    eps: float = Field(default=1e-6, gt=0.0, lt=0.5)
+    "Predictions are clamped to [eps, 1 - eps]."
+    ensemble_mean: bool = False
+    "Score the mean of the ensemble members' probabilities instead of each member on its own."
+
+
+class CrossEntropyLossSchema(BaseLossSchema):
+    eps: float = Field(default=1e-6, gt=0.0, lt=1.0)
+    "Predicted probabilities are clamped to at least eps."
+    ensemble_mean: bool = False
+    "Score the mean of the ensemble members' probabilities instead of each member on its own."
 
 
 class SpectralProjectionConfigSchema(BaseModel):
@@ -699,6 +754,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.GraphVariogramScoreLoss": "graph_variogram_score",
     "anemoi.training.losses.GraphEdgeCRPSLoss": "graph_edge_crps",
     "anemoi.training.losses.GraphEdgeEnergyScoreLoss": "graph_edge_energy_score",
+    "anemoi.training.losses.GraphLaplacianSmoothnessLoss": "graph_laplacian_smoothness",
     "anemoi.training.losses.FourierCorrelationLoss": "spectral",
     "anemoi.training.losses.LogSpectralDistance": "spectral",
     "anemoi.training.losses.LogFFT2Distance": "spectral",
@@ -707,6 +763,8 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
     "anemoi.training.losses.DTCWT2DLoss": "wavelet",
     "anemoi.training.losses.HuberLoss": "huber",
+    "anemoi.training.losses.BinaryCrossEntropyLoss": "bce",
+    "anemoi.training.losses.CrossEntropyLoss": "cross_entropy",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
 }
 
@@ -733,12 +791,15 @@ class CombinedLossSchema(BaseLossSchema):
         Annotated[
             Annotated[BaseLossSchema, Tag("base")]
             | Annotated[HuberLossSchema, Tag("huber")]
+            | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
+            | Annotated[CrossEntropyLossSchema, Tag("cross_entropy")]
             | Annotated[CRPSSchema, Tag("crps")]
             | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
             | Annotated[EnergyScoreLossSchema, Tag("energy_score")]
             | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
             | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
             | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
+            | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_laplacian_smoothness")]
             | Annotated[SpectralLossSchema, Tag("spectral")]
             | Annotated[DTCWT2DLossSchema, Tag("wavelet")]
             | Annotated[MultiScaleLossSchema, Tag("multiscale")]
@@ -793,6 +854,8 @@ class CombinedLossSchema(BaseLossSchema):
 LossSchemas = Annotated[
     Annotated[BaseLossSchema, Tag("base")]
     | Annotated[HuberLossSchema, Tag("huber")]
+    | Annotated[BinaryCrossEntropyLossSchema, Tag("bce")]
+    | Annotated[CrossEntropyLossSchema, Tag("cross_entropy")]
     | Annotated[CombinedLossSchema, Tag("combined")]
     | Annotated[CRPSSchema, Tag("crps")]
     | Annotated[GraphEnergyScoreLossSchema, Tag("graph_energy_score")]
@@ -800,6 +863,7 @@ LossSchemas = Annotated[
     | Annotated[GraphVariogramScoreLossSchema, Tag("graph_variogram_score")]
     | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
     | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
+    | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_laplacian_smoothness")]
     | Annotated[SpectralLossSchema, Tag("spectral")]
     | Annotated[DTCWT2DLossSchema, Tag("wavelet")]
     | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")]
@@ -853,15 +917,6 @@ StrategySchemas = BaseDDPStrategySchema | DDPEnsGroupStrategyStrategySchema | Si
 VariableGroupType = dict[str, str | list[str] | dict[str, str | bool | list[str | int]]] | None
 
 
-class UpdateDsStatsOnCkptLoadSchema(BaseModel):
-    """Configuration for updating processor statistics on checkpoint load."""
-
-    states: bool = Field(default=False, example=False)
-    "Rebuild state pre/post-processing statistics from the current dataset."
-    tendencies: bool = Field(default=True, example=True)
-    "Rebuild tendency pre/post-processing statistics from the current dataset."
-
-
 class CheckpointPipelineSchema(BaseModel):
     """Declarative checkpoint pipeline consumed by ``build_checkpoint_pipeline``.
 
@@ -876,6 +931,15 @@ class CheckpointPipelineSchema(BaseModel):
     "Loading strategy stage (WeightsOnlyLoader / TransferLearningLoader / WarmStartLoader / ColdStartLoader)."
     modifiers: list[GenericSchema] | None = Field(default=None)
     "Ordered model-modifier stages applied after loading (e.g. FreezingModifierStage)."
+
+
+class LossGradientScalingSchema(BaseModel):
+    enabled: bool = False
+    "Rescale the loss gradient so that every active output variable gets the same gradient norm."
+    power: NonNegativeFloat = 1.0
+    "Exponent of the inverse per-variable gradient norm: 1 equalises the norms, 0 leaves the gradient unchanged."
+    max_gain: float | None = Field(default=None, ge=1.0)
+    "Upper bound on the weight of the weakest variable relative to the strongest one. Null for no bound."
 
 
 class BaseTrainingSchema(BaseModel):
@@ -894,8 +958,6 @@ class BaseTrainingSchema(BaseModel):
     " whose variable set is a superset of the current dataset's is accepted instead of raising,"
     " provided the shared variables keep the same relative order; the variable-dependent layers"
     " are re-initialised for the reduced set. Default False keeps the strict variable-order check."
-    update_ds_stats_on_ckpt_load: UpdateDsStatsOnCkptLoadSchema = Field(default_factory=UpdateDsStatsOnCkptLoadSchema)
-    "Rebuild pre/post-processing statistics from the current dataset when loading a checkpoint."
     checkpoint: CheckpointPipelineSchema | None = Field(default=None)
     "Checkpoint pipeline configuration consumed by build_checkpoint_pipeline: an"
     " acquisition source under `source`, a loading strategy under `loading`, and/or an"
@@ -908,6 +970,9 @@ class BaseTrainingSchema(BaseModel):
     "Precision"
     preferred_blas_backend: str | None = Field(default=None)
     "Optionally override PyTorch's default BLAS backend."
+    float32_matmul_precision: Literal["highest", "high", "medium"] = Field(default="high")
+    "Precision of float32 matrix products, passed to torch.set_float32_matmul_precision. With 'high', the products"
+    " may use TF32."
     accum_grad_batches: PositiveInt = Field(default=1)
     """Accumulates gradients over k batches before stepping the optimizer.
     K >= 1 (if K == 1 then no accumulation). The effective bacthsize becomes num-device * k."""
@@ -919,10 +984,13 @@ class BaseTrainingSchema(BaseModel):
     "Strategy to use."
     training_loss: DatasetDict[LossSchemas]
     "Training loss configuration."
+    loss_gradient_checkpointing: bool = True
+    "Recompute the whole loss and metric computation in the backward pass instead of keeping its intermediate"
+    " results. Single losses can be recomputed on their own with ``gradient_checkpointing: true`` in their config."
     weight_averaging: WeightAveragingSchema | None = Field(default=None)
     "Config for weight averaging (SWA or EMA). Set to null to disable."
-    loss_gradient_scaling: bool = False
-    "Dynamic rescaling of the loss gradient. Not yet tested."
+    loss_gradient_scaling: LossGradientScalingSchema = Field(default_factory=LossGradientScalingSchema)
+    "Dynamic rescaling of the loss gradient per output variable. A bare bool sets `enabled`."
     scalers: DatasetDict[dict[str, ScalerSchema]]
     "Scalers to use in the computation of the loss and validation scores."
     validation_metrics: DatasetDict[dict[str, LossSchemas] | None]
@@ -947,6 +1015,12 @@ class BaseTrainingSchema(BaseModel):
             error_msg = "training.strategy.static_graph must be false when training.accum_grad_batches > 1."
             raise ValueError(error_msg)
         return self
+
+    @field_validator("loss_gradient_scaling", mode="before")
+    @classmethod
+    def coerce_loss_gradient_scaling(cls, v: Any) -> Any:
+        """Accept the legacy bool form of `loss_gradient_scaling`."""
+        return {"enabled": v} if isinstance(v, bool) else v
 
 
 class SingleTrainingMethodSchema(BaseModel):
@@ -980,16 +1054,16 @@ class EnsembleTrainingSchema(BaseTrainingSchema):
 
 
 class TransportTrainingConfigSchema(BaseModel):
-    prediction_mode: Literal["state", "tendency"] = "state"
-    "Endpoint semantics for the transport objective."
-    objective: Literal["edm_diffusion", "stochastic_interpolant"] = "edm_diffusion"
-    "Transport objective used to perturb targets and train the model."
+    training_condition: dict = Field(..., examples=[{"distribution": "karras", "sigma_max": 100.0}])
+    """Distribution of the noise level (EDM) or time (flow matching) drawn once per sample and member during
+    training: ``distribution`` names a registered distribution, the other keys are its settings. The objective
+    and the prediction mode come from the model."""
 
 
 class TransportTrainingSchema(BaseTrainingSchema):
     method: TransportTrainingMethodSchema
     "Training method."
-    transport: TransportTrainingConfigSchema = Field(default_factory=TransportTrainingConfigSchema)
+    transport: TransportTrainingConfigSchema
     "Transport training configuration."
 
 

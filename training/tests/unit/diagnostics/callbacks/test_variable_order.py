@@ -8,8 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 import types
-from typing import Any
-from typing import Never
+from typing import Any, Never
 from unittest.mock import MagicMock
 
 import pytest
@@ -257,7 +256,6 @@ def test_on_load_checkpoint_restores_name_to_index() -> None:
     module.config = types.SimpleNamespace(
         training=types.SimpleNamespace(
             load_weights_only=False,
-            update_ds_stats_on_ckpt_load=types.SimpleNamespace(states=False, tendencies=False),
         ),
     )
 

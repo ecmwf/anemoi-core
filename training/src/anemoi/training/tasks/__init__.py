@@ -7,8 +7,8 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from .forecaster import Forecaster
-from .forecaster import OffsetForecaster
+from .forecaster import Forecaster, OffsetForecaster
+from .spatial_downscaler import SpatialDownscaler
 from .temporal_downscaler import TemporalDownscaler
 from .timeless import Autoencoder
 
@@ -16,5 +16,6 @@ __all__ = [
     "Autoencoder",
     "Forecaster",
     "OffsetForecaster",
+    "SpatialDownscaler",
     "TemporalDownscaler",
 ]

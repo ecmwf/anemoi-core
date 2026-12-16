@@ -17,18 +17,17 @@ import pytorch_lightning as pl
 import torch
 from pytorch_lightning.strategies.ddp import DDPStrategy
 
-from anemoi.training.distributed.groups import build_ensemble_layout
-from anemoi.training.distributed.groups import build_model_layout
-from anemoi.training.distributed.groups import build_reader_layout
-from anemoi.training.distributed.groups import create_ensemble_process_groups
-from anemoi.training.distributed.groups import create_model_process_groups
-from anemoi.training.distributed.groups import create_reader_process_groups
-from anemoi.training.distributed.groups import get_my_model_comm_group
-from anemoi.training.distributed.groups import get_my_reader_group
-from anemoi.training.utils.seeding import SeedContext
-from anemoi.training.utils.seeding import derive_seed
-from anemoi.training.utils.seeding import get_base_seed
-from anemoi.training.utils.seeding import set_base_seed
+from anemoi.training.distributed.groups import (
+    build_ensemble_layout,
+    build_model_layout,
+    build_reader_layout,
+    create_ensemble_process_groups,
+    create_model_process_groups,
+    create_reader_process_groups,
+    get_my_model_comm_group,
+    get_my_reader_group,
+)
+from anemoi.training.utils.seeding import SeedContext, derive_seed, get_base_seed, set_base_seed
 
 LOGGER = logging.getLogger(__name__)
 
@@ -114,7 +113,6 @@ class BaseDDPStrategy(DDPStrategy):
         self.model_comm_group_size = num_gpus_per_model
         self.read_group_size = read_group_size
         self.use_local_synchronization = use_local_synchronization
-        self.shard_sizes: dict | None = None
 
     @abstractmethod
     def _setup_communication_groups(self) -> int:
@@ -138,7 +136,6 @@ class BaseDDPStrategy(DDPStrategy):
 
         super().setup(trainer)
 
-        self.shard_sizes = self._setup_shard_sizes(trainer)
         seed_rnd(model_comm_group_id, self.global_rank)
 
     @property
@@ -186,7 +183,7 @@ class BaseDDPStrategy(DDPStrategy):
             self.read_group_size,
             self.global_rank,
         )
-        dataloader.dataset.set_reader_group_info(reader_group_rank, self.shard_sizes)
+        dataloader.dataset.set_reader_group_info(reader_group_rank, self.read_group_size)
 
         return dataloader
 
@@ -194,26 +191,6 @@ class BaseDDPStrategy(DDPStrategy):
         """Configure DDP with custom gradient hooks."""
         self.register_parameter_hooks()
         super().configure_ddp()
-
-    def _setup_shard_sizes(self, trainer: pl.Trainer) -> dict:
-        """Set up shard sizes for the dataloader.
-
-        Parameters
-        ----------
-        trainer : pl.Trainer
-            The PyTorch Lightning trainer.
-
-        Returns
-        -------
-        dict
-            A dictionary containing the shard sizes for each dataset.
-        """
-        # For training, the model is wrapped in DDP and the LightningModule is accessible via trainer.model.module
-        # For evaluation, the model is not wrapped in DDP and the LightningModule is accessible via trainer.model
-        model = getattr(trainer.model, "module", trainer.model)
-        shard_sizes = model.shard_sizes
-        assert shard_sizes is not None, "Shard shapes should be set after setup"
-        return shard_sizes
 
     def register_parameter_hooks(self) -> None:
         """Register parameter hooks for gradient reduction."""

@@ -11,8 +11,7 @@ import pytest
 import torch
 from torch_geometric.data import HeteroData
 
-from anemoi.graphs.nodes.attributes import SphericalAreaWeights
-from anemoi.graphs.nodes.attributes import UniformWeights
+from anemoi.graphs.nodes.attributes import SphericalAreaWeights, UniformWeights
 from anemoi.graphs.nodes.builders.base import BaseNodeBuilder
 from anemoi.graphs.nodes.builders.from_reduced_gaussian import ReducedGaussianGridNodes
 
@@ -45,7 +44,7 @@ def test_register_nodes(grid: str):
     node_builder = ReducedGaussianGridNodes(grid, "test_nodes")
     graph = HeteroData()
 
-    graph = node_builder.register_nodes(graph)
+    node_builder.register_nodes(graph)
 
     assert graph["test_nodes"].x is not None
     assert isinstance(graph["test_nodes"].x, torch.Tensor)
@@ -58,10 +57,10 @@ def test_register_nodes(grid: str):
 def test_register_attributes(graph_with_nodes: HeteroData, attr_class, grid: str):
     """Test ReducedGaussianGridNodes register correctly the weights."""
     node_builder = ReducedGaussianGridNodes(grid, "test_nodes")
-    config = {"test_attr": {"_target_": f"anemoi.graphs.nodes.attributes.{attr_class.__name__}"}}
 
-    graph = node_builder.register_attributes(graph_with_nodes, config)
+    attr = attr_class(name="test_attr")
+    node_builder.register_attributes(graph_with_nodes, [attr])
 
-    assert graph["test_nodes"]["test_attr"] is not None
-    assert isinstance(graph["test_nodes"]["test_attr"], torch.Tensor)
-    assert graph["test_nodes"]["test_attr"].shape[0] == graph["test_nodes"].x.shape[0]
+    assert graph_with_nodes["test_nodes"]["test_attr"] is not None
+    assert isinstance(graph_with_nodes["test_nodes"]["test_attr"], torch.Tensor)
+    assert graph_with_nodes["test_nodes"]["test_attr"].shape[0] == graph_with_nodes["test_nodes"].x.shape[0]

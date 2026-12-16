@@ -11,12 +11,16 @@ import logging
 import os
 from pathlib import Path
 
-from anemoi.graphs.plotting.displots import plot_distribution_edge_attributes
-from anemoi.graphs.plotting.displots import plot_distribution_node_attributes
-from anemoi.graphs.plotting.displots import plot_distribution_node_derived_attributes
-from anemoi.graphs.plotting.interactive_2d_html import plot_interactive_nodes_2d
-from anemoi.graphs.plotting.interactive_2d_html import plot_interactive_subgraph_2d
-from anemoi.graphs.plotting.interactive_2d_html import plot_isolated_nodes_2d
+from anemoi.graphs.plotting.displots import (
+    plot_distribution_edge_attributes,
+    plot_distribution_node_attributes,
+    plot_distribution_node_derived_attributes,
+)
+from anemoi.graphs.plotting.interactive_2d_html import (
+    plot_interactive_nodes_2d,
+    plot_interactive_subgraph_2d,
+    plot_isolated_nodes_2d,
+)
 from anemoi.graphs.plotting.interactive_3d_html import plot_interactive_graph_3d
 from anemoi.graphs.processors.post_process import SubsetNodesInArea
 from anemoi.graphs.utils import load_graph_from_file
@@ -43,7 +47,7 @@ class GraphInspector:
         self,
         path: str | Path,
         output_path: Path,
-        area: tuple[float, float, float, float] = None,
+        area: tuple[float, float, float, float] | None = None,
         show_attribute_distributions: bool | None = True,
         show_nodes: bool | None = False,
         **kwargs,
@@ -56,7 +60,7 @@ class GraphInspector:
         self.show_nodes = show_nodes
 
         if self.area is not None:
-            self.graph = SubsetNodesInArea(nodes_name=list(self.graph.node_types), area=area).update_graph(self.graph)
+            SubsetNodesInArea(nodes_name=list(self.graph.node_types), area=area).update_graph(self.graph)
 
         if isinstance(self.output_path, str):
             self.output_path = Path(self.output_path)
@@ -81,7 +85,7 @@ class GraphInspector:
             plot_interactive_subgraph_2d(self.graph, edges_subgraph, out_file=ofile)
 
         if self.show_attribute_distributions:
-            LOGGER.info("Saving distribution plots of node ande edge attributes ...")
+            LOGGER.info("Saving distribution plots of node and edge attributes ...")
             plot_distribution_node_derived_attributes(self.graph, self.output_path / "distribution_node_adjancency.png")
             plot_distribution_edge_attributes(self.graph, self.output_path / "distribution_edge_attributes.png")
             plot_distribution_node_attributes(self.graph, self.output_path / "distribution_node_attributes.png")

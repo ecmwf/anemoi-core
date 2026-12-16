@@ -35,19 +35,20 @@ import torch
 import torch.distributed as dist
 
 from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
-from anemoi.models.distributed.graph import all_to_all_transpose
-from anemoi.models.distributed.graph import ensure_sharded
-from anemoi.models.distributed.graph import gather_tensor
-from anemoi.models.distributed.graph import halo_exchange
-from anemoi.models.distributed.graph import reduce_shard_tensor
-from anemoi.models.distributed.graph import reduce_tensor
-from anemoi.models.distributed.graph import shard_tensor
-from anemoi.models.distributed.graph import sync_tensor
+from anemoi.models.distributed.graph import (
+    all_to_all_transpose,
+    ensure_sharded,
+    gather_tensor,
+    halo_exchange,
+    reduce_shard_tensor,
+    reduce_tensor,
+    shard_tensor,
+    sync_tensor,
+)
 from anemoi.models.distributed.halo import HaloInfo
 
 from ._distributed_runner import _run_distributed_test
-from .distributed_test_utils import shard_sizes_from_pattern
-from .distributed_test_utils import torch_version_less_than
+from .distributed_test_utils import shard_sizes_from_pattern, torch_version_less_than
 
 GLOBAL_DEFAULT_ATOL = 1e-12
 GLOBAL_DEFAULT_RTOL = 1e-12
@@ -255,9 +256,9 @@ def test_shard_tensor_errors() -> None:
 
     with pytest.raises(IndexError, match=r"Dimension out of range.*got 2"):
         shard_tensor(x, dim=2, sizes=[2, 2], mgroup=group)
-    with pytest.raises(TypeError, match="list or tuple of integers"):
+    with pytest.raises(ValueError, match="shard_sizes=None means 'replicated"):
         shard_tensor(x, dim=0, sizes=None, mgroup=group)
-    with pytest.raises(ValueError, match="one entry per process"):
+    with pytest.raises(ValueError, match="Shard/process-group mismatch"):
         shard_tensor(x, dim=0, sizes=[4], mgroup=group)
     with pytest.raises(TypeError, match="only integers"):
         shard_tensor(x, dim=0, sizes=[4, 0.0], mgroup=group)
@@ -513,9 +514,9 @@ def test_gather_tensor_errors() -> None:
 
     with pytest.raises(IndexError, match=r"Dimension out of range.*got 2"):
         gather_tensor(x, dim=2, sizes=[4, 0], mgroup=group)
-    with pytest.raises(TypeError, match="list or tuple of integers"):
+    with pytest.raises(ValueError, match="shard_sizes=None means 'replicated"):
         gather_tensor(x, dim=0, sizes=None, mgroup=group)
-    with pytest.raises(ValueError, match="one entry per process"):
+    with pytest.raises(ValueError, match="Shard/process-group mismatch"):
         gather_tensor(x, dim=0, sizes=[4], mgroup=group)
     with pytest.raises(TypeError, match="only integers"):
         gather_tensor(x, dim=0, sizes=[4, True], mgroup=group)
@@ -736,7 +737,7 @@ def test_sync_tensor_errors() -> None:
         sync_tensor(x, dim=2, sizes=[4, 0], mgroup=group)
     with pytest.raises(TypeError, match="list or tuple of integers"):
         sync_tensor(x, dim=0, sizes=4, mgroup=group)
-    with pytest.raises(ValueError, match="one entry per process"):
+    with pytest.raises(ValueError, match="Shard/process-group mismatch"):
         sync_tensor(x, dim=0, sizes=[4], mgroup=group)
     with pytest.raises(TypeError, match="only integers"):
         sync_tensor(x, dim=0, sizes=[4, 0.0], mgroup=group)

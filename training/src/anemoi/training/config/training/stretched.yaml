@@ -14,10 +14,6 @@ defaults:
 # continues from, or draws a new one for a new run
 seed: null
 
-update_ds_stats_on_ckpt_load:
-  states: False # rebuild state processors from current dataset when loading a checkpoint
-  tendencies: True # rebuild tendency processors from current dataset when loading a checkpoint
-
 # Options forwarded to Variable.check_compatibility when checking checkpoint vs. current
 # dataset (fine-tuning / transfer learning). Set ignore_units/ignore_processing_period to True to
 # skip those checks globally, or to a list of variable names to skip only those variables.
@@ -77,6 +73,10 @@ strategy:
 # see https://arxiv.org/pdf/2306.06079.pdf, section 4.3.2
 # don't enable this by default until it's been tested and proven beneficial
 loss_gradient_scaling: False
+
+# recompute the loss and metrics in the backward pass instead of keeping their intermediate results;
+# single losses can also be recomputed on their own with `gradient_checkpointing: True` in their config
+loss_gradient_checkpointing: True
 
 # Validation metrics calculation,
 # This may be a list, in which case all metrics will be calculated
