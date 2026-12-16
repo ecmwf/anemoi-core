@@ -7,27 +7,22 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-from collections.abc import Callable
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 import torch
 from omegaconf import OmegaConf
-from pydantic import TypeAdapter
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from torch_geometric.data import HeteroData
 
 from anemoi.models.data.sources import GriddedSource
 from anemoi.training.losses import DTCWT2DLoss
 from anemoi.training.losses.loss import get_loss_function
 from anemoi.training.losses.wavelet import DTCWT_LAYOUT
-from anemoi.training.schemas.training import DTCWT2DLossSchema
-from anemoi.training.schemas.training import ImplementedLossesUsingBaseLossSchema
-from anemoi.training.schemas.training import LossSchemas
+from anemoi.training.schemas.training import DTCWT2DLossSchema, ImplementedLossesUsingBaseLossSchema, LossSchemas
 from anemoi.training.utils.enums import TensorDim
 
 pytest.importorskip("pytorch_wavelets")
@@ -149,7 +144,9 @@ def test_batch_selection_preserves_scaler_alignment() -> None:
     pred.requires_grad_()
     loss = DTCWT2DLoss([8, 10], J=2)
     loss.add_scaler(
-        (TensorDim.BATCH_SIZE, TensorDim.VARIABLE), torch.arange(1, 7).reshape(3, 2).float(), name="batch_variable"
+        (TensorDim.BATCH_SIZE, TensorDim.VARIABLE),
+        torch.arange(1, 7).reshape(3, 2).float(),
+        name="batch_variable",
     )
     selected_batches = torch.tensor([2, 0])
     scores = loss._scale_scores(loss._compute_fields(pred, target), None)

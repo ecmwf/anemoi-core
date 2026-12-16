@@ -9,9 +9,7 @@
 
 import math
 from collections.abc import Mapping
-from typing import Any
-from typing import Literal
-from typing import NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import torch
 import torch.nn.functional as functional
@@ -24,22 +22,19 @@ from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
 from anemoi.models.data import TensorLayout
 from anemoi.models.data.sources import Source
 from anemoi.models.data.utils import apply_pairwise
-from anemoi.models.distributed.graph import all_to_all_transpose
-from anemoi.models.distributed.graph import gather_tensor
+from anemoi.models.distributed.graph import all_to_all_transpose, gather_tensor
 from anemoi.models.distributed.shapes import get_shard_sizes
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider
 from anemoi.models.layers.sparse_projector import SparseProjector
-from anemoi.models.layers.wavelet_transforms import DTCWT2D
-from anemoi.models.layers.wavelet_transforms import WaveletPyramid
-from anemoi.training.losses.base import BaseLoss
-from anemoi.training.losses.base import Squash_mode
+from anemoi.models.layers.wavelet_transforms import DTCWT2D, WaveletPyramid
+from anemoi.training.losses.base import BaseLoss, Squash_mode
 from anemoi.training.losses.scaler_tensor import reshape_scaler
 from anemoi.training.schemas.training import WaveletProjectionConfigSchema
 from anemoi.training.utils.compile import subset_tensor
 from anemoi.training.utils.enums import TensorDim
 
-# This is the usual gridded layout; the constant is a guard against other shapes. The field 
-# gathering, rearranging and shard transposes below index axes by position, so inputs must arrive 
+# This is the usual gridded layout; the constant is a guard against other shapes. The field
+# gathering, rearranging and shard transposes below index axes by position, so inputs must arrive
 # as [batch, time, ensemble, grid, variables]; other layouts are rejected rather than mis-indexed
 DTCWT_LAYOUT = TensorLayout(batch=0, time=1, ensemble=2, grid=3, variables=4)
 
