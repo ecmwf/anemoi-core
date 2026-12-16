@@ -10,6 +10,23 @@ or to the accuracy test configuration (`accuracy/config/`).
 A candidate reference can be checked first by dispatching the HPC integration workflow
 with `accuracy_reference_id` set to its run ID, before committing it.
 
+### 2026-12-15 — reuse checkpoint graph ([#1516](https://github.com/ecmwf/anemoi-core/pull/1516))
+
+- Reference run: `65ad8484783c49359bc2eea7f7226f1b`
+- Reason: The order of the grid points changes with
+  [#1516](https://github.com/ecmwf/anemoi-core/pull/1516) (commit a203af9b7635b2277fab0ef3c0c364a9f0a2c86b).
+  This affects the weights and the loss, so the loss curve changes slightly. The accuracy test is very
+  sensitive to this. Bisecting confirmed that the commit before
+  (ac3faee4363c3b53ece4653599276a0b78422683) still matches the reference, while this commit does not.
+  The new reference was run on a203af9b7 with the CI changes of main cherry-picked on top.
+
+### 2026-12-11 — reference run recreated ([#1657](https://github.com/ecmwf/anemoi-core/pull/1657))
+
+- Reference run: `a756197d53f04f069ef9346001634413`
+- Reason: The accuracy test now logs to the MLflow experiment `anemoi-core accuracy test` on the CI tracking server.
+  The reference run was recreated there on the richer batch commit (461ffc3dd0f2ad14757bae0848feab2518d274a1), as
+  the test server had been updated and the reference runs had been removed. The training is unchanged.
+
 ### 2026-12-04 — final loss logged to MLflow
 
 - Reference run: `92c0ba2d85114d00bff1dd0f7d37bb11` (no change)
@@ -60,6 +77,14 @@ with `accuracy_reference_id` set to its run ID, before committing it.
 ## Benchmark tests
 
 Changes to the benchmark tests (`test_benchmark.py`) and their configurations (`benchmark/`). Also documents performance changes from underlying model optimisations.
+
+### 2026-12-16 - reference update, no performance degradation
+
+- Commit: 461ffc3dd0f2ad14757bae0848feab2518d274a1
+- Benchmark changed: Yes
+- Performance changed: No
+- Reason: The reference for the edm reference was reset to the latest run on main since the previous update didn't succeed.
+  The change is in line with the performance logged in the 2026-12-14 entry.
 
 ### 2026-12-14 — edm\_diffusion\_tendency config change
 

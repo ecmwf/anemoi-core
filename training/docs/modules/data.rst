@@ -154,6 +154,108 @@ With the current distributed strategy, domain-specific trainable node and edge
 features must be disabled because the active domain, and therefore the active
 graph-specific parameters, changes between batches.
 
+Grouped Multi-Domain
+----------------------------------------
+
+More configurability may be needed for more complex multi-domain scenarios.
+The ``GroupedMultiDomainLoadingPolicy`` builds one ``MultiDataset`` per
+combination of datasets, so each ``MultiDataset`` can contain multiple datasets.
+This policy takes as input ``dataset_groups``, a list of lists grouping datasets
+from which samples are drawn combining one dataset from every group. Passing a
+single dataset group or a single dataset is also supported, in which case the
+policy behaves like ``MultiDomainLoadingPolicy``.
+
+Select it in the dataloader configuration::
+
+   dataloader:
+     loading_policy:
+       _target_: anemoi.training.data.loading.GroupedMultiDomainLoadingPolicy
+       dataset_groups:
+         - [data, data_2]
+         - [data_3]
+       combination: product
+
+Using the default (``combination: product``), a ``MultiDataset`` is created for
+each combination of datasets ``((data, data_3), (data_2, data_3))``, based on the
+cartesian product of the ``dataset_groups``.
+
+Set ``combination: zip`` to pair the groups by position instead: the ``i``-th
+dataset of each group forms one combination. All groups must then have the same
+number of datasets. For example, with::
+
+   dataloader:
+     loading_policy:
+       _target_: anemoi.training.data.loading.GroupedMultiDomainLoadingPolicy
+       dataset_groups:
+         - [data, data_2]
+         - [data_3, data_4]
+       combination: zip
+
+The combinations are ``(data, data_3)`` and ``(data_2, data_4)``, giving two
+``MultiDataset`` datasets instead of the four that ``product`` would build.
+
+Each ``MultiDataset`` has its own valid date indices,
+which are the intersection of the valid dates of the datasets in the combination.
+Datasets within a group share variables and variable order, while datasets in
+different groups may have different variables and variable orders. The epoch length
+is the sum of the lengths of all combinations, and the batch sampler visits each
+combination in a random (seeded) order.
+
+A dataset must not appear in more than one group as this would create combinations
+with itself. With ``combination: product``, a dataset must also not be listed more
+than once within the same group, since this would create duplicate combinations.
+
+Just like with ``MultiDomainLoadingPolicy``, the model routing must be
+configured to handle the multiple domains and their corresponding datasets::
+
+   model:
+     encoders:
+       shared:
+         source_datasets: [data, data_2]
+         dataset_fusing_strategy: none
+         node_embedder:
+           _target_: anemoi.models.layers.node_embedder.NoOpNodeEmbedder
+         mapper:
+           _target_: anemoi.models.layers.mapper.GraphTransformerForwardMapper
+           # ... mapper configuration
+       separate:
+         source_datasets: [data_3, data_4]
+         dataset_fusing_strategy: none
+         node_embedder:
+           _target_: anemoi.models.layers.node_embedder.NoOpNodeEmbedder
+         mapper:
+           _target_: anemoi.models.layers.mapper.GraphTransformerForwardMapper
+           # ... mapper configuration
+     decoders:
+       shared:
+         target_datasets: [data, data_2]
+         target_node_features: [encoded_data]
+         mapper:
+           _target_: anemoi.models.layers.mapper.GraphTransformerBackwardMapper
+           # ... mapper configuration
+       separate:
+         target_datasets: [data_3, data_4]
+         target_node_features: [encoded_data]
+         mapper:
+           _target_: anemoi.models.layers.mapper.GraphTransformerBackwardMapper
+           # ... mapper configuration
+
+In this example configuration, the first group of datasets ``data`` and
+``data_2`` is treated as a multi-domain with shared encoder and decoder weights,
+while the second group (``data_3``, ``data_4``) is treated as a separate multi-domain
+with its own encoder and decoder weights.
+
+When using combination: zip, different groups can have different hidden node names, as long as
+they are consistent with the combinations. For example, for the configuration above::
+
+   model:
+     model:
+       hidden_nodes_name:
+         data: hidden
+         data_2: hidden_2
+         data_3: hidden
+         data_4: hidden_2
+
 API Reference
 =============
 
