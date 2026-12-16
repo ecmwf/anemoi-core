@@ -190,8 +190,14 @@ Muon (PyTorch 2.9 or later):
        _partial_: true
        betas: [0.9, 0.95]
      muon:
-       _target_: torch.optim.Muon
+       _target_: anemoi.training.optimizers.Muon
        _partial_: true
+
+``anemoi.training.optimizers.Muon`` is ``torch.optim.Muon`` with the
+matrices of the same shape updated together, which is several times
+faster for models with many small matrices. Its results differ only in
+the rounding of bf16, and its checkpoints load into ``torch.optim.Muon``
+and back.
 
 This config uses Muon for the matrices of the processor, and AdamW for
 the rest:
@@ -397,6 +403,10 @@ Or inline:
 **************************
 
 .. autoclass:: anemoi.training.optimizers.CompositeOptimizer
+   :no-undoc-members:
+   :show-inheritance:
+
+.. autoclass:: anemoi.training.optimizers.Muon
    :no-undoc-members:
    :show-inheritance:
 
