@@ -350,6 +350,32 @@ class TestGraphTransformerBackwardMapper(TestGraphTransformerBaseMapper):
                 f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
             )
 
+    def test_data_extractor_keeps_state_dict_keys(self, mapper, mapper_init):
+        # Sequential heads use checkpoint keys 0.* for LayerNorm and 1.* for Linear.
+        sequential = nn.Sequential(
+            nn.LayerNorm(mapper_init.num_channels), nn.Linear(mapper_init.num_channels, self.OUT_CHANNELS_DST)
+        )
+        assert mapper.node_data_extractor.state_dict().keys() == sequential.state_dict().keys()
+        mapper.node_data_extractor.load_state_dict(sequential.to(next(mapper.parameters()).device).state_dict())
+
+        x_dst = torch.randn(self.NUM_DST_NODES, mapper_init.num_channels, device=next(mapper.parameters()).device)
+        assert torch.equal(mapper.post_process(x_dst), sequential(x_dst))
+
+    def test_gain_data_extractor(self, mapper_init, mapper, graph_provider, device):
+        config = asdict(mapper_init)
+        config["edge_dim"] = graph_provider.edge_dim
+        gained = GraphTransformerBackwardMapper(
+            **config,
+            out_channels_dst=self.OUT_CHANNELS_DST,
+            data_extractor={"_target_": "anemoi.models.layers.data_extractor.GainDataExtractor"},
+        ).to(device)
+        missing, unexpected = gained.load_state_dict(mapper.state_dict(), strict=False)
+        assert missing == ["node_data_extractor.gain.weight"] and unexpected == []
+
+        # The gain starts at 1, so both heads give the same output.
+        x_dst = torch.randn(self.NUM_DST_NODES, mapper_init.num_channels, device=device)
+        assert torch.equal(gained.post_process(x_dst), mapper.post_process(x_dst))
+
     def test_chunking(self, mapper_init, mapper, pair_tensor, graph_provider):
         shard_info = BipartiteGraphShardInfo(
             src_nodes=[self.NUM_SRC_NODES], dst_nodes=[self.NUM_DST_NODES], edges=[self.NUM_EDGES]
