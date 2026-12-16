@@ -197,7 +197,17 @@ Muon (PyTorch 2.9 or later):
 matrices of the same shape updated together, which is several times
 faster for models with many small matrices. Its results differ only in
 the rounding of bf16, and its checkpoints load into ``torch.optim.Muon``
-and back.
+and back. Like PyTorch, it runs the Newton-Schulz iteration in bf16. To
+run it in float32, more precise but slower, set ``ns_dtype``:
+
+.. code:: yaml
+
+   training:
+     optimization:
+       optimizer:
+         optimizers:
+           muon:
+             ns_dtype: float32
 
 This config uses Muon for the matrices of the processor, and AdamW for
 the rest:

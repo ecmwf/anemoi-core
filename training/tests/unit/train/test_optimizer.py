@@ -475,3 +475,21 @@ def test_muon_matches_torch(nesterov: bool, adjust_lr_fn: str | None) -> None:
     for classes in ((Muon, Muon), (Muon, torch.optim.Muon), (torch.optim.Muon, Muon)):
         for param, want in zip(run(classes), expected, strict=True):
             torch.testing.assert_close(param, want, rtol=0, atol=5e-3)
+
+
+@pytest.mark.skipif(not hasattr(torch.optim, "Muon"), reason="Muon needs PyTorch 2.9 or later")
+def test_muon_ns_dtype() -> None:
+    """The Newton-Schulz iteration runs in ns_dtype, given as a dtype or its name."""
+    from anemoi.training.optimizers import Muon
+
+    torch.manual_seed(0)
+    start, grad = torch.randn(8, 12, dtype=torch.float64), torch.randn(8, 12, dtype=torch.float64)
+
+    def step(ns_dtype: torch.dtype | str) -> torch.Tensor:
+        param = torch.nn.Parameter(start.clone())
+        param.grad = grad.clone()
+        Muon([param], lr=0.1, ns_dtype=ns_dtype).step()
+        return param.detach()
+
+    exact = step(torch.float64)
+    assert (step("float32") - exact).abs().max() < 1e-6 < (step(torch.bfloat16) - exact).abs().max()

@@ -8,7 +8,8 @@
 # nor does it submit to any jurisdiction.
 
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 import torch
 from torch.optim._muon import _adjust_lr
@@ -19,9 +20,23 @@ class Muon(torch.optim.Muon):
 
     PyTorch updates one matrix after the other, with about 30 kernel launches each, so the CPU sets the pace for
     the small matrices of a model. This class stacks the matrices of the same shape, dtype and device and runs
-    one batched Newton-Schulz iteration per stack. It computes the same update up to the rounding of bf16, and it
-    has the same options and state, so checkpoints work with both classes.
+    one batched Newton-Schulz iteration per stack. By default it computes the same update up to the rounding of
+    bf16, and it has the same state, so checkpoints work with both classes.
+
+    It takes the options of ``torch.optim.Muon``, and ``ns_dtype``, the dtype of the Newton-Schulz iteration, as a
+    ``torch.dtype`` or its name. The default, ``bfloat16``, is what PyTorch uses. With ``float32`` the iteration
+    is more precise and slower; its matrix products use TF32 when ``torch.set_float32_matmul_precision`` allows it.
     """
+
+    def __init__(
+        self,
+        params: Iterable,
+        *args: Any,
+        ns_dtype: torch.dtype | str = torch.bfloat16,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(params, *args, **kwargs)
+        self.ns_dtype = getattr(torch, ns_dtype) if isinstance(ns_dtype, str) else ns_dtype
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
@@ -45,7 +60,12 @@ class Muon(torch.optim.Muon):
                 b = [buffers[i] for i in indices]
                 torch._foreach_lerp_(b, g, 1 - momentum)
                 update = torch._foreach_lerp(g, b, momentum) if group["nesterov"] else b
-                update = _newton_schulz(torch.stack(update), group["ns_coefficients"], group["ns_steps"], group["eps"])
+                update = _newton_schulz(
+                    torch.stack(update).to(self.ns_dtype),
+                    group["ns_coefficients"],
+                    group["ns_steps"],
+                    group["eps"],
+                )
                 torch._foreach_mul_(p, 1 - lr * group["weight_decay"])
                 adjusted_lr = _adjust_lr(lr, group["adjust_lr_fn"], p[0].shape)
                 torch._foreach_add_(p, update.to(p[0].dtype).unbind(), alpha=-adjusted_lr)
@@ -58,9 +78,12 @@ def _newton_schulz(
     ns_steps: int,
     eps: float,
 ) -> torch.Tensor:
-    """Batched version of ``torch.optim._muon._zeropower_via_newtonschulz``, for a stack of matrices."""
+    """Batched version of ``torch.optim._muon._zeropower_via_newtonschulz``, for a stack of matrices.
+
+    The iteration runs in the dtype of ``grad``.
+    """
     a, b, c = ns_coefficients
-    x = grad.bfloat16()
+    x = grad
     tall = grad.size(-2) > grad.size(-1)
     if tall:
         x = x.mT
