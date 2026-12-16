@@ -61,6 +61,9 @@ class BaseMapper(nn.Module, ABC):
     # Whether ``forward`` returns the updated source-node latent (width ``num_channels``) rather
     # than passing the source input through. It sets the width of the ``encoded_data`` decoder
     # target feature.
+    #
+    # Mappers returning an updated source latent must preserve the source input layout
+    # (replicated or sharded), independently of the requested destination layout.
     returns_src_latent: bool = False
 
     def __init__(
@@ -818,6 +821,10 @@ class GNNBaseMapper(BaseMapper, ABC):
         **kwargs,
     ) -> PairTensor:
         x_src, x_dst = x
+
+        # Remember the input layout before ensure_sharded and the rebuilt shard_info
+        # make replicated and pre-sharded sources indistinguishable.
+        src_was_sharded = shard_info.src_is_sharded()
         shard_sizes_src, shard_sizes_dst, shard_sizes_edges = (
             shard_info.src_nodes,
             shard_info.dst_nodes,
@@ -864,6 +871,11 @@ class GNNBaseMapper(BaseMapper, ABC):
 
         if not keep_x_dst_sharded:
             x_dst = gather_tensor(x_dst, 0, shard_info.dst_nodes, model_comm_group)
+
+        # Restore the original source layout independently of the destination layout.
+        # Mappers that discard the source latent need no additional gather.
+        if self.returns_src_latent and not src_was_sharded:
+            x_src = gather_tensor(x_src, 0, shard_sizes_src, model_comm_group)
 
         return x_src, x_dst
 
@@ -991,50 +1003,6 @@ class GNNForwardMapper(GNNBaseMapper):
             n_extra_layers=mlp_extra_layers + 1,
             mlp_implementation=mlp_implementation,
         )
-
-    def mapper_forward(
-        self,
-        x: PairTensor,
-        batch_size: int,
-        shard_info: BipartiteGraphShardInfo,
-        edge_attr: Tensor,
-        edge_index: Adj,
-        model_comm_group: Optional[ProcessGroup] = None,
-        keep_x_dst_sharded: bool = False,
-        edges_are_dst_sorted: bool = True,
-        **kwargs,
-    ) -> PairTensor:
-        """Update source features while preserving their input layout."""
-
-        x_src, x_dst = x
-        shard_sizes_src = shard_info.src_nodes
-        src_is_sharded = shard_info.src_is_sharded()
-
-        if not src_is_sharded:
-            # Retain the source partition for gathering the updated rows below.
-            x_src, shard_sizes_src = ensure_sharded(x_src, 0, shard_sizes_src, model_comm_group)
-            shard_info = BipartiteGraphShardInfo(
-                src_nodes=shard_sizes_src,
-                dst_nodes=shard_info.dst_nodes,
-                edges=shard_info.edges,
-            )
-
-        x_src, x_dst = super().mapper_forward(
-            (x_src, x_dst),
-            batch_size,
-            shard_info,
-            edge_attr,
-            edge_index,
-            model_comm_group,
-            keep_x_dst_sharded,
-            edges_are_dst_sorted=edges_are_dst_sorted,
-            **kwargs,
-        )
-        # Restore the input source layout independently of the destination layout.
-        if not src_is_sharded:
-            x_src = gather_tensor(x_src, 0, shard_sizes_src, model_comm_group)
-
-        return x_src, x_dst
 
     def pre_process(self, x):
         x_src, x_dst = x
