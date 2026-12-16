@@ -35,12 +35,14 @@ from .spectral import (
     SpectralCRPSLoss,
 )
 from .variable_mapper import LossVariableMapper
+from .wavelet import DTCWT2DLoss
 
 __all__ = [
     "CRPS",
     "BinaryCrossEntropyLoss",
     "CombinedLoss",
     "CrossEntropyLoss",
+    "DTCWT2DLoss",
     "EnergyScoreLoss",
     "FourierCorrelationLoss",
     "GraphEdgeCRPSLoss",
