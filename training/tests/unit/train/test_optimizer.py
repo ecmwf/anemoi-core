@@ -7,8 +7,12 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import importlib
+from importlib.resources import files
+
 import pytest
 import torch
+from hydra.utils import instantiate
 from omegaconf import OmegaConf
 from pytest_mock import MockerFixture
 from pytorch_lightning.utilities.types import LRSchedulerConfig
@@ -213,6 +217,18 @@ def test_composite_optimizer_errors_name_the_group(mocked_module: BaseTrainingMo
     }
     with pytest.raises(Exception, match=r"'sgd' refuses the parameter groups \['matrices'\]: Invalid momentum"):
         _configure(mocked_module, {**_COMPOSITE_CFG, "optimizers": optimizers}, [{**rule, "optimizer": "sgd"}])
+
+
+def test_adamw_muon_preset_without_muon(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before PyTorch 2.9 the preset fails also without a Muon group, and works without its muon entry."""
+    preset = OmegaConf.load(files("anemoi.training") / "config/training/optimization/optimizer/adamw_muon.yaml")
+    module, name = preset.optimizers.muon._target_.rsplit(".", 1)
+    monkeypatch.delattr(importlib.import_module(module), name, raising=False)
+    params = list(torch.nn.Linear(2, 2).parameters())
+    with pytest.raises(Exception, match="Error locating target"):
+        instantiate(preset, params=params, lr=0.1)
+    del preset.optimizers.muon
+    assert list(instantiate(preset, params=params, lr=0.1).children) == ["adamw"]
 
 
 def test_create_scheduler(mocked_module: BaseTrainingModule) -> None:

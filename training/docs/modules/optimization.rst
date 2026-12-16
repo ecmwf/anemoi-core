@@ -173,7 +173,8 @@ the rest:
            lr_scale: 10        # to be tuned, Muon needs another rate than AdamW
 
 Without a rule that sets ``optimizer: muon``, all parameters use AdamW,
-and the log warns that Muon is not used.
+and the log warns that Muon is not used. Hydra still imports every entry
+of ``optimizers``, so the preset needs PyTorch 2.9 or later in any case.
 
 Muon is meant for weight matrices. ``ndim: [2]`` alone also selects the
 trainable node and edge tensors of the graph, which every model config
