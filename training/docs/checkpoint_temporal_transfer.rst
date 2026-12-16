@@ -58,7 +58,7 @@ offsets are those of the task, and the old ones are read from the checkpoint.
          _target_: anemoi.training.checkpoint.loading.strategies.TransferLearningLoader
        modifiers:
          - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
-           init: nearest
+           init: interpolate
 
 Or, with the shipped template, from the command line:
 
@@ -67,7 +67,7 @@ Or, with the shipped template, from the command line:
    anemoi-training train \
      training/checkpoint/source=local training/checkpoint/loading=transfer_learning \
      training/checkpoint/modifiers=temporal \
-     training.checkpoint.modifiers.0.init=nearest
+     training.checkpoint.modifiers.0.init=interpolate
 
 *********************************
  How the steps are matched
@@ -86,7 +86,8 @@ The modifier compares the **time offsets** of each axis (input and output):
       -  The offset exists in the checkpoint and in the new model: its weights are taken over.
 
    -  -  added
-      -  The offset only exists in the new model: it starts as set by ``init`` (below).
+      -  The offset only exists in the new model: a new input step starts at zero, a new lead time as set by
+         ``init`` (below).
 
    -  -  dropped
       -  The offset only exists in the old model: its weights are left out of the layer
@@ -99,9 +100,9 @@ at the positions 3 and 6 of the new layer.
 The offsets of the **new** model are those of the task of the run. The offsets
 of the **checkpoint** are read from the task config that the checkpoint carries
 (``hyper_parameters.config.task``), and for older checkpoints from their
-training config (``training.multistep_input`` with ``data.timestep``) or from
-the explicit offsets in their inference metadata. If a checkpoint holds none of
-these, give them with ``old_input_offsets`` and ``old_output_offsets``.
+training config (``training.multistep_input`` with ``data.timestep``). If a
+checkpoint holds neither, give them with ``old_input_offsets`` and
+``old_output_offsets``.
 
 The number of steps that follows for the checkpoint is also **checked against
 the shapes of the checkpoint weights** before any weight is changed, so wrong
@@ -121,8 +122,8 @@ new model and for the checkpoint. With ``timestep: 6H`` and
 adds the older step ``-12H``, and a checkpoint of a ``Forecaster`` can start an
 ``OffsetForecaster`` and the other way round.
 
-The modifier works on the offsets of a single step of the model: the shift
-between rollout steps does not change which weights belong to which step.
+The rollout shift does not enter: the layers depend only on the offsets of one
+model step.
 
 *********************
  What is rebuilt
@@ -156,8 +157,8 @@ number of steps. Everything else is moved by the loader.
 
 The new weights are built from the old ones by moving groups of columns (or
 rows), one group per step. Kept steps are copied, dropped steps are left out,
-added steps get ``init``. The biases of the embeddings do not depend on the
-steps and are copied.
+added steps start as described below. The biases of the embeddings do not depend
+on the steps and are copied.
 
 .. figure:: images/temporal-modifier/temporal-offsets.png
    :alt: How steps matched by time offset move the column and row groups of a weight matrix.
@@ -177,42 +178,54 @@ inserted in every block that depends on it.
  How the added steps start
 *****************************
 
-An added step starts from the steps of the **old** model, found **by time**: a
-dropped step can be the source of an added one, and a model with no offset in
-common with the old one can still start from the nearest steps.
+**Added columns start at zero.** A new input step (in the encoder and decoder
+embeddings) and the target forcings of a new lead time get zero weights. On the
+kept steps the new model then gives exactly the output of the old one, whatever
+the added inputs hold; the zero weights still get gradients.
+
+**New lead times start as set by** ``init`` (the added rows of the output
+layer). The sources are the old lead times around the new one **in time**, kept
+or dropped:
 
 .. list-table::
    :header-rows: 1
    :widths: 18 82
 
    -  -  ``init``
-      -  Added steps start as
+      -  A new lead time starts as
 
    -  -  ``zero`` (default)
-      -  Zero. An added **input** step then has no effect, and the new model gives the output of the old one for
-         the kept steps. An added **output** step starts at zero (before any residual connection). The two models
-         must have at least one offset in common, else every weight of the axis would be zero.
+      -  Zero rows: the forecast is the residual connection alone (persistence of the state at t0 for prognostic
+         variables with the default skip connection), and zero for diagnostic variables.
 
    -  -  ``nearest``
-      -  A copy of the old step that is nearest in time (the older one at a tie). The input weights are rescaled by
-         ``T_old / T_new``.
+      -  A copy of the old lead time nearest in time (the older one at a tie).
 
    -  -  ``interpolate``
-      -  A linear mix of the two old steps around it, **in time** (the nearest one before the first or after the
-         last old step). The input weights are rescaled by ``T_old / T_new``.
+      -  Linear in time between the two old lead times around it; the nearest one before the first or after the last.
 
    -  -  ``random``
-      -  The fresh initialisation of the new model.
+      -  The fresh initialisation of the new model, meant as a control in experiments.
+
+**The t0 point.** For a prognostic variable of a dataset with a residual
+connection, the output layer predicts the change since t0, and that change is
+zero at t0. So ``nearest`` and ``interpolate`` count t0 as an old lead time with
+zero rows. Diagnostic variables, and datasets without a residual connection (or
+with a ``SkipConnection`` of ``step: matching``), have no t0 point.
 
 .. figure:: images/temporal-modifier/temporal-init-modes.png
-   :alt: The four init modes for going from 3 h and 6 h outputs to hourly outputs.
+   :alt: The four init modes for going from 3 h and 6 h outputs to hourly outputs, for a prognostic variable.
    :width: 90%
 
-   Going from outputs at ``+3h, +6h`` to ``+1h ... +6h``.
+   Going from outputs at ``+3h, +6h`` to ``+1h ... +6h``, for a prognostic variable.
 
-For example, with ``interpolate`` the added ``+4h`` is a mix of ``+3h`` (two
-thirds) and ``+6h`` (one third), proportional to the time distance, and the
-added ``+1h`` and ``+2h`` copy ``+3h``.
+For example, with ``interpolate`` the new ``+1h`` and ``+2h`` of a prognostic
+variable start at one and two thirds of the ``+3h`` change, and ``+4h`` is two
+thirds ``+3h`` and one third ``+6h``. For a diagnostic variable ``+1h`` and
+``+2h`` copy ``+3h``.
+
+Which mode works best still has to be shown by training runs; modes that do not
+help may be removed.
 
 **************
  Examples
@@ -246,8 +259,9 @@ Another timestep
 ================
 
 A model with a timestep of 6 hours becomes one with a timestep of 3 hours. The
-two share the input ``0H`` and the output ``6H``; the others are added, and
-start as a copy of the nearest old step.
+two share the input ``0H`` and the output ``6H``. The new input ``-3H`` starts
+at zero; the new lead time ``+3H`` starts halfway between t0 and ``+6H`` for
+prognostic variables.
 
 .. code:: yaml
 
@@ -265,7 +279,7 @@ start as a copy of the nearest old step.
          _target_: anemoi.training.checkpoint.loading.strategies.TransferLearningLoader
        modifiers:
          - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
-           init: nearest
+           init: interpolate
 
 Dropping the oldest input step
 ==============================
@@ -378,8 +392,16 @@ for variable subsets).
    -  -  ``the checkpoint does not say which time offsets its model had``
       -  Give them with ``old_input_offsets`` and ``old_output_offsets``.
 
-   -  -  ``... have none in common, so with init 'zero' every ... weight would be zero``
-      -  The two models share no offset on that axis. Use ``init: nearest`` or ``interpolate``.
+   -  -  ``the input offsets of the checkpoint ... and of the new model ... have none in common``
+      -  Every input-step weight would start at zero. Check the offsets of the checkpoint, or give them with
+         ``old_input_offsets``.
+
+   -  -  ``the checkpoint has no weights for '...'``
+      -  The checkpoint lacks a layer of the new model, for example a dataset it was not trained on. Restrict the
+         transfer with ``datasets``.
+
+   -  -  ``the datasets of decoder '...' share one output layer but differ in their prognostic outputs or residual connection``
+      -  The t0 point would differ inside one layer; not supported.
 
    -  -  ``The weights do not match the temporal plan`` (``... the plan implies ...``)
       -  The offsets of the checkpoint (read or given) describe another number of steps than the weights have.
@@ -397,5 +419,6 @@ for variable subsets).
 
 The loader still logs a warning for the layers it skipped. With the modifier
 behind it, the layers that the modifier rebuilt are removed from the list of
-skipped parameters in the run metadata, and each rebuilt layer is recorded in
-``modifiers_applied``.
+skipped parameters in the run metadata, and ``modifiers_applied`` records the old and new
+offsets, where the old ones were read from, ``init``, the datasets and the
+rebuilt layers.

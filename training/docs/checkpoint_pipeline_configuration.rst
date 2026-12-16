@@ -665,8 +665,9 @@ fixed during training (it sets ``requires_grad=False``):
 Transferring across a change of time steps
 ==========================================
 
-``TemporalModifier`` carries a checkpoint over to a model with another
-``multistep_input`` / ``multistep_output``: it moves the weights of the steps
+``TemporalModifier`` carries a checkpoint over to a model with other input or
+output time offsets (``task.input_offsets`` / ``output_offsets``, or
+``multistep_input`` / ``multistep_output``): it moves the weights of the steps
 the two models have in common and tells the added steps how to start. It runs
 after a loader such as ``TransferLearningLoader``:
 
@@ -676,10 +677,10 @@ after a loader such as ``TransferLearningLoader``:
      checkpoint:
        modifiers:
          - _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
-           input_times: [add, keep, keep]     # 2 -> 3 input steps, a new older one
+           init: interpolate     # how new lead times start; new input steps start at zero
 
-See :ref:`checkpoint_temporal_transfer` for the tokens, the initialisation of
-added steps, examples and the supported models.
+See :ref:`checkpoint_temporal_transfer` for how the steps are matched, how
+added steps start, examples and the supported models.
 
 ``FreezingModifierStage`` and ``TemporalModifier`` ship today. Adding more
 (adapters, LoRA, quantisation) is exactly the extensibility story in the next
