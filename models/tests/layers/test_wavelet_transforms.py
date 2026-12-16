@@ -13,8 +13,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from anemoi.models.layers.wavelet_transforms import DTCWT2D
-from anemoi.models.layers.wavelet_transforms import WaveletPyramid
+from anemoi.models.layers.wavelet_transforms import DTCWT2D, WaveletPyramid
 
 
 @pytest.fixture(autouse=True, scope="module")
