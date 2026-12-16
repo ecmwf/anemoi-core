@@ -11,8 +11,9 @@
 
 :class:`~anemoi.models.preprocessing.normalizer.InputNormalizer` normalises data with these methods
 (:func:`normalization_coefficients`);
-:class:`~anemoi.models.preprocessing.postprocessor.NormalizedReluPostprocessor` and
-:class:`~anemoi.models.layers.bounding.NormalizedReluBounding` normalise their physical thresholds
+:class:`~anemoi.models.preprocessing.postprocessor.NormalizedReluPostprocessor`,
+:class:`~anemoi.models.layers.bounding.NormalizedReluBounding` and
+:class:`~anemoi.models.layers.bounding.NormalizedHardtanhBounding` normalise their physical thresholds
 with them (:func:`normalize_value`, after :func:`remapped_statistics`). A new method is added here:
 in :data:`NORMALIZATION_STATISTICS`, :func:`normalization_coefficients` and :func:`normalize_value`.
 """

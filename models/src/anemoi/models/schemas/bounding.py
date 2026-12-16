@@ -103,6 +103,34 @@ class NormalizedLeakyReluBoundingSchema(NormalizedReluBoundingSchema):
     "Leaky normalized Relu bounding object defined in anemoi.models.layers.bounding."
 
 
+class NormalizedHardtanhBoundingSchema(BaseModel):
+    target_: Literal["anemoi.models.layers.bounding.NormalizedHardtanhBounding"] = Field(..., alias="_target_")
+    "Normalized hard tanh bounding object defined in anemoi.models.layers.bounding."
+    variables: list[str]
+    "List of variables to bound using the normalized hard tanh method."
+    min_val: list[float]
+    "Minimum values in physical units, one per variable."
+    max_val: list[float]
+    "Maximum values in physical units, one per variable."
+    normalizer: list[str]
+    "Normalization method per variable, as configured for that variable in the input normalizer."
+
+    @model_validator(mode="after")
+    def check_limits_match_variables(self) -> NormalizedHardtanhBoundingSchema:
+        assert len(self.normalizer) == len(self.variables), f"{self.__class__} needs one normalizer per variable."
+        assert len(self.min_val) == len(self.variables), f"{self.__class__} needs one min_val per variable."
+        assert len(self.max_val) == len(self.variables), f"{self.__class__} needs one max_val per variable."
+        assert all(lower <= upper for lower, upper in zip(self.min_val, self.max_val)), (
+            f"{self.__class__} requires each min_val to be at or below the corresponding max_val."
+        )
+        return self
+
+
+class NormalizedLeakyHardtanhBoundingSchema(NormalizedHardtanhBoundingSchema):
+    target_: Literal["anemoi.models.layers.bounding.NormalizedLeakyHardtanhBounding"] = Field(..., alias="_target_")
+    "Leaky normalized hard tanh bounding object defined in anemoi.models.layers.bounding."
+
+
 class ForcingMaskBoundingSchema(BaseModel):
     target_: Literal["anemoi.models.layers.bounding.ForcingMaskBounding"] = Field(..., alias="_target_")
     variables: list[str]
@@ -131,6 +159,8 @@ BoundingSchema = Annotated[
         LeakyHardtanhBoundingSchema,
         NormalizedReluBoundingSchema,
         NormalizedLeakyReluBoundingSchema,
+        NormalizedHardtanhBoundingSchema,
+        NormalizedLeakyHardtanhBoundingSchema,
         ForcingMaskBoundingSchema,
     ],
     Field(discriminator="target_"),
