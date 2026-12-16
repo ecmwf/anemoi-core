@@ -153,6 +153,12 @@ class AnemoiModelEncProcDecHierarchical(AnemoiModelEncProcDec):
             )
 
         # Decoders: first hidden level -> data
+        for decoder_name, decoder_config in model_config.decoders.items():
+            if "stages" in decoder_config.mapper:
+                raise NotImplementedError(
+                    f"Decoder '{decoder_name}' is a {decoder_config.mapper._target_} with stages, which the "
+                    "hierarchical model does not support."
+                )
         self._build_decoding_graphproviders(model_config.decoders, static_graph, dynamic_graph_config)
         self._build_decoding_networks(model_config.decoders)
 

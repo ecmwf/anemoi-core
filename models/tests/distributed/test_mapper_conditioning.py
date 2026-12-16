@@ -204,7 +204,7 @@ def _check_transport_conditioning(*, rank, world_size, device, group) -> None:
     for source in (gridded, tabular):
         model.zero_grad()
         # Without inputs the encoder takes the target's conditioning, which is what this test splits.
-        fwd, proc, bwd = model._build_conditioning_kwargs(
+        fwd, proc, bwd, _ = model._build_conditioning_kwargs(
             Batch({}), Batch({"data": source}), {"data": torch.ones(1, 1, 1, 1, 1, device=device)}, group
         )
         data_cond, hidden_cond = fwd["data"]["cond"]

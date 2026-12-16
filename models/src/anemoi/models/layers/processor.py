@@ -67,6 +67,11 @@ class BaseProcessor(nn.Module, ABC):
 
     # Whether the processor reads edges between the nodes it runs on.
     uses_edges: bool = False
+    # Whether the processor needs one fixed edge set: it reuses its plan for exchanging nodes between GPUs
+    # whenever the split sizes match, and that plan depends on which nodes the edges connect.
+    needs_fixed_edges: bool = False
+    # Whether every sample must have the same number of rows, which rules out observation nodes.
+    needs_equal_rows_per_sample: bool = False
 
     def __init__(
         self,
@@ -214,6 +219,9 @@ class PointWiseMLPProcessor(BaseProcessor):
 
 class TransformerProcessor(BaseProcessor):
     """Transformer Processor."""
+
+    # Attention groups the rows by sample, so every sample must have the same number of rows.
+    needs_equal_rows_per_sample = True
 
     def __init__(
         self,
@@ -525,6 +533,7 @@ class GraphTransformerProcessor(BaseProcessor):
     """Processor."""
 
     uses_edges = True
+    needs_fixed_edges = True
 
     def __init__(
         self,

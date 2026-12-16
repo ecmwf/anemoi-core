@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from typing import Optional
 
 import torch
+from hydra.utils import instantiate
 from torch import Tensor, nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import offload_wrapper
 from torch.distributed.distributed_c10d import ProcessGroup
@@ -28,11 +29,12 @@ from anemoi.models.distributed.khop_edges import (
     shard_edges_1hop,
     shard_graph_to_local,
 )
-from anemoi.models.distributed.shapes import BipartiteGraphShardInfo
+from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo, ShardSizes
 from anemoi.models.layers.block import GraphConvMapperBlock, GraphTransformerMapperBlock, TransformerMapperBlock
 from anemoi.models.layers.mlp import MLP, MLPImplementation
 from anemoi.models.layers.neighbourhood_attention import LayerSplit, NeighbourhoodBand, build_grid_neighbourhood
 from anemoi.models.layers.spherical_rotary import build_spherical_rotary
+from anemoi.models.layers.stage_layout import TARGET, StageLayout
 from anemoi.models.layers.utils import (
     compute_mlp_hidden_dim,
     load_layer_kernels,
@@ -63,6 +65,8 @@ class BaseMapper(nn.Module, ABC):
     returns_src_latent: bool = False
     # Whether the mapper reads edges between its source and destination nodes.
     uses_edges: bool = False
+    # Whether the destination nodes must be the source nodes (the mapper works on each node alone).
+    keeps_nodes: bool = False
     # Whether every sample must have the same number of rows, which rules out observation nodes.
     needs_equal_rows_per_sample: bool = False
 
@@ -1165,6 +1169,8 @@ class GNNBackwardMapper(GNNBaseMapper):
 class PointWiseMapper(BaseMapper, ABC):
     """PointWise Mapper from hidden -> data or data -> hidden."""
 
+    keeps_nodes = True
+
     def __init__(
         self,
         *,
@@ -1807,3 +1813,224 @@ class TransformerBackwardMapper(TransformerBaseMapper):
 
     def post_process(self, x_dst):
         return run_in_precision(self.node_data_extractor, x_dst, self.data_extractor_precision)
+
+
+class StagedBackwardMapper(nn.Module):
+    """Decode the hidden latent through a list of stages that ends on the target nodes.
+
+    Each stage is either a processor, which runs on the nodes the features are on, or a mapper, which moves the
+    features to the node set named by its ``nodes``: a node set of the graph, such as the hidden mesh or a grid
+    that carries no data, or ``target`` for the dataset being decoded. A mapper onto the node set the features are
+    already on changes their width only. The chain starts on the hidden mesh, maps onto ``target`` once and
+    stays there.
+
+    A processor keeps the width it is given, so its ``num_channels`` must match the features it receives. A mapper
+    produces the width of the processor after it, or its own ``num_channels`` when a mapper follows; it projects the
+    features it receives onto its own ``num_channels`` when their width differs. If the last stage is a processor,
+    a LayerNorm and a linear layer turn its features into predictions; otherwise the last mapper makes them. The
+    last mapper's settings for its data extractor also apply to the layer that makes the predictions:
+    ``initialise_data_extractor_zero`` sets it to zero, and ``data_extractor_precision`` chooses the precision it
+    runs in.
+    """
+
+    def __init__(
+        self,
+        *,
+        in_channels_src: int,
+        in_channels_dst: int,
+        out_channels_dst: int,
+        edge_dim: int,
+        stages: list[DotDict],
+        stage_edge_dims: Optional[list[int]] = None,
+        node_channels: Optional[dict[str, int]] = None,
+    ) -> None:
+        """Build the stages and, when the chain ends with a processor, the output layer.
+
+        Parameters
+        ----------
+        in_channels_src : int
+            Number of channels on each hidden node.
+        in_channels_dst : int
+            Number of input channels on each target node.
+        out_channels_dst : int
+            Number of prediction channels on each target node.
+        edge_dim : int
+            Number of features per edge of the mapper onto the target nodes.
+        stages : list of DotDict
+            The stages in order: ``{"processor": ...}`` or ``{"mapper": ..., "nodes": ...}``.
+        stage_edge_dims : list of int, optional
+            Number of features per edge for each stage; zero for stages without edges. The entry of the mapper
+            onto the target nodes is not read.
+        node_channels : dict of str to int, optional
+            Number of input channels on the nodes of each named node set a mapper maps onto.
+        """
+        super().__init__()
+        layout = StageLayout.from_config(stages)
+        kinds, nodes = layout.kinds, layout.nodes
+        stage_edge_dims = list(stage_edge_dims) if stage_edge_dims is not None else [0] * len(stages)
+        node_channels = dict(node_channels or {})
+        self.stage_kinds = kinds
+        self.stage_nodes = nodes
+        self.target_stage = layout.target_stage
+
+        # The layer that makes the predictions: the head after a final processor, or else the last mapper. The head
+        # takes its zero start and its precision from the last mapper's settings.
+        final_mapper = layout.mapper_indices[-1]
+        zero_init = layout.configs[final_mapper].get("initialise_data_extractor_zero", False)
+        self.head_precision = layout.configs[final_mapper].get("data_extractor_precision", "autocast")
+
+        self.stages = nn.ModuleList()
+        width = in_channels_src
+        for index, config in enumerate(layout.configs):
+            if kinds[index] == "processor":
+                processor = instantiate(
+                    config,
+                    _recursive_=False,  # Let the processor build its layers from layer_kernels.
+                    edge_dim=stage_edge_dims[index],
+                )
+                if processor.num_channels != width:
+                    raise ValueError(
+                        f"Stage {index} is a processor with {processor.num_channels} channels, but the features it "
+                        f"receives have {width}."
+                    )
+                self.stages.append(processor)
+                continue
+
+            if index == len(kinds) - 1:
+                out_width = out_channels_dst
+            elif kinds[index + 1] == "processor":
+                out_width = layout.configs[index + 1].num_channels
+            else:
+                out_width = config.num_channels
+            mapper_kwargs = {}
+            if "initialise_data_extractor_zero" in config and not (layout.ends_with_mapper and index == final_mapper):
+                mapper_kwargs["initialise_data_extractor_zero"] = False
+            on_target = nodes[index] == TARGET
+            if not on_target and nodes[index] not in node_channels:
+                raise ValueError(f"Stage {index} maps onto {nodes[index]!r}, but no node channels were given for it.")
+            mapper = instantiate(
+                config,
+                _recursive_=False,  # Let the mapper build its layers from layer_kernels.
+                in_channels_src=width,
+                in_channels_dst=in_channels_dst if on_target else node_channels[nodes[index]],
+                out_channels_dst=out_width,
+                edge_dim=edge_dim if index == self.target_stage else stage_edge_dims[index],
+                **mapper_kwargs,
+            )
+            self.stages.append(mapper)
+            width = out_width
+
+        self.head = None
+        if not layout.ends_with_mapper:
+            self.head = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, out_channels_dst))
+            if zero_init:
+                nn.init.zeros_(self.head[1].weight)
+                nn.init.zeros_(self.head[1].bias)
+
+    def forward(
+        self,
+        x: PairTensor,
+        batch_size: int,
+        shard_info: BipartiteGraphShardInfo,
+        edge_attr: Optional[Tensor] = None,
+        edge_index: Optional[Adj] = None,
+        model_comm_group: Optional[ProcessGroup] = None,
+        keep_x_dst_sharded: bool = False,
+        cond: Optional[tuple[Tensor, Tensor]] = None,
+        stage_edges: Optional[dict[int, tuple[Tensor, Adj, ShardSizes]]] = None,
+        node_inputs: Optional[dict[str, tuple[Tensor, ShardSizes]]] = None,
+        node_cond: Optional[dict[str, Tensor]] = None,
+        **kwargs,
+    ) -> Tensor:
+        """Run the stages in order.
+
+        ``x``, ``shard_info``, ``edge_attr``, ``edge_index`` and ``cond`` follow the layout of a plain backward
+        mapper and belong to the mapper onto the target nodes, which also gets any further keyword
+        arguments. The other stages take:
+
+        - ``stage_edges``: for each other stage, what a graph provider's ``get_edges`` returns for it (edge
+          features, edge index and edge split sizes);
+        - ``node_inputs``: for each named node set a mapper maps onto, its node features and their split sizes;
+        - ``node_cond``: with ``cond``, the conditioning on each named node set, split like its node features.
+
+        Every rank runs every stage, also with zero rows, so all parameters stay in the gradient calculation.
+        In a split model, the result is gathered unless ``keep_x_dst_sharded`` is set.
+        """
+        x_cur, x_dst = x
+        stage_edges = stage_edges or {}
+        node_inputs = node_inputs or {}
+        node_cond = node_cond or {}
+        cur_shard_sizes = shard_info.src_nodes
+        cur_cond = cond[0] if cond is not None else None
+        last_stage = len(self.stages) - 1
+
+        # How the target rows are split once the chain is on them; their features and conditioning are split
+        # alike. When every rank starts with all target rows, they are split as evenly as possible.
+        target_shard_sizes = shard_info.dst_nodes
+        x_dst_local, cond_dst_local = x_dst, cond[1] if cond is not None else None
+        if self.target_stage < last_stage:
+            x_dst_local, target_shard_sizes = ensure_sharded(x_dst, 0, shard_info.dst_nodes, model_comm_group)
+            if cond_dst_local is not None:
+                cond_dst_local, _ = ensure_sharded(cond_dst_local, 0, shard_info.dst_nodes, model_comm_group)
+
+        for index, stage in enumerate(self.stages):
+            if self.stage_kinds[index] == "processor":
+                stage_edge_attr, stage_edge_index, stage_edge_shard_sizes = stage_edges[index]
+                x_cur = stage(
+                    x=x_cur,
+                    batch_size=batch_size,
+                    shard_info=GraphShardInfo(nodes=cur_shard_sizes, edges=stage_edge_shard_sizes),
+                    edge_attr=stage_edge_attr,
+                    edge_index=stage_edge_index,
+                    model_comm_group=model_comm_group,
+                    **({"cond": cur_cond} if cur_cond is not None else {}),
+                )
+                continue
+
+            if index == self.target_stage:
+                # The mapper onto the target nodes takes the target rows as the caller gave them.
+                x_cur = stage(
+                    (x_cur, x_dst),
+                    batch_size=batch_size,
+                    shard_info=BipartiteGraphShardInfo(
+                        src_nodes=cur_shard_sizes, dst_nodes=shard_info.dst_nodes, edges=shard_info.edges
+                    ),
+                    edge_attr=edge_attr,
+                    edge_index=edge_index,
+                    model_comm_group=model_comm_group,
+                    keep_x_dst_sharded=keep_x_dst_sharded or index < last_stage,
+                    **({"cond": (cur_cond, cond[1])} if cond is not None else {}),
+                    **kwargs,
+                )
+                if index == last_stage:
+                    return x_cur
+                cur_shard_sizes, cur_cond = target_shard_sizes, cond_dst_local
+                continue
+
+            name = self.stage_nodes[index]
+            if name == TARGET:
+                x_next, next_shard_sizes, next_cond = x_dst_local, target_shard_sizes, cond_dst_local
+            else:
+                x_next, next_shard_sizes = node_inputs[name]
+                next_cond = node_cond[name] if cond is not None else None
+            stage_edge_attr, stage_edge_index, stage_edge_shard_sizes = stage_edges[index]
+            x_cur = stage(
+                (x_cur, x_next),
+                batch_size=batch_size,
+                shard_info=BipartiteGraphShardInfo(
+                    src_nodes=cur_shard_sizes, dst_nodes=next_shard_sizes, edges=stage_edge_shard_sizes
+                ),
+                edge_attr=stage_edge_attr,
+                edge_index=stage_edge_index,
+                model_comm_group=model_comm_group,
+                keep_x_dst_sharded=True,
+                **({"cond": (cur_cond, next_cond)} if cond is not None else {}),
+            )
+            cur_shard_sizes, cur_cond = next_shard_sizes, next_cond
+
+        if self.head is not None:
+            # Run the head on local rows so each rank contributes their gradients to the head.
+            x_cur = maybe_checkpoint(run_in_precision, self.training, self.head, x_cur, self.head_precision)
+        if not keep_x_dst_sharded:
+            x_cur = gather_tensor(x_cur, 0, target_shard_sizes, model_comm_group)
+        return x_cur

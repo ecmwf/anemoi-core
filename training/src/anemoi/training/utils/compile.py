@@ -108,17 +108,17 @@ def _set_num_threads(num_threads: int) -> None:
 
 
 def _check_gradient_checkpointing(model_config: DictConfig) -> bool:
-    """Checks if gradient checkpointing is enabled in the model configuration."""
-    mapper_configs = (
-        component.get("mapper", {})
-        for components in (model_config.get("encoders", {}), model_config.get("decoders", {}))
-        for component in components.values()
-    )
-    return any(getattr(mapper, "gradient_checkpointing", False) for mapper in mapper_configs) or getattr(
-        model_config.get("processor", {}),
-        "gradient_checkpointing",
-        False,
-    )
+    """Checks if gradient checkpointing is enabled in the model configuration.
+
+    A staged decoder sets it on each of its stages, so their layers are checked as well.
+    """
+    layer_configs = [model_config.get("processor", {})]
+    for components in (model_config.get("encoders", {}), model_config.get("decoders", {})):
+        for component in components.values():
+            mapper = component.get("mapper", {})
+            layer_configs.append(mapper)
+            layer_configs.extend(stage.get("processor") or stage.get("mapper") for stage in mapper.get("stages", []))
+    return any(layer_config.get("gradient_checkpointing", False) for layer_config in layer_configs)
 
 
 def prepare_compilation(

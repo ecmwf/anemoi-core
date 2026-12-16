@@ -22,7 +22,8 @@ from torch_geometric.data import HeteroData
 from anemoi.models.data.batch import Batch
 from anemoi.models.data.sources import BaseTemplate
 from anemoi.models.data_indices.collection import IndexCollection
-from anemoi.models.distributed.shapes import GraphShardInfo
+from anemoi.models.distributed.shapes import GraphShardInfo, balanced_shard_sizes
+from anemoi.models.layers.ensemble import NoiseConditioning
 from anemoi.models.models import AnemoiModelEncProcDec
 from anemoi.models.models.encoder_processor_decoder import EncoderSource
 from anemoi.utils.config import DotDict
@@ -70,6 +71,35 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
             graph_data=static_graph,
             sparse_projector_num_chunks=model_config.get("sparse_projector", {}).get("num_chunks", 1),
         )
+
+        # With decoder noise enabled, each decoder gets the main processor's noise on the hidden mesh and a
+        # separate draw for each target row.
+        self.decoder_noise_injector = None
+        decoder_noise_config = model_config.get("decoder_noise_injector")
+        if decoder_noise_config is not None:
+            if not isinstance(self.noise_injector, NoiseConditioning):
+                raise ValueError(
+                    "decoder_noise_injector conditions the decoders on the processor noise as well, so the "
+                    f"noise_injector must be a NoiseConditioning (got {type(self.noise_injector).__name__})."
+                )
+            if decoder_noise_config.noise_channels_dim != model_config.noise_injector.noise_channels_dim:
+                raise ValueError(
+                    "The decoder and processor noise must have the same number of channels, as the decoder layer "
+                    f"norms take both (got {decoder_noise_config.noise_channels_dim} and "
+                    f"{model_config.noise_injector.noise_channels_dim})."
+                )
+            if decoder_noise_config.get("noise_matrix") is not None or decoder_noise_config.get("noise_edges_name"):
+                raise ValueError(
+                    "decoder_noise_injector draws independent noise for each target row; it takes no "
+                    "noise_matrix or noise_edges_name."
+                )
+            self.decoder_noise_injector = instantiate(decoder_noise_config, _recursive_=False)
+
+    def __setstate__(self, state: dict) -> None:
+        """To ensure compatibility with older checkpoints, we set ``decoder_noise_injector`` to ``None``."""
+        super().__setstate__(state)
+        if "decoder_noise_injector" not in self.__dict__ and "decoder_noise_injector" not in self._modules:
+            self.decoder_noise_injector = None
 
     def _calculate_input_dim(self, dataset_name: str) -> int:
         base_input_dim = super()._calculate_input_dim(dataset_name)
@@ -263,18 +293,39 @@ class AnemoiEnsModelEncProcDec(AnemoiModelEncProcDec):
                 )
             )
 
+            mapper_kwargs, node_cond = None, None
+            if self.decoder_noise_injector is not None:
+                device = target_data_latent.device
+                num_target_rows = sum(shard_sizes_data) if shard_sizes_data is not None else target_data_latent.shape[0]
+                target_noise = self.decoder_noise_injector.noise_for_rows(
+                    num_target_rows, shard_sizes_data, device=device, model_comm_group=model_comm_group
+                )
+                mapper_kwargs = {"cond": (latent_noise, target_noise)}
+
+                def node_cond(name: str, device: torch.device = device) -> Tensor:
+                    # The processor noise on the hidden mesh; a separate draw per node elsewhere, split across the
+                    # group like the node features.
+                    if name == hidden_name:
+                        return latent_noise
+                    num_rows = self.graph_geometry.num_nodes[name] * batch_ens_size
+                    return self.decoder_noise_injector.noise_for_rows(
+                        num_rows,
+                        balanced_shard_sizes(num_rows, model_comm_group),
+                        device=device,
+                        model_comm_group=model_comm_group,
+                    )
+
             x_out = self._decode_rows(
                 dataset_name,
                 x_latent_proc,
                 (target_coords, target_data_latent, shard_sizes_data, data_batch_sizes, data_timedeltas),
                 batch_size=batch_ens_size,
-                hidden_coordinates=hidden_coordinates,
-                hidden_coordinates_batched=hidden_coordinates_batched,
-                hidden_batch_sizes=hidden_batch_sizes,
                 shard_sizes_hidden=shard_sizes_hidden,
                 edge_dtype=x_latent.dtype,
                 keep_x_dst_sharded=in_out_sharded[dataset_name],  # keep x_out sharded iff in_out_sharded
                 model_comm_group=model_comm_group,
+                mapper_kwargs=mapper_kwargs,
+                node_cond=node_cond,
             )
 
             x_out_dict[dataset_name] = self._assemble_output(

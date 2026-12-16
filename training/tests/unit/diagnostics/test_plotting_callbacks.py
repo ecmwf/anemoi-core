@@ -22,6 +22,9 @@ import torch
 
 from anemoi.models.data import Source, TensorLayout
 from anemoi.models.data.batch import Batch
+from anemoi.models.layers.graph_provider import DynamicGraphProvider
+from anemoi.models.layers.stage_layout import DecoderStage
+from anemoi.training.diagnostics.callbacks.mapper_graph import MapperGraphExport
 from anemoi.training.diagnostics.callbacks.plot import BatchOutputPlot, LossCurvePlot
 from anemoi.training.diagnostics.callbacks.plot_adapter import EnsemblePlotAdapterWrapper, ForecasterPlotAdapter
 from anemoi.training.diagnostics.evaluation.plotting.batch_output import (
@@ -149,6 +152,7 @@ def test_graph_trainable_features_plot_handles_noop_processor_graph_provider():
     model = DummyModel()
     model._graph_name_data = "data"
     model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = None
     model.decoder_graph_provider = None
     model.processor_graph_provider = NoOpGraphProvider()
@@ -168,6 +172,7 @@ def test_graph_trainable_features_plot_handles_noop_mapper_graph_providers():
     model = DummyModel()
     model._graph_name_data = "data"
     model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = NoOpGraphProvider()
     model.decoder_graph_provider = NoOpGraphProvider()
     model.processor_graph_provider = NoOpGraphProvider()
@@ -190,6 +195,7 @@ def test_graph_trainable_features_plot_handles_missing_dataset_key_in_provider_m
     model = DummyModel()
     model._graph_name_data = "data"
     model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = {"other": TrainableProvider()}
     model.decoder_graph_provider = {"other": TrainableProvider()}
     model.processor_graph_provider = None
@@ -197,6 +203,107 @@ def test_graph_trainable_features_plot_handles_missing_dataset_key_in_provider_m
     edge_modules = get_edge_trainable_modules(model, dataset_name="data")
 
     assert edge_modules == {}
+
+
+class _StageEdges(dict):
+    """Stand-in for a staged decoder's edges: providers by stage index and node sets, and the routes."""
+
+    def __init__(self, providers: dict, routes: dict[str, list[DecoderStage]]) -> None:
+        super().__init__(providers)
+        self.routes = routes
+
+
+def _staged_routes(*dataset_names: str) -> dict[str, list[DecoderStage]]:
+    """A processor on the hidden mesh, a mapper onto a mesh, the mapper onto the dataset and a processor on it."""
+    return {
+        name: [
+            DecoderStage(0, "processor", "hidden", "hidden"),
+            DecoderStage(1, "mapper", "hidden", "mesh"),
+            DecoderStage(2, "mapper", "mesh", name, maps_onto_target=True),
+            DecoderStage(3, "processor", name, name),
+        ]
+        for name in dataset_names
+    }
+
+
+def test_graph_trainable_features_plot_includes_decoder_stage_edges():
+    class TrainableTensor:
+        trainable = object()
+
+    class TrainableProvider:
+        trainable = TrainableTensor()
+
+    class DummyModel:
+        pass
+
+    model = DummyModel()
+    model.dataset2hidden = {"data": "hidden"}
+    model.dataset2decoder = {"data": "0"}
+    model.decoder_source_nodes = lambda _: "mesh"
+    model.encoder_graph_provider = None
+    model.decoder_graph_provider = {"data": TrainableProvider()}
+    model.processor_graph_provider = {"hidden": TrainableProvider()}
+    providers = {
+        "0": {"hidden": TrainableProvider()},
+        "1": {"hidden_to_mesh": None},
+        "3": {"data": TrainableProvider()},
+    }
+    model.decoder_stage_graph_provider = {"0": _StageEdges(providers, _staged_routes("data"))}
+
+    edge_modules = get_edge_trainable_modules(model, dataset_name="data")
+
+    assert edge_modules == {
+        ("mesh", "data"): model.decoder_graph_provider["data"],
+        ("hidden", "hidden"): model.processor_graph_provider["hidden"],
+        ("hidden", "hidden", "decoder stage 0"): providers["0"]["hidden"],
+        ("data", "data", "decoder stage 3"): providers["3"]["data"],
+    }
+
+
+def test_mapper_graph_export_arms_each_decoder_stage_provider_once():
+    shared = MagicMock(spec=DynamicGraphProvider)
+    own = {name: MagicMock(spec=DynamicGraphProvider) for name in ("a", "b")}
+    providers = {"0": {"hidden": MagicMock()}, "1": {"hidden_to_mesh": shared}, "3": own}
+    model = MagicMock()
+    model.decoder_stage_graph_provider = {"0": _StageEdges(providers, _staged_routes("a", "b"))}
+    callback = MapperGraphExport(output_dir="unused")
+
+    callback._arm_decoder_stages(model)
+
+    shared.capture_next_graph.assert_called_once_with("hidden", "mesh")
+    for name, provider in own.items():
+        provider.capture_next_graph.assert_called_once_with(f"{name}_output", f"{name}_output")
+    assert [(dataset, role) for dataset, role, _ in callback._armed_providers] == [
+        ("a", "decoder_stage1"),
+        ("a", "decoder_stage3"),
+        ("b", "decoder_stage3"),
+    ]
+
+
+def test_graph_trainable_features_plot_handles_a_dataset_without_decoder():
+    class TrainableTensor:
+        trainable = object()
+
+    class TrainableProvider:
+        trainable = TrainableTensor()
+
+    class DummyModel:
+        pass
+
+    def no_decoder(dataset_name: str) -> str:
+        raise KeyError(dataset_name)
+
+    encoder_provider = TrainableProvider()
+    model = DummyModel()
+    model.dataset2hidden = {"data": "hidden"}
+    model.decoder_source_nodes = no_decoder
+    model.encoder_graph_provider = {"data": encoder_provider}
+    model.decoder_graph_provider = {"other": TrainableProvider()}
+    model.processor_graph_provider = None
+
+    edge_modules = get_edge_trainable_modules(model, dataset_name="data")
+
+    assert edge_modules == {("data", "hidden"): encoder_provider}
 
 
 def test_graph_trainable_features_plot_finds_processor_provider_by_hidden_mesh():
@@ -214,6 +321,7 @@ def test_graph_trainable_features_plot_finds_processor_provider_by_hidden_mesh()
 
     model = DummyModel()
     model.dataset2hidden = {"data": "hidden_a", "other": "hidden_b"}
+    model.decoder_source_nodes = model.dataset2hidden.__getitem__
     model.encoder_graph_provider = None
     model.decoder_graph_provider = None
     model.processor_graph_provider = {"hidden_a": data_provider, "hidden_b": other_provider}
