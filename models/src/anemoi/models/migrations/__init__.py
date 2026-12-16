@@ -7,32 +7,29 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from anemoi.utils.migrations import MigrationMetadata
+
 from .migrator import (
     MIGRATION_PATH,
+    CkptMigration,
+    CkptMigrator,
     CkptType,
-    IncompatibleCheckpointException,
-    Migration,
-    MigrationMetadata,
-    MigrationOp,
+    IncompatibleCheckpointError,
     MigrationVersions,
-    Migrator,
     MissingAttribute,
     SaveCkpt,
-    SerializedMigration,
 )
 from .setup_context import MigrationContext
 
 __all__ = [
     "MIGRATION_PATH",
+    "CkptMigration",
+    "CkptMigrator",
     "CkptType",
-    "IncompatibleCheckpointException",
-    "Migration",
+    "IncompatibleCheckpointError",
+    "MigrationContext",
     "MigrationMetadata",
-    "MigrationOp",
     "MigrationVersions",
-    "Migrator",
     "MissingAttribute",
     "SaveCkpt",
-    "SerializedMigration",
-    "MigrationContext",
 ]

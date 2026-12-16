@@ -19,7 +19,7 @@ import torch
 from omegaconf import open_dict
 from pytorch_lightning import Callback, LightningModule, Trainer
 
-from anemoi.models.migrations import Migrator
+from anemoi.models.migrations import CkptMigrator
 from anemoi.models.preprocessing.imputer import BaseImputer
 from anemoi.utils.checkpoints import save_metadata
 
@@ -240,7 +240,7 @@ class RegisterMigrations(Callback):
     """Callback that register all existing migrations to a checkpoint before storing it."""
 
     def __init__(self):
-        self.migrator = Migrator()
+        self.migrator = CkptMigrator()
 
     def on_save_checkpoint(
         self,
