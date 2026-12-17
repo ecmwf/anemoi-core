@@ -153,8 +153,7 @@ same fields for all methods and tasks:
 
 For single-step tasks (for example the autoencoder), ``predictions`` is a
 one-element list. For rollout-based tasks, the list contains one entry
-per rollout step. This shared contract keeps plotting callbacks
-independent of the task. Tasks themselves are described in
+per rollout step. Tasks themselves are described in
 :doc:`tasks`.
 
 .. automodule:: anemoi.training.train.step_output
