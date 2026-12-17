@@ -146,9 +146,7 @@ separate config group, so you can change one without touching the others:
    and freezing, all configured under ``training.checkpoint``
    (:ref:`checkpoint_pipeline_configuration`).
 
--  **Experiment tracking and diagnostics**: MLflow (including offline
-   runs that are synced later), Weights & Biases, plotting callbacks and
-   a profiler (:doc:`../user-guide/tracking`,
+-  **Experiment tracking and diagnostics**: Plotting callbacks to monitor an experiment's progress; built-in support for experiment tracking in existing tools including MlFlow and Weights & Biases; and a profiler for benchmarking performance (:doc:`../user-guide/tracking`,
    :doc:`../user-guide/benchmarking`).
 
 *******************
