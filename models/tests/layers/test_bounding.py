@@ -21,6 +21,8 @@ from anemoi.models.layers.bounding import (
     LeakyFractionBounding,
     LeakyHardtanhBounding,
     LeakyReluBounding,
+    NormalizedHardtanhBounding,
+    NormalizedLeakyHardtanhBounding,
     NormalizedLeakyReluBounding,
     NormalizedReluBounding,
     ReluBounding,
@@ -31,6 +33,8 @@ from anemoi.models.preprocessing.normalization import NORMALIZATION_STATISTICS
 from anemoi.models.preprocessing.normalizer import InputNormalizer
 from anemoi.models.schemas.bounding import (
     BoundingSchema,
+    NormalizedHardtanhBoundingSchema,
+    NormalizedLeakyHardtanhBoundingSchema,
     SigmoidBoundingSchema,
     SoftmaxBoundingSchema,
 )
@@ -303,6 +307,20 @@ def test_hydra_instantiate_bounding(config, source):
             "min_val": [2.0, 2.0],
             "normalizer": ["min-max", "mean-std"],
         },
+        {
+            "_target_": "anemoi.models.layers.bounding.NormalizedHardtanhBounding",
+            "variables": config.variables,
+            "min_val": [0.0, 0.0],
+            "max_val": [1.0, 1.0],
+            "normalizer": ["min-max", "mean-std"],
+        },
+        {
+            "_target_": "anemoi.models.layers.bounding.NormalizedLeakyHardtanhBounding",
+            "variables": config.variables,
+            "min_val": [0.0, 0.0],
+            "max_val": [1.0, 1.0],
+            "normalizer": ["min-max", "mean-std"],
+        },
     ]
     for layer_definition in layer_definitions:
         bounding = instantiate(layer_definition)
@@ -402,6 +420,73 @@ def test_normalized_leaky_relu_bounding(config, source):
     assert torch.allclose(output, expected_output, atol=1e-4)
 
 
+def test_normalized_hardtanh_bounding(config, source):
+    # var1 is mean-std: physical [0, 2] -> normalised [-2, 2]. var2 is min-max: physical [1, 10] -> [0, 1].
+    variables = config.variables
+    min_val = [0.0, 1.0]
+    max_val = [2.0, 10.0]
+    normalizer = ["mean-std", "min-max"]
+    bounding = NormalizedHardtanhBounding(variables=variables, min_val=min_val, max_val=max_val, normalizer=normalizer)
+    expected_output = torch.tensor([[-1.0, 1.0, 3.0], [2.0, 0.0, 6.0], [0.5, 0.5, 0.5]])
+    assert torch.allclose(_to_2d(bounding(source)), expected_output, atol=1e-4)
+
+    reversed_bounding = NormalizedHardtanhBounding(
+        variables=variables[::-1],
+        min_val=min_val[::-1],
+        max_val=max_val[::-1],
+        normalizer=normalizer[::-1],
+    )
+    assert torch.allclose(_to_2d(reversed_bounding(source)), expected_output, atol=1e-4)
+
+
+def test_normalized_leaky_hardtanh_bounding(config, source):
+    bounding = NormalizedLeakyHardtanhBounding(
+        variables=config.variables,
+        min_val=[0.0, 1.0],
+        max_val=[2.0, 10.0],
+        normalizer=["mean-std", "min-max"],
+    )
+    # Outside the normalised interval the slope is 0.01. var1 limits are [-2, 2], var2 limits are [0, 1].
+    expected_output = torch.tensor(
+        [
+            [-1.0, 1.0 + 0.01 * (2.0 - 1.0), 3.0],
+            [2.0 + 0.01 * (4.0 - 2.0), 0.0 + 0.01 * (-5.0 - 0.0), 6.0],
+            [0.5, 0.5, 0.5],
+        ]
+    )
+    assert torch.allclose(_to_2d(bounding(source)), expected_output, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "target, schema_cls",
+    [
+        ("anemoi.models.layers.bounding.NormalizedHardtanhBounding", NormalizedHardtanhBoundingSchema),
+        ("anemoi.models.layers.bounding.NormalizedLeakyHardtanhBounding", NormalizedLeakyHardtanhBoundingSchema),
+    ],
+)
+def test_normalized_hardtanh_schema(target, schema_cls):
+    adapter = TypeAdapter(BoundingSchema)
+    config = {
+        "_target_": target,
+        "variables": ["siconc"],
+        "min_val": [0.0],
+        "max_val": [1.0],
+        "normalizer": ["mean-std"],
+    }
+    schema = adapter.validate_python(config)
+    assert isinstance(schema, schema_cls)
+    assert schema.min_val == [0.0]
+    assert schema.max_val == [1.0]
+    assert schema.normalizer == ["mean-std"]
+
+    with pytest.raises(ValidationError, match="min_val"):
+        adapter.validate_python(config | {"min_val": [1.0], "max_val": [0.0]})
+    with pytest.raises(ValidationError, match="max_val"):
+        adapter.validate_python(
+            config | {"variables": ["siconc", "sst"], "min_val": [0.0, -2.0], "normalizer": ["mean-std", "mean-std"]}
+        )
+
+
 @pytest.mark.parametrize(
     "cls, extra_kwargs",
     [
@@ -422,10 +507,23 @@ def test_skip_missing_variables(cls, extra_kwargs, source):
     assert torch.equal(_to_2d(output), _to_2d(reference))
 
 
-@pytest.mark.parametrize("cls", [NormalizedReluBounding, NormalizedLeakyReluBounding])
-def test_normalized_fail_with_missing_variables(cls, source):
+@pytest.mark.parametrize(
+    "cls, extra_kwargs",
+    [
+        (NormalizedReluBounding, {}),
+        (NormalizedLeakyReluBounding, {}),
+        (NormalizedHardtanhBounding, {"max_val": [3.0, 100.0]}),
+        (NormalizedLeakyHardtanhBounding, {"max_val": [3.0, 100.0]}),
+    ],
+)
+def test_normalized_fail_with_missing_variables(cls, extra_kwargs, source):
     """Normalized boundings need statistics for every variable, so a missing one raises."""
-    bounding = cls(variables=["var1", "missing_var"], min_val=[2.0, 99.0], normalizer=["mean-std", "mean-std"])
+    bounding = cls(
+        variables=["var1", "missing_var"],
+        min_val=[2.0, 99.0],
+        normalizer=["mean-std", "mean-std"],
+        **extra_kwargs,
+    )
     with pytest.raises(KeyError):
         bounding(source)
 
@@ -438,22 +536,32 @@ def test_fraction_fail_with_missing_total_var(cls, source):
 
 
 @pytest.mark.parametrize("method", list(NORMALIZATION_STATISTICS))
-@pytest.mark.parametrize("cls", [NormalizedReluBounding, NormalizedLeakyReluBounding])
-def test_normalized_bounding_thresholds_match_the_normalizer(cls, method, source):
+@pytest.mark.parametrize(
+    "cls, extra_kwargs",
+    [
+        (NormalizedReluBounding, {}),
+        (NormalizedLeakyReluBounding, {}),
+        (NormalizedHardtanhBounding, {"max_val": [9.0, 4.0]}),
+        (NormalizedLeakyHardtanhBounding, {"max_val": [9.0, 4.0]}),
+    ],
+)
+def test_normalized_bounding_thresholds_match_the_normalizer(cls, extra_kwargs, method, source):
     """Each threshold lands where the normaliser puts the same physical value, for every method.
 
     The source carries anemoi-datasets statistics keys (``minimum``/``maximum``), as real sources do.
     """
     min_val = [2.0, -3.0]
-    bounding = cls(variables=["var1", "var2"], min_val=min_val, normalizer=[method, method])
-
-    norm_min_val = bounding._compute_norm_min_val(source.name_to_index, source.statistics)
+    bounding = cls(variables=["var1", "var2"], min_val=min_val, normalizer=[method, method], **extra_kwargs)
 
     normalizer = InputNormalizer(config={"default": method})
     norm_mul, norm_add = normalizer.get_norm_parameters(source.statistics, source.name_to_index, torch.device("cpu"))
     indices = [source.name_to_index["var1"], source.name_to_index["var2"]]
-    expected = torch.tensor(min_val) * norm_mul[indices] + norm_add[indices]
-    torch.testing.assert_close(norm_min_val, expected)
+    norm_min_val = bounding._compute_norm_min_val(source.name_to_index, source.statistics)
+    torch.testing.assert_close(norm_min_val, torch.tensor(min_val) * norm_mul[indices] + norm_add[indices])
+    if "max_val" in extra_kwargs:
+        norm_max_val = bounding._compute_norm_max_val(source.name_to_index, source.statistics)
+        expected = torch.tensor(extra_kwargs["max_val"]) * norm_mul[indices] + norm_add[indices]
+        torch.testing.assert_close(norm_max_val, expected)
 
 
 def test_normalized_bounding_rejects_unknown_methods_and_missing_statistics(source):

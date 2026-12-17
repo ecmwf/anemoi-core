@@ -25,7 +25,12 @@ from anemoi.models.data.layout import TensorLayout
 from anemoi.models.data.sources import GriddedSource
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.interface import AnemoiModelInterface
-from anemoi.models.layers.bounding import NormalizedLeakyReluBounding, NormalizedReluBounding
+from anemoi.models.layers.bounding import (
+    NormalizedHardtanhBounding,
+    NormalizedLeakyHardtanhBounding,
+    NormalizedLeakyReluBounding,
+    NormalizedReluBounding,
+)
 from anemoi.models.preprocessing import Processors
 from anemoi.models.preprocessing.normalization import remapped_statistics
 from anemoi.models.preprocessing.normalizer import InputNormalizer
@@ -82,10 +87,19 @@ def test_postprocessor_threshold_follows_remap_of_earlier_normalizer(normalizer_
     assert torch.equal(out[[0, 2]], x[[0, 2]])
 
 
-@pytest.mark.parametrize("cls", [NormalizedReluBounding, NormalizedLeakyReluBounding])
-def test_bounding_threshold_follows_dataset_remap(cls) -> None:
+@pytest.mark.parametrize(
+    "cls, extra_kwargs",
+    [
+        (NormalizedReluBounding, {}),
+        (NormalizedLeakyReluBounding, {}),
+        (NormalizedHardtanhBounding, {"max_val": [1.5]}),
+        (NormalizedLeakyHardtanhBounding, {"max_val": [1.5]}),
+    ],
+)
+def test_bounding_threshold_follows_dataset_remap(cls, extra_kwargs) -> None:
     pre, _ = _processors(normalizer_first=False)  # the boundings see the remap whatever the order
-    bounding = cls(variables=["cp"], min_val=[0.5], normalizer=["mean-std"])
+    kwargs = {"variables": ["cp"], "min_val": [0.5], "normalizer": ["mean-std"], **extra_kwargs}
+    bounding = cls(**kwargs)
     model = torch.nn.Module()
     model.boundings = torch.nn.ModuleDict({"data": torch.nn.ModuleList([bounding])})
 
@@ -95,10 +109,13 @@ def test_bounding_threshold_follows_dataset_remap(cls) -> None:
     norm_min_val = bounding._compute_norm_min_val(view.name_to_index, view.statistics)
     assert norm_min_val.tolist() == [REMAPPED]
     # Without the remap (e.g. a bounding not built by the interface): cp's own statistics.
-    norm_min_val = cls(variables=["cp"], min_val=[0.5], normalizer=["mean-std"])._compute_norm_min_val(
-        view.name_to_index, view.statistics
-    )
+    own = cls(**kwargs)
+    norm_min_val = own._compute_norm_min_val(view.name_to_index, view.statistics)
     assert norm_min_val.tolist() == [OWN]
+    if "max_val" in extra_kwargs:
+        # Physical 1.5 on cp. Remapped statistics are tp's (mean 2, stdev 4); cp's own are mean 1, stdev 0.5.
+        assert bounding._compute_norm_max_val(view.name_to_index, view.statistics).tolist() == [(1.5 - 2.0) / 4.0]
+        assert own._compute_norm_max_val(view.name_to_index, view.statistics).tolist() == [(1.5 - 1.0) / 0.5]
 
 
 def test_remapped_statistics_copies_and_uses_original_sources() -> None:
