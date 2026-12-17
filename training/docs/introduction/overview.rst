@@ -3,7 +3,7 @@
 ##########
 
 *Anemoi Training* trains machine-learning models for weather and climate
-forecasting. It takes a dataset prepared with :ref:`anemoi-datasets
+applications. It takes a dataset prepared with :ref:`anemoi-datasets
 <anemoi-datasets:index-page>`, a model architecture from
 :ref:`anemoi-models <anemoi-models:index-page>` and a graph from
 :ref:`anemoi-graphs <anemoi-graphs:index-page>`, and produces a
