@@ -93,3 +93,38 @@ def test_map_with_condition_validates_structure_before_computing(
     with pytest.raises(error, match=message):
         data().map_with_condition(operation, torch.ones(batch_size, 1, 1, 1, 1), other())
     operation.assert_not_called()
+
+
+def _fail_on_compare(*_: object) -> bool:
+    msg = "the coordinates were compared"
+    raise AssertionError(msg)
+
+
+def test_gridded_pairwise_skips_the_comparison_for_shared_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
+    pred = _gridded(torch.ones(1, 1, 2, 3, 1))
+    target = pred.clone(values=torch.zeros(1, 1, 1, 3, 1))
+    monkeypatch.setattr(torch, "equal", _fail_on_compare)
+
+    result = pred.pairwise(target, lambda p, t, **_: (p - t).sum())
+
+    torch.testing.assert_close(result, torch.tensor(6.0))
+
+
+def test_gridded_pairwise_rejects_different_coordinates() -> None:
+    pred = _gridded(torch.ones(1, 1, 1, 3, 1))
+    target = pred.clone(coordinates=torch.ones(3, 2))
+    loss = Mock()
+
+    with pytest.raises(AssertionError, match="Both views must have the same coordinates"):
+        pred.pairwise(target, loss)
+    loss.assert_not_called()
+
+
+def test_tabular_pairwise_skips_the_comparison_for_shared_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
+    pred = _tabular([torch.ones(2, 1), torch.ones(3, 1)])
+    target = pred.clone(values=[torch.zeros(2, 1), torch.zeros(3, 1)])
+    monkeypatch.setattr(torch, "equal", _fail_on_compare)
+
+    result = pred.pairwise(target, lambda p, t, **_: (p - t).sum())
+
+    torch.testing.assert_close(result, torch.tensor(2.5))

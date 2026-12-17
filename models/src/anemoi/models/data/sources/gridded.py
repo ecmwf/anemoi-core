@@ -206,8 +206,9 @@ class GriddedSource(Source):
             msg = f"Both sources must have the same layout; got {self.layout!r} and {other.layout!r}."
             raise ValueError(msg)
 
+        # Comparing the values makes the CPU wait for the GPU, so views that share one coordinate tensor skip it.
         # torch.equal returns a data-dependent Python bool, which breaks fullgraph compilation of the loss
-        if not torch.compiler.is_compiling():
+        if self.coordinates is not other.coordinates and not torch.compiler.is_compiling():
             assert torch.equal(self.coordinates, other.coordinates), "Both views must have the same coordinates."
 
         return func(
