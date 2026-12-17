@@ -136,9 +136,7 @@ separate config group, so you can change one without touching the others:
    gridded data (:doc:`../user-guide/multi-datasets`,
    :doc:`../user-guide/multi-domain-training`).
 
--  **Flexible losses**: a library of losses with per-variable,
-   per-node and per-level scalers, combined, multiscale and spectral
-   losses (:doc:`../modules/losses`).
+-  **Flexible losses**: a library of losses including multiscale and spectral losses, that can be combined with per-variable, per-node and per-timestep scalers (:doc:`../modules/losses`).
 
 -  **Scaling out**: data parallelism, model sharding across GPUs
    (``system.hardware.num_gpus_per_model``) and ensemble parallelism
