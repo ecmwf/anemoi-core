@@ -85,7 +85,7 @@ PyTorch Lightning ``Trainer``.
      data -> fit; strat -> fit; cbs -> fit;
    }
 
-Four ideas separate the main choices of an experiment. Each one is a
+An experiment is defined by four independent choices, each controlled by its own config group. Each one is a
 separate config group, so you can change one without touching the others:
 
 .. list-table::
