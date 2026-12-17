@@ -138,7 +138,7 @@ separate config group, so you can change one without touching the others:
 
 -  **Flexible losses**: a library of losses including multiscale and spectral losses, that can be combined with per-variable, per-node and per-timestep scalers (:doc:`../modules/losses`).
 
--  **Scaling out**: data parallelism, model sharding across GPUs
+-  **Distributed training**: data parallelism, model sharding across GPUs
    (``system.hardware.num_gpus_per_model``) and ensemble parallelism
    (:doc:`../user-guide/distributed`).
 
