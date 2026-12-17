@@ -944,10 +944,6 @@ directly will crash or silently mis-pair tensors when used with:
 
 -  **Imputers** (e.g. ``ConstantImputer``), which register scratch
    buffers whose shapes change on the first forward pass.
--  **Custom updating loss scalers**, which can re-register scaler buffers
-   via ``ScaleTensor.update_scaler`` —
-   shuffling the buffer order in the live model relative to the averaged
-   model's snapshot.
 
 A warning will be logged if the stock PyTorch Lightning weight-averaging
 callbacks are used, recommending the anemoi variants instead.
