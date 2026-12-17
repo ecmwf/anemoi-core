@@ -15,7 +15,7 @@ during training. It is split into two parts:
 **Trackers**
 
 anemoi-training can log to MLflow (the default logger configuration,
-disabled until ``diagnostics.log.mlflow.enabled`` is set) and to Weights &
+disabled until ``diagnostics.log.mlflow.enabled`` is set to `True`) and to Weights &
 Biases (``diagnostics.log.wandb``). See :doc:`../user-guide/tracking`.
 
 **Callbacks**
