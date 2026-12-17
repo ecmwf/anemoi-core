@@ -67,6 +67,33 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+
+def add_tendency_stdev_to_statistics(
+    statistics: dict[str, dict],
+    statistics_tendencies: dict[str, dict | None] | None,
+) -> dict[str, dict]:
+    """Return a copy of ``statistics`` with the tendency stdev added as ``stdev_tend``.
+
+    The Ornstein residual connections (``ScalarOrnsteinConnection``,
+    ``SpectralOrnsteinConnection``) initialise theta from ``stdev`` and ``stdev_tend``
+    in the statistics the model receives when ``theta_init`` is 0, but nothing else
+    supplies ``stdev_tend``. This takes it from the tendency statistics of the first
+    output lead time. Datasets without tendency statistics are copied unchanged.
+    The input dicts are not modified.
+    """
+    model_statistics = {}
+    for dataset_name, dataset_statistics in statistics.items():
+        model_statistics[dataset_name] = dataset_statistics
+        dataset_tendencies = (statistics_tendencies or {}).get(dataset_name)
+        if not dataset_tendencies:
+            continue
+        lead_times = dataset_tendencies.get("lead_times") or []
+        lead_statistics = dataset_tendencies.get(lead_times[0]) if lead_times else None
+        if not lead_statistics or "stdev" not in lead_statistics:
+            continue
+        model_statistics[dataset_name] = {**dataset_statistics, "stdev_tend": lead_statistics["stdev"]}
+    return model_statistics
+
 # Scalers over the VARIABLE dimension that are still valid on post-processed
 # validation fields. A 0/1 validity mask does not depend on normalisation, unlike
 # variable loss weights, so it may be used by validation metrics.
@@ -218,7 +245,9 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         self.n_step_output = self.task.num_output_timesteps
 
         self.model = AnemoiModelInterface(
-            statistics=statistics,
+            # Model copy only: adds stdev_tend for the Ornstein residual's theta init.
+            # The scalers below still get the unmodified `statistics`.
+            statistics=add_tendency_stdev_to_statistics(statistics, statistics_tendencies),
             statistics_tendencies=statistics_tendencies,
             data_indices=data_indices,
             metadata=metadata,
