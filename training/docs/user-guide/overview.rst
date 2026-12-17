@@ -5,7 +5,7 @@
 ###################################
 
 An experiment is defined by four choices, each in its own part of the
-configuration. You can change one without touching the others: the same
+config group. You can change one without touching the others: the same
 graph transformer can be trained as a deterministic forecaster, as an
 ensemble or as a diffusion model, on one dataset or on several.
 
