@@ -6,7 +6,7 @@
  Python Version
 ****************
 
-anemoi-training supports Python 3.11, 3.12 and 3.13.
+anemoi-training requires Python 3.11, 3.12 or 3.13.
 
 **************
  Installation
