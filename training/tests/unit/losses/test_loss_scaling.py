@@ -24,7 +24,6 @@ from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.losses import get_loss_function
 from anemoi.training.losses.loss import get_metric_ranges
 from anemoi.training.losses.scalers import create_scalers
-from anemoi.training.losses.scalers.base_scaler import BaseUpdatingScaler
 from anemoi.training.losses.scalers.spectral import SpectralDimensionScaler
 from anemoi.training.losses.scalers.variable_tendency import BaseTendencyScaler, StdevTendencyScaler, VarTendencyScaler
 from anemoi.training.utils.enums import TensorDim
@@ -405,7 +404,7 @@ def test_variable_scalers_with_interspersed_target(
         DictConfig({"forcing": ["forcing"], "diagnostic": ["diag"], "target": ["truth"]}),
         {"forcing": 0, "y_500": 1, "truth": 2, "y_850": 3, "diag": 4},
     )
-    scalers, _ = create_scalers(
+    scalers = create_scalers(
         DictConfig({"variable": {**scaler_config, "norm": norm}}),
         data_indices=data_indices,
         metadata_extractor=ExtractVariableGroupAndLevel(DictConfig({"default": "sfc", "pl": ["y"]})),
@@ -473,7 +472,7 @@ def test_variable_loss_scaling_vals(
         config.training.variable_groups,
     )
 
-    scalers, _ = create_scalers(
+    scalers = create_scalers(
         config.training.scalers.builders,
         data_indices=data_indices,
         graph_data=graph_with_nodes,
@@ -505,7 +504,7 @@ def test_tendency_scaler_uses_configured_timestep(
 ) -> None:
     config, data_indices, statistics, statistics_tendencies = fake_data
 
-    scalers, _ = create_scalers(
+    scalers = create_scalers(
         config.training.scalers.builders,
         data_indices=data_indices,
         graph_data=graph_with_nodes,
@@ -547,49 +546,6 @@ def test_metric_range(fake_data: tuple[DictConfig, IndexCollection]) -> None:
     assert metric_range == expected_metric_range
 
 
-@pytest.fixture
-def mock_updating_scalar() -> type[BaseUpdatingScaler]:
-    class UpdatingScalar(BaseUpdatingScaler):
-        """Mock updating scalar for testing."""
-
-        scale_dims = (TensorDim.VARIABLE,)
-
-        def get_scaling_values(self) -> torch.Tensor:
-            """Return initial scaling values."""
-            return torch.Tensor([1.0])
-
-        def on_training_start(self, model: Any) -> torch.Tensor:  # noqa: ARG002
-            return torch.Tensor([2.0])
-
-        def on_batch_start(self, model: Any) -> torch.Tensor:  # noqa: ARG002
-            return torch.Tensor([3.0])
-
-    return UpdatingScalar
-
-
-def test_updating_scalars(mock_updating_scalar: type[BaseUpdatingScaler]) -> None:
-    """Test that the updating scalar returns the correct values."""
-    scalar = mock_updating_scalar()
-
-    assert scalar.get_scaling_values() is not None
-    assert isinstance(scalar.get_scaling_values(), torch.Tensor)
-
-    assert scalar.get_scaling() is not None
-    assert scalar.get_scaling()[1] == torch.Tensor([1.0]), "Scalar values should be from the initial scaling values."
-
-    assert scalar.on_training_start(None) == torch.Tensor([2.0])
-    updated_scaling = scalar.update_scaling_values(callback="on_training_start", model=None)
-    assert updated_scaling is not None and updated_scaling[1] == torch.Tensor(
-        [2.0],
-    ), "Scalar values should be updated after on_training_start."
-
-    assert scalar.on_batch_start(None) == torch.Tensor([3.0])
-    updated_scaling = scalar.update_scaling_values(callback="on_batch_start", model=None)
-    assert updated_scaling is not None and updated_scaling[1] == torch.Tensor(
-        [3.0],
-    ), "Scalar values should be updated after on_batch_start."
-
-
 def test_variable_masking(
     fake_data_no_param: tuple[DictConfig, IndexCollection, torch.Tensor, torch.Tensor],
     graph_with_nodes: HeteroData,
@@ -600,7 +556,7 @@ def test_variable_masking(
         config.training.variable_groups,
     )
 
-    scalers, _ = create_scalers(
+    scalers = create_scalers(
         config.training.scalers.builders,
         data_indices=data_indices,
         graph_data=graph_with_nodes,
@@ -620,7 +576,7 @@ def test_variable_masking(
     assert not scalers["variable_masking"][1][indices_to_mask].any(), "Expected scalers for masked variables to be zero"
 
     config.training.scalers.builders["variable_masking"].update(invert=True)
-    scalers, _ = create_scalers(
+    scalers = create_scalers(
         config.training.scalers.builders,
         data_indices=data_indices,
         graph_data=graph_with_nodes,
@@ -657,7 +613,7 @@ def test_variable_loss_scaling_val_complex_variable_groups(
         metadata_variables,
     )
 
-    scalers, _ = create_scalers(
+    scalers = create_scalers(
         config.training.scalers.builders,
         data_indices=data_indices,
         graph_data=graph_with_nodes,
@@ -687,7 +643,7 @@ def test_lead_time_decay_loss_scaling(
     metadata_extractor = ExtractVariableGroupAndLevel(
         config.training.variable_groups,
     )
-    scalers, _ = create_scalers(
+    scalers = create_scalers(
         config.training.scalers.builders,
         data_indices=data_indices,
         group_config=config.training.variable_groups,

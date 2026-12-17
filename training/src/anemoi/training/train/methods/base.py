@@ -64,8 +64,6 @@ if TYPE_CHECKING:
     from anemoi.models.data.sources.base import Source
     from anemoi.models.data_indices.collection import IndexCollection
     from anemoi.models.distributed.shapes import DatasetShardSizes, ShardSizes
-    from anemoi.training.losses.scaler_tensor import TENSOR_SPEC
-    from anemoi.training.losses.scalers.base_scaler import AvailableCallbacks, BaseScaler, BaseUpdatingScaler
     from anemoi.training.schemas.base_schema import BaseSchema
     from anemoi.training.tasks.base import BaseTask
 
@@ -331,7 +329,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         # Initialize components for multi-dataset
         self.target_dataset_names = []  # list of dataset names used for loss computation
         self.scalers = {}  # dict of dict of tensors
-        self.updating_scalars = {}  # dict of dict of objects
         self.val_metric_ranges = {}  # dict of dict of lists
         self._scaling_values_log = {}  # dict of dict[str, float]
         self.loss = torch.nn.ModuleDict()
@@ -363,7 +360,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 metadata_variables=metadata["dataset"][dataset_name].get("variables_metadata"),
             )
 
-            dataset_scalers, dataset_updating_scalars = create_scalers(
+            dataset_scalers = create_scalers(
                 scalers_configs[dataset_name],
                 data_indices=data_indices[dataset_name],
                 task=self.task,
@@ -377,7 +374,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 output_mask=self.output_mask[dataset_name],
             )
             self.scalers[dataset_name] = dataset_scalers
-            self.updating_scalars[dataset_name] = dataset_updating_scalars
 
             self.val_metric_ranges[dataset_name] = get_metric_ranges(
                 metadata_extractor,
@@ -404,12 +400,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 graph_data=graph_data,
                 data_node_name=data_node_name,
             )
-            self._initialise_updating_scalers(
-                scalers=dataset_scalers,
-                updating_scalers=dataset_updating_scalars,
-                loss_obj=self.loss[dataset_name],
-                metrics_dict=self.metrics[dataset_name],
-            )
             self._scaling_values_log[dataset_name] = print_variable_scaling(
                 self.loss[dataset_name],
                 data_indices[dataset_name],
@@ -418,8 +408,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         # Loss gradient scaling (arXiv:2306.06079, section 4.3.2): None when disabled.
         self.loss_gradient_scaler = LossGradientScaler.from_config(config.training.loss_gradient_scaling)
         LOGGER.info("Loss gradient scaling: %s", self.loss_gradient_scaler or "disabled")
-
-        self.is_first_step = True
 
         LOGGER.info("GraphModule with n_step_input=%s and n_step_output=%s", self.n_step_input, self.n_step_output)
         self.learning_rate, self.learning_rate_minimum = resolve_learning_rates(
@@ -614,82 +602,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         for entry in (metadata, metadata["metadata_inference"]):
             entry["base_seed"] = base_seed
             entry["seed"] = trainer_seed
-
-    def _update_scaler_for_dataset(
-        self,
-        name: str,
-        scaler_builder: BaseScaler,
-        callback: AvailableCallbacks,
-        loss_obj: torch.nn.Module,
-        metrics_dict: dict,
-        dataset_name: str,
-    ) -> None:
-        """Update a single scaler for loss and metrics objects."""
-        kwargs = {"model": self.model, "dataset_name": dataset_name}
-
-        scaler = scaler_builder.update_scaling_values(callback, **kwargs)
-        if scaler is None:  # If scaler is None, no update to be applied
-            return
-
-        self._apply_scaler_update(name, scaler[1], loss_obj, metrics_dict)
-
-    @classmethod
-    def _initialise_updating_scalers(
-        cls,
-        scalers: dict[str, TENSOR_SPEC],
-        updating_scalers: dict[str, BaseUpdatingScaler],
-        loss_obj: torch.nn.Module,
-        metrics_dict: dict[str, torch.nn.Module],
-    ) -> None:
-        """Move updating scalers into runtime storage before training starts."""
-        for name in updating_scalers:
-            cls._apply_scaler_update(name, scalers[name][1], loss_obj, metrics_dict)
-
-    @classmethod
-    def _apply_scaler_update(
-        cls,
-        name: str,
-        scaler: torch.Tensor,
-        loss_obj: torch.nn.Module,
-        metrics_dict: dict[str, torch.nn.Module],
-    ) -> None:
-        """Apply one updating scaler to every loss or metric that uses it."""
-        if cls._can_update_scaler(loss_obj, name):
-            loss_obj.update_scaler(scaler=scaler, name=name)
-
-        for metric in metrics_dict.values():
-            if cls._can_update_scaler(metric, name):
-                metric.update_scaler(scaler=scaler, name=name)
-
-    @staticmethod
-    def _can_update_scaler(loss_or_metric: torch.nn.Module, scaler_name: str) -> bool:
-        """Whether a module can update a scaler with this name.
-
-        Standard losses/metrics expose a ``scaler`` container, while composite losses
-        (e.g., ``CombinedLoss``) intentionally remove this attribute and route updates
-        through their ``update_scaler`` implementation.
-        """
-        if not hasattr(loss_or_metric, "update_scaler"):
-            return False
-
-        scaler = getattr(loss_or_metric, "scaler", None)
-        if scaler is None:
-            return True
-
-        return scaler_name in scaler
-
-    def update_scalers(self, callback: AvailableCallbacks) -> None:
-        """Update scalers, calling the defined function on them, updating if not None."""
-        for dataset_name, dataset_scalers in self.updating_scalars.items():
-            for name, scaler_builder in dataset_scalers.items():
-                self._update_scaler_for_dataset(
-                    name,
-                    scaler_builder,
-                    callback,
-                    self.loss[dataset_name],
-                    self.metrics[dataset_name],
-                    dataset_name=dataset_name,
-                )
 
     def set_model_comm_group(
         self,
@@ -1193,23 +1105,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
     def preprocess_targets(self, batch: Batch) -> Batch:
         """Normalize selected targets while preserving missing values."""
         return self._map_dataset_processors(batch, self.model.pre_processors, skip_imputation=True)
-
-    def postprocess_targets(
-        self,
-        batch: Batch,
-        layouts: dict[str, IndexSpace | str | None] | IndexSpace | str | None = None,
-    ) -> Batch:
-        """Transform normalized targets to physical space without mutating them."""
-        processed = batch
-        for dataset_name in self.model.post_processors:
-            if dataset_name not in batch:
-                continue
-            layout = layouts.get(dataset_name) if isinstance(layouts, dict) else layouts
-            processed = processed.replace(
-                dataset_name,
-                self._postprocess_dataset_view(batch[dataset_name], dataset_name, layout),
-            )
-        return processed
 
     def _postprocess_dataset_view(
         self,
