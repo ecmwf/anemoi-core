@@ -311,11 +311,6 @@ class AnemoiProfiler(AnemoiTrainer):
             self.config.system.output.profiler = Path(self.config.system.output.profiler, self._fork_run_id)
         LOGGER.info("Profiler path: %s", self.config.system.output.profiler)
 
-    def _close_logger(self) -> None:
-        if (self.config.diagnostics.log.wandb.enabled) and (not self.config.diagnostics.log.wandb.offline):
-            # We need to close the W&B logger to be able to read the System Metrics
-            self.wandb_logger.experiment.finish()
-
     def profile(self) -> None:
         """Profile the model."""
         self.train()

@@ -30,10 +30,6 @@ class BaseProjection:
 class EquirectangularProjection(BaseProjection):
     """Convert lat/lon in degrees to equirectangular (radians) x, y."""
 
-    def __init__(self) -> None:
-        self.x_offset = 0.0
-        self.y_offset = 0.0
-
     def __call__(self, lon: np.ndarray, lat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         lon_rad = np.radians(np.asanyarray(lon))
         lat_rad = np.radians(np.asanyarray(lat))
