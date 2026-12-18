@@ -376,12 +376,13 @@ class LossVariableMapper(BaseLossWrapper):
         if squash:
             return self.loss(pred_filtered, target_filtered, squash=squash, **loss_kwargs)
         len_model_output = pred.shape[-1]
-        loss = torch.zeros(len_model_output, dtype=pred.dtype, device=pred.device, requires_grad=False)
         loss_per_variable = self.loss(
             pred_filtered,
             target_filtered,
             squash=squash,
             **loss_kwargs,
         )
+        # Some losses accumulate in higher precision than the model predictions.
+        loss = loss_per_variable.new_zeros(len_model_output)
         loss[pred_indices] = loss_per_variable
         return loss

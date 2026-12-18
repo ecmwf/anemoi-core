@@ -605,6 +605,22 @@ class SpectralLossSchema(BaseLossSchema):
         extra = "allow"
 
 
+class ICONWaveletAMSELossSchema(BaseLossSchema):
+    """Native ICON wavelet loss configuration for an entire global cell grid."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    target_: Literal["anemoi.training.losses.ICONWaveletAMSELoss"] = Field(..., alias="_target_")
+    grid_path: str
+    bottom_level: NonNegativeInt
+    expected_grid_uuid: str | None = None
+    morlet_fraction: float = Field(default=0.5, ge=0, le=1)
+    support: int = Field(default=64, ge=8)
+    rms_floor: float = Field(default=1e-3, gt=0, allow_inf_nan=False)
+    precision: Literal["float32", "float64"] = "float32"
+    ignore_nans: Literal[False] = False
+
+
 _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.combined.CombinedLoss": "combined",
     "anemoi.training.losses.MultiscaleLossWrapper": "multiscale",
@@ -620,6 +636,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.SpectralCRPSLoss": "spectral",
     "anemoi.training.losses.PowerSpectrumLoss": "spectral",
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
+    "anemoi.training.losses.ICONWaveletAMSELoss": "icon_wavelet",
     "anemoi.training.losses.HuberLoss": "huber",
     "anemoi.training.losses.aggregate.TimeAggregateLossWrapper": "time_aggregate",
 }
@@ -654,6 +671,7 @@ class CombinedLossSchema(BaseLossSchema):
             | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
             | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
             | Annotated[SpectralLossSchema, Tag("spectral")]
+            | Annotated[ICONWaveletAMSELossSchema, Tag("icon_wavelet")]
             | Annotated[MultiScaleLossSchema, Tag("multiscale")]
             | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")],
             Discriminator(_loss_discriminator),
@@ -714,6 +732,7 @@ LossSchemas = Annotated[
     | Annotated[GraphEdgeCRPSLossSchema, Tag("graph_edge_crps")]
     | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
     | Annotated[SpectralLossSchema, Tag("spectral")]
+    | Annotated[ICONWaveletAMSELossSchema, Tag("icon_wavelet")]
     | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")]
     | Annotated[MultiScaleLossSchema, Tag("multiscale")],
     Discriminator(_loss_discriminator),

@@ -1145,6 +1145,47 @@ individual loss config.
    :show-inheritance:
 
 *******************
+ Native ICON AMSE
+*******************
+
+``ICONWaveletAMSELoss`` compares normalized fields on the native triangular
+ICON grid. It blends the area-weighted Haar and directional Morlet detail
+scores across refinement levels and counts the final coarse residual once.
+The low-power fallback is squared coefficient error. At the default 50:50
+blend, the loss before variable and lead-time scaling is at least half the
+area-weighted grid-point MSE.
+
+Install the optional NetCDF reader with
+``pip install 'anemoi-training[icon-wavelet]'``. Select the loss with
+``training/training_loss=icon_wavelet`` and set the input grid file, or
+configure the dataset loss directly:
+
+.. code-block:: yaml
+
+   training_loss:
+     datasets:
+       data:
+         _target_: anemoi.training.losses.ICONWaveletAMSELoss
+         grid_path: /path/to/complete-global-icon-grid.nc
+         bottom_level: 1
+         morlet_fraction: 0.5
+         scalers: [pressure_level, general_variable, time_steps]
+
+The NetCDF grid sets the finest refinement level; ``bottom_level`` is the
+level of the shared coarse residual. The loss matches the data graph's node
+coordinates bijectively to the native grid and logs the cell-order fingerprint.
+Set ``expected_grid_uuid`` to verify the file against the dataset grid UUID
+where known. ``node_weights`` and other spatial scalers or masks are
+unsupported because the transform already uses native cell areas.
+
+This implementation requires a full, finite global field and one rank per
+model. Start with a small ICON grid: the reference stencil bank is materialized
+in memory. The default operator precision is FP32, including under autocast;
+set ``precision: float64`` for reference comparisons. The loss's
+``components(pred, target)`` method exposes per-field nodal, Haar detail,
+Morlet detail and residual squared errors and the two gated AMSE increments.
+
+*******************
  Utility Functions
 *******************
 

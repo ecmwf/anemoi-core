@@ -1,0 +1,8 @@
+---
+datasets:
+  data:
+    _target_: anemoi.training.losses.ICONWaveletAMSELoss
+    grid_path: ???
+    bottom_level: 1
+    morlet_fraction: 0.5
+    scalers: [pressure_level, general_variable, time_steps]

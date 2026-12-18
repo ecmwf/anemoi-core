@@ -70,6 +70,7 @@ optional-dependencies.docs = [
   "sphinx-argparse",
   "sphinx-rtd-theme",
 ]
+optional-dependencies.icon-wavelet = [ "netCDF4>=1.7" ]
 optional-dependencies.plotting = [
   "cartopy>=0.25",
   "datashader>=0.17",
@@ -92,7 +93,7 @@ optional-dependencies.s3 = [
 optional-dependencies.tests = [
   "anemoi-graphs[tri]",                                     # required to load the gnn checkpoint as part of the tests
   "anemoi-models[spectral]",                                # required to test the DCT2D spectral loss
-  "anemoi-training[azure,mlflow,plotting,remote,s3,wandb]", # AzureMlflowLogger / remote checkpoints / S3Source / plotting integration
+  "anemoi-training[azure,icon-wavelet,mlflow,plotting,remote,s3,wandb]",
   "hypothesis>=6.11",
   "pytest>=8",
   "pytest-asyncio>=0.23",                                   # required for async checkpoint tests
