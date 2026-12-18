@@ -17,10 +17,11 @@ parts:
 .. code:: text
 
    optimization/
-   ├── default.yaml          # top-level defaults list + lr + pl_lr_scheduler
+   ├── default.yaml          # top-level defaults list + lr + parameter_groups + pl_lr_scheduler
    ├── optimizer/
    │   ├── adamw.yaml        # default optimizer
    │   ├── ademamix.yaml     # AdEMAMix preset
+   │   ├── adamw_muon.yaml   # AdamW and Muon for different parameter groups
    │   └── zero.yaml         # ZeroRedundancyOptimizer preset
    └── lr_scheduler/
        └── cosine_scheduler.yaml  # default scheduler (timm CosineLRScheduler)
@@ -123,6 +124,140 @@ Or inline in a training config override:
          betas: [0.9, 0.95]
          weight_decay: 0.1
 
+******************
+ Parameter Groups
+******************
+
+``optimization.parameter_groups`` gives parts of the model their own
+optimizer options. It is a list of rules, empty by default:
+
+.. code:: yaml
+
+   training:
+     optimization:
+       parameter_groups:
+         - name: no_decay
+           ndim: [0, 1]        # normalisation weights and biases
+           weight_decay: 0.0
+         - name: encoder
+           match: ["model.model.encoder.*"]
+           lr_scale: 0.1
+
+A rule selects parameters with ``match``, a list of name patterns with
+the wildcards of :py:mod:`fnmatch`, and with ``ndim``, a list of numbers
+of dimensions. With both, both must hold. The names are those of
+``LightningModule.named_parameters()``, so they start with
+``model.model.`` like the paths of the freezing stage.
+
+``lr_scale`` is a factor on the learning rate of the run. Any other key
+is an option of the optimizer. PyTorch ignores an option that the
+optimizer does not have, so the log warns about it.
+
+Every matching rule applies, in the order of the list, and a later rule
+overrides the keys of an earlier one. In the example, the biases of the
+encoder get both ``weight_decay: 0.0`` and ``lr_scale: 0.1``. Parameters
+that match the same rules form one group, named after them
+(``no_decay.encoder``); the others form the group ``default``. The
+names of the rules can hold letters, digits, ``_`` and ``-``. The
+learning rate monitor logs one series per group. The log lists the
+parameters of each group, with the numbers of the layers replaced by
+``*``.
+
+A rule that matches no parameter is an error. Frozen parameters are left
+out, so a rule that matches only frozen parameters has no effect.
+
+The learning rate schedulers keep the ratio between the groups, but the
+minimum learning rate (``lr_min`` of the scheduler, ``eta_min`` in
+PyTorch) is one absolute value for all of them: every group ends at this
+value, also one that started below it.
+
+Several Optimizers
+==================
+
+``CompositeOptimizer`` uses different optimizers for different groups.
+The ``optimizer`` key of a rule names one of them, and the other
+parameters use ``default``. The ``adamw_muon`` preset holds AdamW and
+Muon (PyTorch 2.9 or later):
+
+.. code:: yaml
+
+   # optimization/optimizer/adamw_muon.yaml
+   _target_: anemoi.training.optimizers.CompositeOptimizer
+   default: adamw
+   optimizers:
+     adamw:
+       _target_: torch.optim.AdamW
+       _partial_: true
+       betas: [0.9, 0.95]
+     muon:
+       _target_: torch.optim.Muon
+       _partial_: true
+
+This config uses Muon for the matrices of the processor, and AdamW for
+the rest:
+
+.. code:: yaml
+
+   defaults:
+     # ... the other entries of the config
+     - override /training/optimization/optimizer: adamw_muon
+     - _self_
+
+   training:
+     optimization:
+       parameter_groups:
+         - name: processor
+           match: ["model.model.processor.*"]
+           ndim: [2]           # Muon only takes matrices
+           optimizer: muon
+           lr_scale: 10        # to be tuned, Muon needs another rate than AdamW
+
+Without a rule that sets ``optimizer: muon``, all parameters use AdamW,
+and the log warns that Muon is not used. Hydra still imports every entry
+of ``optimizers``, so the preset needs PyTorch 2.9 or later in any case.
+
+Muon is meant for weight matrices. ``ndim: [2]`` alone also selects the
+trainable node and edge tensors of the graph, which every model config
+has, and the first and last layers of the encoder and decoder. A later
+rule can send the trainable tensors back to AdamW:
+
+.. code:: yaml
+
+   parameter_groups:
+     - {name: matrices, ndim: [2], optimizer: muon, lr_scale: 10}
+     - {name: tensors, match: ["*.trainable"], optimizer: adamw, lr_scale: 1}
+
+For other optimizers, write a preset of your own and select it in the
+same way. A block under ``training.optimization.optimizer`` does not
+replace the selected preset but is merged into it, so keys such as
+``betas`` stay and ``CompositeOptimizer`` refuses them. The transport
+configs set the optimizer themselves, after the preset. There, set the
+whole block and remove their keys on the command line, for example with
+``~training.optimization.optimizer.weight_decay``.
+
+Options that no rule sets come from the entry in ``optimizers`` or from
+the defaults of that optimizer: the default ``weight_decay`` is 0.01 for
+AdamW and 0.1 for Muon.
+
+The learning rate of every optimizer comes from the peak learning rate and
+``lr_scale``, not from an ``lr`` in its own config.
+``ZeroRedundancyOptimizer`` works with ``parameter_groups``, but not
+inside ``CompositeOptimizer``.
+
+Changing the Groups of a Run
+============================
+
+A warm start restores the optimizer state, which belongs to the
+parameter groups of the checkpoint. It stops with an error if the groups
+hold other parameters or use another entry of ``optimizers``, for
+example after a change of ``parameter_groups`` or of the frozen
+parameters. Load only the weights to change them. The check compares the
+names of the parameters, so it also refuses a checkpoint after a change
+in the model code that renames them. If the groups hold the
+same parameters, their options, such as ``lr_scale`` and
+``weight_decay``, come from the checkpoint and not from the config. The
+log warns about the options that differ.
+
 **************************
  Learning Rate Schedulers
 **************************
@@ -211,6 +346,11 @@ Optimizer Presets
    ``ZeroRedundancyOptimizer`` wrapping AdamW for memory-efficient
    distributed training. Parameters: ``betas``.
 
+``optimization/optimizer: adamw_muon``
+   ``CompositeOptimizer`` with AdamW for all parameters and Muon for the
+   parameter groups that ask for it. Parameters: ``optimizers``,
+   ``default``.
+
 LR Scheduler Presets
 ====================
 
@@ -255,6 +395,10 @@ Or inline:
 **************************
  Implementation Reference
 **************************
+
+.. autoclass:: anemoi.training.optimizers.CompositeOptimizer
+   :no-undoc-members:
+   :show-inheritance:
 
 .. automodule:: anemoi.training.optimizers.AdEMAMix
    :members:

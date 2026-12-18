@@ -1,0 +1,14 @@
+# AdamW for all parameters, except the groups that set `optimizer: muon` in `parameter_groups`.
+# Without such a rule the run uses AdamW only. Muon is meant for weight matrices: `ndim: [2]` alone also
+# selects the trainable node and edge tensors, see the docs. The preset needs PyTorch 2.9 or later, also
+# without a Muon rule: Hydra imports every entry of `optimizers`.
+_target_: anemoi.training.optimizers.CompositeOptimizer
+default: adamw
+optimizers:
+  adamw:
+    _target_: torch.optim.AdamW
+    _partial_: true
+    betas: [0.9, 0.95]
+  muon:
+    _target_: torch.optim.Muon
+    _partial_: true
