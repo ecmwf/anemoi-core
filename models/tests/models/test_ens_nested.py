@@ -45,6 +45,7 @@ FINE_MODULES = {
     "fine_noise_projector",
     "fine_decoder",
     "fine_decoder_graph_provider",
+    "fine_node_attributes",
 }
 
 
@@ -115,7 +116,10 @@ def _graph():
     return graph, dynamic_graph_config
 
 
-def _model_config(num_channels: int = 16, fine_channels: int = 8, source: str = "latent") -> DictConfig:
+def _model_config(
+    num_channels: int = 16, fine_channels: int = 8, source: str = "latent", trainable: int = 0
+) -> DictConfig:
+    """``trainable`` sets the fine level's trainable edge and node parameter sizes; the parent has none."""
     layer_kernels = {
         "LayerNorm": {"_target_": "torch.nn.LayerNorm"},
         "Linear": {"_target_": "torch.nn.Linear"},
@@ -153,6 +157,7 @@ def _model_config(num_channels: int = 16, fine_channels: int = 8, source: str = 
         "num_layers": 2,
         "layer_kernels": conditional_kernels,
     }
+    fine = {"num_channels": fine_channels, "trainable_size": trainable}
     return OmegaConf.create(
         {
             "model": {
@@ -190,13 +195,11 @@ def _model_config(num_channels: int = 16, fine_channels: int = 8, source: str = 
                 "dataset": "lam",
                 "hidden_nodes_name": "hidden_fine",
                 "num_channels": fine_channels,
-                "encoder": {**encoder, "num_channels": fine_channels},
-                "coarse_to_fine": {**decoder, "num_channels": fine_channels, "source": source},
-                "processor": {**processor, "num_channels": fine_channels},
-                "decoder": {
-                    "target_node_features": ["encoded_data"],
-                    "mapper": {**decoder, "num_channels": fine_channels},
-                },
+                "node_trainable_parameters": {"lam": trainable, "hidden_fine": 2 * trainable},
+                "encoder": {**encoder, **fine},
+                "coarse_to_fine": {**decoder, **fine, "source": source},
+                "processor": {**processor, **fine},
+                "decoder": {"target_node_features": ["encoded_data"], "mapper": {**decoder, **fine}},
             },
         }
     )
@@ -290,13 +293,17 @@ def graph():
     return _graph()
 
 
-@pytest.fixture(scope="module")
-def models(graph):
-    """A nested model per source, all with the same weights except the mapper's source side, and the parent."""
+@pytest.fixture(scope="module", params=[0, 4], ids=["no_trainable", "trainable"])
+def models(graph, request):
+    """A nested model per source, all with the same weights except the mapper's source side, and the parent.
+
+    With and without trainable node and edge parameters on the fine level.
+    """
     nested = {}
     for source in SOURCES:
         torch.manual_seed(0)
-        nested[source] = _build(AnemoiEnsModelEncProcDecNested, *graph, _model_config(source=source))
+        config = _model_config(source=source, trainable=request.param)
+        nested[source] = _build(AnemoiEnsModelEncProcDecNested, *graph, config)
     torch.manual_seed(0)
     parent = _build(AnemoiEnsModelEncProcDec, *graph)
     return nested, parent
@@ -312,6 +319,12 @@ def test_parameters_and_global_rollout_match_the_parent(graph, models, source):
     assert all(nested_state[key].shape == value.shape for key, value in parent_state.items())
     extra = set(nested_state) - set(parent_state)
     assert extra and {key.split(".")[0] for key in extra} <= FINE_MODULES
+    trainable = {key for key in extra if key.endswith(".trainable")}
+    expected = {f"fine_node_attributes.trainable_tensors.{name}.trainable" for name in ("lam", "hidden_fine")} | {
+        f"{module}_graph_provider.trainable.trainable"
+        for module in ("fine_encoder", "coarse_to_fine", "fine_processor", "fine_decoder")
+    }
+    assert trainable == (expected if any(nested.fine_node_trainable_parameters.values()) else set())
     parent.load_state_dict(nested_state, strict=False)
 
     x0 = _inputs(graph[0])
@@ -352,7 +365,7 @@ def test_parameters_and_global_rollout_match_the_parent(graph, models, source):
 
 
 def test_sources_differ_only_in_what_the_mapper_reads(models):
-    """C and C-shuffled have the same parameters; B differs in the width of the mapper's source embedding only."""
+    """C and C-shuffled have the same parameters; B differs in the mapper's source width and its edge count only."""
     nested, _ = models
     shapes = {
         source: {key: value.shape for key, value in model.state_dict().items()} for source, model in nested.items()
@@ -360,7 +373,9 @@ def test_sources_differ_only_in_what_the_mapper_reads(models):
     assert shapes["latent_shuffled"] == shapes["latent"]
     assert shapes["decoded"].keys() == shapes["latent"].keys()
     differ = {key for key, shape in shapes["latent"].items() if shapes["decoded"][key] != shape}
-    assert differ and all(key.startswith("coarse_to_fine.emb_nodes_src.") for key in differ), differ
+    assert differ and all(
+        key.startswith(("coarse_to_fine.emb_nodes_src.", "coarse_to_fine_graph_provider.trainable.")) for key in differ
+    ), differ
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -378,7 +393,7 @@ def test_regional_loss_trains_only_the_fine_level(graph, models, source):
 
     for name, parameter in nested.named_parameters():
         if name in parent_parameters:
-            assert parameter.grad is None or not parameter.grad.any(), f"parent parameter {name} has a gradient"
+            assert parameter.grad is None, f"parent parameter {name} has a gradient"
         else:
             assert parameter.grad is not None and parameter.grad.any(), f"fine parameter {name} has no gradient"
     assert any(name.startswith("coarse_to_fine.") for name, _ in nested.named_parameters())
@@ -567,7 +582,7 @@ def test_fine_stream_ignores_the_forecast_step_at_init(graph, models):
 def test_misconfigured_fine_level_is_refused(graph):
     """The schema and the model both refuse a fine level without the nested model, and the reverse."""
     schema = TypeAdapter(ModelSchema)
-    config = OmegaConf.to_container(_model_config())
+    config = OmegaConf.to_container(_model_config(trainable=2))
     config["output_mask"] = {"datasets": {}}
     assert isinstance(schema.validate_python(config), NestedEnsModelSchema)
     parent_target = {
@@ -583,7 +598,11 @@ def test_misconfigured_fine_level_is_refused(graph):
         _build(AnemoiEnsModelEncProcDecNested, *graph, OmegaConf.create(no_fine_level))
     trainables = _model_config()
     trainables.node_trainable_parameters = {"hidden_fine": 2}
-    with pytest.raises(AssertionError, match="node_trainable_parameters must be 0"):
+    with pytest.raises(AssertionError, match="must be 0 .* Set them in fine_level.node_trainable_parameters"):
+        _build(AnemoiEnsModelEncProcDecNested, *graph, trainables)
+    trainables = _model_config()
+    trainables.fine_level.node_trainable_parameters = {"hidden": 2}
+    with pytest.raises(AssertionError, match="only takes 'lam' and 'hidden_fine'"):
         _build(AnemoiEnsModelEncProcDecNested, *graph, trainables)
 
     # source_dataset goes with source decoded, and names a dataset the global model decodes, with its edges.

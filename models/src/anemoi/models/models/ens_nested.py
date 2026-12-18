@@ -24,6 +24,7 @@ from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.models.distributed.graph import shard_tensor
 from anemoi.models.distributed.shapes import BipartiteGraphShardInfo, GraphShardInfo, ShardSizes, get_shard_sizes
 from anemoi.models.distributed.utils import model_is_distributed
+from anemoi.models.layers.graph import NodeTrainableParameters
 from anemoi.models.layers.graph_provider import ProjectionGraphProvider, create_graph_provider
 from anemoi.models.layers.sparse_projector import SparseProjector
 from anemoi.models.layers.utils import _uses_dropout
@@ -80,7 +81,9 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
       therefore choose the donor itself, with :meth:`set_shuffled_latent` before every call.
 
     The fine modules are top-level attributes (``fine_*`` and ``coarse_to_fine*``), so the parent's
-    parameter names are unchanged and a pretrained global checkpoint loads into it as is.
+    parameter names are unchanged and a pretrained global checkpoint loads into it as is. Trainable
+    node parameters of the fine dataset and mesh are therefore set in ``fine_level.node_trainable_parameters``
+    and live in ``fine_node_attributes``, not in the parent's ``node_attributes``.
 
     With ``fine_level.enabled: false``, or without the regional dataset in a batch, the forward is the
     parent's, but the fine graph and modules are still built and their parameters get no gradient
@@ -123,6 +126,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         self.fine_hidden_name = fine_level.hidden_nodes_name
         self.fine_source = fine_level.coarse_to_fine.get("source", "latent")
         self.fine_source_dataset = fine_level.coarse_to_fine.get("source_dataset")
+        self.fine_node_trainable_parameters = dict(fine_level.get("node_trainable_parameters") or {})
         assert self.fine_source in COARSE_TO_FINE_SOURCES, (
             f"fine_level.coarse_to_fine.source must be one of {COARSE_TO_FINE_SOURCES}, got '{self.fine_source}'."
         )
@@ -144,6 +148,12 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         if dataset_name == self.fine_dataset:
             return 0
         return super()._calculate_target_dim(dataset_name)
+
+    def _calculate_input_dim(self, dataset_name: str) -> int:
+        input_dim = super()._calculate_input_dim(dataset_name)
+        if dataset_name == self.fine_dataset:
+            input_dim += self.fine_node_trainable_parameters.get(dataset_name, 0)
+        return input_dim
 
     def encoded_input_dim(self, dataset_name: str) -> int:
         # The fine encoder is not in the parent's encoder routing; it reads the dataset's own input.
@@ -173,7 +183,12 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         trainables = {n: self.node_attributes.num_trainable_parameters[n] for n in (name, fine_hidden)}
         assert not any(trainables.values()), (
             f"node_trainable_parameters must be 0 for the fine level's node sets, got {trainables}: they would add keys "
-            "to the parent's node_attributes, which must stay as pretrained."
+            "to the parent's node_attributes, which must stay as pretrained. Set them in "
+            "fine_level.node_trainable_parameters instead."
+        )
+        unknown = set(self.fine_node_trainable_parameters) - {name, fine_hidden}
+        assert not unknown, (
+            f"fine_level.node_trainable_parameters only takes '{name}' and '{fine_hidden}', got {unknown}."
         )
         if self.fine_source == "decoded":
             source = self.fine_source_dataset
@@ -222,6 +237,13 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         num_channels = fine_level.num_channels
         edge_types = self._fine_edge_types()
 
+        self.fine_node_attributes = NodeTrainableParameters(
+            self.fine_node_trainable_parameters,
+            HeteroData(
+                {n: {"num_nodes": static_graph[n].num_nodes} for n in (self.fine_dataset, self.fine_hidden_name)}
+            ),
+        )
+
         def graph_provider(component: str, mapper_config: DotDict):
             src, _, dst = edge_types[component]
             return create_graph_provider(
@@ -237,7 +259,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             fine_level.encoder,
             _recursive_=False,  # Avoids instantiation of layer_kernels here
             in_channels_src=self.input_dim[self.fine_dataset],
-            in_channels_dst=COORDS_DIM,
+            in_channels_dst=COORDS_DIM + self.fine_node_attributes.num_trainable_parameters[self.fine_hidden_name],
             edge_dim=self.fine_encoder_graph_provider.edge_dim,
         )
 
@@ -376,6 +398,9 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
 
         fine_coordinates = self._hidden_coordinates(self.fine_hidden_name).to(batch.device)
         x_fine = einops.repeat(latlons_to_sincos(fine_coordinates), "n f -> (repeat n) f", repeat=batch_size)
+        fine_trainable = self._fine_node_trainable(self.fine_hidden_name, batch_size)
+        if fine_trainable is not None:
+            x_fine = torch.cat([x_fine, fine_trainable.to(x_fine)], dim=-1)
         shard_sizes_fine = get_shard_sizes(x_fine, 0, model_comm_group)
         x_fine = shard_tensor(x_fine, 0, shard_sizes_fine, model_comm_group)
 
@@ -383,6 +408,11 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         data_coords, x_data, _, shard_sizes_data, _, _ = self._assemble_input(
             batch[name], batch_size=batch_size, model_comm_group=model_comm_group, dataset_name=name
         )
+        data_trainable = self._fine_node_trainable(name, batch_size)
+        if data_trainable is not None:
+            if shard_sizes_data is not None:
+                data_trainable = shard_tensor(data_trainable, 0, shard_sizes_data, model_comm_group)
+            x_data = torch.cat([x_data, data_trainable.to(x_data.dtype)], dim=-1)
         # _assemble_input builds a residual only for datasets the parent decodes; the fine level decodes this one.
         x_skip = None
         if name in self.residual:
@@ -500,6 +530,12 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             dataset_name=name,
             target_forcings=target_forcings.get(name, None),
         )
+
+    def _fine_node_trainable(self, name: str, batch_size: int) -> Optional[Tensor]:
+        """The fine trainable node parameters of ``name``, repeated per sample, or None."""
+        # Absent in models pickled before fine_level.node_trainable_parameters existed.
+        fine_node_attributes = getattr(self, "fine_node_attributes", None)
+        return None if fine_node_attributes is None else fine_node_attributes(name, batch_size=batch_size)
 
     def _coarse_source(
         self,

@@ -424,6 +424,10 @@ class FineLevelSchema(BaseModel):
     "Width of the fine latent."
     noise_edge_weight_attribute: Optional[str] = Field(default=None)
     "Edge attribute weighting the projection of the global noise conditioning onto the fine mesh (uniform if None)."
+    node_trainable_parameters: dict[str, NonNegativeInt] = Field(
+        default_factory=dict, examples=[{"lam": 8, "hidden_fine": 8}]
+    )
+    "Trainable node parameters of the fine dataset and fine mesh (the parent's node_trainable_parameters must be 0)."
     encoder: GraphTransformerEncoderSchema
     "Mapper from the dataset to the fine mesh."
     coarse_to_fine: CoarseToFineSchema
