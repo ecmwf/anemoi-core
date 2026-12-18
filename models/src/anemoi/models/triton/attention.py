@@ -38,6 +38,8 @@ except ImportError as e:
         "The 'triton_attention' backend was selected but Triton is not installed. To use this backend please install Triton. Otherwise, select a different attention_implementation in the models config."
     ) from e
 
+from anemoi.models.triton.neighbourhood_common import _gradient_precision  # noqa: E402
+
 TENSOR_DESCRIPTOR_SUPPORTED = version.parse(triton.__version__) >= version.parse("2.7")
 if TENSOR_DESCRIPTOR_SUPPORTED:
     from triton.tools.tensor_descriptor import TensorDescriptor
@@ -616,6 +618,7 @@ def _attn_bwd_dkdv_inner(
     MASKED: tl.constexpr,  # False when every pair in [lo, hi) is inside the window and the context, so no mask is applied
 ):
     """Inner loop of _attn_bwd_dkdv over the blocks of Q between lo and hi."""
+    GRAD_PRECISION: tl.constexpr = _gradient_precision(dtype, INPUT_PRECISION)
     MINUS_INF: tl.constexpr = float(-1.0e38)  # score of hidden keys, see _attn_fwd_inner
     offs_iter = tl.arange(0, BLOCK_ITER)
 
@@ -671,8 +674,8 @@ def _attn_bwd_dkdv_inner(
         else:
             Di = tl.load(D + curr_offs)
             lam = tl.load(LAM + curr_offs)
-        # Compute dP and dS.
-        dpT = tl.dot(v, tl.trans(do), input_precision=INPUT_PRECISION).to(tl.float32)
+        # Match the dQ kernel's precision for dP, since both paths use its row correction.
+        dpT = tl.dot(v, tl.trans(do), input_precision=GRAD_PRECISION).to(tl.float32)
         dsT = pT * (dpT - Di[None, :])
         dk += tl.dot(dsT.to(dtype), tl.trans(qT), input_precision=INPUT_PRECISION)
         # dk from ds - lam * p, with lam from the dQ kernel, so the rounded ds rows sum to zero here too.
@@ -1011,6 +1014,7 @@ def _attn_bwd_dq_inner(
     MASKED: tl.constexpr,  # False when every pair in [lo, hi) is inside the window and the context, so no mask is applied
 ):
     """Inner loop of _attn_bwd_dq over the blocks of K and V between lo and hi."""
+    GRAD_PRECISION: tl.constexpr = _gradient_precision(dtype, INPUT_PRECISION)
     MINUS_INF: tl.constexpr = float(-1.0e38)  # score of hidden keys, see _attn_fwd_inner
     offs_iter = tl.arange(0, BLOCK_ITER)
 
@@ -1048,7 +1052,7 @@ def _attn_bwd_dq_inner(
         # normalised softmax probability (see _attn_bwd_dkdv for rationale).
         # Reconstruct probabilities with the same FP32 scaling as forward.
         p = tl.math.exp2((qk - m) * qk_scale) * inv_l[:, None]
-        # Compute dP and dS.
+        # TF32 can erase differences between values with a large shared offset before we subtract Di.
         # NOTE: dp - Di still suffers from cancellation when the softmax is
         # very sharp (v[j*] ≈ out[i]) because both are O(1) scalars and their
         # difference is computed after the dot-product accumulation.  The
@@ -1056,7 +1060,7 @@ def _attn_bwd_dq_inner(
         # be applied here: v[j] lives in the iter tile while out[i] lives in
         # the fixed tile, so dot(do[i], v[j]-out[i]) cannot be expressed as a
         # single tl.dot without restructuring to a non-tiled per-query loop.
-        dp = tl.dot(do, vT, input_precision=INPUT_PRECISION).to(tl.float32)
+        dp = tl.dot(do, vT, input_precision=GRAD_PRECISION).to(tl.float32)
         ds = p * (dp - Di[:, None])
         # Compute dQ.
         # K is unscaled; apply the softmax chain-rule scale in the epilogue.
@@ -1064,8 +1068,9 @@ def _attn_bwd_dq_inner(
         p = p.to(dtype)
         ds_sum += tl.sum(ds.to(tl.float32), 1)
         p_sum += tl.sum(p.to(tl.float32), 1)
-        dq += tl.dot(ds, tl.trans(kT), input_precision=INPUT_PRECISION)
-        p_k += tl.dot(p, tl.trans(kT), input_precision=INPUT_PRECISION)
+        # A single TF32 product would round ds and p after their sums were taken, spoiling the projection.
+        dq += tl.dot(ds, tl.trans(kT), input_precision=GRAD_PRECISION)
+        p_k += tl.dot(p, tl.trans(kT), input_precision=GRAD_PRECISION)
 
         # move to the next iter_block
         iter_offset += BLOCK_ITER
@@ -1467,7 +1472,9 @@ class TritonAttention(torch.autograd.Function):
         PyTorch's float32 matmul precision (torch.backends.cuda.matmul.fp32_precision, or
         torch.set_float32_matmul_precision): full float32 by default, TF32 when PyTorch allows it,
         which is faster but rounds the inputs to a 10-bit mantissa. The setting in force at the
-        forward is also used for the backward. float16 and bfloat16 inputs are not affected.
+        forward is also used for the backward. When TF32 is enabled, the backward uses TF32x3
+        for both orientations of dP and the two products with K for dQ to reduce cancellation
+        errors. The setting has no effect on 16-bit inputs.
         """
 
         # Ensure inputs are contiguous, important when working with pointers later

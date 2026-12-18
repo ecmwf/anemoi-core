@@ -28,6 +28,7 @@ from anemoi.models.triton.neighbourhood_common import (
     _base,
     _check_dtype,
     _dot_precision,
+    _gradient_precision,
     _needs_wide,
     _point_major,
     _rows,
@@ -393,6 +394,7 @@ def _xg_bwd_dq(
     BLOCK_ITER: tl.constexpr,
 ):
     """Each program computes dQ for one tile of queries, visiting the same keys as the forward pass."""
+    GRAD_PRECISION: tl.constexpr = _gradient_precision(Q.dtype.element_ty, DOT_PRECISION)
     RADIUS_H: tl.constexpr = KERNEL_H // 2
     RADIUS_W: tl.constexpr = KERNEL_W // 2
     bh = tl.program_id(1).to(tl.int64)
@@ -482,13 +484,14 @@ def _xg_bwd_dq(
         qk = tl.where(keep, tl.dot(q, tl.trans(k), input_precision=DOT_PRECISION), _MASKED)
         p = tl.math.exp2((qk - m[:, None]) * qk_scale) * inv_l[:, None]
 
-        dp = tl.dot(do, tl.trans(v), input_precision=DOT_PRECISION)
+        dp = tl.dot(do, tl.trans(v), input_precision=GRAD_PRECISION)
         ds = (p * (dp - delta[:, None])).to(k.dtype)
         p = p.to(k.dtype)
         ds_sums += ds.to(tl.float32)
         p_sums += p.to(tl.float32)
-        dq = tl.dot(ds, k, dq, input_precision=DOT_PRECISION)
-        p_k = tl.dot(p, k, p_k, input_precision=DOT_PRECISION)
+        # Preserve the cancellation between these products when keys share a large offset.
+        dq = tl.dot(ds, k, dq, input_precision=GRAD_PRECISION)
+        p_k = tl.dot(p, k, p_k, input_precision=GRAD_PRECISION)
 
     ds_sum = tl.sum(ds_sums, 1)
     p_sum = tl.sum(p_sums, 1)
@@ -560,6 +563,7 @@ def _xg_bwd_dkdv(
     BLOCK_ITER: tl.constexpr,
 ):
     """Each program computes dK and dV for one tile of keys, visiting every query whose window reaches it."""
+    GRAD_PRECISION: tl.constexpr = _gradient_precision(Q.dtype.element_ty, DOT_PRECISION)
     RADIUS_H: tl.constexpr = KERNEL_H // 2
     RADIUS_W: tl.constexpr = KERNEL_W // 2
     bh = tl.program_id(1).to(tl.int64)
@@ -671,7 +675,7 @@ def _xg_bwd_dkdv(
         qk_t = tl.where(keep, tl.dot(k, tl.trans(q), input_precision=DOT_PRECISION), _MASKED)
         p_t = tl.math.exp2((qk_t - m[None, :]) * qk_scale) * inv_l[None, :]
 
-        dp_t = tl.dot(v, tl.trans(do), input_precision=DOT_PRECISION)
+        dp_t = tl.dot(v, tl.trans(do), input_precision=GRAD_PRECISION)
         ds_t = p_t * (dp_t - delta[None, :])
         dv = tl.dot(p_t.to(do.dtype), do, dv, input_precision=DOT_PRECISION)
         # dk from ds - lam * p, with lam from the dQ kernel.

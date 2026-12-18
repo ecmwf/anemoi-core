@@ -7,7 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-"""Pieces shared by the neighbourhood attention kernels and the rotary kernel.
+"""Pieces shared by the attention kernels and the rotary kernel.
 
 They read ``(batch, heads, points, head_dim)`` tensors in any layout where each point's head_dim
 values are contiguous, such as views of the model's point-major features.
@@ -67,6 +67,17 @@ def _dot_precision(dtype: torch.dtype) -> str:
     autotuning run when the float32 setting changes.
     """
     return _dot_input_precision() if dtype == torch.float32 else "tf32"
+
+
+@triton.constexpr_function
+def _gradient_precision(dtype, dot_precision):
+    """Precision for both orientations of dP and the two products with K in the dQ projection.
+
+    A single TF32 product can lose differences between values or keys with a large shared offset.
+    Use three TF32 products when allowed for FP32. The 16-bit paths also pass "tf32" as their
+    tuning key, but their products stay in the input type.
+    """
+    return "tf32x3" if dtype == tl.float32 and dot_precision == "tf32" else "ieee"
 
 
 def _check_dtype(*tensors: torch.Tensor) -> None:
