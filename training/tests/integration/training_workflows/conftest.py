@@ -263,6 +263,14 @@ def lam_config(
     cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
     OmegaConf.resolve(cfg)
     assert isinstance(cfg, DictConfig)
+    # The 'auto' neighbour search uses pyg-lib when it is installed and sklearn otherwise, and the two
+    # can select different edges on the cutout grid. The edges size trainable parameters, so pin the
+    # backend for the graph to match the existing LAM checkpoint wherever the tests run.
+    with open_dict(cfg):
+        for edge in cfg.graph.edges:
+            for builder in edge.edge_builders:
+                if builder._target_.endswith(("CutOffEdges", "KNNEdges")):
+                    builder.backend = "sklearn"
     return cfg, [url_dataset, url_forcing_dataset]
 
 
