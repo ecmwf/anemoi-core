@@ -130,54 +130,6 @@ class _RecordTrainingStart(pl.Callback):
         self.global_step = trainer.global_step
 
 
-@skip_if_offline
-@pytest.mark.slow
-def test_restart_training(gnn_config: tuple[DictConfig, str], get_test_archive: GetTestArchive) -> None:
-    cfg, url = gnn_config
-    get_test_archive(url)
-
-    AnemoiTrainer(cfg).train()
-    checkpoint_dir = get_single_checkpoint_dir(cfg)
-    assert len(list(checkpoint_dir.glob("anemoi-by_epoch-*.ckpt"))) == 2, "Expected 2 checkpoints after first run"
-    # What the resume reads back: RunIdSource resolves the run's last.ckpt. At on_train_start
-    # Lightning reports the epoch and step recorded in that file (the epoch that wrote it, not
-    # the number of epochs finished), so pin those values rather than a hand-computed epoch.
-    parent = torch.load(checkpoint_dir / "last.ckpt", map_location="cpu", weights_only=False)
-    parent_epoch, parent_global_step = parent["epoch"], parent["global_step"]
-
-    # Resume the run via the checkpoint pipeline surface (the legacy ``training.run_id``
-    # key was removed): a RunIdSource (fork=false) resolves the run's last.ckpt and a
-    # WarmStartLoader restores it so Lightning's ckpt_path continues the global step.
-    with open_dict(cfg):
-        cfg.training.checkpoint = {
-            "source": {
-                "_target_": "anemoi.training.checkpoint.sources.run.RunIdSource",
-                "run_id": checkpoint_dir.name,
-                "fork": False,
-            },
-            "loading": {"_target_": "anemoi.training.checkpoint.loading.strategies.WarmStartLoader"},
-        }
-    cfg.training.max_epochs = 3
-    trainer = AnemoiTrainer(cfg)
-    # The resumed run must start where the parent stopped, not at epoch 0: a from-scratch
-    # 3-epoch run would reach the same final global step and checkpoint count.
-    start = _RecordTrainingStart()
-    trainer.callbacks.append(start)
-    trainer.train()
-
-    assert start.epoch == parent_epoch, f"resumed run started at epoch {start.epoch}, checkpoint has {parent_epoch}"
-    assert start.global_step == parent_global_step, (
-        f"resumed run started at step {start.global_step}, checkpoint has {parent_global_step}"
-    )
-
-    expected_global_step = int(cfg.training.max_epochs * cfg.dataloader.limit_batches.training)
-    assert trainer.model.trainer.global_step == expected_global_step, (
-        f"Expected global_step={expected_global_step}, got {trainer.model.trainer.global_step}"
-    )
-
-    assert len(list(checkpoint_dir.glob("anemoi-by_epoch-*.ckpt"))) == 3, "Expected 3 checkpoints after second run"
-
-
 class _RecordWeights(pl.Callback):
     """Keep a copy of the latest training weights and any averaged weights."""
 
@@ -281,57 +233,6 @@ def test_resumed_run_is_bitwise_identical(
         assert torch.equal(resumed_weights.averaged[name], uninterrupted_weights.averaged[name]), (
             f"averaged weights of {name} differ"
         )
-
-
-@skip_if_offline
-@pytest.mark.slow
-@pytest.mark.parametrize("config_fixture", ["lam_config", "ensemble_config", "multidatasets_config"])
-def test_restart_training_architectures(
-    config_fixture: str,
-    request: pytest.FixtureRequest,
-    get_test_archive: GetTestArchive,
-) -> None:
-    """Warm-start resume on the architectures models actually use (LAM, ensemble, multi-dataset).
-
-    ``test_restart_training`` covers GNN only; these exercise the non-GNN paths — including
-    the multi-dataset metadata handling — through the same resume cycle: train, then
-    ``RunIdSource(fork=false)`` + ``WarmStartLoader``, and assert the global step continues.
-    A strict warm-start load that does not round-trip an architecture's state dict fails
-    here — this is how the tendency-processor regression was caught.
-    """
-    cfg, urls = request.getfixturevalue(config_fixture)
-    for url in urls if isinstance(urls, list) else [urls]:
-        get_test_archive(url)
-
-    # Drop plotting / rollout-eval callbacks: they are not part of the resume contract
-    # and pull optional plotting deps (datashader) — same as the checkpoint fixtures.
-    with open_dict(cfg):
-        cfg.diagnostics.plot.callbacks = []
-        cfg.diagnostics.callbacks = []
-
-    AnemoiTrainer(cfg).train()
-    output_dir = Path(cfg.system.output.root + "/" + cfg.system.output.checkpoints.root)
-    run_dirs = [item for item in output_dir.iterdir() if item.is_dir()]
-    assert len(run_dirs) == 1, f"Expected exactly one run_id directory, found {[d.name for d in run_dirs]}"
-    checkpoint_dir = run_dirs[0]
-
-    with open_dict(cfg):
-        cfg.training.checkpoint = {
-            "source": {
-                "_target_": "anemoi.training.checkpoint.sources.run.RunIdSource",
-                "run_id": checkpoint_dir.name,
-                "fork": False,
-            },
-            "loading": {"_target_": "anemoi.training.checkpoint.loading.strategies.WarmStartLoader"},
-        }
-    cfg.training.max_epochs = 3
-    trainer = AnemoiTrainer(cfg)
-    trainer.train()
-
-    expected_global_step = int(cfg.training.max_epochs * cfg.dataloader.limit_batches.training)
-    assert trainer.model.trainer.global_step == expected_global_step, (
-        f"{config_fixture} resume: expected global_step={expected_global_step}, got {trainer.model.trainer.global_step}"
-    )
 
 
 def _predict_from_inference_checkpoint(path: Path) -> None:
@@ -474,24 +375,62 @@ def test_flow_matching_inference_checkpoint_round_trips(
 
 @skip_if_offline
 def test_loading_checkpoint(
-    global_config_with_checkpoint: tuple[DictConfig, str],
-    get_test_archive: callable,
+    config_with_existing_checkpoint: tuple[DictConfig, list[str], Path],
+    get_test_archive: GetTestArchive,
 ) -> None:
-    cfg, url = global_config_with_checkpoint
-    get_test_archive(url)
-    trainer = AnemoiTrainer(cfg)
-    trainer.model
+    """A migrated checkpoint of an earlier version loads strictly into the model the current code builds.
+
+    This runs no training, so a failure here points at a missing checkpoint migration
+    rather than at the resume pipeline.
+    """
+    cfg, urls, checkpoint_path = config_with_existing_checkpoint
+    for url in urls:
+        get_test_archive(url)
+    model = AnemoiTrainer(cfg).model
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+
+    # As Lightning does on resume: the hook corrects the checkpoint, then the weights load strictly.
+    model.on_load_checkpoint(checkpoint)
+    model.load_state_dict(checkpoint["state_dict"], strict=True)
 
 
 @skip_if_offline
 @pytest.mark.slow
 def test_restart_from_existing_checkpoint(
-    global_config_with_checkpoint: tuple[DictConfig, str],
+    config_with_existing_checkpoint: tuple[DictConfig, list[str], Path],
     get_test_archive: GetTestArchive,
 ) -> None:
-    cfg, url = global_config_with_checkpoint
-    get_test_archive(url)
-    AnemoiTrainer(cfg).train()
+    """Training resumes from a checkpoint written by an earlier version of anemoi-training.
+
+    This covers the checkpoint migrations together with the resume.
+    ``test_resumed_run_is_bitwise_identical`` resumes from checkpoints of the current code:
+    if only this test fails, a checkpoint migration is likely missing.
+    """
+    cfg, urls, checkpoint_path = config_with_existing_checkpoint
+    for url in urls:
+        get_test_archive(url)
+    # At on_train_start Lightning reports the epoch and step recorded in the checkpoint
+    # (the epoch that wrote it, not the number of epochs finished).
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    remaining_epochs = cfg.training.max_epochs - checkpoint["epoch"] - 1
+    assert remaining_epochs > 0, f"the checkpoint finished epoch {checkpoint['epoch']}, nothing left to train"
+
+    trainer = AnemoiTrainer(cfg)
+    start = _RecordTrainingStart()
+    trainer.callbacks.append(start)
+    trainer.train()
+
+    # The run continues from the checkpoint, rather than training from scratch.
+    assert start.epoch == checkpoint["epoch"], (
+        f"resumed run started at epoch {start.epoch}, checkpoint has {checkpoint['epoch']}"
+    )
+    assert start.global_step == checkpoint["global_step"], (
+        f"resumed run started at step {start.global_step}, checkpoint has {checkpoint['global_step']}"
+    )
+    expected_global_step = checkpoint["global_step"] + remaining_epochs * cfg.dataloader.limit_batches.training
+    assert trainer.model.trainer.global_step == expected_global_step, (
+        f"Expected global_step={expected_global_step}, got {trainer.model.trainer.global_step}"
+    )
 
 
 @skip_if_offline
@@ -642,6 +581,7 @@ def test_restart_training_with_rollout(
     # Resume training from the checkpoint and verify the rollout counter is restored
     # correctly and continues to increment on further epochs.
     checkpoint_dir = get_single_checkpoint_dir(cfg)
+    assert len(list(checkpoint_dir.glob("anemoi-by_epoch-*.ckpt"))) == 2, "Expected 2 checkpoints after first run"
     checkpoint_path = sorted(checkpoint_dir.glob("anemoi-by_epoch-*.ckpt"))[-1]
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     assert checkpoint["AnemoiDatasetsDataModule"]["epoch"] == 1
@@ -695,3 +635,5 @@ def test_restart_training_with_rollout(
         "Expected rollout step after resuming for 2 more epochs to be 4 (maximum rollout step), "
         f"got {resumed_trainer.task.rollout.step}"
     )
+    # The resumed run keeps writing its epoch checkpoints into the parent run's directory.
+    assert len(list(checkpoint_dir.glob("anemoi-by_epoch-*.ckpt"))) == 4, "Expected 4 checkpoints after resuming"
