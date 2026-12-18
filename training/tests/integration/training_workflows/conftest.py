@@ -209,6 +209,7 @@ def multidatasets_config(
     use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
     use_case_modifications.system.input.dataset_b = str(tmp_dir_dataset_b)
 
+    OmegaConf.set_struct(template.dataloader, False)  # allow thinning in the dataset_config
     cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
     OmegaConf.resolve(cfg)
     assert isinstance(cfg, DictConfig)
@@ -546,6 +547,7 @@ EXISTING_CHECKPOINTS = {
     ),
     "lam": ("lam_config", "testing-checkpoint-lam-2026-12-18.ckpt"),
     "ensemble": ("ensemble_config", "testing-checkpoint-ensemble-2026-12-18.ckpt"),
+    "multidatasets": ("multidatasets_config", "testing-checkpoint-multidatasets-2026-12-18.ckpt"),
     "edm_transport_tendency": (
         "edm_transport_tendency_config",
         "testing-checkpoint-edm-transport-tendency-2026-12-18.ckpt",
@@ -766,6 +768,7 @@ def multidatasets_transport_config(
     use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
     use_case_modifications.system.input.dataset_b = str(tmp_dir_dataset_b)
 
+    OmegaConf.set_struct(template.dataloader, False)  # allow thinning in the dataset_config
     cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
     if is_tendency:
         cfg.task.multistep_input = 3
