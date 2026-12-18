@@ -7,6 +7,13 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import torch
+
 from .composite import CompositeOptimizer
 
 __all__ = ["CompositeOptimizer"]
+
+if hasattr(torch.optim, "Muon"):  # PyTorch 2.9 or later
+    from .muon import Muon
+
+    __all__ += ["Muon"]
