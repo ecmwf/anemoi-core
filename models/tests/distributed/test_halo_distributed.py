@@ -177,9 +177,9 @@ def _test_processor_matches_single_process_rank(
     # edge gradients; other comparisons retain their established tolerances.
     edge_atol = 1e-7 if dtype == torch.float64 else tolerances["atol"]
     allowed_edge_error = edge_atol + tolerances["rtol"] * expected_edge_gradient.abs()
-    assert (
-        expected_edge_gradient.abs() > 10 * allowed_edge_error
-    ).any(), f"Insufficient edge-gradient signal on rank {rank}"
+    assert (expected_edge_gradient.abs() > 10 * allowed_edge_error).any(), (
+        f"Insufficient edge-gradient signal on rank {rank}"
+    )
     torch.testing.assert_close(
         edge_input.grad,
         expected_edge_gradient,

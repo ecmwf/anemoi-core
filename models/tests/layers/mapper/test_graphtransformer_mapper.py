@@ -502,9 +502,9 @@ def _test_graphtransformer_mapper_matches_unsharded_rank(
     allowed_error = gradient_tolerances["atol"] + gradient_tolerances["rtol"] * (
         reference_src_input.grad[src_start:src_stop].abs()
     )
-    assert (
-        remote_gradient[src_start:src_stop].abs() > 10 * allowed_error
-    ).any(), f"Remote attention source gradients are too small to test communication on rank {rank}"
+    assert (remote_gradient[src_start:src_stop].abs() > 10 * allowed_error).any(), (
+        f"Remote attention source gradients are too small to test communication on rank {rank}"
+    )
 
     distributed_src_input = (x_src[src_start:src_stop] if source_is_sharded else x_src).clone().requires_grad_(True)
     local_dst_input = x_dst[dst_start:dst_stop].clone().requires_grad_(True)

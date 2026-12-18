@@ -220,9 +220,9 @@ def _test_graphconv_model_matches_unsharded_rank(
     stop = start + data_splits[rank]
     owned_reference_gradient = reference_input.grad[..., start:stop, :]
     allowed_error = gradient_tolerances["atol"] + gradient_tolerances["rtol"] * owned_reference_gradient.abs()
-    assert (
-        learned_input_gradient[..., start:stop, :].abs() > 10 * allowed_error
-    ).any(), f"Learned-path input gradient is too small to distinguish from the residual on rank {rank}"
+    assert (learned_input_gradient[..., start:stop, :].abs() > 10 * allowed_error).any(), (
+        f"Learned-path input gradient is too small to distinguish from the residual on rank {rank}"
+    )
     distributed_input = (inputs[..., start:stop, :] if input_is_sharded else inputs).clone().requires_grad_(True)
     distributed_outputs = _forward_graphconv_model(
         distributed_model,
