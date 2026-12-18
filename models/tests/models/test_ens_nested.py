@@ -304,6 +304,11 @@ def models(graph, request):
         torch.manual_seed(0)
         config = _model_config(source=source, trainable=request.param)
         nested[source] = _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+        generator = torch.Generator().manual_seed(3)  # non-zero graph parameters; the parent has none
+        with torch.no_grad():
+            for name, parameter in nested[source].named_parameters():
+                if name.endswith(".trainable"):
+                    parameter.copy_(torch.randn(parameter.shape, generator=generator))
     torch.manual_seed(0)
     parent = _build(AnemoiEnsModelEncProcDec, *graph)
     return nested, parent
