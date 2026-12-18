@@ -19,7 +19,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-import matplotlib.animation as animation
 import matplotlib.pyplot as plt
 import numpy as np
 import pytorch_lightning as pl
@@ -279,7 +278,6 @@ class BasePlotCallback(Callback, ABC):
 
         init_plot_settings()
 
-        self.datashader_plotting = plotting_settings.datashader
         self.projection_kind = plotting_settings.projection_kind
         self.asynchronous = plotting_settings.asynchronous
 
@@ -337,35 +335,6 @@ class BasePlotCallback(Callback, ABC):
 
         plt.close(fig)  # cleanup
 
-    @rank_zero_only
-    def _output_gif(
-        self,
-        logger: pl.loggers.logger.Logger,
-        fig: plt.Figure,
-        anim: animation.ArtistAnimation,
-        epoch: int,
-        tag: str = "gnn",
-    ) -> None:
-        """Animation output: save to file and/or display in notebook."""
-        if self.save_basedir is not None:
-            save_path = Path(
-                self.save_basedir,
-                "plots",
-                f"{tag}_epoch{epoch:03d}.gif",
-            )
-
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            anim.save(save_path, writer="pillow", fps=8)
-
-            if logger and logger.logger_name == "wandb":
-                LOGGER.warning("Saving gif animations not tested for wandb.")
-
-            if logger and logger.logger_name == "mlflow":
-                run_id = logger.run_id
-                logger.experiment.log_artifact(run_id, str(save_path), artifact_path=self.artifact_subfolder)
-
-        plt.close(fig)  # cleanup
-
     def teardown(self, trainer: pl.Trainer, pl_module: pl.LightningModule, stage: str) -> None:
         """Teardown the callback."""
         del trainer, pl_module, stage  # unused
@@ -373,12 +342,6 @@ class BasePlotCallback(Callback, ABC):
 
         LOGGER.info("waiting and shutting down the executor ...")
         self._executor.shutdown()
-
-    def apply_output_mask(self, pl_module: pl.LightningModule, data: torch.Tensor) -> torch.Tensor:
-        if hasattr(pl_module, "output_mask") and pl_module.output_mask is not None:
-            # Fill with NaNs values where the mask is False
-            data[:, :, :, ~pl_module.output_mask, :] = np.nan
-        return data
 
     @abstractmethod
     def _plot(

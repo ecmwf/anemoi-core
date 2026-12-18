@@ -33,6 +33,9 @@ MIGRATION_PATH = Path(__file__).parent / "scripts"
 
 _ckpt_migration_key = "migrations"
 
+# Lightning saves averaged weights in "state_dict" and training weights under this key.
+_training_weights_key = "current_model_state"
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -128,6 +131,26 @@ class MigrationOp:
 
     run: Callable[[CkptType], CkptType]
     migration: Migration
+
+
+def _training_weights_checkpoint(ckpt: CkptType) -> CkptType | None:
+    """Build a second checkpoint with the training weights in ``state_dict``, or None if there are none.
+
+    Migrations rewrite ``state_dict``. Running each one on this second checkpoint as well migrates
+    the training weights. Everything else is copied once, so each checkpoint is migrated on its own.
+    The optimizer state is left out of the copy: it is large and migrations do not read it.
+    """
+    if _training_weights_key not in ckpt:
+        return None
+
+    rest = {
+        key: value
+        for key, value in ckpt.items()
+        if key not in ("state_dict", _training_weights_key, "optimizer_states")
+    }
+    training_ckpt = deepcopy(rest)
+    training_ckpt["state_dict"] = ckpt[_training_weights_key]
+    return training_ckpt
 
 
 def _get_code_digest(content: str) -> str:
@@ -613,12 +636,17 @@ class Migrator:
         # Force reloading checkpoint without obfuscating import issues.
         ckpt = _load_ckpt(path, replace_attrs)
         ckpt["hyper_parameters"]["metadata"].setdefault("migrations", {}).setdefault("history", [])
+        training_ckpt = _training_weights_checkpoint(ckpt) if ops else None
         for op in ops:
             ckpt = op.run(ckpt)
+            if training_ckpt is not None:
+                training_ckpt = op.run(training_ckpt)
             ckpt[_ckpt_migration_key].append(op.migration.serialize())
             ckpt["hyper_parameters"]["metadata"]["migrations"]["history"].append(
                 {"type": "migrate", "name": op.migration.name, "signature": op.migration.signature}
             )
+        if training_ckpt is not None:
+            ckpt[_training_weights_key] = training_ckpt["state_dict"]
         return old_ckpt, ckpt, ops
 
     def inspect(self, path: str | PathLike) -> tuple[list[Migration], list[Migration], list[str]]:

@@ -934,19 +934,39 @@ dtype; the stored weights keep their own dtype. Its output stays in the chosen d
 ******************
 
 Weight averaging is a technique to improve model generalization by
-averaging model weights during training. Anemoi Training provides its own
-weight-averaging callbacks that wrap PyTorch Lightning's
-``WeightAveraging`` infrastructure with pair parameters and buffers
-*by name* rather than positionally.
+averaging model weights during training. Anemoi Training builds on PyTorch
+Lightning's ``WeightAveraging`` callbacks and sets ``use_buffers: false``
+by default. This copies buffers from the live model at each update and
+works with integer buffers. If you use Lightning's callbacks directly,
+set ``use_buffers: false`` for models with integer buffers.
 
-Using the stock ``pytorch_lightning.callbacks.*WeightAveraging`` classes
-directly will crash or silently mis-pair tensors when used with:
+Validation uses the averaged weights, which are also saved in inference
+checkpoints. A Lightning checkpoint saves the average in ``state_dict``
+and the training weights in ``current_model_state``. On resume (the
+``warm_start`` loading strategy), Lightning restores the training weights
+and continues updating the saved average. The ``weights_only``,
+``cold_start`` and ``transfer_learning`` loading strategies read
+``state_dict``, so they start from the averaged weights.
 
--  **Imputers** (e.g. ``ConstantImputer``), which register scratch
-   buffers whose shapes change on the first forward pass.
+There is no average before the first averaging update. Until then, with
+the Anemoi callbacks, validation runs on the training weights, and
+inference checkpoints and ``state_dict`` hold the training weights.
 
-A warning will be logged if the stock PyTorch Lightning weight-averaging
-callbacks are used, recommending the anemoi variants instead.
+When training ends, the model in memory keeps its training weights. The
+averaged weights are in the checkpoints.
+
+If a run resumes a checkpoint written with weight averaging and has no
+``weight_averaging`` in its config, it logs a warning and continues from
+the training weights. The saved average is left unused.
+
+These options control when the average is updated:
+
+-  ``update_starting_at_step`` and ``update_every_n_steps`` select the
+   training steps after which the average is updated. With
+   ``update_starting_at_step: null`` the updates begin at the first step.
+-  ``update_starting_at_epoch`` adds one update at the end of every epoch
+   from that epoch on. The step updates keep their own schedule, so use
+   ``update_starting_at_step`` to delay the start of the averaging.
 
 The supported methods are:
 
@@ -966,14 +986,17 @@ The supported methods are:
 
 -  **Stochastic Weight Averaging (SWA)**: Averages weights from multiple
       points along the training trajectory, typically resulting in wider
-      optima and improved generalization.
+      optima and improved generalization. Every update has equal weight,
+      so the mean includes the weights of all steps from
+      ``update_starting_at_step`` on. The ``swa`` config therefore
+      requires this option. The learning rate schedule is not changed.
 
       .. code:: yaml
 
          weight_averaging:
             _target_: anemoi.training.diagnostics.callbacks.weight_averaging.SWAWeightAveraging
             update_every_n_steps: 1
-            update_starting_at_step: null
+            update_starting_at_step: 100000
             update_starting_at_epoch: null
 
 
