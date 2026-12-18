@@ -409,9 +409,12 @@ def test_restart_from_existing_checkpoint(
     cfg, urls, checkpoint_path = config_with_existing_checkpoint
     for url in urls:
         get_test_archive(url)
-    # At on_train_start Lightning reports the epoch and step recorded in the checkpoint
-    # (the epoch that wrote it, not the number of epochs finished).
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+
+    # Sanity check. The checkpoints are the last.ckpt of a training-cycle test with max_epochs=2,
+    # written at the end of the second epoch. Lightning counts epochs from 0, so ``checkpoint["epoch"]``
+    # is 1: the epoch that wrote it. The resume trains the epochs after it, up to ``max_epochs``.
+    # In the existing checkpoint fixture, we set ``max_epochs`` to 3.
     remaining_epochs = cfg.training.max_epochs - checkpoint["epoch"] - 1
     assert remaining_epochs > 0, f"the checkpoint finished epoch {checkpoint['epoch']}, nothing left to train"
 
@@ -427,7 +430,14 @@ def test_restart_from_existing_checkpoint(
     assert start.global_step == checkpoint["global_step"], (
         f"resumed run started at step {start.global_step}, checkpoint has {checkpoint['global_step']}"
     )
-    expected_global_step = checkpoint["global_step"] + remaining_epochs * cfg.dataloader.limit_batches.training
+    # An epoch can have fewer batches than limit_batches.training on a short date range,
+    # so take the steps per epoch from the run.
+    steps_per_epoch = trainer.model.trainer.num_training_batches
+    assert checkpoint["global_step"] == (checkpoint["epoch"] + 1) * steps_per_epoch, (
+        f"the checkpoint (step {checkpoint['global_step']}, epoch {checkpoint['epoch']}) was not written "
+        f"at the end of an epoch of {steps_per_epoch} steps"
+    )
+    expected_global_step = checkpoint["global_step"] + remaining_epochs * steps_per_epoch
     assert trainer.model.trainer.global_step == expected_global_step, (
         f"Expected global_step={expected_global_step}, got {trainer.model.trainer.global_step}"
     )
