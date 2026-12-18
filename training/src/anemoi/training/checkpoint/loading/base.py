@@ -39,8 +39,7 @@ from abc import abstractmethod
 from typing import TYPE_CHECKING, Any
 
 from anemoi.training.checkpoint.base import PipelineStage
-from anemoi.training.checkpoint.modifiers.peft import checkpoint_has_adapters
-from anemoi.training.checkpoint.modifiers.peft import restore_checkpoint_adapters
+from anemoi.training.checkpoint.modifiers.peft import checkpoint_has_adapters, restore_checkpoint_adapters
 
 if TYPE_CHECKING:
     import torch.nn as nn

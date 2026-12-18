@@ -19,9 +19,7 @@ from pytorch_lightning.callbacks.model_checkpoint import ModelCheckpoint
 from pytorch_lightning.utilities import rank_zero_only
 from pytorch_lightning.utilities.types import STEP_OUTPUT
 
-from anemoi.training.checkpoint.modifiers.peft import adapter_record
-from anemoi.training.checkpoint.modifiers.peft import has_adapters
-from anemoi.training.checkpoint.modifiers.peft import merged_copy_on_cpu
+from anemoi.training.checkpoint.modifiers.peft import adapter_record, has_adapters, merged_copy_on_cpu
 from anemoi.training.utils.checkpoint import check_classes
 from anemoi.utils.checkpoints import save_metadata
 

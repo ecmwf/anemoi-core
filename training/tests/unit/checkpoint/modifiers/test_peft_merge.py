@@ -21,20 +21,17 @@ from torch import nn
 
 from anemoi.training.checkpoint.base import CheckpointContext
 from anemoi.training.checkpoint.loading.base import apply_checkpoint_corrections
-from anemoi.training.checkpoint.modifiers.peft import PeftModifierStage
-from anemoi.training.checkpoint.modifiers.peft import adapter_record
-from anemoi.training.checkpoint.modifiers.peft import merge_adapters
-from anemoi.training.checkpoint.modifiers.peft import merged_copy_on_cpu
+from anemoi.training.checkpoint.modifiers.peft import (
+    PeftModifierStage,
+    adapter_record,
+    merge_adapters,
+    merged_copy_on_cpu,
+)
 from anemoi.training.diagnostics.callbacks import AnemoiCheckpoint
 from anemoi.utils.checkpoints import load_metadata
 
-from .test_peft import METHODS
-from .test_peft import TrainingModule
-from .test_peft import adapted
-from .test_peft import lora
-from .test_peft_restore import callback_module
-from .test_peft_restore import save
-from .test_peft_restore import with_adapters
+from .test_peft import METHODS, TrainingModule, adapted, lora
+from .test_peft_restore import callback_module, save, with_adapters
 
 pytest.importorskip("peft")
 

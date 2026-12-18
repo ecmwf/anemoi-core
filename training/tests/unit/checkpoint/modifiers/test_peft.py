@@ -22,8 +22,7 @@ from anemoi.training.checkpoint.base import CheckpointContext
 from anemoi.training.checkpoint.exceptions import CheckpointConfigError
 from anemoi.training.checkpoint.modifiers.base import ModelModifier
 from anemoi.training.checkpoint.modifiers.freezing import FreezingModifierStage
-from anemoi.training.checkpoint.modifiers.peft import PeftModifierStage
-from anemoi.training.checkpoint.modifiers.peft import adapter_record
+from anemoi.training.checkpoint.modifiers.peft import PeftModifierStage, adapter_record
 from anemoi.training.checkpoint.pipeline import CheckpointPipeline
 
 peft = pytest.importorskip("peft")

@@ -24,25 +24,16 @@ from pytorch_lightning.demos.boring_classes import BoringModel
 from torch import nn
 
 from anemoi.training.checkpoint.base import CheckpointContext
-from anemoi.training.checkpoint.exceptions import CheckpointConfigError
-from anemoi.training.checkpoint.exceptions import CheckpointIncompatibleError
+from anemoi.training.checkpoint.exceptions import CheckpointConfigError, CheckpointIncompatibleError
 from anemoi.training.checkpoint.loading.base import apply_checkpoint_corrections
-from anemoi.training.checkpoint.loading.strategies import TransferLearningLoader
-from anemoi.training.checkpoint.loading.strategies import WeightsOnlyLoader
-from anemoi.training.checkpoint.modifiers.peft import PeftModifierStage
-from anemoi.training.checkpoint.modifiers.peft import adapter_record
+from anemoi.training.checkpoint.loading.strategies import TransferLearningLoader, WeightsOnlyLoader
+from anemoi.training.checkpoint.modifiers.peft import PeftModifierStage, adapter_record
 from anemoi.training.checkpoint.pipeline import CheckpointPipeline
 from anemoi.training.checkpoint.sources.local import LocalSource
 from anemoi.training.diagnostics.callbacks import AnemoiCheckpoint
 from anemoi.training.train.methods.base import BaseTrainingModule
 
-from .test_peft import METHODS
-from .test_peft import PROCESSOR_LINEARS
-from .test_peft import Interface
-from .test_peft import TrainingModule
-from .test_peft import adapted
-from .test_peft import lora
-from .test_peft import trainable
+from .test_peft import METHODS, PROCESSOR_LINEARS, Interface, TrainingModule, adapted, lora, trainable
 
 pytest.importorskip("peft")
 
