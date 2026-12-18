@@ -99,8 +99,6 @@ class LogsMonitor:
         # terminal log capturing
         self._log_capture_interval = 1
         self._log_time_interval = log_time_interval
-        self._old_out = None
-        self._old_err = None
         self._io_buffer = io.BytesIO()
 
         # Start thread to collect stats and logs at intervals

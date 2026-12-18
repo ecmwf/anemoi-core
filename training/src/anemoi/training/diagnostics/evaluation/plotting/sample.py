@@ -11,7 +11,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib import colormaps as mpl_colormaps
-from matplotlib.collections import PathCollection
 from matplotlib.colors import BoundaryNorm, Colormap, Normalize, TwoSlopeNorm
 from matplotlib.figure import Figure
 
@@ -346,38 +345,6 @@ def single_plot(
     ax.set_aspect("auto", adjustable=None)
     _hide_axes_ticks(ax)
     fig.colorbar(psc, ax=ax)
-
-
-def get_scatter_frame(
-    ax: plt.Axes,
-    data: np.ndarray,
-    latlons: np.ndarray,
-    cmap: str = "viridis",
-    vmin: int | None = None,
-    vmax: int | None = None,
-) -> [plt.Axes, PathCollection]:
-    """Create a scatter plot for a single frame of an animation."""
-    pc_lon, pc_lat = MapProjection.equirectangular().project(latlons)
-
-    scatter_frame = ax.scatter(
-        pc_lon,
-        pc_lat,
-        c=data,
-        cmap=cmap,
-        s=5,
-        alpha=1.0,
-        rasterized=True,
-        vmin=vmin,
-        vmax=vmax,
-    )
-    ax.set_xlim((-np.pi, np.pi))
-    ax.set_ylim((-np.pi / 2, np.pi / 2))
-
-    map_features.plot(ax)
-
-    ax.set_aspect("auto", adjustable=None)
-    _hide_axes_ticks(ax)
-    return ax, scatter_frame
 
 
 def _build_flat_sample_data(

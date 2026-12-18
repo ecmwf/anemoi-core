@@ -104,39 +104,6 @@ class OptimizationSchema(BaseModel):
     """PyTorch Lightning LRSchedulerConfig wrapper fields (interval, monitor, etc.)."""
 
 
-class ExplicitTimes(BaseModel):
-    """Time indices for input and output.
-
-    Starts at index 0. Input and output can overlap.
-    """
-
-    input: list[NonNegativeInt] = Field(examples=[0, 1])
-    "Input time indices."
-    target: list[NonNegativeInt] = Field(examples=[2])
-    "Target time indices."
-
-
-class TargetForcing(BaseModel):
-    """Forcing parameters for target output times.
-
-    Extra forcing parameters to use as input to distinguish between different target times.
-    """
-
-    data: list[str] = Field(examples=["insolation"])
-    "List of forcing parameters to use as input to the model at the interpolated step."
-    time_fraction: bool = Field(example=True)
-    "Use target time as a fraction between input boundary times as input."
-
-
-class LossScalingSchema(BaseModel):
-    default: int = 1
-    "Default scaling value applied to the variables loss. Default to 1."
-    pl: dict[str, NonNegativeFloat]
-    "Scaling value associated to each pressure level variable loss."
-    sfc: dict[str, NonNegativeFloat]
-    "Scaling value associated to each surface variable loss."
-
-
 class GeneralVariableLossScalerSchema(BaseModel):
     target_: Literal["anemoi.training.losses.scalers.GeneralVariableLossScaler"] = Field(..., alias="_target_")
     weights: dict[str, float]
@@ -328,15 +295,6 @@ class CRPSSchema(BaseLossSchema):
     "Backend used for the point-wise CRPS calculation."
     no_autocast: bool = True
     "Deactivate autocast for the kernel CRPS calculation"
-
-
-class GraphLossMatrixSchema(BaseModel):
-    """One graph-backed smoothing matrix definition for multiscale loss."""
-
-    edges_name: tuple[str, str, str]
-    edge_weight_attribute: str | None = None
-    src_node_weight_attribute: str | None = None
-    row_normalize: bool = False
 
 
 class GraphScoreGraphSchema(BaseModel):

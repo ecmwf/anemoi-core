@@ -20,18 +20,9 @@ from omegaconf import open_dict
 from pytorch_lightning import Callback, LightningModule, Trainer
 
 from anemoi.models.migrations import Migrator
-from anemoi.models.preprocessing.imputer import BaseImputer
 from anemoi.utils.checkpoints import save_metadata
 
 LOGGER = logging.getLogger(__name__)
-
-
-def clear_imputer_runtime_state(model: torch.nn.Module) -> None:
-    """Clear imputer state before serialising a model."""
-    for module in model.modules():
-        if isinstance(module, BaseImputer):
-            module.nan_locations = None
-            module.loss_mask_training = None
 
 
 def load_and_prepare_model(

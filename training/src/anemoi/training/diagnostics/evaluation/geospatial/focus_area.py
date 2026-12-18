@@ -56,7 +56,6 @@ class NodeAttributeSpatialMask(SpatialMask):
         tag = f"_{node_attribute_name}" if name is None else name
         super().__init__(tag)
         self.node_attribute_name = node_attribute_name
-        self.mask_name = node_attribute_name
 
     def verify_mask(self, graph_data: dict[str, Any]) -> None:
         assert self.node_attribute_name in graph_data["data"], (
