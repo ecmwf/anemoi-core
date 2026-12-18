@@ -35,6 +35,7 @@ from anemoi.models.data import TensorLayout
 from anemoi.models.data.batch import Batch
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.train.methods.base import BaseTrainingModule
+from anemoi.training.train.methods.ensemble import EnsembleTraining
 from anemoi.training.train.methods.single import SingleTraining
 from tests.batch_builders import build_batch
 
@@ -80,10 +81,12 @@ class StubTask:
         return x
 
 
-def make_module(num_steps: int) -> SingleTraining:
-    """Build a SingleTraining wired with the minimum ``_step`` touches."""
-    module = SingleTraining.__new__(SingleTraining)
+def make_module(num_steps: int, module_cls: type[SingleTraining] = SingleTraining) -> SingleTraining:
+    """Build a training module wired with the minimum ``_step`` touches."""
+    module = module_cls.__new__(module_cls)
     pl.LightningModule.__init__(module)
+    module.nens_per_device = 1
+    module.loss_gradient_checkpointing = False
     data_indices = IndexCollection(
         OmegaConf.create({"forcing": FORCING, "diagnostic": [], "target": []}),
         NAME_TO_INDEX,
@@ -225,3 +228,23 @@ def test_loss_gradient_checkpointing_flag_reaches_the_loss_call(monkeypatch: pyt
     module.loss_gradient_checkpointing = enabled
     module._step(make_batch(), validation_mode=False)
     assert seen == [enabled, enabled]
+
+
+@pytest.mark.parametrize(("num_steps", "decode_unused"), [(1, True), (1, False), (2, False)])
+def test_dataset_without_loss_is_decoded_only_for_the_next_step(num_steps: int, decode_unused: bool) -> None:
+    """With ``decode_unused_datasets: false``, a dataset without loss is decoded only for advance_input."""
+    module = make_module(num_steps, module_cls=EnsembleTraining)
+    batch = make_batch()
+    batch = batch.with_sources({"data": batch["data"], "lam": batch["data"]})
+    module.data_indices["lam"] = module.data_indices["data"]
+    module.model.pre_processors["lam"] = module.model.pre_processors["data"]
+    module.target_dataset_names, module.loss = ["lam"], {"lam": types.SimpleNamespace(name="crps")}
+    module.decode_unused_datasets = decode_unused
+    targets = batch.select(time=[1])
+    module.task.get_targets = lambda *_a, **_kw: (targets, {n: v.template() for n, v in targets.items()}, targets)
+    advanced = []
+    module.task.advance_input = lambda x, y_pred, *_a, **_kw: advanced.append(set(y_pred.dataset_names)) or x
+    module._step(batch, validation_mode=False)
+    decoded = [set(kwargs["target_template"]) for kwargs in module.forward_kwargs]
+    assert decoded == [{"data", "lam"}] * (num_steps - 1) + [{"data", "lam"} if decode_unused else {"lam"}]
+    assert advanced == [{"data", "lam"}] * (num_steps - 1)  # the global prediction still feeds the next step

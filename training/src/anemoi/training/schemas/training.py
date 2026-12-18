@@ -966,6 +966,10 @@ class SingleTrainingSchema(BaseTrainingSchema):
 class EnsembleTrainingSchema(BaseTrainingSchema):
     method: EnsembleTrainingMethodSchema
     "Training method."
+    decode_unused_datasets: bool = True
+    """If false, the training and validation steps decode a dataset only when its prediction is used: it has a
+    loss, or a later rollout step reads it as input. Inference always decodes every dataset. A model that reads one
+    dataset's prediction to predict another must keep it true."""
 
 
 class TransportTrainingConfigSchema(BaseModel):

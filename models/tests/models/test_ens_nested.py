@@ -535,6 +535,24 @@ def test_shuffled_source_reads_the_previous_sample(graph, models):
     assert torch.equal(_forecast(old, x)[0][0]["lam"].values, _forecast(latent, x)[0][0]["lam"].values)
 
 
+@pytest.mark.parametrize("fcstep", [0, 1])
+def test_fine_output_does_not_need_the_global_decode(graph, models, fcstep):
+    """Without the global dataset in the template, the latent source's fine output and the RNG are the same."""
+    nested, _ = models
+    x = _inputs(graph[0])
+    template = {name: source.clone(values=source.values[:, -1:]).template() for name, source in x.items()}
+    runs = []
+    with torch.no_grad():
+        for names in (("data", "lam"), ("lam",)):
+            torch.manual_seed(7)
+            y = nested["latent"](x, x.select(variables=[]), {n: template[n] for n in names}, fcstep=fcstep)
+            runs.append((set(y.dataset_names), y["lam"].values, torch.get_rng_state()))
+        with pytest.raises(ValueError, match="global forecast"):
+            nested["decoded"](x, x.select(variables=[]), {"lam": template["lam"]}, fcstep=fcstep)
+    assert runs[0][0] == {"data", "lam"} and runs[1][0] == {"lam"}
+    assert torch.equal(runs[0][1], runs[1][1]) and torch.equal(runs[0][2], runs[1][2])
+
+
 def test_fine_output_adds_the_residual(graph):
     """The fine decoder's output is added to the regional dataset's residual connection."""
     config = _model_config()

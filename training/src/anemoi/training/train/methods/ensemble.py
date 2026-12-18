@@ -37,6 +37,8 @@ LOGGER = logging.getLogger(__name__)
 class EnsembleTraining(BaseTrainingModule):
     """Graph neural network forecaster for ensembles for PyTorch Lightning."""
 
+    decode_unused_datasets: bool = True
+
     def __init__(
         self,
         *,
@@ -100,6 +102,7 @@ class EnsembleTraining(BaseTrainingModule):
             self.effective_lr,
         )
 
+        self.decode_unused_datasets = config.training.get("decode_unused_datasets", True)
         self.nens_per_device = config.training.ensemble_size_per_device
         self.nens_per_group = self.nens_per_device * num_gpus_per_ensemble // num_gpus_per_model
         LOGGER.info("Ensemble size: per device = %d, per ens-group = %d", self.nens_per_device, self.nens_per_group)
@@ -317,12 +320,13 @@ class EnsembleTraining(BaseTrainingModule):
             # must be preprocessed accordingly (e.g., with NaN masking) and tiled like x
             target_forcings = self._expand_ens_dim(self.preprocess_inputs(target_forcings))
 
-            y_pred = self(
-                x,
-                target_forcings=target_forcings,
-                target_template=self._member_template(target_template),
-                **task_step_kwargs,
-            )
+            target_template = self._member_template(target_template)
+            if not self.decode_unused_datasets and step_index == len(task_steps) - 1:
+                # Only the loss reads the last step's prediction: a dataset without one is not decoded.
+                target_template = {
+                    name: template for name, template in target_template.items() if name in self.target_dataset_names
+                }
+            y_pred = self(x, target_forcings=target_forcings, target_template=target_template, **task_step_kwargs)
 
             loss_next, metrics_next, y_preds_next = maybe_checkpoint(
                 self.compute_loss_metrics,
