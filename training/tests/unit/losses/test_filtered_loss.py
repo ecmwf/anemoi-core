@@ -127,7 +127,7 @@ def test_print_variable_scaling() -> None:
             },
         ),
     )
-    scalers, _ = create_scalers(
+    scalers = create_scalers(
         DotDict(
             {
                 "general_variable": {

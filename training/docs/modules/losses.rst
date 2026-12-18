@@ -1586,27 +1586,8 @@ values should be applied to.
          return scaling_values
 
 This scaler will only be instantiated once at the start of training, and
-thus cannot adapt throughout batches and epochs.
-
-Custom Updating Scalers
------------------------
-
-If you want a scaler that adapts throughout the training process, you
-can subclass the ``BaseUpdatingScaler``.
-
-As with the ``BaseScaler``, set the initial scaler values at the start
-of training by implementing the ``get_scaling_values`` method.
-Currently, two callbacks to update at are available, at the start of
-training, and at the start of every batch.
-
-Implementing any of these updating methods will allow for the scaler
-values to be changed at the specified point. If ``None`` is returned by
-these methods, it indicates that the scaler values should not be updated
-at that time.
-
-Updating scalers are an extension point for application-specific loss
-weights. Missing targets use the loss-level ``ignore_nans`` option and
-do not require an updating scaler.
+thus cannot adapt throughout batches and epochs. Missing targets use the
+loss-level ``ignore_nans`` option.
 
 ********************
  Validation Metrics

@@ -24,7 +24,6 @@ from omegaconf import DictConfig, OmegaConf
 from packaging import version
 from pytorch_lightning.loggers.logger import Logger
 
-from anemoi.models.utils.config import get_multiple_datasets_config
 from anemoi.training.checkpoint.runner import checkpoint_pipeline_configured, run_checkpoint_pipeline
 from anemoi.training.data.datamodule import AnemoiDatasetsDataModule
 from anemoi.training.diagnostics.callbacks import CallbacksContext, get_callbacks
@@ -168,11 +167,6 @@ class AnemoiTrainer(ABC):
     def profiler(self) -> None:
         """Abstract method to be used for AnemoiProfiler."""
         return None
-
-    @cached_property
-    def _dataset_names(self) -> list[str]:
-        """Dataset names derived from the dataloader training config."""
-        return list(get_multiple_datasets_config(self.config.dataloader.training).keys())
 
     def _validate_transfer_learning_datasets(
         self,

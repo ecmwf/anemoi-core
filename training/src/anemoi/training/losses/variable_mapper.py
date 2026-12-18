@@ -57,7 +57,6 @@ class LossVariableMapper(BaseLossWrapper):
 
         super().__init__(loss=loss)
 
-        self._loss_scaler_specification = {}
         self.predicted_variables = list(predicted_variables) if predicted_variables is not None else None
         self.target_variables = list(target_variables) if target_variables is not None else None
         self.data_indices: IndexCollection | None = None
