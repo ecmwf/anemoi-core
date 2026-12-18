@@ -7,6 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import pytest
 import torch
 
 from anemoi.models.data import TensorLayout
@@ -37,3 +38,21 @@ def test_temporal_variogram_score_has_finite_gradients_at_zero() -> None:
     assert torch.isfinite(score)
     assert pred.grad is not None
     assert torch.isfinite(pred.grad).all()
+
+
+@pytest.mark.parametrize("pair_chunk_size", [1, 4, 100])
+def test_temporal_variogram_score_chunking_matches_unchunked(pair_chunk_size: int) -> None:
+    torch.manual_seed(0)
+    values = torch.randn(2, 6, 4, 7, 3, dtype=torch.float64)
+    target = torch.randn(2, 6, 1, 7, 3, dtype=torch.float64)
+
+    scores, grads = [], []
+    for chunk in (None, pair_chunk_size):
+        pred = values.clone().requires_grad_(True)
+        score = TemporalVariogramScoreLoss(pair_chunk_size=chunk)(_view(pred), _view(target))
+        score.backward()
+        scores.append(score.detach())
+        grads.append(pred.grad)
+
+    torch.testing.assert_close(scores[1], scores[0])
+    torch.testing.assert_close(grads[1], grads[0])

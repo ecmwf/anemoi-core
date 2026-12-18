@@ -390,6 +390,8 @@ class TemporalVariogramScoreLossSchema(EnsembleScoreLossSchema):
     "Weight of each pair of steps: equal, or inversely proportional to their lag."
     max_lag: PositiveInt | None = None
     "Skip pairs of steps further apart than this; all pairs if unset."
+    pair_chunk_size: PositiveInt | None = None
+    "Score this many pairs at a time, recomputed in the backward pass, to bound memory; all at once if unset."
 
 
 class GraphEdgeCRPSLossSchema(GraphScoreLossSchema):
