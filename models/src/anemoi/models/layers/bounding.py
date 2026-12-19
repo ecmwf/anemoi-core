@@ -147,28 +147,25 @@ class LeakyReluBounding(BaseBounding):
         return data
 
 
-class NormalizedReluBounding(BaseBounding):
-    """Bounding with a ReLU activation and customizable normalized thresholds."""
+class BaseNormalizedBounding(BaseBounding):
+    """Bounding with a physical floor per variable, normalised with a per-variable method.
+
+    Subclasses implement :meth:`bound`. This class checks the floor and the normalizer and
+    turns a list of physical values into the normalised limits used by ``bound``.
+    """
 
     #: The model interface sets ``statistics_remap`` to the dataset's normaliser remap.
     uses_statistics_remap = True
 
-    def __init__(
-        self,
-        *,
-        variables: list[str],
-        min_val: list[float],
-        normalizer: list[str],
-        **kwargs,
-    ) -> None:
-        """Initializes the NormalizedReluBounding.
+    def __init__(self, *, variables: list[str], min_val: list[float], normalizer: list[str], **kwargs) -> None:
+        """Initializes the normalized bounding.
 
         Parameters
         ----------
         variables : list[str]
             A list of strings representing the variables that will be bounded.
         min_val : list[float]
-            The minimum values for the ReLU activation, in the same order as variables.
+            The minimum values, in physical units, in the same order as variables.
         normalizer : list[str]
             Normalization method per variable, as configured for the variable in the
             :class:`~anemoi.models.preprocessing.normalizer.InputNormalizer` (see
@@ -177,36 +174,55 @@ class NormalizedReluBounding(BaseBounding):
         super().__init__(variables=variables)
         self.min_val = min_val
         self.normalizer = normalizer
-
         for method in self.normalizer:
             check_normalization_method(method, self.__class__.__name__)
-        if len(self.normalizer) != len(variables):
+        self._check_aligned("normalizer", normalizer)
+        self._check_aligned("min_val", min_val)
+
+    def _check_aligned(self, name: str, values: list) -> None:
+        """Raise unless ``values`` has one entry per variable."""
+        if len(values) != len(self.variables):
             raise ValueError(
-                "The length of the normalizer list must match the number of variables in NormalizedReluBounding."
-            )
-        if len(self.min_val) != len(variables):
-            raise ValueError(
-                "The length of the min_val list must match the number of variables in NormalizedReluBounding."
+                f"The length of the {name} list must match the number of variables in {self.__class__.__name__}."
             )
 
-    def _compute_norm_min_val(self, name_to_index: dict[str, int], statistics: dict) -> torch.Tensor:
-        """Normalise the physical minimum values with the view's statistics.
+    def _statistics_for_thresholds(self, name_to_index: dict[str, int], statistics: dict | None) -> dict:
+        """Return the statistics that normalise this bounding's physical limits.
 
         Variables the normaliser remaps (e.g. ``cp: tp``) use the remapped statistics, as the
         normaliser does (``statistics_remap``, set by the model interface; see
         :attr:`~anemoi.models.preprocessing.BasePreprocessor.shares_statistics_remap`).
         """
-        missing = missing_statistics(self.normalizer, statistics or {})
+        statistics = statistics or {}
+        missing = missing_statistics(self.normalizer, statistics)
         if missing:
             msg = f"{self.__class__.__name__} with normalizers {self.normalizer} needs the statistics {missing}."
             raise ValueError(msg)
         remap = getattr(self, "statistics_remap", None) or {}
         if remap:
             statistics = remapped_statistics(statistics, name_to_index, remap, self.__class__.__name__)
-        norm_min_val = torch.zeros(len(self.variables))
-        for ii, (variable, method) in enumerate(zip(self.variables, self.normalizer)):
-            norm_min_val[ii] = normalize_value(method, self.min_val[ii], statistics, name_to_index[variable])
-        return norm_min_val
+        return statistics
+
+    def _normalize_limits(self, values: list[float], name_to_index: dict[str, int], statistics: dict) -> torch.Tensor:
+        """Normalise physical ``values`` with ``statistics`` already prepared for the thresholds."""
+        normalized = torch.zeros(len(self.variables))
+        for index, (variable, method) in enumerate(zip(self.variables, self.normalizer)):
+            normalized[index] = normalize_value(method, values[index], statistics, name_to_index[variable])
+        return normalized
+
+    def _normalized_thresholds(
+        self, values: list[float], name_to_index: dict[str, int], statistics: dict | None
+    ) -> torch.Tensor:
+        """Normalise physical ``values`` with the per-variable normalizers."""
+        return self._normalize_limits(values, name_to_index, self._statistics_for_thresholds(name_to_index, statistics))
+
+    def _compute_norm_min_val(self, name_to_index: dict[str, int], statistics: dict) -> torch.Tensor:
+        """Normalise the physical minimum values with the view's statistics."""
+        return self._normalized_thresholds(self.min_val, name_to_index, statistics)
+
+
+class NormalizedReluBounding(BaseNormalizedBounding):
+    """Bounding with a ReLU activation and customizable normalized thresholds."""
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, norm_min_val: torch.Tensor, **_kwargs) -> torch.Tensor:
         data[..., indices] = torch.nn.functional.relu(data[..., indices] - norm_min_val) + norm_min_val
@@ -227,7 +243,7 @@ class NormalizedLeakyReluBounding(NormalizedReluBounding):
         return data
 
 
-class ForcingMaskBounding(NormalizedReluBounding):
+class ForcingMaskBounding(BaseNormalizedBounding):
     """Set variables to ``fill_value`` where ``mask(target_forcings)`` is true.
 
     ``mask`` is a callable returning a boolean ``(batch, time, ensemble, grid)`` tensor from the output-time
@@ -236,7 +252,7 @@ class ForcingMaskBounding(NormalizedReluBounding):
 
         _target_: anemoi.models.layers.bounding.ForcingMaskBounding
         variables: [ssr, ssrd, fdir]
-        normalizer: [mean-std, mean-std, mean-std]  # normalises the fill value, as in NormalizedReluBounding
+        normalizer: [mean-std, mean-std, mean-std]  # normalises the fill value, as in BaseNormalizedBounding
         mask:
           _target_: anemoi.models.layers.forcing_functions.NoSunlightInWindow
           window: 6h
@@ -298,6 +314,83 @@ class LeakyHardtanhBounding(HardtanhBounding):
 
     def bound(self, data: torch.Tensor, indices: torch.Tensor, **_kwargs) -> torch.Tensor:
         data[..., indices] = leaky_hardtanh(data[..., indices], min_val=self.min_val, max_val=self.max_val)
+        return data
+
+
+class NormalizedHardtanhBounding(BaseNormalizedBounding):
+    """Bounding with a hardtanh activation and customizable normalized thresholds.
+
+    ``min_val`` and ``max_val`` are physical limits, one per variable.
+    """
+
+    def __init__(
+        self,
+        *,
+        variables: list[str],
+        min_val: list[float],
+        max_val: list[float],
+        normalizer: list[str],
+        **kwargs,
+    ) -> None:
+        """Initializes the NormalizedHardtanhBounding.
+
+        Parameters
+        ----------
+        variables : list[str]
+            A list of strings representing the variables that will be bounded.
+        min_val : list[float]
+            The minimum values for the hardtanh activation, in physical units, in the same order as variables.
+        max_val : list[float]
+            The maximum values for the hardtanh activation, in physical units, in the same order as variables.
+        normalizer : list[str]
+            Normalization method per variable, as configured for the variable in the
+            :class:`~anemoi.models.preprocessing.normalizer.InputNormalizer` (see
+            :data:`~anemoi.models.preprocessing.normalization.NORMALIZATION_STATISTICS`).
+        """
+        super().__init__(variables=variables, min_val=min_val, normalizer=normalizer)
+        self._check_aligned("max_val", max_val)
+        if any(lower > upper for lower, upper in zip(min_val, max_val)):
+            raise ValueError(
+                f"Each min_val must be less than or equal to the corresponding max_val in {self.__class__.__name__}."
+            )
+        self.max_val = max_val
+
+    def _compute_norm_max_val(self, name_to_index: dict[str, int], statistics: dict) -> torch.Tensor:
+        """Normalise the physical maximum values with the view's statistics."""
+        return self._normalized_thresholds(self.max_val, name_to_index, statistics)
+
+    def bound(
+        self,
+        data: torch.Tensor,
+        indices: torch.Tensor,
+        norm_min_val: torch.Tensor,
+        norm_max_val: torch.Tensor,
+        **_kwargs,
+    ) -> torch.Tensor:
+        # functional.hardtanh accepts only scalar limits, so per-variable limits use clamp.
+        data[..., indices] = torch.clamp(data[..., indices], min=norm_min_val, max=norm_max_val)
+        return data
+
+    def forward(self, x: "Source") -> "Source":
+        data_index = self._get_indices(x.name_to_index)
+        statistics = self._statistics_for_thresholds(x.name_to_index, x.statistics)
+        norm_min_val = self._normalize_limits(self.min_val, x.name_to_index, statistics).to(x.device)
+        norm_max_val = self._normalize_limits(self.max_val, x.name_to_index, statistics).to(x.device)
+        return x.apply_func(self.bound, indices=data_index, norm_min_val=norm_min_val, norm_max_val=norm_max_val)
+
+
+class NormalizedLeakyHardtanhBounding(NormalizedHardtanhBounding):
+    """Bounding with a leaky hardtanh activation and customizable normalized thresholds."""
+
+    def bound(
+        self,
+        data: torch.Tensor,
+        indices: torch.Tensor,
+        norm_min_val: torch.Tensor,
+        norm_max_val: torch.Tensor,
+        **_kwargs,
+    ) -> torch.Tensor:
+        data[..., indices] = leaky_hardtanh(data[..., indices], min_val=norm_min_val, max_val=norm_max_val)
         return data
 
 

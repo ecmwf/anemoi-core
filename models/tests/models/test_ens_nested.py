@@ -564,6 +564,25 @@ def test_fine_output_adds_the_residual(graph):
     assert torch.equal(y["lam"].values, x["lam"].values[:, -1:])  # SkipConnection on the last input step
 
 
+@pytest.mark.parametrize("has_residual", [True, False])
+def test_fine_encoder_is_conditioned_on_its_residual(graph, has_residual):
+    """condition_on_residual also holds for the regional dataset, when it has a residual connection."""
+    config = _model_config()
+    config.condition_on_residual = True
+    plain = _build(AnemoiEnsModelEncProcDecNested, *graph).input_dim["lam"]
+    if not has_residual:
+        config.residual.datasets.lam = None
+    nested = _build(AnemoiEnsModelEncProcDecNested, *graph, config)
+    extra = nested.num_input_channels_prognostic["lam"] if has_residual else 0
+    assert nested.input_dim["lam"] == plain + extra
+    # The zeroed column is the forecast step, which comes before the residual's channels.
+    zeroed = (nested.fine_encoder.emb_nodes_src.weight == 0).all(dim=0).nonzero().flatten().tolist()
+    assert zeroed == [plain - 1]
+    with torch.no_grad():
+        y = _step(nested, _inputs(graph[0]), fcstep=0)
+    assert torch.isfinite(y["lam"].values).all()
+
+
 def test_fine_stream_ignores_the_forecast_step_at_init(graph, models):
     """The fine weights that read the forecast step start at zero, and still learn from step 1 on."""
     nested = models[0]["latent"]

@@ -436,17 +436,6 @@ def test_missing_tendency_statistics_are_rejected() -> None:
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        (
-            {
-                "residual": {
-                    "datasets": {
-                        name: {"_target_": "anemoi.models.layers.residual.SkipConnection", "step": -1}
-                        for name in ("lres", "hres")
-                    }
-                }
-            },
-            "nothing uses model.residual.datasets.hres",
-        ),
         ({"residual": {"datasets": {}}}, "needs a residual connection: add model.residual.datasets.lres"),
         ({"condition_on_residual": True}, "cannot be combined with tendency references from other datasets"),
         ({"tendency_reference": {"lres": "hres"}}, r"datasets the model does not predict: \['lres'\]"),
@@ -465,6 +454,43 @@ def test_missing_tendency_statistics_are_rejected() -> None:
 def test_invalid_references_are_rejected(overrides: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         _build_model(**overrides)
+
+
+def test_residual_is_built_only_for_reference_datasets(caplog: pytest.LogCaptureFixture) -> None:
+    skip_connection = {"_target_": "anemoi.models.layers.residual.SkipConnection", "step": -1}
+
+    model = _build_model(residual={"datasets": {"lres": skip_connection, "hres": skip_connection}})
+
+    assert list(model.residual) == ["lres"]
+    assert "dataset 'hres', which the model does not use" in caplog.text
+
+
+def test_reference_dataset_needs_no_encoder() -> None:
+    model = _build_model(encoders={"hres": _model_config().encoders.hres})
+    batches = _synthetic_batches(model)
+    pre_processors, post_processors = _processors()
+    seen = []
+    add_tendency_to_state = model.add_tendency_to_state
+
+    def spy(dataset_name, reference, tendency, *args, **kwargs):
+        seen.append(reference.values.clone())
+        return add_tendency_to_state(dataset_name, reference, tendency, *args, **kwargs)
+
+    model.add_tendency_to_state = spy
+
+    out = model.predict_step(
+        batches["x"],
+        target_template={"hres": batches["state"]["hres"].template()},
+        pre_processors=pre_processors,
+        post_processors=post_processors,
+        target_forcing=batches["target_forcing"],
+        statistics_tendencies=TENDENCY_STATISTICS,
+    )
+
+    assert model.input_datasets == ["hres"]
+    assert list(model.residual) == ["lres"]
+    assert torch.isfinite(out["hres"].values).all()
+    torch.testing.assert_close(seen[0], batches["x"]["lres"].values[:, -1:, ..., :2])
 
 
 def test_flow_matching_with_a_reference_from_another_dataset_is_rejected() -> None:

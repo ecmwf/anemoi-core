@@ -155,6 +155,15 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
             input_dim += self.fine_node_trainable_parameters.get(dataset_name, 0)
         return input_dim
 
+    def _uses_residual(self, dataset_name: str) -> bool:
+        # The fine level encodes and decodes its dataset; the parent's routing does not name it.
+        return dataset_name == self.fine_dataset or super()._uses_residual(dataset_name)
+
+    def _conditions_on_residual(self, dataset_name: str) -> bool:
+        if dataset_name == self.fine_dataset:
+            return self.condition_on_residual and dataset_name in self._datasets_with_residual
+        return super()._conditions_on_residual(dataset_name)
+
     def encoded_input_dim(self, dataset_name: str) -> int:
         # The fine encoder is not in the parent's encoder routing; it reads the dataset's own input.
         if dataset_name == self.fine_dataset:
@@ -329,7 +338,7 @@ class AnemoiEnsModelEncProcDecNested(AnemoiEnsModelEncProcDec):
         name = self.fine_dataset
         # _condition_source appends the forecast step after the input, then the residual conditioning.
         column = self.input_dim[name] - 1
-        if self.condition_on_residual:
+        if self._conditions_on_residual(name):
             column -= self.num_input_channels_prognostic[name]
         with torch.no_grad():
             self.fine_encoder.emb_nodes_src.weight[:, column] = 0.0

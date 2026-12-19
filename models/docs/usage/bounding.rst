@@ -88,6 +88,11 @@ training.
       -  ``min_val``, ``max_val``
       -  Clamps ``x`` to ``[min_val, max_val]`` in normalised space.
 
+   -  -  ``NormalizedHardtanhBounding``
+      -  ``min_val``, ``max_val``, ``normalizer``
+      -  Clamps ``x`` to ``[min_val, max_val]``, with the limits given in
+         **physical units** and normalised with the given method.
+
    -  -  ``FractionBounding``
       -  ``min_val``, ``max_val``, ``total_var``
       -  Clamps ``x`` to ``[min_val, max_val]`` and multiplies it by
@@ -99,7 +104,8 @@ training.
          see :ref:`usage-bounding-forcing-mask`.
 
 Leaky counterparts: ``LeakyReluBounding``, ``NormalizedLeakyReluBounding``,
-``LeakyHardtanhBounding`` and ``LeakyFractionBounding``.
+``LeakyHardtanhBounding``, ``NormalizedLeakyHardtanhBounding`` and
+``LeakyFractionBounding``.
 
 ``normalizer`` is a list with one normalisation method per variable
 (``mean-std``, ``std``, ``min-max``, ``max`` or ``none``), and should be
@@ -112,6 +118,17 @@ surface temperature above the freezing point of sea water:
    - _target_: anemoi.models.layers.bounding.NormalizedReluBounding
      variables: [sst]
      min_val: [-2] # physical units
+     normalizer: [mean-std]
+
+``NormalizedHardtanhBounding`` takes ``max_val`` the same way, one physical
+value per variable. For example, to keep sea ice concentration in ``[0, 1]``:
+
+.. code:: yaml
+
+   - _target_: anemoi.models.layers.bounding.NormalizedHardtanhBounding
+     variables: [siconc]
+     min_val: [0] # physical units
+     max_val: [1]
      normalizer: [mean-std]
 
 Fractions
@@ -207,7 +224,9 @@ callable with the same signature can be used as a mask.
 
 A new bounding subclasses ``BaseBounding`` and implements ``bound``,
 which modifies the columns ``indices`` of the data tensor in place and
-returns it. To make it available in a config, add a schema to
+returns it. A bounding that normalises physical limits subclasses
+``BaseNormalizedBounding`` instead, which checks the normalizer and
+normalises those limits. To make it available in a config, add a schema to
 ``anemoi.models.schemas.bounding`` and to the ``BoundingSchema`` union.
 A bounding that needs the output-time forcings sets
 ``uses_target_forcings = True`` and takes ``target_forcings`` in

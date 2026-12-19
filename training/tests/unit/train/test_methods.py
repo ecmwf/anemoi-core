@@ -41,7 +41,6 @@ from anemoi.models.transport.objectives import EDMDiffusionModelObjective, FlowM
 from anemoi.training.losses import CombinedLoss, LossGradientScaler, MAELoss, MSELoss, RMSELoss
 from anemoi.training.losses.base import BaseLoss
 from anemoi.training.losses.multiscale import MultiscaleLossWrapper
-from anemoi.training.losses.scalers.base_scaler import BaseUpdatingScaler
 from anemoi.training.tasks import Autoencoder, Forecaster, TemporalDownscaler
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.methods.edm_diffusion import EDMDiffusionTransportObjective
@@ -50,7 +49,6 @@ from anemoi.training.train.methods.flow_matching import FlowMatchingTransportObj
 from anemoi.training.train.methods.single import SingleTraining
 from anemoi.training.train.methods.transport import StatePredictionMode, TendencyPredictionMode, TransportTraining
 from anemoi.training.train.methods.transport_base import PreparedPredictionTarget, PreparedTransportObjective
-from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.index_space import IndexSpace
 from anemoi.training.utils.masks import NoOutputMask
 from tests.batch_builders import build_batch
@@ -65,12 +63,6 @@ class DummyLoss(torch.nn.Module):
         if isinstance(y_pred, Source):
             return apply_pairwise(y_pred, y, lambda pred, target, **_kwargs: torch.mean((pred - target) ** 2))
         return torch.mean((y_pred - y) ** 2)
-
-
-class DummyUpdatingScaler(BaseUpdatingScaler):
-    """Minimal updating scaler used to exercise generic runtime storage."""
-
-    scale_dims = (TensorDim.GRID,)
 
 
 class CaptureLoss(BaseLoss):
@@ -239,36 +231,6 @@ def _wire_training_module(
     obj.output_mask = {name: NoOutputMask() for name in data_indices}
     if task is not None:
         obj.task = task
-
-
-def test_initialise_updating_scalers_updates_losses_and_metrics() -> None:
-    updating_scaler = DummyUpdatingScaler()
-    updating_spec = updating_scaler.get_scaling()
-    initialised_spec = (updating_spec[0], torch.full_like(updating_spec[1], 2.0))
-    fixed_spec = (0, torch.ones(1))
-    loss = MSELoss()
-    metric = MSELoss()
-
-    for loss_or_metric in (loss, metric):
-        loss_or_metric.add_scaler(*updating_spec, name="updating")
-        loss_or_metric.add_scaler(*fixed_spec, name="fixed")
-        assert "updating" in loss_or_metric.scaler.tensors
-
-    BaseTrainingModule._initialise_updating_scalers(
-        scalers={"updating": initialised_spec, "fixed": fixed_spec},
-        updating_scalers={"updating": updating_scaler},
-        loss_obj=loss,
-        metrics_dict={"metric": metric},
-    )
-
-    for loss_or_metric in (loss, metric):
-        tensors = loss_or_metric.scaler.tensors
-        assert "updating" in tensors
-        assert "fixed" in tensors
-        torch.testing.assert_close(
-            tensors["updating"][1],
-            initialised_spec[1],
-        )
 
 
 @pytest.mark.parametrize("keep_batch_sharded", [False, True])
@@ -1550,8 +1512,6 @@ def _make_training_module(
         task=task,
     )
     module.model = DummyModel()
-    module.is_first_step = False
-    module.updating_scalars = {}
     module.target_dataset_names = module.dataset_names
     module.loss = {"data": DummyLoss()}
     module.loss_supports_sharding = False
@@ -1958,8 +1918,6 @@ def test_edm_transport_training_step_with_forecaster() -> None:
     )
     forecaster._prediction_mode = StatePredictionMode(forecaster)
     forecaster._transport_objective = EDMDiffusionTransportObjective(forecaster)
-    forecaster.is_first_step = False
-    forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
     forecaster.loss = {"data": MSELoss()}
     forecaster.loss_supports_sharding = False
@@ -2056,8 +2014,6 @@ def test_ensemble_training_step_with_forecaster(monkeypatch: pytest.MonkeyPatch)
     forecaster.nens_per_device = 2
     forecaster.model = DummyModel()
     forecaster.output_mask = {"data": NoOutputMask()}
-    forecaster.is_first_step = False
-    forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
     forecaster.loss = {"data": DummyLoss()}
     forecaster.loss_supports_sharding = False
@@ -2304,8 +2260,6 @@ def test_ensemble_training_multi_rollout_accumulates_one_pred_per_step(
     forecaster.nens_per_device = 2
     forecaster.model = DummyModel()
     forecaster.output_mask = {"data": NoOutputMask()}
-    forecaster.is_first_step = False
-    forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
     forecaster.loss = {"data": DummyLoss()}
     forecaster.loss_supports_sharding = False
@@ -2359,8 +2313,6 @@ def test_single_training_uses_data_full_target_layout(
     _wire_training_module(forecaster, data_indices=data_indices, config=_CFG_EMPTY, task=task)
     forecaster.model = DummyModel()
     forecaster.output_mask = {"data": NoOutputMask()}
-    forecaster.is_first_step = False
-    forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
     forecaster.loss = {"data": DummyLoss()}
     forecaster.loss_supports_sharding = False
@@ -2414,8 +2366,6 @@ def test_ensemble_training_uses_data_full_target_layout(
     forecaster.nens_per_device = 2
     forecaster.model = DummyModel()
     forecaster.output_mask = {"data": NoOutputMask()}
-    forecaster.is_first_step = False
-    forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
     forecaster.loss = {"data": DummyLoss()}
     forecaster.loss_supports_sharding = False
@@ -2472,8 +2422,6 @@ def test_edm_transport_training_uses_data_full_target_layout(
     )
     forecaster._prediction_mode = StatePredictionMode(forecaster)
     forecaster._transport_objective = EDMDiffusionTransportObjective(forecaster)
-    forecaster.is_first_step = False
-    forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
     forecaster.loss = {"data": DummyLoss()}
     forecaster.loss_supports_sharding = False
@@ -2576,8 +2524,6 @@ def test_flow_matching_training_uses_model_output_target_layout(
     forecaster.model = _DummyTransportWrapper(transport_model)
     forecaster._prediction_mode = StatePredictionMode(forecaster)
     forecaster._transport_objective = FlowMatchingTransportObjective(forecaster)
-    forecaster.is_first_step = False
-    forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
     forecaster.loss = {"data": DummyLoss()}
     forecaster.loss_supports_sharding = False
@@ -2690,8 +2636,6 @@ def test_transport_validation_returns_conditioned_target_for_plotting(
     objective = _DummyTransportObjective()
     forecaster._prediction_mode = prediction_mode(forecaster)
     forecaster._transport_objective = objective
-    forecaster.is_first_step = False
-    forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
     prepare_target = forecaster._prediction_mode.prepare_target
     prepared_targets = []
@@ -2757,8 +2701,6 @@ def test_flow_matching_tendency_training_step_uses_model_output_velocity_target(
     transport_model = DummyTransportModel()
     forecaster.model = _DummyTransportWrapper(transport_model)
     forecaster._transport_objective = FlowMatchingTransportObjective(forecaster)
-    forecaster.is_first_step = False
-    forecaster.updating_scalars = {}
     forecaster.target_dataset_names = forecaster.dataset_names
     forecaster.loss = {"data": DummyLoss()}
     forecaster.loss_supports_sharding = False

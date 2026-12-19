@@ -113,11 +113,40 @@ def global_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str, str]:
-    cfg, url, model_architecture = build_global_config(
-        request.param,
+    return build_global_test_config(request.param, testing_modifications_with_temp_dir, get_tmp_path)
+
+
+@pytest.fixture
+def global_gnn_config(
+    testing_modifications_with_temp_dir: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str]:
+    """``global_config[gnn]``, for tests that cannot use the parametrized fixture."""
+    cfg, url, _ = build_global_test_config(["model=gnn"], testing_modifications_with_temp_dir, get_tmp_path)
+    return cfg, url
+
+
+@pytest.fixture
+def global_graphtransformer_config(
+    testing_modifications_with_temp_dir: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str]:
+    """``global_config[graphtransformer]``, for tests that cannot use the parametrized fixture."""
+    cfg, url, _ = build_global_test_config(
+        ["model=graphtransformer"],
         testing_modifications_with_temp_dir,
         get_tmp_path,
     )
+    return cfg, url
+
+
+def build_global_test_config(
+    overrides: list[str],
+    testing_modifications: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str, str]:
+    """Build the global test config: multistep input and output, with a time-step loss scaler."""
+    cfg, url, model_architecture = build_global_config(overrides, testing_modifications, get_tmp_path)
 
     cfg.task.multistep_input = 3
     cfg.task.multistep_output = 2
@@ -234,6 +263,14 @@ def lam_config(
     cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
     OmegaConf.resolve(cfg)
     assert isinstance(cfg, DictConfig)
+    # The 'auto' neighbour search uses pyg-lib when it is installed and sklearn otherwise, and the two
+    # can select different edges on the cutout grid. The edges size trainable parameters, so pin the
+    # backend for the graph to match the existing LAM checkpoint wherever the tests run.
+    with open_dict(cfg):
+        for edge in cfg.graph.edges:
+            for builder in edge.edge_builders:
+                if builder._target_.endswith(("CutOffEdges", "KNNEdges")):
+                    builder.backend = "sklearn"
     return cfg, [url_dataset, url_forcing_dataset]
 
 
@@ -450,10 +487,14 @@ def autoencoder_config(
     return cfg, [url_dataset]
 
 
-@pytest.fixture
-def gnn_config(testing_modifications_with_temp_dir: DictConfig, get_tmp_path: GetTmpPath) -> tuple[DictConfig, str]:
+def _single_dataset_config(
+    overrides: list[str],
+    testing_modifications_with_temp_dir: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str]:
+    """Build a test config for one dataset using the given Hydra overrides."""
     with initialize_config_module(version_base=None, config_module="anemoi.training.config", job_name="test_config"):
-        template = compose(config_name="config")
+        template = compose(config_name="config", overrides=overrides)
 
     use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_global.yaml")
     assert isinstance(use_case_modifications, DictConfig)
@@ -469,9 +510,73 @@ def gnn_config(testing_modifications_with_temp_dir: DictConfig, get_tmp_path: Ge
     return cfg, url_dataset
 
 
+@pytest.fixture
+def gnn_config(testing_modifications_with_temp_dir: DictConfig, get_tmp_path: GetTmpPath) -> tuple[DictConfig, str]:
+    return _single_dataset_config([], testing_modifications_with_temp_dir, get_tmp_path)
+
+
+@pytest.fixture
+def graphtransformer_config(
+    testing_modifications_with_temp_dir: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str]:
+    return _single_dataset_config(["model=graphtransformer"], testing_modifications_with_temp_dir, get_tmp_path)
+
+
 @pytest.fixture(scope="session")
 def migrator() -> Migrator:
     return Migrator()
+
+
+EXISTING_CHECKPOINTS_DIR = "anemoi-integration-tests/training/checkpoints"
+
+# Training checkpoints written by an earlier version of anemoi-training, mapped to the
+# config fixture they were trained with. Each is the ``last.ckpt`` of the training-cycle
+# test using that fixture (e.g. ``test_training_cycle_lam`` for ``lam_config``); to
+# refresh one, run that test with ``--slow --basetemp=<dir>`` and upload the file.
+# They should only need refreshing if the testing configuration changes in a way that
+# affects the model architecture or training procedure. Checkpoint migration should handle
+# any necessary updates to make the checkpoint compatible with the current code.
+
+EXISTING_CHECKPOINTS = {
+    "gnn": ("global_gnn_config", "testing-checkpoint-gnn-global-2026-08-18.ckpt"),
+    "graphtransformer": (
+        "global_graphtransformer_config",
+        "testing-checkpoint-graphtransformer-global-2026-08-18.ckpt",
+    ),
+    "lam": ("lam_config", "testing-checkpoint-lam-2026-12-18.ckpt"),
+    "ensemble": ("ensemble_config", "testing-checkpoint-ensemble-2026-12-18.ckpt"),
+    "edm_transport_tendency": (
+        "edm_transport_tendency_config",
+        "testing-checkpoint-edm-transport-tendency-2026-12-18.ckpt",
+    ),
+    "temporal_downscaler": ("temporal_downscaler_config", "testing-checkpoint-temporal-downscaler-2026-12-18.ckpt"),
+}
+
+
+def stage_existing_checkpoint(cfg: DictConfig, checkpoint: Path | str, migrator: Migrator) -> Path:
+    """Migrate an existing checkpoint into a run of ``cfg`` and configure ``cfg`` to resume that run."""
+    _, new_ckpt, _ = migrator.sync(checkpoint)
+
+    checkpoint_dir = Path(cfg.system.output.root + "/" + cfg.system.output.checkpoints.root + "/dummy_id")
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    staged = checkpoint_dir / "last.ckpt"
+    torch.save(new_ckpt, staged)
+
+    # A RunIdSource (fork=false) resolves the run's last.ckpt and a WarmStartLoader restores it.
+    with open_dict(cfg):
+        cfg.training.checkpoint = {
+            "source": {
+                "_target_": "anemoi.training.checkpoint.sources.run.RunIdSource",
+                "run_id": "dummy_id",
+                "fork": False,
+            },
+            "loading": {"_target_": "anemoi.training.checkpoint.loading.strategies.WarmStartLoader"},
+        }
+        cfg.diagnostics.plot.callbacks = []  # plotting callbacks are tested in the training cycle tests
+        cfg.diagnostics.callbacks = []  # no extra callbacks
+    cfg.training.max_epochs = 3
+    return staged
 
 
 @pytest.fixture
@@ -483,42 +588,30 @@ def global_config_with_checkpoint(
 
     cfg, dataset_url, model_architecture = global_config
 
-    if "gnn" in model_architecture:
-        existing_ckpt = get_test_data(
-            "anemoi-integration-tests/training/checkpoints/testing-checkpoint-gnn-global-2026-08-18.ckpt",
-        )
-    elif "graphtransformer" in model_architecture:
-        existing_ckpt = get_test_data(
-            "anemoi-integration-tests/training/checkpoints/testing-checkpoint-graphtransformer-global-2026-08-18.ckpt",
-        )
-    else:
+    if model_architecture not in EXISTING_CHECKPOINTS:
         msg = f"Unknown architecture in config {cfg.model.architecture}"
         raise ValueError(msg)
-
-    _, new_ckpt, _ = migrator.sync(existing_ckpt)
-
-    checkpoint_dir = Path(cfg.system.output.root + "/" + cfg.system.output.checkpoints.root + "/dummy_id")
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(new_ckpt, checkpoint_dir / "last.ckpt")
-
-    # Resume the staged run via the checkpoint pipeline surface (the legacy
-    # ``training.run_id`` key was removed): a RunIdSource (fork=false) resolves the
-    # run's last.ckpt and a WarmStartLoader restores it.
-    with open_dict(cfg):
-        cfg.training.checkpoint = {
-            "source": {
-                "_target_": "anemoi.training.checkpoint.sources.run.RunIdSource",
-                "run_id": "dummy_id",
-                "fork": False,
-            },
-            "loading": {"_target_": "anemoi.training.checkpoint.loading.strategies.WarmStartLoader"},
-        }
-    cfg.training.max_epochs = 3
-
-    cfg.diagnostics.plot.callbacks = []  # remove plotting callbacks as they are tested in global training cycle test
-    cfg.diagnostics.callbacks = []  # no extra callbacks
-
+    _, checkpoint_name = EXISTING_CHECKPOINTS[model_architecture]
+    existing_ckpt = get_test_data(f"{EXISTING_CHECKPOINTS_DIR}/{checkpoint_name}")
+    stage_existing_checkpoint(cfg, existing_ckpt, migrator)
     return cfg, dataset_url
+
+
+@pytest.fixture(params=list(EXISTING_CHECKPOINTS), ids=list(EXISTING_CHECKPOINTS))
+def config_with_existing_checkpoint(
+    request: pytest.FixtureRequest,
+    migrator: Migrator,
+    get_test_data: GetTestData,
+) -> tuple[DictConfig, list[str], Path]:
+    """A config resuming a run from an existing checkpoint, one per entry of ``EXISTING_CHECKPOINTS``.
+
+    Returns the config, the URLs of the datasets to download and the staged, migrated checkpoint.
+    """
+    config_fixture, checkpoint_name = EXISTING_CHECKPOINTS[request.param]
+    cfg, urls = request.getfixturevalue(config_fixture)
+    existing_ckpt = get_test_data(f"{EXISTING_CHECKPOINTS_DIR}/{checkpoint_name}")
+    staged = stage_existing_checkpoint(cfg, existing_ckpt, migrator)
+    return cfg, urls if isinstance(urls, list) else [urls], staged
 
 
 @pytest.fixture
@@ -575,6 +668,28 @@ def imerg_target_config(
     return cfg, url_dataset
 
 
+def build_edm_transport_config(
+    overrides: list[str],
+    testing_modifications: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str]:
+    """Build the EDM entry config with the given Hydra overrides."""
+    with initialize_config_module(
+        version_base=None,
+        config_module="anemoi.training.config",
+        job_name="test_edm_transport",
+    ):
+        template = compose(config_name="transport", overrides=overrides)
+
+    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_transport.yaml")
+    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
+    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
+
+    cfg = OmegaConf.merge(template, testing_modifications, use_case_modifications)
+    OmegaConf.resolve(cfg)
+    return cfg, url_dataset
+
+
 @pytest.fixture(
     params=[[], ["model=graphtransformer_transport_tendency"]],
     ids=["transport_edm_diffusion", "transport_edm_diffusion_tendency"],
@@ -585,20 +700,20 @@ def edm_transport_config(
     get_tmp_path: GetTmpPath,
 ) -> tuple[OmegaConf, str]:
     """The EDM entry config with the state model or, through an override, the tendency model."""
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_edm_transport",
-    ):
-        template = compose(config_name="transport", overrides=request.param)
+    return build_edm_transport_config(request.param, testing_modifications_with_temp_dir, get_tmp_path)
 
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_transport.yaml")
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
 
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    return cfg, url_dataset
+@pytest.fixture
+def edm_transport_tendency_config(
+    testing_modifications_with_temp_dir: OmegaConf,
+    get_tmp_path: GetTmpPath,
+) -> tuple[OmegaConf, str]:
+    """The tendency variant of ``edm_transport_config``, for tests that cannot use the parametrized fixture."""
+    return build_edm_transport_config(
+        ["model=graphtransformer_transport_tendency"],
+        testing_modifications_with_temp_dir,
+        get_tmp_path,
+    )
 
 
 @pytest.fixture

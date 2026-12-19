@@ -62,10 +62,6 @@ class BasePlotAdapter(ABC):
         self._task = task
 
     @property
-    def is_ensemble(self) -> bool:
-        return False
-
-    @property
     def plots_reference_input(self) -> bool:
         """Whether :meth:`iter_plot_samples` plots the model's reference (``input_data``) as the input."""
         return False
@@ -309,10 +305,6 @@ class EnsemblePlotAdapterWrapper(BasePlotAdapter):
     def __init__(self, inner: BasePlotAdapter) -> None:
         self._inner = inner
         self._task = inner._task
-
-    @property
-    def is_ensemble(self) -> bool:
-        return True
 
     @property
     def plots_reference_input(self) -> bool:

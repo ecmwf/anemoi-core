@@ -19,6 +19,7 @@ import pytorch_lightning as pl
 import torch
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
+from pytorch_lightning.trainer.states import TrainerFn
 from timm.scheduler.scheduler import Scheduler as TimmScheduler
 
 from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
@@ -64,8 +65,6 @@ if TYPE_CHECKING:
     from anemoi.models.data.sources.base import Source
     from anemoi.models.data_indices.collection import IndexCollection
     from anemoi.models.distributed.shapes import DatasetShardSizes, ShardSizes
-    from anemoi.training.losses.scaler_tensor import TENSOR_SPEC
-    from anemoi.training.losses.scalers.base_scaler import AvailableCallbacks, BaseScaler, BaseUpdatingScaler
     from anemoi.training.schemas.base_schema import BaseSchema
     from anemoi.training.tasks.base import BaseTask
 
@@ -94,6 +93,71 @@ def resolve_subgrid(config: Mapping, output_mask: Mapping) -> None:
         # merged into a multi-dataset config); no loss is built for those, so skip them.
         if dataset_config is not None and dataset_name in output_mask:
             resolve_subgrid_node(dataset_config, output_mask[dataset_name], dataset_name)
+
+
+def resolve_learning_rates(optimization_config: Any, num_model_replicas: int) -> tuple[float, float | None]:
+    """Work out the peak and minimum learning rates for the whole run.
+
+    Each of the two is set in the config in one of two ways: for the whole run
+    (``learning_rate``, ``learning_rate_minimum``), or per model replica
+    (``learning_rate_per_replica``, ``learning_rate_per_replica_minimum``). A
+    per-replica value is multiplied by the number of model replicas. The peak is
+    required; the minimum may be left unset.
+
+    Parameters
+    ----------
+    optimization_config : Any
+        The ``training.optimization`` config.
+    num_model_replicas : int
+        Number of model copies that train side by side, each on its own batch.
+
+    Returns
+    -------
+    tuple[float, float | None]
+        Peak learning rate, and the minimum learning rate or None when it is not set.
+    """
+    peak = _learning_rate_for_run(
+        optimization_config,
+        "learning_rate",
+        "learning_rate_per_replica",
+        num_model_replicas,
+    )
+    if peak is None:
+        msg = "Set training.optimization.learning_rate or training.optimization.learning_rate_per_replica."
+        raise ValueError(msg)
+    minimum = _learning_rate_for_run(
+        optimization_config,
+        "learning_rate_minimum",
+        "learning_rate_per_replica_minimum",
+        num_model_replicas,
+    )
+    LOGGER.info(
+        "Learning rate for %d model replicas: peak %.3e, minimum %s",
+        num_model_replicas,
+        peak,
+        "not set" if minimum is None else f"{minimum:.3e}",
+    )
+    return peak, minimum
+
+
+def _learning_rate_for_run(
+    optimization_config: Any,
+    run_key: str,
+    replica_key: str,
+    num_model_replicas: int,
+) -> float | None:
+    """Read one learning rate given either for the whole run or per model replica."""
+    run_value = getattr(optimization_config, run_key, None)
+    replica_value = getattr(optimization_config, replica_key, None)
+    if run_value is not None and replica_value is not None:
+        msg = (
+            f"Both training.optimization.{run_key} and training.optimization.{replica_key} are set. "
+            "Set one of them and the other to null."
+        )
+        raise ValueError(msg)
+    if replica_value is not None:
+        return replica_value * num_model_replicas
+    return run_value
 
 
 class BaseTrainingModule(pl.LightningModule, ABC):
@@ -266,7 +330,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         # Initialize components for multi-dataset
         self.target_dataset_names = []  # list of dataset names used for loss computation
         self.scalers = {}  # dict of dict of tensors
-        self.updating_scalars = {}  # dict of dict of objects
         self.val_metric_ranges = {}  # dict of dict of lists
         self._scaling_values_log = {}  # dict of dict[str, float]
         self.loss = torch.nn.ModuleDict()
@@ -298,7 +361,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 metadata_variables=metadata["dataset"][dataset_name].get("variables_metadata"),
             )
 
-            dataset_scalers, dataset_updating_scalars = create_scalers(
+            dataset_scalers = create_scalers(
                 scalers_configs[dataset_name],
                 data_indices=data_indices[dataset_name],
                 task=self.task,
@@ -312,7 +375,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 output_mask=self.output_mask[dataset_name],
             )
             self.scalers[dataset_name] = dataset_scalers
-            self.updating_scalars[dataset_name] = dataset_updating_scalars
 
             self.val_metric_ranges[dataset_name] = get_metric_ranges(
                 metadata_extractor,
@@ -339,12 +401,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 graph_data=graph_data,
                 data_node_name=data_node_name,
             )
-            self._initialise_updating_scalers(
-                scalers=dataset_scalers,
-                updating_scalers=dataset_updating_scalars,
-                loss_obj=self.loss[dataset_name],
-                metrics_dict=self.metrics[dataset_name],
-            )
             self._scaling_values_log[dataset_name] = print_variable_scaling(
                 self.loss[dataset_name],
                 data_indices[dataset_name],
@@ -354,14 +410,10 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         self.loss_gradient_scaler = LossGradientScaler.from_config(config.training.loss_gradient_scaling)
         LOGGER.info("Loss gradient scaling: %s", self.loss_gradient_scaler or "disabled")
 
-        self.is_first_step = True
-
         LOGGER.info("GraphModule with n_step_input=%s and n_step_output=%s", self.n_step_input, self.n_step_output)
-        self.effective_lr = (
-            config.system.hardware.num_nodes
-            * config.system.hardware.num_gpus_per_node
-            * config.training.optimization.lr
-            / config.system.hardware.num_gpus_per_model
+        self.learning_rate, self.learning_rate_minimum = resolve_learning_rates(
+            config.training.optimization,
+            self._num_model_replicas(),
         )
         self.model_comm_group = None
         self.reader_groups = None
@@ -486,6 +538,30 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             **kwargs,
         )
 
+    def _resume_from_training_weights_without_averaging(self, checkpoint: dict[str, Any]) -> None:
+        """Resume from the training weights when the checkpoint has an average and this run does no weight averaging.
+
+        A checkpoint written with weight averaging holds the average in ``state_dict`` and the training
+        weights in ``current_model_state``. The optimizer state belongs to the training weights, so a
+        resumed run without a weight-averaging callback continues from those.
+        """
+        if "averaging_state" not in checkpoint or "current_model_state" not in checkpoint:
+            return
+        trainer = getattr(self, "_trainer", None)
+        if trainer is None or trainer.state.fn != TrainerFn.FITTING:
+            return
+        if any(isinstance(callback, pl.callbacks.WeightAveraging) for callback in trainer.callbacks):
+            return
+
+        LOGGER.warning(
+            "Resuming a checkpoint that was written with weight averaging, but no "
+            "'training.weight_averaging' callback is configured. Training continues from the training "
+            "weights and the saved average is left unused. Keep the weight averaging config to continue "
+            "the average.",
+        )
+        # Lightning loads ``state_dict`` into the model after this hook returns.
+        checkpoint["state_dict"] = checkpoint["current_model_state"]
+
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         checkpoint["task_state"] = self.task.training_runtime_state_dict()
 
@@ -505,7 +581,12 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             checkpoint.clear()
             checkpoint.update(corrected)
 
+        if "current_model_state" in checkpoint:
+            training_weights = {**checkpoint, "state_dict": checkpoint["current_model_state"]}
+            checkpoint["current_model_state"] = apply_checkpoint_corrections(training_weights, self)["state_dict"]
+
         check_node_coordinates_match_checkpoint(self, checkpoint)
+        self._resume_from_training_weights_without_averaging(checkpoint)
 
         # Checkpoint conversion loads the module without creating a Trainer; only a
         # training run that continues from the checkpoint takes over its seed.
@@ -551,82 +632,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         for entry in (metadata, metadata["metadata_inference"]):
             entry["base_seed"] = base_seed
             entry["seed"] = trainer_seed
-
-    def _update_scaler_for_dataset(
-        self,
-        name: str,
-        scaler_builder: BaseScaler,
-        callback: AvailableCallbacks,
-        loss_obj: torch.nn.Module,
-        metrics_dict: dict,
-        dataset_name: str,
-    ) -> None:
-        """Update a single scaler for loss and metrics objects."""
-        kwargs = {"model": self.model, "dataset_name": dataset_name}
-
-        scaler = scaler_builder.update_scaling_values(callback, **kwargs)
-        if scaler is None:  # If scaler is None, no update to be applied
-            return
-
-        self._apply_scaler_update(name, scaler[1], loss_obj, metrics_dict)
-
-    @classmethod
-    def _initialise_updating_scalers(
-        cls,
-        scalers: dict[str, TENSOR_SPEC],
-        updating_scalers: dict[str, BaseUpdatingScaler],
-        loss_obj: torch.nn.Module,
-        metrics_dict: dict[str, torch.nn.Module],
-    ) -> None:
-        """Move updating scalers into runtime storage before training starts."""
-        for name in updating_scalers:
-            cls._apply_scaler_update(name, scalers[name][1], loss_obj, metrics_dict)
-
-    @classmethod
-    def _apply_scaler_update(
-        cls,
-        name: str,
-        scaler: torch.Tensor,
-        loss_obj: torch.nn.Module,
-        metrics_dict: dict[str, torch.nn.Module],
-    ) -> None:
-        """Apply one updating scaler to every loss or metric that uses it."""
-        if cls._can_update_scaler(loss_obj, name):
-            loss_obj.update_scaler(scaler=scaler, name=name)
-
-        for metric in metrics_dict.values():
-            if cls._can_update_scaler(metric, name):
-                metric.update_scaler(scaler=scaler, name=name)
-
-    @staticmethod
-    def _can_update_scaler(loss_or_metric: torch.nn.Module, scaler_name: str) -> bool:
-        """Whether a module can update a scaler with this name.
-
-        Standard losses/metrics expose a ``scaler`` container, while composite losses
-        (e.g., ``CombinedLoss``) intentionally remove this attribute and route updates
-        through their ``update_scaler`` implementation.
-        """
-        if not hasattr(loss_or_metric, "update_scaler"):
-            return False
-
-        scaler = getattr(loss_or_metric, "scaler", None)
-        if scaler is None:
-            return True
-
-        return scaler_name in scaler
-
-    def update_scalers(self, callback: AvailableCallbacks) -> None:
-        """Update scalers, calling the defined function on them, updating if not None."""
-        for dataset_name, dataset_scalers in self.updating_scalars.items():
-            for name, scaler_builder in dataset_scalers.items():
-                self._update_scaler_for_dataset(
-                    name,
-                    scaler_builder,
-                    callback,
-                    self.loss[dataset_name],
-                    self.metrics[dataset_name],
-                    dataset_name=dataset_name,
-                )
 
     def set_model_comm_group(
         self,
@@ -1131,23 +1136,6 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         """Normalize selected targets while preserving missing values."""
         return self._map_dataset_processors(batch, self.model.pre_processors, skip_imputation=True)
 
-    def postprocess_targets(
-        self,
-        batch: Batch,
-        layouts: dict[str, IndexSpace | str | None] | IndexSpace | str | None = None,
-    ) -> Batch:
-        """Transform normalized targets to physical space without mutating them."""
-        processed = batch
-        for dataset_name in self.model.post_processors:
-            if dataset_name not in batch:
-                continue
-            layout = layouts.get(dataset_name) if isinstance(layouts, dict) else layouts
-            processed = processed.replace(
-                dataset_name,
-                self._postprocess_dataset_view(batch[dataset_name], dataset_name, layout),
-            )
-        return processed
-
     def _postprocess_dataset_view(
         self,
         view: Source,
@@ -1553,19 +1541,34 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             self.trainer.datamodule.set_epoch(self.current_epoch + 1)
         super().on_train_epoch_end()
 
+    def _num_model_replicas(self) -> int:
+        """Number of model copies that train side by side, each on its own batch."""
+        hardware = self.config.system.hardware
+        return hardware.num_nodes * hardware.num_gpus_per_node // hardware.num_gpus_per_model
+
     def configure_optimizers(
         self,
     ) -> OptimizerLRScheduler:
         """Create optimizer and LR scheduler based on Hydra config."""
         optimization_config = self.config.training.optimization
         params = filter(lambda p: p.requires_grad, self.parameters())
-        optimizer = instantiate(optimization_config.optimizer, params=params, lr=self.effective_lr)
+        optimizer = instantiate(optimization_config.optimizer, params=params, lr=self.learning_rate)
         self.log_optimizer(optimizer)
 
-        if not getattr(optimization_config, "lr_scheduler", None):
+        lr_scheduler_config = getattr(optimization_config, "lr_scheduler", None)
+        if not lr_scheduler_config:
             return optimizer
 
-        scheduler = instantiate(optimization_config.lr_scheduler, optimizer=optimizer)
+        scheduler_kwargs = {}
+        if self.learning_rate_minimum is not None:
+            if "lr_min" in lr_scheduler_config:
+                msg = (
+                    "training.optimization.lr_scheduler.lr_min clashes with the minimum learning rate set in "
+                    "training.optimization. Set the minimum in one place only."
+                )
+                raise ValueError(msg)
+            scheduler_kwargs["lr_min"] = self.learning_rate_minimum
+        scheduler = instantiate(lr_scheduler_config, optimizer=optimizer, **scheduler_kwargs)
         return [optimizer], [{"scheduler": scheduler, **optimization_config.pl_lr_scheduler}]  # type: ignore[return-value]
 
     @staticmethod
