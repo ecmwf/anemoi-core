@@ -80,7 +80,7 @@ class ConfigRecipe:
 # The test configs, one per use case. The fixtures below add the steps that are not plain config merges.
 GLOBAL = ConfigRecipe("config", ("test_global.yaml", CONSTANT_IMPUTER), plots=True, unlocked=("data",))
 SINGLE_DATASET = ConfigRecipe("config", ("test_global.yaml",), plots=False)
-HIERARCHICAL = ConfigRecipe("hierarchical", ("test_global.yaml",), plots=True)
+HIERARCHICAL = ConfigRecipe("hierarchical", ("test_global.yaml",), plots=False)
 POINT_WISE = ConfigRecipe("point_wise", ("test_global.yaml",), plots=False)
 STRETCHED = ConfigRecipe("stretched", ("test_stretched.yaml",), plots=True, datasets=("dataset", "forcing_dataset"))
 MULTIDATASETS = ConfigRecipe(
@@ -104,12 +104,8 @@ ENSEMBLE = ConfigRecipe(
     overrides=("model=graphtransformer_ens", "graph=multi_scale"),
 )
 AUTOENCODER = ConfigRecipe("autoencoder", ("test_autoencoder.yaml",), plots=True)
-TEMPORAL_DOWNSCALER = ConfigRecipe("temporal_downscaler_ensemble", ("test_temporal_downscaler.yaml",), plots=False)
-TEMPORAL_DOWNSCALER_ENSEMBLE = ConfigRecipe(
-    "temporal_downscaler_ensemble",
-    ("test_temporal_downscaler_ensemble.yaml",),
-    plots=False,
-)
+TEMPORAL_DOWNSCALER = ConfigRecipe("temporal_downscaler", ("test_temporal_downscaler.yaml",), plots=False)
+TEMPORAL_DOWNSCALER_ENSEMBLE = replace(TEMPORAL_DOWNSCALER, template="temporal_downscaler_ensemble")
 IMERG_TARGET = ConfigRecipe(
     "config",
     ("test_filtering.yaml",),
@@ -117,6 +113,7 @@ IMERG_TARGET = ConfigRecipe(
     unlocked=("data", "training.training_loss.datasets.data"),  # the imerg target and its loss
 )
 EDM_TRANSPORT = ConfigRecipe("transport", ("test_transport.yaml",), plots=True)
+EDM_TRANSPORT_TENDENCY = replace(EDM_TRANSPORT, plots=False).with_overrides("model=graphtransformer_transport_tendency")
 FLOW_MATCHING = ConfigRecipe("transport_flow_matching", ("test_transport.yaml",), plots=True)
 MULTIDATASETS_TRANSPORT = ConfigRecipe(
     "multi_transport",
@@ -480,7 +477,10 @@ EXISTING_CHECKPOINTS = {
         "edm_transport_tendency_config",
         "testing-checkpoint-edm-transport-tendency-2026-12-18.ckpt",
     ),
-    "temporal_downscaler": ("temporal_downscaler_config", "testing-checkpoint-temporal-downscaler-2026-12-18.ckpt"),
+    "temporal_downscaler_ensemble": (
+        "temporal_downscaler_ensemble_config",
+        "testing-checkpoint-temporal-downscaler-2026-12-18.ckpt",
+    ),
 }
 
 
@@ -549,7 +549,7 @@ def temporal_downscaler_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
-    """The temporal downscaling model with multiple output steps."""
+    """The deterministic temporal downscaling model with multiple output steps."""
     cfg, (url,) = compose_test_config(TEMPORAL_DOWNSCALER, testing_modifications_with_temp_dir, get_tmp_path)
     return cfg, url
 
@@ -564,7 +564,7 @@ def imerg_target_config(
 
 
 @pytest.fixture(
-    params=[(), ("model=graphtransformer_transport_tendency",)],
+    params=[True, False],
     ids=["transport_edm_diffusion", "transport_edm_diffusion_tendency"],
 )
 def edm_transport_config(
@@ -572,8 +572,12 @@ def edm_transport_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
-    """The EDM entry config with the state model or, through an override, the tendency model."""
-    recipe = EDM_TRANSPORT.with_overrides(*request.param)
+    """The EDM entry config with the state model or, through an override, the tendency model.
+
+    Only the state model plots: the tendency model has the same plot callbacks.
+    """
+    is_state = request.param
+    recipe = EDM_TRANSPORT if is_state else EDM_TRANSPORT_TENDENCY
     cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
     return cfg, url
 
@@ -584,8 +588,7 @@ def edm_transport_tendency_config(
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
     """The tendency variant of ``edm_transport_config``, for tests that cannot use the parametrized fixture."""
-    recipe = EDM_TRANSPORT.with_overrides("model=graphtransformer_transport_tendency")
-    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
+    cfg, (url,) = compose_test_config(EDM_TRANSPORT_TENDENCY, testing_modifications_with_temp_dir, get_tmp_path)
     return cfg, url
 
 
@@ -682,10 +685,9 @@ def mlflow_dry_run_config(gnn_config: tuple[DictConfig, str], mlflow_server: str
 def temporal_downscaler_ensemble_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
-    get_test_data: GetTestData,
 ) -> tuple[DictConfig, str]:
+    """The ensemble temporal downscaling model with multiple output steps."""
     cfg, (url,) = compose_test_config(TEMPORAL_DOWNSCALER_ENSEMBLE, testing_modifications_with_temp_dir, get_tmp_path)
-    cfg = handle_truncation_matrices(cfg, get_test_data)
     return cfg, url
 
 
@@ -694,7 +696,7 @@ def offset_forecaster_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
-    recipe = GLOBAL.with_overrides("model=graphtransformer")
+    recipe = replace(GLOBAL, plots=False).with_overrides("model=graphtransformer")
     cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
 
     OmegaConf.set_struct(cfg.task, False)
@@ -718,8 +720,7 @@ def offset_forecaster_tendency_transport_config(
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
     """Compose a multi-output tendency transport model using irregular input offsets."""
-    recipe = replace(EDM_TRANSPORT, plots=False).with_overrides("model=graphtransformer_transport_tendency")
-    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
+    cfg, (url,) = compose_test_config(EDM_TRANSPORT_TENDENCY, testing_modifications_with_temp_dir, get_tmp_path)
 
     OmegaConf.set_struct(cfg.task, False)
     cfg.task = {

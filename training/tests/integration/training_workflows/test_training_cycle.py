@@ -241,6 +241,7 @@ def test_training_cycle_flow_matching_with_residual(
 ) -> None:
     """The state transport model adds a configured residual connection to its prognostic outputs."""
     cfg, url = flow_matching_config
+    cfg.diagnostics.plot.callbacks = []  # plotting is tested in test_training_cycle_flow_matching
     with open_dict(cfg):
         cfg.model.residual = {
             "datasets": {"data": {"_target_": "anemoi.models.layers.residual.SkipConnection", "step": -1}},
