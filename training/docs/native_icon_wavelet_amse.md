@@ -200,9 +200,11 @@ python -m pytest -q -rs training/tests/unit/losses/test_icon_wavelet_smoke.py
 ```
 
 The test loads the shipped Hydra preset on a synthetic global B02→B01 grid
-and checks that a model receives finite, nonzero gradients and that one SGD
-step lowers the loss. It runs on CPU and also tests FP16 model autocast with
-FP32 wavelet scoring when CUDA is available.
+for both the blend and Complete-4. The Complete-4 case prepares and loads a
+directional cache. Both cases check that a model receives finite, nonzero
+gradients and that one SGD step lowers the loss. They run on CPU and also
+test FP16 model autocast with FP32 wavelet scoring when CUDA is available.
+Use `-k complete-4` to select only the Complete-4 cases.
 
 ## Direct and Complete-N
 

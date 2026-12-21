@@ -21,6 +21,8 @@ from torch_geometric.data import HeteroData
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.losses import ICONWaveletAMSELoss
 from anemoi.training.losses import get_loss_function
+from anemoi.training.losses._icon_wavelet_grid import load_icon_hierarchy
+from anemoi.training.losses._icon_wavelet_prepare import prepare_directional_cache
 from anemoi.training.losses.variable_mapper import LossVariableMapper
 from anemoi.training.schemas.training import LossSchemas
 from anemoi.training.utils.enums import TensorDim
@@ -29,18 +31,41 @@ from anemoi.training.utils.index_space import IndexSpace
 small_icon_grid = test_icon_wavelet.small_icon_grid
 
 
+@pytest.fixture(scope="module", params=["blend", pytest.param("complete", id="complete-4")])
+def smoke_method(
+    request: pytest.FixtureRequest,
+    small_icon_grid: tuple[Path, torch.Tensor],
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[str, list[str]]:
+    method = request.param
+    settings = [f"method={method}"]
+    if method == "complete":
+        grid_path, _ = small_icon_grid
+        grid = load_icon_hierarchy(grid_path, bottom_level=1, expected_grid_uuid=None)
+        cache = tmp_path_factory.mktemp("icon_directional") / "directional.npz"
+        prepare_directional_cache(grid, cache)
+        settings.extend(["completion_degree=4", f'directional_cache_path="{cache}"'])
+    return method, settings
+
+
 @pytest.mark.parametrize(
     "device",
     ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available"))],
 )
-def test_icon_wavelet_preset_optimizer_step(small_icon_grid: tuple[Path, torch.Tensor], device: str) -> None:
+def test_icon_wavelet_preset_optimizer_step(
+    small_icon_grid: tuple[Path, torch.Tensor],
+    smoke_method: tuple[str, list[str]],
+    device: str,
+) -> None:
     grid_path, coordinates = small_icon_grid
+    method, settings = smoke_method
     with initialize_config_module(config_module="anemoi.training.config", version_base=None):
         config = compose(
             config_name="config",
             overrides=[
                 "training/training_loss=icon_wavelet",
                 f'training.training_loss.datasets.data.grid_path="{grid_path}"',
+                *[f"training.training_loss.datasets.data.{setting}" for setting in settings],
             ],
         )
     loss_config = config.training.training_loss.datasets.data
@@ -62,6 +87,10 @@ def test_icon_wavelet_preset_optimizer_step(small_icon_grid: tuple[Path, torch.T
     ).to(device)
     assert isinstance(loss, LossVariableMapper)
     assert isinstance(loss.loss, ICONWaveletAMSELoss)
+    assert loss.loss.method == method
+    if method == "complete":
+        assert loss.loss.directional is not None
+        assert len(loss.loss.directional.coefficients) == 5
     assert all(buffer.device.type == device for buffer in loss.loss.buffers())
 
     lat, lon = coordinates.to(device=device, dtype=torch.float32).T
