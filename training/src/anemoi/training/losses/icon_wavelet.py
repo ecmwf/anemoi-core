@@ -24,6 +24,10 @@ from torch.distributed import ProcessGroup
 from torch_geometric.data import HeteroData
 
 from anemoi.graphs.projection_helpers import DEFAULT_DATASET_NAME
+from anemoi.training.losses._icon_wavelet_directional import DirectionalAMSEComponents
+from anemoi.training.losses._icon_wavelet_directional import IconDirectionalBank
+from anemoi.training.losses._icon_wavelet_directional import stencil_adjoint
+from anemoi.training.losses._icon_wavelet_directional import stencil_analysis
 from anemoi.training.losses._icon_wavelet_grid import IconHierarchy
 from anemoi.training.losses._icon_wavelet_grid import IconMorletStencils
 from anemoi.training.losses._icon_wavelet_grid import load_icon_hierarchy
@@ -60,12 +64,14 @@ def _band_amse(
     target: torch.Tensor,
     dims: tuple[int, ...],
     rms_floor: float,
+    *,
+    quadratic: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return coefficient MSE and the nonnegative, low-power-gated AMSE increment."""
     pred_power = pred.square().sum(dim=dims)
     target_power = target.square().sum(dim=dims)
     cross = (pred * target).sum(dim=dims)
-    mse = (pred - target).square().sum(dim=dims)
+    mse = (pred - target).square().sum(dim=dims) if quadratic else torch.zeros_like(pred_power)
 
     floor = rms_floor * rms_floor
     smaller_power = torch.minimum(pred_power, target_power)
@@ -88,6 +94,7 @@ class _IconWaveletStage(nn.Module):
     def __init__(self, grid: IconHierarchy, level: int, support: int, dtype: torch.dtype) -> None:
         super().__init__()
         fine, coarse = grid.levels[level], grid.levels[level - 1]
+        self.cell_count = len(fine.ids)
         child_rows = grid.children[level]
         coarse_weights = np.sqrt(fine.area[child_rows] / coarse.area[:, None])
         # A Householder reflection maps the area-normalized coarse direction to -e0.
@@ -118,7 +125,18 @@ class _IconWaveletStage(nn.Module):
         return detail, coarse
 
     def morlet_detail(self, field: torch.Tensor) -> torch.Tensor:
-        return torch.einsum("...pk,pdck->...pdc", field[..., self.morlet_indices], self.morlet_weights)
+        return stencil_analysis(field, self.morlet_indices, self.morlet_weights)
+
+    def morlet_adjoint(self, detail: torch.Tensor) -> torch.Tensor:
+        return stencil_adjoint(detail, self.morlet_indices, self.morlet_weights, self.cell_count)
+
+    def restrict(self, field: torch.Tensor) -> torch.Tensor:
+        return (field[..., self.child_rows] * self.coarse_weights).sum(dim=-1)
+
+    def restriction_adjoint(self, field: torch.Tensor) -> torch.Tensor:
+        values = (field[..., None] * self.coarse_weights).flatten(-2)
+        # Child groups partition the fine level, so no accumulation is needed.
+        return values.new_empty(values.shape).scatter_(-1, self.child_rows.flatten().expand_as(values), values)
 
 
 def _icon_cell_order(graph_data: HeteroData | None, data_node_name: str, grid: IconHierarchy) -> np.ndarray:
@@ -151,6 +169,18 @@ def _icon_cell_order(graph_data: HeteroData | None, data_node_name: str, grid: I
     return graph_for_native
 
 
+def _validate_directional_options(method: str, cache_path: str | Path | None, degree: int) -> None:
+    if method not in ("blend", "direct", "complete"):
+        msg = "ICON wavelet method must be blend, direct or complete"
+        raise ValueError(msg)
+    if method != "blend" and cache_path is None:
+        msg = "Set directional_cache_path to the offline cache for direct or complete"
+        raise ValueError(msg)
+    if isinstance(degree, bool) or not isinstance(degree, int) or degree < 1:
+        msg = "completion_degree must be a positive integer"
+        raise ValueError(msg)
+
+
 class ICONWaveletAMSELoss(BaseLoss):
     """Gated Haar-Morlet AMSE for complete, regularly refined global ICON cell grids.
 
@@ -158,6 +188,10 @@ class ICONWaveletAMSELoss(BaseLoss):
     variable units. Grid areas are part of the transform; non-spatial loss
     scalers are applied after comparing coefficients. The coarse residual is
     counted once, independently of the blend fraction.
+
+    Set ``input_level`` when the graph uses a coarser global level from the
+    source ICON file, as with ``ICONCellGridNodes(max_level=...)``.
+    ``direct`` and ``complete`` share a fitted short-wave cache prepared offline.
     """
 
     needs_graph_data = True
@@ -168,9 +202,13 @@ class ICONWaveletAMSELoss(BaseLoss):
         grid_path: str | Path,
         bottom_level: int,
         *,
+        input_level: int | None = None,
         graph_data: HeteroData | None = None,
         data_node_name: str = DEFAULT_DATASET_NAME,
         expected_grid_uuid: str | None = None,
+        method: Literal["blend", "direct", "complete"] = "blend",
+        directional_cache_path: str | Path | None = None,
+        completion_degree: int = 4,
         morlet_fraction: float = 0.5,
         support: int = 64,
         rms_floor: float = 1e-3,
@@ -196,28 +234,44 @@ class ICONWaveletAMSELoss(BaseLoss):
         if isinstance(bottom_level, bool) or not isinstance(bottom_level, int):
             msg = "bottom_level must be an integer ICON refinement level"
             raise TypeError(msg)
+        if input_level is not None and (isinstance(input_level, bool) or not isinstance(input_level, int)):
+            msg = "input_level must be an integer ICON refinement level or None"
+            raise TypeError(msg)
         if isinstance(support, bool) or not isinstance(support, int) or support < 8:
             msg = "Morlet support must be an integer of at least eight cells"
             raise ValueError(msg)
+        _validate_directional_options(method, directional_cache_path, completion_degree)
 
-        grid = load_icon_hierarchy(grid_path, bottom_level, expected_grid_uuid)
+        grid = load_icon_hierarchy(grid_path, bottom_level, expected_grid_uuid, input_level=input_level)
         rows = _icon_cell_order(graph_data, data_node_name, grid)
         self.grid_uuid = grid.uuid
         self.grid_order_fingerprint = hashlib.sha256(grid.uuid.encode() + rows.astype("<i8").tobytes()).hexdigest()
         LOGGER.info(
-            "ICON wavelet loss for node %s: B%02d→B%02d, grid %s, order SHA-256 %s",
+            "ICON wavelet loss for node %s: B%02d→B%02d from source B%02d, grid %s, order SHA-256 %s",
             data_node_name,
             grid.top,
             bottom_level,
+            grid.source_top,
             self.grid_uuid,
             self.grid_order_fingerprint,
         )
         self.register_buffer("graph_rows", torch.as_tensor(rows, dtype=torch.long), persistent=False)
         area = grid.levels[grid.top].area
         self.register_buffer("sqrt_area", torch.as_tensor(np.sqrt(area / area.sum()), dtype=dtype), persistent=False)
+        self.directional = None
+        if method != "blend":
+            degree = completion_degree if method == "complete" else None
+            self.directional = IconDirectionalBank(directional_cache_path, grid, support, dtype, degree)
+            LOGGER.info(
+                "ICON directional loss: method=%s, degree=%s, spectral estimate=%.9g",
+                method,
+                degree,
+                self.directional.upper,
+            )
         self.stages = nn.ModuleList(
             _IconWaveletStage(grid, level, support, dtype) for level in range(grid.top, bottom_level, -1)
         )
+        self.method = method
         self.morlet_fraction = morlet_fraction
         self.rms_floor = rms_floor
 
@@ -231,7 +285,7 @@ class ICONWaveletAMSELoss(BaseLoss):
             raise ValueError(msg)
         super().add_scaler(dimension, scaler, name=name)
 
-    def components(self, pred: torch.Tensor, target: torch.Tensor) -> IconAMSEComponents:
+    def components(self, pred: torch.Tensor, target: torch.Tensor) -> IconAMSEComponents | DirectionalAMSEComponents:
         """Return full-grid diagnostics before applying Anemoi loss scalers or reductions."""
         if (
             pred.ndim != _INPUT_NDIM
@@ -252,6 +306,8 @@ class ICONWaveletAMSELoss(BaseLoss):
             target = target.expand_as(pred)
             pred = self._area_normalized_fields(pred)
             target = self._area_normalized_fields(target)
+            if self.directional is not None:
+                return self._directional_components(pred, target, self.directional)
             return self._components(pred, target)
 
     def _area_normalized_fields(self, fields: torch.Tensor) -> torch.Tensor:
@@ -275,6 +331,53 @@ class ICONWaveletAMSELoss(BaseLoss):
         residual = (pred - target).square().sum(dim=-1)
         return IconAMSEComponents(nodal, residual, haar_mse, morlet_mse, haar_extra, morlet_extra)
 
+    def _directional_components(
+        self,
+        pred: torch.Tensor,
+        target: torch.Tensor,
+        bank: IconDirectionalBank,
+    ) -> DirectionalAMSEComponents:
+        complete = self.method == "complete"
+        nodal = (pred - target).square().sum(dim=-1)
+        zero = torch.zeros_like(nodal)
+        directional_mse, morlet_extra = zero, zero
+        short_mse, short_extra = _band_amse(
+            bank.short_detail(pred) * bank.score_scale,
+            bank.short_detail(target) * bank.score_scale,
+            (-3, -1),
+            self.rms_floor,
+            quadratic=complete,
+        )
+        p, t = pred, target
+        for index, stage in enumerate(self.stages):
+            mse, extra = _band_amse(
+                stage.morlet_detail(p) * bank.score_scale,
+                stage.morlet_detail(t) * bank.score_scale,
+                (-3, -1),
+                self.rms_floor,
+                quadratic=complete,
+            )
+            directional_mse = directional_mse + mse.sum(dim=-1)
+            morlet_extra = morlet_extra + extra.sum(dim=-1)
+            if index < len(self.stages) - 1:
+                p, t = stage.restrict(p), stage.restrict(t)
+
+        short_extra = short_extra.sum(dim=-1)
+        if not complete:
+            return DirectionalAMSEComponents(nodal, nodal, morlet_extra, short_extra, zero)
+
+        pred, target = bank.correct(pred, self.stages), bank.correct(target, self.stages)
+        quadratic = directional_mse + short_mse.sum(dim=-1)
+        haar_extra = zero
+        for stage in self.stages:
+            pred_detail, pred = stage.haar_restrict(pred)
+            target_detail, target = stage.haar_restrict(target)
+            mse, extra = _band_amse(pred_detail, target_detail, (-2, -1), self.rms_floor)
+            quadratic = quadratic + mse
+            haar_extra = haar_extra + extra
+        quadratic = quadratic + (pred - target).square().sum(dim=-1)
+        return DirectionalAMSEComponents(nodal, quadratic, morlet_extra, short_extra, haar_extra)
+
     def forward(
         self,
         pred: torch.Tensor,
@@ -291,7 +394,9 @@ class ICONWaveletAMSELoss(BaseLoss):
         if grid_shard_slice is not None or (group is not None and torch.distributed.get_world_size(group) > 1):
             msg = "ICONWaveletAMSELoss requires a full grid on one rank per model"
             raise ValueError(msg)
-        score = self.components(pred, target).blend(self.morlet_fraction).unsqueeze(TensorDim.GRID)
+        terms = self.components(pred, target)
+        score = terms.blend(self.morlet_fraction) if isinstance(terms, IconAMSEComponents) else terms.total
+        score = score.unsqueeze(TensorDim.GRID)
         scalers = self.scaler if not without_scalers else self.scaler.without(without_scalers)
         # The singleton grid axis preserves Anemoi's reduction layout. ScaleTensor
         # applies non-spatial scalers without requiring a redundant grid scaler.

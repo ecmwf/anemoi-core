@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -38,11 +39,13 @@ class IconLevel:
 
 @dataclass(frozen=True)
 class IconHierarchy:
+    source_top: int
     top: int
     levels: dict[int, IconLevel]
     children: dict[int, np.ndarray]
     radius: float
     uuid: str
+    vertices: np.ndarray
 
 
 def _read_indices(dataset: Dataset, name: str, size: int) -> np.ndarray:
@@ -127,8 +130,25 @@ def _area_m2(dataset: Dataset, radius: float) -> np.ndarray:
     raise ValueError(msg)
 
 
-def load_icon_hierarchy(path: str | Path, bottom_level: int, expected_grid_uuid: str | None) -> IconHierarchy:
-    """Read the native top level and reconstruct coarser levels using conserved child masses."""
+def _analysis_level(source_top: int, input_level: int | None, bottom_level: int) -> int:
+    top = source_top if input_level is None else input_level
+    if not 1 <= top <= source_top:
+        msg = f"input_level must be in [1, {source_top}] for this ICON grid file"
+        raise ValueError(msg)
+    if not 0 <= bottom_level < top:
+        msg = f"bottom_level must be in [0, {top}) for the selected ICON input level"
+        raise ValueError(msg)
+    return top
+
+
+def load_icon_hierarchy(
+    path: str | Path,
+    bottom_level: int,
+    expected_grid_uuid: str | None,
+    *,
+    input_level: int | None = None,
+) -> IconHierarchy:
+    """Reconstruct the analysis levels, preserving source centres for the input cell IDs."""
     try:
         from netCDF4 import Dataset
     except ImportError as exc:
@@ -137,16 +157,14 @@ def load_icon_hierarchy(path: str | Path, bottom_level: int, expected_grid_uuid:
 
     with Dataset(path) as dataset:
         dataset.set_auto_mask(False)
-        top, root = int(dataset.grid_level), int(dataset.grid_root)
-        if not 0 <= bottom_level < top:
-            msg = f"bottom_level must be in [0, {top}) for this ICON grid"
-            raise ValueError(msg)
+        source_top, root = int(dataset.grid_level), int(dataset.grid_root)
+        top = _analysis_level(source_top, input_level, bottom_level)
         uuid = str(dataset.uuidOfHGrid)
         if expected_grid_uuid is not None and uuid.lower() != expected_grid_uuid.lower():
             msg = f"ICON grid UUID {uuid!r} does not match expected_grid_uuid {expected_grid_uuid!r}"
             raise ValueError(msg)
         n_cells, n_vertices = len(dataset.dimensions["cell"]), len(dataset.dimensions["vertex"])
-        if n_cells != 20 * root**2 * 4**top:
+        if n_cells != 20 * root**2 * 4**source_top:
             msg = "Expected a complete, regularly refined global ICON grid"
             raise ValueError(msg)
         ids = np.asarray(dataset["cell_index"][:], dtype=np.int32)
@@ -173,13 +191,22 @@ def load_icon_hierarchy(path: str | Path, bottom_level: int, expected_grid_uuid:
         cell_birth = dataset["refinement_level_c"][:]
         vertex_birth = dataset["refinement_level_v"][:]
 
-    levels, children = {top: fine}, {}
-    for level in range(top, bottom_level, -1):
-        fine, children[level] = _coarsen(fine, level, neighbours, cell_birth, vertex_birth, vertices)
-        levels[level - 1] = fine
+    source_centres = fine.centres
+    levels, children = {}, {}
+    for level in range(source_top, bottom_level, -1):
+        coarse, rows = _coarsen(fine, level, neighbours, cell_birth, vertex_birth, vertices)
+        if level <= top:
+            levels[level] = fine
+            children[level] = rows
+        elif level - 1 == top:
+            # ICONCellGridNodes keeps source-file centres for the surviving IDs.
+            # Keep the reconstructed triangles and descendant area sums.
+            coarse = replace(coarse, centres=source_centres[coarse.ids - 1])
+        fine = coarse
         if level - 1 > bottom_level:
             neighbours = _neighbours(fine.triangles, len(vertices))
-    return IconHierarchy(top, levels, children, radius, uuid)
+    levels[bottom_level] = fine
+    return IconHierarchy(source_top, top, levels, children, radius, uuid, vertices)
 
 
 def _tangent_coordinates(centres: np.ndarray, points: np.ndarray, radius: float) -> np.ndarray:

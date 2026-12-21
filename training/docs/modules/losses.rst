@@ -1166,17 +1166,22 @@ configure the dataset loss directly:
      datasets:
        data:
          _target_: anemoi.training.losses.ICONWaveletAMSELoss
-         grid_path: /path/to/complete-global-icon-grid.nc
+         grid_path: /path/to/icon_grid_0026_R03B07_G.nc
+         input_level: 5
          bottom_level: 1
          morlet_fraction: 0.5
          scalers: [pressure_level, general_variable, time_steps]
 
-The NetCDF grid sets the finest refinement level; ``bottom_level`` is the
-level of the shared coarse residual. The loss matches the data graph's node
-coordinates bijectively to the native grid and logs the cell-order fingerprint.
-Set ``expected_grid_uuid`` to verify the file against the dataset grid UUID
-where known. ``node_weights`` and other spatial scalers or masks are
-unsupported because the transform already uses native cell areas.
+The analysis starts at the file's finest level by default. Set ``input_level``
+when the graph uses a coarser global level from a finer NetCDF file, such as a
+B05 graph built from a B07 file with ``ICONCellGridNodes(max_level=5)``. The loss
+uses the source-file centres of the retained cell IDs and sums finer-cell areas
+to obtain the input cell areas. ``bottom_level`` is the level of the shared
+coarse residual and must be lower than the input level. The loss matches the
+graph coordinates bijectively to the input cell centres and logs the cell-order
+fingerprint. Set ``expected_grid_uuid`` to verify the source grid file where its
+UUID is known. ``node_weights`` and other spatial scalers or masks are unsupported
+because the transform already uses native cell areas.
 
 This implementation requires a full, finite global field and one rank per
 model. Start with a small ICON grid: the reference stencil bank is materialized
@@ -1184,6 +1189,32 @@ in memory. The default operator precision is FP32, including under autocast;
 set ``precision: float64`` for reference comparisons. The loss's
 ``components(pred, target)`` method exposes per-field nodal, Haar detail,
 Morlet detail and residual squared errors and the two gated AMSE increments.
+
+Direct and Complete-N
+---------------------
+
+``method: direct`` adds gated increments from the multilevel Morlet and
+finest-level fitted short-wave bands to nodal MSE. ``method: complete`` uses
+the same directional bands and adds a Haar analysis of the corrected field,
+including its coarse residual. ``completion_degree`` sets the polynomial
+degree N (default 4). The default ``method: blend`` is the Haar–Morlet
+baseline described above.
+
+Prepare the shared directional cache once for the exact grid, input level,
+bottom level and stencil support:
+
+.. code-block:: bash
+
+   OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+     python -m anemoi.training.losses._icon_wavelet_prepare \
+     --grid-path /path/to/icon_grid_0026_R03B07_G.nc \
+     --input-level 5 --bottom-level 1 --workers 6 --output /path/to/b05-b01.npz
+
+Then set ``directional_cache_path: /path/to/b05-b01.npz`` in the loss config.
+The cache holds the fitted short-wave stencils and a range-specific estimate
+of the largest directional Gram eigenvalue. The estimate is checked across two
+Lanczos starts; it is not a certified upper bound. Both methods use the
+reference 98% directional energy scaling.
 
 *******************
  Utility Functions

@@ -22,7 +22,9 @@ training/
 │   │   └── icon_wavelet.yaml                    [new] opt-in Hydra preset
 │   ├── losses/
 │   │   ├── __init__.py                          [changed] public loss export
+│   │   ├── _icon_wavelet_directional.py         [new] shared directional bank and completion
 │   │   ├── _icon_wavelet_grid.py                [new] hierarchy and Morlet stencil geometry
+│   │   ├── _icon_wavelet_prepare.py             [new] offline short-wave fitting and calibration
 │   │   ├── icon_wavelet.py                     [new] wavelet stages, AMSE and Anemoi loss
 │   │   └── variable_mapper.py                  [changed] preserve loss dtype in per-variable output
 │   └── schemas/
@@ -32,7 +34,11 @@ training/
     └── test_icon_wavelet_smoke.py              [new] Hydra preset and one optimizer step
 ```
 
+The standalone benchmark is [`tools/benchmark_icon_wavelet.py`](../../tools/benchmark_icon_wavelet.py).
+
 ## How the code connects
+
+The diagram traces the common setup and the 50:50 blend.
 
 **Green** = new for ICON AMSE · **Blue** = existing code changed for this
 integration · **Grey** = existing workflow or inputs. Colours apply to each
@@ -119,10 +125,14 @@ flowchart TD
 
 ## Setup, scoring, and device placement
 
-1. **Build the geometry on CPU.** The NetCDF file supplies the finest level;
-   `bottom_level` selects the level of the final residual. Coarser levels are
-   reconstructed from native refinement metadata and triangle adjacency.
-   Each parent has four children, and its area is the sum of their areas.
+1. **Build the geometry on CPU.** The analysis starts at `input_level`, or the
+   file's finest level if unset. `bottom_level` selects the level of the final
+   residual. Coarser levels are reconstructed from native refinement metadata
+   and triangle adjacency. Each parent has four children, and its area is the
+   sum of their areas. If `input_level` is below the file's finest level, the
+   input centres come from the retained cell IDs in the source file, matching
+   `ICONCellGridNodes(max_level=...)`. The wavelet stages start at the input
+   level and the levels above it contribute only to the geometry.
    `_icon_cell_order()` verifies a one-to-one match between the graph's
    latitude/longitude coordinates and the native cell centres. It accepts a
    permutation and rejects missing, duplicate or ambiguous matches. The loss
@@ -166,17 +176,22 @@ training/training_loss=icon_wavelet
 training.training_loss.datasets.data.grid_path=/path/to/global-icon-grid.nc
 ```
 
+For the R03B05 campaign using `icon_grid_0026_R03B07_G.nc`, also set
+`training.training_loss.datasets.data.input_level=5`. To test one refinement
+step, set `training.training_loss.datasets.data.bottom_level=4`.
+
 The reader is available via the `anemoi-training[icon-wavelet]` extra. Set
-`expected_grid_uuid` when the expected UUID is known. The loss expects
+`expected_grid_uuid` when the source grid file's UUID is known. The loss expects
 complete, finite fields and one rank per model; spatial shards, grid scalers
 such as `node_weights`, and `ignore_nans: true` are unsupported.
 
 The integration was checked on a synthetic global B02→B00 mesh. FP64 loss
 components and prediction gradients matched the research reference across
-seven cases; 57 targeted Anemoi tests passed. B07 GPU memory use and
-distributed execution have not been validated. **Direct** and **Complete‑N**
-are separate wavelet variants; the current implementation is the Haar–Morlet
-baseline. Independent amplitude and coherence weights are also pending.
+seven cases. On the campaign geometry, `input_level: 5` matched all 184,320
+B05 graph nodes from the B07 file and passed a B05→B01 forward/backward check
+on one A100 with one synthetic field. B07 analysis and distributed execution
+have not been validated. Independent amplitude and coherence weights are
+pending.
 
 Run the one-step smoke test from the repository root:
 
@@ -188,3 +203,57 @@ The test loads the shipped Hydra preset on a synthetic global B02→B01 grid
 and checks that a model receives finite, nonzero gradients and that one SGD
 step lowers the loss. It runs on CPU and also tests FP16 model autocast with
 FP32 wavelet scoring when CUDA is available.
+
+## Direct and Complete-N
+
+Direct adds the gated Morlet and fitted short-wave AMSE increments to nodal
+MSE. Complete-N scores the same directional bands and the Haar coefficients
+and coarse residual of a corrected field. The correction uses the degree-N
+Chebyshev approximation to $\sqrt{I-0.98G/U}$, where $G$ is the
+directional Gram operator and $U$ is its calibrated largest eigenvalue
+estimate. Backward applies the same self-adjoint polynomial. No dense Gram
+matrix is assembled.
+
+First build the shared offline cache for the actual analysis range:
+
+```shell
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+python -m anemoi.training.losses._icon_wavelet_prepare \
+  --grid-path /path/to/icon_grid_0026_R03B07_G.nc \
+  --input-level 5 --bottom-level 1 --workers 6 --output /path/to/b05-b01.npz
+```
+
+In the dataset loss config, set `directional_cache_path: /path/to/b05-b01.npz`
+and select `method: direct` or `method: complete`. For Complete-N set
+`completion_degree: N` (default `4`). Both use the same fitted cache; changes
+to the input geometry, level range, or stencil support require a new cache.
+
+Compare warmed-up forward time, backward time, and peak device memory on a
+single device using the same input fields:
+
+```shell
+python tools/benchmark_icon_wavelet.py \
+  --grid-path /path/to/icon_grid_0026_R03B07_G.nc \
+  --input-level 5 --bottom-level 1 --cache /path/to/b05-b01.npz \
+  --device cuda --fields 1 8 --degrees 1 2 3 4 8 --repeats 7
+```
+
+On one A100-SXM4-80GB, with B05→B01, support 64 and FP32 random fields,
+the median of seven warmed-up forward/backward measurements was:
+
+| Method | One field | Eight fields | Peak allocation, eight fields |
+|---|---:|---:|---:|
+| Blend | 18.9 ms | 30.1 ms | 577 MiB |
+| Direct | 12.9 ms | 31.7 ms | 776 MiB |
+| Complete-1 | 27.1 ms | 49.9 ms | 823 MiB |
+| Complete-2 | 30.6 ms | 62.0 ms | 836 MiB |
+| Complete-3 | 34.6 ms | 75.3 ms | 840 MiB |
+| Complete-4 | 39.2 ms | 87.5 ms | 841 MiB |
+| Complete-8 | 59.0 ms | 138.2 ms | 841 MiB |
+
+These are loss-only measurements, including the prediction gradient and
+excluding cache preparation and loss initialization. Preparing the shared
+B05→B01 cache took 7 minutes 29 seconds with six CPU workers in this run.
+Direct and Complete-4 matched the original CPU reference on the same B05 geometry in FP64
+on this GPU (absolute loss errors below $10^{-14}$, maximum component
+gradient errors below $10^{-15}$).

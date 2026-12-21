@@ -21,6 +21,9 @@ from torch_geometric.data import HeteroData
 from anemoi.models.data_indices.collection import IndexCollection
 from anemoi.training.losses import ICONWaveletAMSELoss
 from anemoi.training.losses import get_loss_function
+from anemoi.training.losses._icon_wavelet_directional import DIRECTIONAL_FRACTION
+from anemoi.training.losses._icon_wavelet_grid import load_icon_hierarchy
+from anemoi.training.losses._icon_wavelet_prepare import prepare_directional_cache
 from anemoi.training.losses.variable_mapper import LossVariableMapper
 from anemoi.training.schemas.training import LossSchemas
 from anemoi.training.utils.enums import TensorDim
@@ -201,6 +204,59 @@ def test_icon_wavelet_low_power_and_autocast(small_icon_grid: tuple[Path, torch.
     assert torch.isfinite(empty_target_grad).all()
 
 
+def test_icon_wavelet_coarser_input_level(small_icon_grid: tuple[Path, torch.Tensor]) -> None:
+    path, coordinates = small_icon_grid
+    finest = load_icon_hierarchy(path, 0, GRID_UUID)
+    retained = coordinates[finest.levels[1].ids - 1]
+    loss_config = TypeAdapter(LossSchemas).validate_python(
+        {
+            "_target_": "anemoi.training.losses.ICONWaveletAMSELoss",
+            "grid_path": str(path),
+            "input_level": 1,
+            "bottom_level": 0,
+            "expected_grid_uuid": GRID_UUID,
+            "precision": "float64",
+            "scalers": [],
+        },
+    )
+    loss = get_loss_function(
+        DictConfig(loss_config.model_dump(by_alias=True, exclude_none=True)),
+        graph_data=_graph(retained),
+        data_node_name="icon",
+    )
+    assert isinstance(loss, ICONWaveletAMSELoss)
+    assert len(loss.stages) == 1
+    torch.testing.assert_close(loss.graph_rows, torch.arange(len(retained)))
+    fine_areas = finest.levels[2].area
+    expected_area_weights = fine_areas[finest.children[2]].sum(axis=1) / fine_areas.sum()
+    torch.testing.assert_close(loss.sqrt_area.square(), torch.from_numpy(expected_area_weights))
+
+    lat, lon = retained.T
+    pred = (lat.cos() * torch.sin(4 * lon)).reshape(1, 1, 1, -1, 1).requires_grad_()
+    target = (lat.cos() * torch.sin(4 * (lon + 0.1))).reshape_as(pred)
+    terms = loss.components(pred, target)
+    torch.testing.assert_close(terms.haar_detail_mse + terms.residual_mse, terms.nodal_mse)
+    score = loss(pred, target)
+    (grad,) = torch.autograd.grad(score, pred)
+    assert torch.isfinite(score) and score > 0
+    assert torch.isfinite(grad).all() and torch.count_nonzero(grad) > 0
+
+
+@pytest.mark.parametrize(
+    ("input_level", "bottom_level", "message"),
+    [(3, 0, "input_level must be in"), (1, 1, "bottom_level must be in")],
+)
+def test_icon_wavelet_rejects_invalid_input_level(
+    small_icon_grid: tuple[Path, torch.Tensor],
+    input_level: int,
+    bottom_level: int,
+    message: str,
+) -> None:
+    path, coordinates = small_icon_grid
+    with pytest.raises(ValueError, match=message):
+        ICONWaveletAMSELoss(path, bottom_level, input_level=input_level, graph_data=_graph(coordinates))
+
+
 def test_icon_wavelet_rejects_unmatched_grid_and_spatial_scaling(small_icon_grid: tuple[Path, torch.Tensor]) -> None:
     path, coordinates = small_icon_grid
     duplicate = coordinates.clone()
@@ -218,3 +274,76 @@ def test_icon_wavelet_rejects_unmatched_grid_and_spatial_scaling(small_icon_grid
         loss(field, field, grid_shard_slice=slice(0, len(coordinates)))
     with pytest.raises(ValueError, match="Expected complete ICON"):
         loss(field[..., ::2, :], field[..., ::2, :])
+
+
+def test_icon_wavelet_directional_objectives_and_completion(
+    small_icon_grid: tuple[Path, torch.Tensor],
+    tmp_path: Path,
+) -> None:
+    path, coordinates = small_icon_grid
+    grid = load_icon_hierarchy(path, 0, GRID_UUID)
+    cache = tmp_path / "directional.npz"
+    upper = prepare_directional_cache(grid, cache, support=16)
+    kwargs = {
+        "graph_data": _graph(coordinates),
+        "data_node_name": "icon",
+        "precision": "float64",
+        "support": 16,
+        "directional_cache_path": cache,
+    }
+    direct_config = TypeAdapter(LossSchemas).validate_python(
+        {
+            "_target_": "anemoi.training.losses.ICONWaveletAMSELoss",
+            "grid_path": str(path),
+            "bottom_level": 0,
+            "method": "direct",
+            "precision": "float64",
+            "support": 16,
+            "directional_cache_path": str(cache),
+            "scalers": [],
+        },
+    )
+    direct = get_loss_function(
+        DictConfig(direct_config.model_dump(by_alias=True, exclude_none=True)),
+        graph_data=kwargs["graph_data"],
+        data_node_name="icon",
+    )
+    assert isinstance(direct, ICONWaveletAMSELoss)
+    complete = ICONWaveletAMSELoss(path, 0, method="complete", completion_degree=4, **kwargs)
+    generator = torch.Generator().manual_seed(42)
+    pred = torch.randn((2, 1, 1, len(coordinates), 2), dtype=torch.float64, generator=generator, requires_grad=True)
+    target = torch.randn(pred.shape, dtype=torch.float64, generator=generator)
+    direct_terms, complete_terms = direct.components(pred, target), complete.components(pred, target)
+    torch.testing.assert_close(direct_terms.quadratic, direct_terms.nodal_mse)
+    torch.testing.assert_close(direct_terms.haar_adjustment, torch.zeros_like(direct_terms.nodal_mse))
+    torch.testing.assert_close(direct_terms.short_adjustment, complete_terms.short_adjustment)
+    torch.testing.assert_close(direct_terms.morlet_adjustment, complete_terms.morlet_adjustment)
+    torch.testing.assert_close(
+        complete_terms.total - direct_terms.total,
+        complete_terms.quadratic - direct_terms.nodal_mse + complete_terms.haar_adjustment,
+    )
+
+    bank = complete.directional
+    eye = torch.eye(len(coordinates), dtype=torch.float64)
+    gram = bank.gram(eye, complete.stages)
+    torch.testing.assert_close(gram, gram.T, atol=1e-14, rtol=0)
+    spectrum, vectors = torch.linalg.eigh(gram)
+    np.testing.assert_allclose(spectrum[-1].item(), upper, rtol=2e-6)
+    x = spectrum / upper
+    response = np.polynomial.chebyshev.chebval((2 * x - 1).numpy(), bank.coefficients)
+    error = ((pred - target).transpose(-1, -2) * complete.sqrt_area) @ vectors
+    expected_quadratic = (error.square() * (DIRECTIONAL_FRACTION * x + torch.from_numpy(response).square())).sum(-1)
+    torch.testing.assert_close(complete_terms.quadratic, expected_quadratic)
+    torch.testing.assert_close(bank.correct(complete.sqrt_area, complete.stages), complete.sqrt_area)
+
+    direction = torch.randn(pred.shape, dtype=torch.float64, generator=generator)
+    for loss in (direct, complete):
+        score = loss(pred, target)
+        (gradient,) = torch.autograd.grad(score, pred)
+        with torch.no_grad():
+            fd = (loss(pred + 1e-5 * direction, target) - loss(pred - 1e-5 * direction, target)) / 2e-5
+        torch.testing.assert_close((gradient * direction).sum(), fd, atol=1e-8, rtol=1e-6)
+        assert loss(pred, pred).item() == 0
+
+    with pytest.raises(ValueError, match="cache does not match"):
+        ICONWaveletAMSELoss(path, 1, method="direct", **kwargs)

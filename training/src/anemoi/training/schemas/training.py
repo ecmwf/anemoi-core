@@ -612,13 +612,27 @@ class ICONWaveletAMSELossSchema(BaseLossSchema):
 
     target_: Literal["anemoi.training.losses.ICONWaveletAMSELoss"] = Field(..., alias="_target_")
     grid_path: str
+    input_level: int | None = Field(default=None, ge=1, strict=True)
     bottom_level: NonNegativeInt
     expected_grid_uuid: str | None = None
+    method: Literal["blend", "direct", "complete"] = "blend"
+    directional_cache_path: str | None = None
+    completion_degree: int = Field(default=4, ge=1, strict=True)
     morlet_fraction: float = Field(default=0.5, ge=0, le=1)
     support: int = Field(default=64, ge=8)
     rms_floor: float = Field(default=1e-3, gt=0, allow_inf_nan=False)
     precision: Literal["float32", "float64"] = "float32"
     ignore_nans: Literal[False] = False
+
+    @model_validator(mode="after")
+    def check_levels_and_cache(self) -> Self:
+        if self.input_level is not None and self.bottom_level >= self.input_level:
+            msg = "bottom_level must be less than input_level"
+            raise ValueError(msg)
+        if self.method != "blend" and self.directional_cache_path is None:
+            msg = "directional_cache_path is required for direct and complete"
+            raise ValueError(msg)
+        return self
 
 
 _LOSS_DISCRIMINATOR_TAGS = {

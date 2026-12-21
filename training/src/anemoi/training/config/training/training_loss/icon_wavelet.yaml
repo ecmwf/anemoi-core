@@ -3,6 +3,10 @@ datasets:
   data:
     _target_: anemoi.training.losses.ICONWaveletAMSELoss
     grid_path: ???
+    input_level: null
     bottom_level: 1
+    method: blend
+    directional_cache_path: null
+    completion_degree: 4
     morlet_fraction: 0.5
     scalers: [pressure_level, general_variable, time_steps]
