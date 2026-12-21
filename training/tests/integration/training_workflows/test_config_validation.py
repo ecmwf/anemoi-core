@@ -19,23 +19,35 @@ from anemoi.utils.testing import skip_if_offline
 
 LOGGER = logging.getLogger(__name__)
 
+GLOBAL_CONFIGS = pytest.mark.parametrize(
+    "config_fixture",
+    ["global_gnn_config", "global_graphtransformer_config"],
+    ids=["gnn", "graphtransformer"],
+)
 
-def test_config_validation_global_config(global_config: tuple[DictConfig, list[str]]) -> None:
-    cfg, _ = global_config
+
+@GLOBAL_CONFIGS
+def test_config_validation_global_config(config_fixture: str, request: pytest.FixtureRequest) -> None:
+    cfg, _ = request.getfixturevalue(config_fixture)
     BaseSchema(**cfg)
 
 
-def test_config_validation_accepts_unknown_projection_kind(global_config: tuple[DictConfig, list[str]]) -> None:
+@GLOBAL_CONFIGS
+def test_config_validation_accepts_unknown_projection_kind(config_fixture: str, request: pytest.FixtureRequest) -> None:
     # projection_kind is a free-form string; unknown values are validated lazily at
     # runtime in Projection.from_kind, not at schema load time.
-    cfg, _ = global_config
+    cfg, _ = request.getfixturevalue(config_fixture)
     cfg.diagnostics.plot.settings.projection_kind = "invalid_projection"
     validated = BaseSchema(**cfg)
     assert validated.diagnostics.plot.settings.projection_kind == "invalid_projection"
 
 
-def test_config_without_validation_accepts_invalid_projection_kind(global_config: tuple[DictConfig, list[str]]) -> None:
-    cfg, _ = global_config
+@GLOBAL_CONFIGS
+def test_config_without_validation_accepts_invalid_projection_kind(
+    config_fixture: str,
+    request: pytest.FixtureRequest,
+) -> None:
+    cfg, _ = request.getfixturevalue(config_fixture)
     cfg.config_validation = False
     cfg.diagnostics.plot.settings.projection_kind = "invalid_projection"
     cfg_obj = OmegaConf.to_object(cfg)
@@ -43,11 +55,25 @@ def test_config_without_validation_accepts_invalid_projection_kind(global_config
     assert unvalidated.diagnostics.plot.settings.projection_kind == "invalid_projection"
 
 
-def test_config_validation_mlflow_configs(gnn_config_mlflow: DictConfig) -> None:
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        ["config_validation=True", "diagnostics.log.mlflow.enabled=True", "diagnostics.log.mlflow.offline=True"],
+        ["config_validation=True", "diagnostics.log.mlflow.enabled=False"],
+        ["config_validation=False", "diagnostics.log.mlflow.enabled=True", "diagnostics.log.mlflow.offline=True"],
+        ["config_validation=False", "diagnostics.log.mlflow.enabled=False"],
+    ],
+    ids=["pydantic_MLflow", "pydantic_no_MLflow", "no_pydantic_MLflow", "no_pydantic_no_MLflow"],
+)
+def test_config_validation_mlflow_configs(
+    global_gnn_base_config: tuple[DictConfig, list[str]],
+    overrides: list[str],
+) -> None:
     from anemoi.training.diagnostics.logger import get_mlflow_logger
     from anemoi.training.diagnostics.mlflow.logger import AnemoiMLflowLogger
 
-    config = gnn_config_mlflow
+    cfg, _ = global_gnn_base_config
+    config = OmegaConf.merge(cfg, OmegaConf.from_dotlist(overrides))
     if config.config_validation:
         OmegaConf.resolve(config)
         config = BaseSchema(**config)
@@ -145,8 +171,13 @@ def test_config_validation_temporal_downscaler(temporal_downscaler_config: tuple
     BaseSchema(**cfg)
 
 
-def test_config_validation_edm_transport(edm_transport_config: tuple[DictConfig, list[str]]) -> None:
-    cfg, _ = edm_transport_config
+@pytest.mark.parametrize(
+    "config_fixture",
+    ["edm_transport_state_config", "edm_transport_tendency_config"],
+    ids=["transport_edm_diffusion", "transport_edm_diffusion_tendency"],
+)
+def test_config_validation_edm_transport(config_fixture: str, request: pytest.FixtureRequest) -> None:
+    cfg, _ = request.getfixturevalue(config_fixture)
     BaseSchema(**cfg)
 
 
@@ -165,10 +196,13 @@ def test_config_validation_rejects_a_training_condition_of_the_other_objective(
         BaseSchema(**cfg)
 
 
-def test_config_validation_multidatasets_transport(
-    multidatasets_transport_config: tuple[DictConfig, list[str]],
-) -> None:
-    cfg, _ = multidatasets_transport_config
+@pytest.mark.parametrize(
+    "config_fixture",
+    ["multidatasets_transport_state_config", "multidatasets_transport_tendency_config"],
+    ids=["multi_transport_edm_diffusion", "multi_transport_edm_diffusion_tendency"],
+)
+def test_config_validation_multidatasets_transport(config_fixture: str, request: pytest.FixtureRequest) -> None:
+    cfg, _ = request.getfixturevalue(config_fixture)
     BaseSchema(**cfg)
 
 

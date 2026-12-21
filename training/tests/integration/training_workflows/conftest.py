@@ -316,34 +316,10 @@ def global_graphtransformer_config(compose_config: ComposeConfig) -> tuple[DictC
     return compose_config(GLOBAL.with_overrides("model=graphtransformer"))
 
 
-@pytest.fixture(params=["gnn", "graphtransformer"])
-def global_config(request: pytest.FixtureRequest) -> tuple[DictConfig, list[str]]:
-    """``global_gnn_config`` and ``global_graphtransformer_config``."""
-    return request.getfixturevalue(f"global_{request.param}_config")
-
-
-@pytest.fixture(
-    params=[
-        ["config_validation=True", "diagnostics.log.mlflow.enabled=True", "diagnostics.log.mlflow.offline=True"],
-        ["config_validation=True", "diagnostics.log.mlflow.enabled=False"],
-        ["config_validation=False", "diagnostics.log.mlflow.enabled=True", "diagnostics.log.mlflow.offline=True"],
-        ["config_validation=False", "diagnostics.log.mlflow.enabled=False"],
-    ],
-    ids=["pydantic_MLflow", "pydantic_no_MLflow", "no_pydantic_MLflow", "no_pydantic_no_MLflow"],
-)
-def gnn_config_mlflow(
-    request: pytest.FixtureRequest,
-    global_gnn_base_config: tuple[DictConfig, list[str]],
-) -> DictConfig:
-    """``global_gnn_base_config`` with and without config validation and MLflow logging."""
-    cfg, _ = global_gnn_base_config
-    cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(request.param))
-    assert isinstance(cfg, DictConfig)
-    return cfg
-
-
 @pytest.fixture
-def gnn_config_with_rollout(global_gnn_base_config: tuple[DictConfig, list[str]]) -> tuple[DictConfig, list[str]]:
+def global_gnn_base_config_with_rollout(
+    global_gnn_base_config: tuple[DictConfig, list[str]],
+) -> tuple[DictConfig, list[str]]:
     """``global_gnn_base_config`` with a rollout that grows from 1 to 4 steps."""
     cfg, urls = global_gnn_base_config
     cfg.task.rollout = {"start": 1, "epoch_increment": 1, "maximum": 4}
@@ -351,7 +327,7 @@ def gnn_config_with_rollout(global_gnn_base_config: tuple[DictConfig, list[str]]
 
 
 @pytest.fixture
-def mlflow_dry_run_config(
+def global_gnn_base_config_with_mlflow_server(
     global_gnn_base_config: tuple[DictConfig, list[str]],
     mlflow_server: str,
 ) -> tuple[DictConfig, list[str]]:
@@ -458,21 +434,15 @@ def ensemble_truncated_connection_config(compose_config: ComposeConfig) -> tuple
 # Transport (diffusion and flow-matching) models
 
 
-@pytest.fixture(
-    params=[EDM_TRANSPORT, EDM_TRANSPORT_TENDENCY],
-    ids=["transport_edm_diffusion", "transport_edm_diffusion_tendency"],
-)
-def edm_transport_config(request: pytest.FixtureRequest, compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
-    """The EDM entry config with the state model or the tendency model.
-
-    Only the state model plots: the tendency model has the same plot callbacks.
-    """
-    return compose_config(request.param)
+@pytest.fixture
+def edm_transport_state_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    """The EDM entry config: one dataset, state model."""
+    return compose_config(EDM_TRANSPORT)
 
 
 @pytest.fixture
 def edm_transport_tendency_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
-    """The tendency variant of ``edm_transport_config``, for tests that cannot use the parametrized fixture."""
+    """The EDM entry config with the tendency model, without plots: it has the plot callbacks of the state model."""
     return compose_config(EDM_TRANSPORT_TENDENCY)
 
 
@@ -482,16 +452,16 @@ def flow_matching_config(compose_config: ComposeConfig) -> tuple[DictConfig, lis
     return compose_config(FLOW_MATCHING)
 
 
-@pytest.fixture(
-    params=[MULTIDATASETS_TRANSPORT, MULTIDATASETS_TRANSPORT_TENDENCY],
-    ids=["multi_transport_edm_diffusion", "multi_transport_edm_diffusion_tendency"],
-)
-def multidatasets_transport_config(
-    request: pytest.FixtureRequest,
-    compose_config: ComposeConfig,
-) -> tuple[DictConfig, list[str]]:
-    """The two-dataset EDM entry config with the state model or the tendency model."""
-    return compose_config(request.param)
+@pytest.fixture
+def multidatasets_transport_state_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    """The two-dataset EDM entry config with the state model."""
+    return compose_config(MULTIDATASETS_TRANSPORT)
+
+
+@pytest.fixture
+def multidatasets_transport_tendency_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    """The two-dataset EDM entry config with the tendency model."""
+    return compose_config(MULTIDATASETS_TRANSPORT_TENDENCY)
 
 
 # Offset forecasters
@@ -631,42 +601,23 @@ def stage_existing_checkpoint(cfg: DictConfig, checkpoint: Path | str, migrator:
     return staged
 
 
-def resume_from_existing_checkpoint(
-    name: str,
-    request: pytest.FixtureRequest,
-    migrator: Migrator,
-    get_test_data: GetTestData,
-) -> tuple[DictConfig, list[str], Path]:
-    """Return the config of ``EXISTING_CHECKPOINTS[name]``, resuming from that checkpoint.
-
-    Returns the config, the URLs of the datasets to download and the staged, migrated checkpoint.
-    """
-    config_fixture, checkpoint_name = EXISTING_CHECKPOINTS[name]
-    cfg, urls = request.getfixturevalue(config_fixture)
-    existing_ckpt = get_test_data(f"{EXISTING_CHECKPOINTS_DIR}/{checkpoint_name}")
-    staged = stage_existing_checkpoint(cfg, existing_ckpt, migrator)
-    return cfg, urls, staged
-
-
-@pytest.fixture(params=["gnn", "graphtransformer"])
-def global_config_with_checkpoint(
-    request: pytest.FixtureRequest,
-    migrator: Migrator,
-    get_test_data: GetTestData,
-) -> tuple[DictConfig, list[str]]:
-    """``global_config`` resuming a run from the existing checkpoint of its model."""
-    cfg, urls, _ = resume_from_existing_checkpoint(request.param, request, migrator, get_test_data)
-    return cfg, urls
-
-
 @pytest.fixture(params=list(EXISTING_CHECKPOINTS))
 def config_with_existing_checkpoint(
     request: pytest.FixtureRequest,
     migrator: Migrator,
     get_test_data: GetTestData,
 ) -> tuple[DictConfig, list[str], Path]:
-    """A config resuming a run from an existing checkpoint, one per entry of ``EXISTING_CHECKPOINTS``."""
-    return resume_from_existing_checkpoint(request.param, request, migrator, get_test_data)
+    """A config resuming a run from an existing checkpoint, one per entry of ``EXISTING_CHECKPOINTS``.
+
+    Returns the config, the URLs of the datasets to download and the staged, migrated checkpoint.
+    Tests can select entries by indirect parametrization, e.g.
+    ``@pytest.mark.parametrize("config_with_existing_checkpoint", ["gnn"], indirect=True)``.
+    """
+    config_fixture, checkpoint_name = EXISTING_CHECKPOINTS[request.param]
+    cfg, urls = request.getfixturevalue(config_fixture)
+    existing_ckpt = get_test_data(f"{EXISTING_CHECKPOINTS_DIR}/{checkpoint_name}")
+    staged = stage_existing_checkpoint(cfg, existing_ckpt, migrator)
+    return cfg, urls, staged
 
 
 @pytest.fixture(scope="session")

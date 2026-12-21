@@ -20,12 +20,18 @@ from tests.integration.helpers import assert_keys_exist
 
 @skip_if_offline
 @pytest.mark.slow
+@pytest.mark.parametrize(
+    "config_fixture",
+    ["global_gnn_config", "global_graphtransformer_config"],
+    ids=["gnn", "graphtransformer"],
+)
 def test_training_cycle_global(
-    global_config: tuple[DictConfig, list[str]],
+    config_fixture: str,
+    request: pytest.FixtureRequest,
     get_test_archive: GetTestArchive,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
-    cfg, urls = global_config
+    cfg, urls = request.getfixturevalue(config_fixture)
     for url in urls:
         get_test_archive(url)
     trainer = AnemoiTrainer(cfg)
@@ -212,12 +218,18 @@ def test_training_cycle_temporal_downscaler(
 
 @skip_if_offline
 @pytest.mark.slow
+@pytest.mark.parametrize(
+    "config_fixture",
+    ["edm_transport_state_config", "edm_transport_tendency_config"],
+    ids=["transport_edm_diffusion", "transport_edm_diffusion_tendency"],
+)
 def test_training_cycle_edm_transport(
-    edm_transport_config: tuple[DictConfig, list[str]],
+    config_fixture: str,
+    request: pytest.FixtureRequest,
     get_test_archive: callable,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
-    cfg, urls = edm_transport_config
+    cfg, urls = request.getfixturevalue(config_fixture)
     for url in urls:
         get_test_archive(url)
     trainer = AnemoiTrainer(cfg)
@@ -262,12 +274,12 @@ def test_training_cycle_flow_matching_with_residual(
 @pytest.mark.slow
 @pytest.mark.mlflow
 def test_training_cycle_mlflow_dry_run(
-    mlflow_dry_run_config: tuple[DictConfig, list[str]],
+    global_gnn_base_config_with_mlflow_server: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
 ) -> None:
     from anemoi.training.commands.mlflow import prepare_mlflow_run_id
 
-    cfg, urls = mlflow_dry_run_config
+    cfg, urls = global_gnn_base_config_with_mlflow_server
 
     # Generate a dry run ID and attach the run to it. `training.run_id` was removed;
     # a prepared run is now named by a resume RunIdSource. The prepared run has no
@@ -308,12 +320,18 @@ def test_training_cycle_imerg_target(
 
 @skip_if_offline
 @pytest.mark.slow
+@pytest.mark.parametrize(
+    "config_fixture",
+    ["multidatasets_transport_state_config", "multidatasets_transport_tendency_config"],
+    ids=["multi_transport_edm_diffusion", "multi_transport_edm_diffusion_tendency"],
+)
 def test_training_cycle_multidatasets_transport(
-    multidatasets_transport_config: tuple[DictConfig, list[str]],
+    config_fixture: str,
+    request: pytest.FixtureRequest,
     get_test_archive: callable,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
-    cfg, urls = multidatasets_transport_config
+    cfg, urls = request.getfixturevalue(config_fixture)
     for url in urls:
         get_test_archive(url)
     trainer = AnemoiTrainer(cfg)

@@ -327,7 +327,15 @@ def _check_inference_checkpoint(
 @pytest.mark.slow
 @pytest.mark.parametrize(
     "config_fixture",
-    ["global_gnn_base_config", "ensemble_config", "hierarchical_config", "offset_forecaster_tendency_transport_config"],
+    [
+        "global_gnn_base_config",
+        "ensemble_config",
+        "hierarchical_config",
+        "offset_forecaster_tendency_transport_config",
+        "edm_transport_state_config",
+        "edm_transport_tendency_config",
+        "flow_matching_config",
+    ],
 )
 def test_inference_checkpoint_round_trips(
     config_fixture: str,
@@ -344,34 +352,6 @@ def test_inference_checkpoint_round_trips(
     checkpoint does not carry -- for each kind of model, without a dependency on anemoi-inference.
     """
     cfg, urls = request.getfixturevalue(config_fixture)
-    _check_inference_checkpoint(cfg, urls, get_test_archive, partial_metadata_schema)
-
-
-@skip_if_offline
-@pytest.mark.slow
-def test_transport_inference_checkpoint_round_trips(
-    edm_transport_config: tuple[DictConfig, list[str]],
-    get_test_archive: GetTestArchive,
-    partial_metadata_schema: dict[str, Any],
-) -> None:
-    """As ``test_inference_checkpoint_round_trips``, for the EDM transport models (state and tendency).
-
-    A separate test because ``edm_transport_config`` is parametrized, which
-    ``request.getfixturevalue`` does not support.
-    """
-    cfg, urls = edm_transport_config
-    _check_inference_checkpoint(cfg, urls, get_test_archive, partial_metadata_schema)
-
-
-@skip_if_offline
-@pytest.mark.slow
-def test_flow_matching_inference_checkpoint_round_trips(
-    flow_matching_config: tuple[DictConfig, list[str]],
-    get_test_archive: GetTestArchive,
-    partial_metadata_schema: dict[str, Any],
-) -> None:
-    """As ``test_inference_checkpoint_round_trips``, for the flow-matching transport model."""
-    cfg, urls = flow_matching_config
     _check_inference_checkpoint(cfg, urls, get_test_archive, partial_metadata_schema)
 
 
@@ -447,9 +427,10 @@ def test_restart_from_existing_checkpoint(
 
 @skip_if_offline
 @pytest.mark.slow
+@pytest.mark.parametrize("config_with_existing_checkpoint", ["gnn", "graphtransformer"], indirect=True)
 @pytest.mark.parametrize("loader", ["WeightsOnlyLoader", "ColdStartLoader", "TransferLearningLoader"])
 def test_loading_strategy_loads_real_checkpoint(
-    global_config_with_checkpoint: tuple[DictConfig, list[str]],
+    config_with_existing_checkpoint: tuple[DictConfig, list[str], Path],
     get_test_archive: GetTestArchive,
     loader: str,
 ) -> None:
@@ -460,7 +441,7 @@ def test_loading_strategy_loads_real_checkpoint(
     pipeline and trains, asserting the model is marked initialised and the run completes,
     which the synthetic unit tests cannot show for a real model.
     """
-    cfg, urls = global_config_with_checkpoint
+    cfg, urls, _ = config_with_existing_checkpoint
     for url in urls:
         get_test_archive(url)
     with open_dict(cfg):
@@ -482,8 +463,9 @@ def test_loading_strategy_loads_real_checkpoint(
 
 @skip_if_offline
 @pytest.mark.slow
+@pytest.mark.parametrize("config_with_existing_checkpoint", ["gnn", "graphtransformer"], indirect=True)
 def test_transfer_learning_into_fewer_variables_cycle(
-    global_config_with_checkpoint: tuple[DictConfig, list[str]],
+    config_with_existing_checkpoint: tuple[DictConfig, list[str], Path],
     get_test_archive: GetTestArchive,
 ) -> None:
     """Issue #838 end-to-end: load a checkpoint into a model trained on FEWER variables.
@@ -503,7 +485,7 @@ def test_transfer_learning_into_fewer_variables_cycle(
     """
     from anemoi.datasets import open_dataset
 
-    cfg, urls = global_config_with_checkpoint
+    cfg, urls, _ = config_with_existing_checkpoint
     for url in urls:
         get_test_archive(url)
 
@@ -578,11 +560,11 @@ def test_evaluator(
 @skip_if_offline
 @pytest.mark.slow
 def test_restart_training_with_rollout(
-    gnn_config_with_rollout: tuple[DictConfig, list[str]],
+    global_gnn_base_config_with_rollout: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
-    cfg, urls = gnn_config_with_rollout
+    cfg, urls = global_gnn_base_config_with_rollout
     for url in urls:
         get_test_archive(url)
     weights_only_cfg = deepcopy(cfg)
