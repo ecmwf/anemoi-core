@@ -157,7 +157,8 @@ ENSEMBLE = ConfigRecipe(
 )
 EDM_TRANSPORT = ConfigRecipe("transport", ("test_transport.yaml",), plots=True)
 EDM_TRANSPORT_TENDENCY = EDM_TRANSPORT.without_plots().with_overrides("model=graphtransformer_transport_tendency")
-FLOW_MATCHING = ConfigRecipe("transport_flow_matching", ("test_transport.yaml",), plots=True)
+# Same output layout as EDM_TRANSPORT, whose plots it shares.
+FLOW_MATCHING = ConfigRecipe("transport_flow_matching", ("test_transport.yaml",), plots=False)
 MULTIDATASETS_TRANSPORT = ConfigRecipe(
     "multi_transport",
     ("test_multidatasets.yaml",),
