@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,168 @@ from anemoi.utils.testing import GetTestData, TemporaryDirectoryForTestData
 from tests.integration.helpers import handle_truncation_matrices
 
 CONFIG_DIR = Path(__file__).parent / "config"
+
+# Imputes 2t with a constant (no default imputation), so that the global config tests an imputer.
+CONSTANT_IMPUTER = {
+    "data": {
+        "datasets": {
+            "data": {
+                "processors": {
+                    "const_imputer": {
+                        "_target_": "anemoi.models.preprocessing.imputer.ConstantImputer",
+                        "config": {"default": "none", 0: ["2t"]},
+                    },
+                },
+            },
+        },
+    },
+}
+
+
+@dataclass(frozen=True)
+class ConfigRecipe:
+    """The configs that a test config is composed of.
+
+    The ``template`` from ``anemoi.training.config``, composed with the Hydra ``overrides``, is merged
+    with ``testing_modifications.yaml``, the test's output directory and then the ``overlays``, in order.
+
+    Attributes
+    ----------
+    template : str
+        Name of the config in ``anemoi.training.config``.
+    overlays : tuple[str | dict, ...]
+        File names in ``CONFIG_DIR`` or inline configs, merged in order.
+    plots : bool
+        Whether the config keeps the plot callbacks of its template and overlays; ``False`` removes them.
+    overrides : tuple[str, ...]
+        Hydra overrides of the template.
+    datasets : tuple[str, ...]
+        Keys of ``system.input`` with dataset URLs, replaced by the local paths the datasets are fetched to.
+    unlocked : tuple[str, ...]
+        Template paths at which the overlays may add new keys.
+    """
+
+    template: str
+    overlays: tuple[str | dict, ...]
+    plots: bool
+    overrides: tuple[str, ...] = ()
+    datasets: tuple[str, ...] = ("dataset",)
+    unlocked: tuple[str, ...] = ()
+
+    def with_overrides(self, *overrides: str) -> "ConfigRecipe":
+        """Return the recipe with additional Hydra overrides."""
+        return replace(self, overrides=self.overrides + overrides)
+
+
+# The test configs, one per use case. The fixtures below add the steps that are not plain config merges.
+GLOBAL = ConfigRecipe("config", ("test_global.yaml", CONSTANT_IMPUTER), plots=True, unlocked=("data",))
+SINGLE_DATASET = ConfigRecipe("config", ("test_global.yaml",), plots=False)
+HIERARCHICAL = ConfigRecipe("hierarchical", ("test_global.yaml",), plots=True)
+POINT_WISE = ConfigRecipe("point_wise", ("test_global.yaml",), plots=False)
+STRETCHED = ConfigRecipe("stretched", ("test_stretched.yaml",), plots=True, datasets=("dataset", "forcing_dataset"))
+MULTIDATASETS = ConfigRecipe(
+    "multi",
+    ("test_multidatasets.yaml",),
+    plots=True,
+    datasets=("dataset", "dataset_b"),
+    unlocked=("dataloader",),  # thinning in the dataset_config
+)
+MULTIDOMAIN = ConfigRecipe(
+    "multidomain",
+    ("test_multidomain.yaml",),
+    plots=False,
+    datasets=("dataset", "forcing_dataset"),
+)
+LAM = ConfigRecipe("lam", ("test_lam.yaml",), plots=True, datasets=("dataset", "forcing_dataset"))
+ENSEMBLE = ConfigRecipe(
+    "ensemble_crps",
+    ("test_ensemble_crps.yaml",),
+    plots=True,
+    overrides=("model=graphtransformer_ens", "graph=multi_scale"),
+)
+AUTOENCODER = ConfigRecipe("autoencoder", ("test_autoencoder.yaml",), plots=True)
+TEMPORAL_DOWNSCALER = ConfigRecipe("temporal_downscaler_ensemble", ("test_temporal_downscaler.yaml",), plots=False)
+TEMPORAL_DOWNSCALER_ENSEMBLE = ConfigRecipe(
+    "temporal_downscaler_ensemble",
+    ("test_temporal_downscaler_ensemble.yaml",),
+    plots=False,
+)
+IMERG_TARGET = ConfigRecipe(
+    "config",
+    ("test_filtering.yaml",),
+    plots=True,
+    unlocked=("data", "training.training_loss.datasets.data"),  # the imerg target and its loss
+)
+EDM_TRANSPORT = ConfigRecipe("transport", ("test_transport.yaml",), plots=True)
+FLOW_MATCHING = ConfigRecipe("transport_flow_matching", ("test_transport.yaml",), plots=True)
+MULTIDATASETS_TRANSPORT = ConfigRecipe(
+    "multi_transport",
+    ("test_multidatasets.yaml",),
+    plots=False,
+    datasets=("dataset", "dataset_b"),
+    unlocked=("dataloader",),  # thinning in the dataset_config
+)
+# The plot callbacks come from the template.
+SPATIAL_DOWNSCALER = ConfigRecipe(
+    "spatial_downscaler",
+    ("test_spatial_downscaler.yaml",),
+    plots=True,
+    datasets=("dataset", "dataset_lres"),
+)
+
+
+def without_plot_callbacks(cfg: DictConfig) -> DictConfig:
+    """Remove all plot callbacks from ``cfg``, in place, and return it."""
+    cfg.diagnostics.plot.callbacks = []
+    return cfg
+
+
+def compose_test_config(
+    recipe: ConfigRecipe,
+    testing_modifications: DictConfig,
+    get_tmp_path: GetTmpPath,
+    *extra_overlays: dict | DictConfig,
+) -> tuple[DictConfig, list[str]]:
+    """Compose and resolve the test config of ``recipe``.
+
+    Parameters
+    ----------
+    recipe : ConfigRecipe
+        The configs to compose.
+    testing_modifications : DictConfig
+        The modifications shared by all tests, including the test's output directory.
+    get_tmp_path : GetTmpPath
+        Maps a dataset URL to the local path that the dataset is fetched to.
+    *extra_overlays : dict | DictConfig
+        Configs merged after the recipe's overlays, for values only known at test time.
+
+    Returns
+    -------
+    tuple[DictConfig, list[str]]
+        The resolved config and the URLs of the dataset archives, in the order of ``recipe.datasets``.
+    """
+    with initialize_config_module(version_base=None, config_module="anemoi.training.config", job_name="test_config"):
+        template = compose(config_name=recipe.template, overrides=list(recipe.overrides))
+    for path in recipe.unlocked:
+        OmegaConf.set_struct(OmegaConf.select(template, path), False)
+
+    overlays = [OmegaConf.load(CONFIG_DIR / o) if isinstance(o, str) else OmegaConf.create(o) for o in recipe.overlays]
+    cfg = OmegaConf.merge(template, testing_modifications, *overlays)
+
+    urls = []
+    for key in recipe.datasets:
+        tmp_dir_dataset, url_dataset = get_tmp_path(cfg.system.input[key])
+        cfg.system.input[key] = str(tmp_dir_dataset)
+        urls.append(url_dataset)
+
+    cfg = OmegaConf.merge(cfg, *extra_overlays)
+    OmegaConf.resolve(cfg)
+    assert isinstance(cfg, DictConfig)
+
+    if not recipe.plots:
+        without_plot_callbacks(cfg)
+    assert bool(cfg.diagnostics.plot.callbacks) == recipe.plots, f"{recipe.template}: expected plots={recipe.plots}"
+    return cfg, urls
 
 
 @pytest.fixture
@@ -74,79 +237,13 @@ def gnn_config_with_rollout(gnn_config: tuple[DictConfig, str, str]) -> tuple[Di
     return cfg, url_dataset
 
 
-def build_global_config(
-    overrides: list[str],
-    testing_modifications: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str, str]:
-
-    model_architecture = overrides[0].split("=")[1]
-
-    with initialize_config_module(version_base=None, config_module="anemoi.training.config", job_name="test_config"):
-        template = compose(config_name="config", overrides=overrides)
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_global.yaml")
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    imputer_modifications = OmegaConf.load(CONFIG_DIR / "imputer_modifications.yaml")
-
-    OmegaConf.set_struct(template.data, False)
-    cfg = OmegaConf.merge(
-        template,
-        testing_modifications,
-        use_case_modifications,
-        imputer_modifications,
-    )
-    OmegaConf.resolve(cfg)
-
-    return cfg, url_dataset, model_architecture
-
-
-@pytest.fixture(
-    params=[["model=gnn"], ["model=graphtransformer"]],
-    ids=["gnn", "graphtransformer"],
-)
-def global_config(
-    request: pytest.FixtureRequest,
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str, str]:
-    return build_global_test_config(request.param, testing_modifications_with_temp_dir, get_tmp_path)
-
-
-@pytest.fixture
-def global_gnn_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    """``global_config[gnn]``, for tests that cannot use the parametrized fixture."""
-    cfg, url, _ = build_global_test_config(["model=gnn"], testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
-
-
-@pytest.fixture
-def global_graphtransformer_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    """``global_config[graphtransformer]``, for tests that cannot use the parametrized fixture."""
-    cfg, url, _ = build_global_test_config(
-        ["model=graphtransformer"],
-        testing_modifications_with_temp_dir,
-        get_tmp_path,
-    )
-    return cfg, url
-
-
 def build_global_test_config(
-    overrides: list[str],
+    model: str,
     testing_modifications: DictConfig,
     get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str, str]:
+) -> tuple[DictConfig, str]:
     """Build the global test config: multistep input and output, with a time-step loss scaler."""
-    cfg, url, model_architecture = build_global_config(overrides, testing_modifications, get_tmp_path)
+    cfg, (url,) = compose_test_config(GLOBAL.with_overrides(f"model={model}"), testing_modifications, get_tmp_path)
 
     cfg.task.multistep_input = 3
     cfg.task.multistep_output = 2
@@ -164,7 +261,36 @@ def build_global_test_config(
         "node_weights",
         "output_steps",
     ]
-    return cfg, url, model_architecture
+    return cfg, url
+
+
+@pytest.fixture(params=["gnn", "graphtransformer"])
+def global_config(
+    request: pytest.FixtureRequest,
+    testing_modifications_with_temp_dir: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str, str]:
+    """The global test config for each model; also returns the model."""
+    cfg, url = build_global_test_config(request.param, testing_modifications_with_temp_dir, get_tmp_path)
+    return cfg, url, request.param
+
+
+@pytest.fixture
+def global_gnn_config(
+    testing_modifications_with_temp_dir: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str]:
+    """``global_config[gnn]``, for tests that cannot use the parametrized fixture."""
+    return build_global_test_config("gnn", testing_modifications_with_temp_dir, get_tmp_path)
+
+
+@pytest.fixture
+def global_graphtransformer_config(
+    testing_modifications_with_temp_dir: DictConfig,
+    get_tmp_path: GetTmpPath,
+) -> tuple[DictConfig, str]:
+    """``global_config[graphtransformer]``, for tests that cannot use the parametrized fixture."""
+    return build_global_test_config("graphtransformer", testing_modifications_with_temp_dir, get_tmp_path)
 
 
 @pytest.fixture
@@ -172,21 +298,7 @@ def stretched_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, list[str]]:
-    with initialize_config_module(version_base=None, config_module="anemoi.training.config", job_name="test_stretched"):
-        template = compose(config_name="stretched")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_stretched.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    tmp_dir_forcing_dataset, url_forcing_dataset = get_tmp_path(use_case_modifications.system.input.forcing_dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-    use_case_modifications.system.input.forcing_dataset = str(tmp_dir_forcing_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-    return cfg, [url_dataset, url_forcing_dataset]
+    return compose_test_config(STRETCHED, testing_modifications_with_temp_dir, get_tmp_path)
 
 
 @pytest.fixture
@@ -194,30 +306,10 @@ def multidatasets_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, list[str]]:
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_multidatasets",
-    ):
-        template = compose(config_name="multi")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_multidatasets.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    tmp_dir_dataset_b, url_dataset_b = get_tmp_path(use_case_modifications.system.input.dataset_b)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-    use_case_modifications.system.input.dataset_b = str(tmp_dir_dataset_b)
-
-    OmegaConf.set_struct(template.dataloader, False)  # allow thinning in the dataset_config
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-
+    cfg, urls = compose_test_config(MULTIDATASETS, testing_modifications_with_temp_dir, get_tmp_path)
     cfg.task.multistep_input = 3
     cfg.task.multistep_output = 2
-
-    return cfg, [url_dataset, url_dataset_b]
+    return cfg, urls
 
 
 @pytest.fixture
@@ -225,25 +317,7 @@ def multidomain_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, list[str]]:
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_multidomain",
-    ):
-        template = compose(config_name="multidomain")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_multidomain.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    tmp_dir_forcing_dataset, url_forcing_dataset = get_tmp_path(use_case_modifications.system.input.forcing_dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-    use_case_modifications.system.input.forcing_dataset = str(tmp_dir_forcing_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-    return cfg, [url_dataset, url_forcing_dataset]
+    return compose_test_config(MULTIDOMAIN, testing_modifications_with_temp_dir, get_tmp_path)
 
 
 @pytest.fixture
@@ -251,19 +325,7 @@ def lam_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, list[str]]:
-    with initialize_config_module(version_base=None, config_module="anemoi.training.config", job_name="test_lam"):
-        template = compose(config_name="lam")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_lam.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    tmp_dir_forcing_dataset, url_forcing_dataset = get_tmp_path(use_case_modifications.system.input.forcing_dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-    use_case_modifications.system.input.forcing_dataset = str(tmp_dir_forcing_dataset)
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
+    cfg, urls = compose_test_config(LAM, testing_modifications_with_temp_dir, get_tmp_path)
     # The 'auto' neighbour search uses pyg-lib when it is installed and sklearn otherwise, and the two
     # can select different edges on the cutout grid. The edges size trainable parameters, so pin the
     # backend for the graph to match the existing LAM checkpoint wherever the tests run.
@@ -272,7 +334,7 @@ def lam_config(
             for builder in edge.edge_builders:
                 if builder._target_.endswith(("CutOffEdges", "KNNEdges")):
                     builder.backend = "sklearn"
-    return cfg, [url_dataset, url_forcing_dataset]
+    return cfg, urls
 
 
 @pytest.fixture
@@ -286,8 +348,7 @@ def lam_config_with_graph(
 
     url_graph = "anemoi-integration-tests/training/graphs/lam-graph-2026-02-19.pt"
     cfg.system.input.graph = Path(get_test_data(url_graph))
-    cfg.diagnostics.plot.callbacks = []  # remove plotting callbacks as they are tested in the lam training cycle test
-    cfg.diagnostics.callbacks = []  # no extra callbacks
+    without_plot_callbacks(cfg)  # plotting is tested in the lam training cycle test
     return cfg, urls
 
 
@@ -297,30 +358,11 @@ def ensemble_config(
     get_tmp_path: GetTmpPath,
     get_test_data: GetTestData,
 ) -> tuple[DictConfig, str]:
-    overrides = ["model=graphtransformer_ens", "graph=multi_scale"]
-
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_ensemble_crps",
-    ):
-        template = compose(config_name="ensemble_crps", overrides=overrides)
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_ensemble_crps.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-
+    cfg, (url,) = compose_test_config(ENSEMBLE, testing_modifications_with_temp_dir, get_tmp_path)
     cfg = handle_truncation_matrices(cfg, get_test_data)
-    assert isinstance(cfg, DictConfig)
-
     cfg.task.multistep_input = 3
     cfg.task.multistep_output = 2
-    return cfg, url_dataset
+    return cfg, url
 
 
 @pytest.fixture
@@ -328,45 +370,21 @@ def ensemble_graph_multiscale_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
-    overrides = ["model=graphtransformer_ens", "graph=multi_scale"]
-
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_ensemble_graph",
-    ):
-        template = compose(config_name="ensemble_crps", overrides=overrides)
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_ensemble_crps.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
+    recipe = replace(ENSEMBLE, plots=False)
+    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
+    multiscale_config = {
+        "num_scales": 4,
+        "base_num_nearest_neighbours": 16,
+        "base_sigma": 0.01570,
+        "scale_factor": 2,
+    }
     cfg.training.training_loss.datasets.data.weights = [1.0, 1.0, 1.0, 1.0, 1.0]
-    cfg.training.training_loss.datasets.data.multiscale_config = {
-        "num_scales": 4,
-        "base_num_nearest_neighbours": 16,
-        "base_sigma": 0.01570,
-        "scale_factor": 2,
-    }
-
+    cfg.training.training_loss.datasets.data.multiscale_config = multiscale_config
     cfg.training.validation_metrics.datasets.data.multiscale.weights = [1.0, 1.0, 1.0, 1.0, 1.0]
-    cfg.training.validation_metrics.datasets.data.multiscale.multiscale_config = {
-        "num_scales": 4,
-        "base_num_nearest_neighbours": 16,
-        "base_sigma": 0.01570,
-        "scale_factor": 2,
-    }
-
-    cfg.diagnostics.plot.callbacks = []
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-
+    cfg.training.validation_metrics.datasets.data.multiscale.multiscale_config = multiscale_config
     cfg.task.multistep_input = 3
     cfg.task.multistep_output = 2
-    return cfg, url_dataset
+    return cfg, url
 
 
 @pytest.fixture
@@ -374,46 +392,23 @@ def ensemble_truncated_connection_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
-    overrides = ["model=graphtransformer_ens", "graph=multi_scale"]
-
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_ensemble_truncated_connection",
-    ):
-        template = compose(config_name="ensemble_crps", overrides=overrides)
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_ensemble_crps.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
+    recipe = replace(ENSEMBLE, plots=False)
+    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
     cfg.training.training_loss.datasets.data.multiscale_config = None
     cfg.training.training_loss.datasets.data.weights = [1.0]
-
     cfg.training.validation_metrics.datasets.data.multiscale.multiscale_config = None
     cfg.training.validation_metrics.datasets.data.multiscale.weights = [1.0]
-    cfg.diagnostics.plot.callbacks = []
-
-    cfg.model.residual = OmegaConf.create(
-        {
-            "_target_": "anemoi.models.layers.residual.TruncatedConnection",
-            "truncation_config": {
-                "grid": "o32",
-                "num_nearest_neighbours": 3,
-                "sigma": 1.0,
-            },
+    cfg.model.residual = {
+        "_target_": "anemoi.models.layers.residual.TruncatedConnection",
+        "truncation_config": {
+            "grid": "o32",
+            "num_nearest_neighbours": 3,
+            "sigma": 1.0,
         },
-    )
-
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-
+    }
     cfg.task.multistep_input = 3
     cfg.task.multistep_output = 2
-    return cfg, url_dataset
+    return cfg, url
 
 
 @pytest.fixture
@@ -421,25 +416,7 @@ def hierarchical_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, list[str]]:
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_hierarchical",
-    ):
-        template = compose(config_name="hierarchical")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_global.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    cfg.diagnostics.callbacks = []  # no extra callbacks
-
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-    return cfg, [url_dataset]
+    return compose_test_config(HIERARCHICAL, testing_modifications_with_temp_dir, get_tmp_path)
 
 
 @pytest.fixture
@@ -447,73 +424,22 @@ def point_wise_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_point_wise",
-    ):
-        template = compose(config_name="point_wise")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_global.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    cfg.diagnostics.plot.callbacks = []
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-    return cfg, url_dataset
+    cfg, (url,) = compose_test_config(POINT_WISE, testing_modifications_with_temp_dir, get_tmp_path)
+    return cfg, url
 
 
 @pytest.fixture
 def autoencoder_config(
-    testing_modifications_with_temp_dir: OmegaConf,
-    get_tmp_path: GetTmpPath,
-) -> tuple[OmegaConf, list[str]]:
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_autoencoder",
-    ):
-        template = compose(config_name="autoencoder")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_autoencoder.yaml")
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    return cfg, [url_dataset]
-
-
-def _single_dataset_config(
-    overrides: list[str],
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    """Build a test config for one dataset using the given Hydra overrides."""
-    with initialize_config_module(version_base=None, config_module="anemoi.training.config", job_name="test_config"):
-        template = compose(config_name="config", overrides=overrides)
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_global.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-    cfg.diagnostics.plot.callbacks = []  # remove plotting callbacks as they are tested in global training cycle test
-    cfg.diagnostics.callbacks = []  # no extra callbacks
-    return cfg, url_dataset
+) -> tuple[DictConfig, list[str]]:
+    return compose_test_config(AUTOENCODER, testing_modifications_with_temp_dir, get_tmp_path)
 
 
 @pytest.fixture
 def gnn_config(testing_modifications_with_temp_dir: DictConfig, get_tmp_path: GetTmpPath) -> tuple[DictConfig, str]:
-    return _single_dataset_config([], testing_modifications_with_temp_dir, get_tmp_path)
+    cfg, (url,) = compose_test_config(SINGLE_DATASET, testing_modifications_with_temp_dir, get_tmp_path)
+    return cfg, url
 
 
 @pytest.fixture
@@ -521,7 +447,9 @@ def graphtransformer_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
-    return _single_dataset_config(["model=graphtransformer"], testing_modifications_with_temp_dir, get_tmp_path)
+    recipe = SINGLE_DATASET.with_overrides("model=graphtransformer")
+    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
+    return cfg, url
 
 
 @pytest.fixture(scope="session")
@@ -621,29 +549,9 @@ def temporal_downscaler_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
-    """Compose a runnable configuration for the temporal downscaling model with multiple output steps.
-
-    It is based on `temporal_downscaling.yaml` and only patches paths pointing to the
-    sample dataset that the tests download locally.
-    """
-    # No model override here - the template already sets the dedicated
-    # temporal downscaling model + task.
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_temporal_downscaler",
-    ):
-        template = compose(config_name="temporal_downscaler_ensemble.yaml")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_temporal_downscaler.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-    return cfg, url_dataset
+    """The temporal downscaling model with multiple output steps."""
+    cfg, (url,) = compose_test_config(TEMPORAL_DOWNSCALER, testing_modifications_with_temp_dir, get_tmp_path)
+    return cfg, url
 
 
 @pytest.fixture
@@ -651,93 +559,44 @@ def imerg_target_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
-    with initialize_config_module(version_base=None, config_module="anemoi.training.config", job_name="test_filtering"):
-        template = compose(config_name="config")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_filtering.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-    OmegaConf.set_struct(template.data, False)  # allow new keys under data (e.g. target)
-    OmegaConf.set_struct(
-        template.training.training_loss.datasets.data,
-        False,
-    )  # allow new keys under data (e.g. target)
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-    return cfg, url_dataset
-
-
-def build_edm_transport_config(
-    overrides: list[str],
-    testing_modifications: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    """Build the EDM entry config with the given Hydra overrides."""
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_edm_transport",
-    ):
-        template = compose(config_name="transport", overrides=overrides)
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_transport.yaml")
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    return cfg, url_dataset
+    cfg, (url,) = compose_test_config(IMERG_TARGET, testing_modifications_with_temp_dir, get_tmp_path)
+    return cfg, url
 
 
 @pytest.fixture(
-    params=[[], ["model=graphtransformer_transport_tendency"]],
+    params=[(), ("model=graphtransformer_transport_tendency",)],
     ids=["transport_edm_diffusion", "transport_edm_diffusion_tendency"],
 )
 def edm_transport_config(
     request: pytest.FixtureRequest,
-    testing_modifications_with_temp_dir: OmegaConf,
+    testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
-) -> tuple[OmegaConf, str]:
+) -> tuple[DictConfig, str]:
     """The EDM entry config with the state model or, through an override, the tendency model."""
-    return build_edm_transport_config(request.param, testing_modifications_with_temp_dir, get_tmp_path)
+    recipe = EDM_TRANSPORT.with_overrides(*request.param)
+    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
+    return cfg, url
 
 
 @pytest.fixture
 def edm_transport_tendency_config(
-    testing_modifications_with_temp_dir: OmegaConf,
+    testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
-) -> tuple[OmegaConf, str]:
+) -> tuple[DictConfig, str]:
     """The tendency variant of ``edm_transport_config``, for tests that cannot use the parametrized fixture."""
-    return build_edm_transport_config(
-        ["model=graphtransformer_transport_tendency"],
-        testing_modifications_with_temp_dir,
-        get_tmp_path,
-    )
+    recipe = EDM_TRANSPORT.with_overrides("model=graphtransformer_transport_tendency")
+    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
+    return cfg, url
 
 
 @pytest.fixture
 def flow_matching_config(
-    testing_modifications_with_temp_dir: OmegaConf,
+    testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
-) -> tuple[OmegaConf, str]:
+) -> tuple[DictConfig, str]:
     """The flow-matching entry config: one dataset, state model."""
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_flow_matching",
-    ):
-        template = compose(config_name="transport_flow_matching")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_transport.yaml")
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    return cfg, url_dataset
+    cfg, (url,) = compose_test_config(FLOW_MATCHING, testing_modifications_with_temp_dir, get_tmp_path)
+    return cfg, url
 
 
 @pytest.fixture(
@@ -751,36 +610,17 @@ def multidatasets_transport_config(
 ) -> tuple[DictConfig, list[str]]:
     """The two-dataset EDM entry config with the state model or, through an override, the tendency model."""
     is_tendency = request.param
-    overrides = ["model=graphtransformer_multi_transport_tendency"] if is_tendency else []
-
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_multi_transport",
-    ):
-        template = compose(config_name="multi_transport", overrides=overrides)
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_multidatasets.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    tmp_dir_dataset_b, url_dataset_b = get_tmp_path(use_case_modifications.system.input.dataset_b)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-    use_case_modifications.system.input.dataset_b = str(tmp_dir_dataset_b)
-
-    OmegaConf.set_struct(template.dataloader, False)  # allow thinning in the dataset_config
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
+    recipe = MULTIDATASETS_TRANSPORT
+    if is_tendency:
+        recipe = recipe.with_overrides("model=graphtransformer_multi_transport_tendency")
+    cfg, urls = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
     if is_tendency:
         cfg.task.multistep_input = 3
         cfg.task.multistep_output = 2
     else:
         cfg.task.multistep_input = 2
         cfg.task.multistep_output = 1
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-
-    cfg.diagnostics.plot.callbacks = []  # tested in the multidatasets / EDM transport cases
-    return cfg, [url_dataset, url_dataset_b]
+    return cfg, urls
 
 
 # tp is learned as a state (model.state_variables), so it needs no tendency statistics.
@@ -805,34 +645,28 @@ def spatial_downscaler_config(
     files (the O48 to O96 projection matrix) to fetch with ``get_test_data``. Nothing is downloaded
     here, so the config can be validated offline.
     """
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_spatial_downscaler",
-    ):
-        template = compose(config_name="spatial_downscaler")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_spatial_downscaler.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-    tmp_dir_dataset_lres, url_dataset_lres = get_tmp_path(use_case_modifications.system.input.dataset_lres)
-    use_case_modifications.system.input.dataset_lres = str(tmp_dir_dataset_lres)
-    path_truncation = use_case_modifications.system.input.truncation
-    use_case_modifications.system.input.truncation = temporary_directory_for_test_data(path_truncation)
+    path_truncation = OmegaConf.load(CONFIG_DIR / "test_spatial_downscaler.yaml").system.input.truncation
 
     tendency_statistics_path = tmp_path / "tendency_statistics.npz"
     np.savez(
         tendency_statistics_path,
         **{key: np.array(values, dtype=object) for key, values in SPATIAL_DOWNSCALER_TENDENCY_STATISTICS.items()},
     )
-    use_case_modifications.system.input.tendency_statistics_file = str(tendency_statistics_path)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-    return cfg, [url_dataset, url_dataset_lres], [path_truncation]
+    local_inputs = {
+        "system": {
+            "input": {
+                "truncation": temporary_directory_for_test_data(path_truncation),
+                "tendency_statistics_file": str(tendency_statistics_path),
+            },
+        },
+    }
+    cfg, urls = compose_test_config(
+        SPATIAL_DOWNSCALER,
+        testing_modifications_with_temp_dir,
+        get_tmp_path,
+        local_inputs,
+    )
+    return cfg, urls, [path_truncation]
 
 
 @pytest.fixture
@@ -850,27 +684,9 @@ def temporal_downscaler_ensemble_config(
     get_tmp_path: GetTmpPath,
     get_test_data: GetTestData,
 ) -> tuple[DictConfig, str]:
-
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_temporal_downscaler_ensemble",
-    ):
-        template = compose(config_name="temporal_downscaler_ensemble")
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_temporal_downscaler_ensemble.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
-    OmegaConf.resolve(cfg)
-
+    cfg, (url,) = compose_test_config(TEMPORAL_DOWNSCALER_ENSEMBLE, testing_modifications_with_temp_dir, get_tmp_path)
     cfg = handle_truncation_matrices(cfg, get_test_data)
-    assert isinstance(cfg, DictConfig)
-
-    return cfg, url_dataset
+    return cfg, url
 
 
 @pytest.fixture
@@ -878,11 +694,8 @@ def offset_forecaster_config(
     testing_modifications_with_temp_dir: DictConfig,
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
-    cfg, url, _ = build_global_config(
-        ["model=graphtransformer"],
-        testing_modifications_with_temp_dir,
-        get_tmp_path,
-    )
+    recipe = GLOBAL.with_overrides("model=graphtransformer")
+    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
 
     OmegaConf.set_struct(cfg.task, False)
     cfg.task = {
@@ -905,19 +718,8 @@ def offset_forecaster_tendency_transport_config(
     get_tmp_path: GetTmpPath,
 ) -> tuple[DictConfig, str]:
     """Compose a multi-output tendency transport model using irregular input offsets."""
-    with initialize_config_module(
-        version_base=None,
-        config_module="anemoi.training.config",
-        job_name="test_offset_forecaster_tendency_transport",
-    ):
-        template = compose(config_name="transport", overrides=["model=graphtransformer_transport_tendency"])
-
-    use_case_modifications = OmegaConf.load(CONFIG_DIR / "test_transport.yaml")
-    assert isinstance(use_case_modifications, DictConfig)
-
-    tmp_dir_dataset, url_dataset = get_tmp_path(use_case_modifications.system.input.dataset)
-    use_case_modifications.system.input.dataset = str(tmp_dir_dataset)
-    cfg = OmegaConf.merge(template, testing_modifications_with_temp_dir, use_case_modifications)
+    recipe = replace(EDM_TRANSPORT, plots=False).with_overrides("model=graphtransformer_transport_tendency")
+    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
 
     OmegaConf.set_struct(cfg.task, False)
     cfg.task = {
@@ -934,11 +736,7 @@ def offset_forecaster_tendency_transport_config(
     cfg.training.max_epochs = 1
     cfg.dataloader.limit_batches.training = 1
     cfg.dataloader.limit_batches.validation = 1
-    cfg.diagnostics.plot.callbacks = []
-
-    OmegaConf.resolve(cfg)
-    assert isinstance(cfg, DictConfig)
-    return cfg, url_dataset
+    return cfg, url
 
 
 @pytest.fixture(scope="session")
