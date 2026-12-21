@@ -20,22 +20,22 @@ from anemoi.utils.testing import skip_if_offline
 LOGGER = logging.getLogger(__name__)
 
 
-def test_config_validation_global_config(global_config: tuple[DictConfig, str, str]) -> None:
-    cfg, _, _ = global_config
+def test_config_validation_global_config(global_config: tuple[DictConfig, list[str]]) -> None:
+    cfg, _ = global_config
     BaseSchema(**cfg)
 
 
-def test_config_validation_accepts_unknown_projection_kind(global_config: tuple[DictConfig, str, str]) -> None:
+def test_config_validation_accepts_unknown_projection_kind(global_config: tuple[DictConfig, list[str]]) -> None:
     # projection_kind is a free-form string; unknown values are validated lazily at
     # runtime in Projection.from_kind, not at schema load time.
-    cfg, _, _ = global_config
+    cfg, _ = global_config
     cfg.diagnostics.plot.settings.projection_kind = "invalid_projection"
     validated = BaseSchema(**cfg)
     assert validated.diagnostics.plot.settings.projection_kind == "invalid_projection"
 
 
-def test_config_without_validation_accepts_invalid_projection_kind(global_config: tuple[DictConfig, str, str]) -> None:
-    cfg, _, _ = global_config
+def test_config_without_validation_accepts_invalid_projection_kind(global_config: tuple[DictConfig, list[str]]) -> None:
+    cfg, _ = global_config
     cfg.config_validation = False
     cfg.diagnostics.plot.settings.projection_kind = "invalid_projection"
     cfg_obj = OmegaConf.to_object(cfg)
@@ -105,18 +105,20 @@ def test_config_validation_lam(lam_config: DictConfig) -> None:
 
 
 @skip_if_offline
-def test_config_validation_ensemble(ensemble_config: tuple[DictConfig, str]) -> None:
+def test_config_validation_ensemble(ensemble_config: tuple[DictConfig, list[str]]) -> None:
     cfg, _ = ensemble_config
     BaseSchema(**cfg)
 
 
-def test_config_validation_ensemble_graph_multiscale(ensemble_graph_multiscale_config: tuple[DictConfig, str]) -> None:
+def test_config_validation_ensemble_graph_multiscale(
+    ensemble_graph_multiscale_config: tuple[DictConfig, list[str]],
+) -> None:
     cfg, _ = ensemble_graph_multiscale_config
     BaseSchema(**cfg)
 
 
 def test_config_validation_ensemble_truncated_connection(
-    ensemble_truncated_connection_config: tuple[DictConfig, str],
+    ensemble_truncated_connection_config: tuple[DictConfig, list[str]],
 ) -> None:
     cfg, _ = ensemble_truncated_connection_config
     BaseSchema(**cfg)
@@ -127,7 +129,7 @@ def test_config_validation_hierarchical(hierarchical_config: tuple[DictConfig, l
     BaseSchema(**cfg)
 
 
-def test_config_validation_point_wise(point_wise_config: tuple[DictConfig, str]) -> None:
+def test_config_validation_point_wise(point_wise_config: tuple[DictConfig, list[str]]) -> None:
     cfg, _ = point_wise_config
     BaseSchema(**cfg)
 
@@ -137,24 +139,24 @@ def test_config_validation_autoencoder(autoencoder_config: tuple[DictConfig, lis
     BaseSchema(**cfg)
 
 
-def test_config_validation_temporal_downscaler(temporal_downscaler_config: tuple[DictConfig, str]) -> None:
+def test_config_validation_temporal_downscaler(temporal_downscaler_config: tuple[DictConfig, list[str]]) -> None:
     """Schema-level validation for the temporal downscaler config."""
     cfg, _ = temporal_downscaler_config
     BaseSchema(**cfg)
 
 
-def test_config_validation_edm_transport(edm_transport_config: tuple[DictConfig, str]) -> None:
+def test_config_validation_edm_transport(edm_transport_config: tuple[DictConfig, list[str]]) -> None:
     cfg, _ = edm_transport_config
     BaseSchema(**cfg)
 
 
-def test_config_validation_flow_matching(flow_matching_config: tuple[DictConfig, str]) -> None:
+def test_config_validation_flow_matching(flow_matching_config: tuple[DictConfig, list[str]]) -> None:
     cfg, _ = flow_matching_config
     BaseSchema(**cfg)
 
 
 def test_config_validation_rejects_a_training_condition_of_the_other_objective(
-    flow_matching_config: tuple[DictConfig, str],
+    flow_matching_config: tuple[DictConfig, list[str]],
 ) -> None:
     cfg, _ = flow_matching_config
     cfg.training.transport.training_condition = {"distribution": "karras", "sigma_max": 1.0, "sigma_min": 0.1}
@@ -184,19 +186,19 @@ def test_config_validation_spatial_downscaler(
 
 
 def test_config_validation_temporal_downscaler_ensemble(
-    temporal_downscaler_ensemble_config: tuple[DictConfig, str],
+    temporal_downscaler_ensemble_config: tuple[DictConfig, list[str]],
 ) -> None:
     cfg, _ = temporal_downscaler_ensemble_config
     BaseSchema(**cfg)
 
 
-def test_config_validation_offset_forecaster_config(offset_forecaster_config: tuple[DictConfig, str]) -> None:
+def test_config_validation_offset_forecaster_config(offset_forecaster_config: tuple[DictConfig, list[str]]) -> None:
     cfg, _ = offset_forecaster_config
     BaseSchema(**cfg)
 
 
 def test_config_validation_offset_forecaster_tendency_transport(
-    offset_forecaster_tendency_transport_config: tuple[DictConfig, str],
+    offset_forecaster_tendency_transport_config: tuple[DictConfig, list[str]],
 ) -> None:
     cfg, _ = offset_forecaster_tendency_transport_config
     BaseSchema(**cfg)

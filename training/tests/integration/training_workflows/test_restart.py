@@ -63,7 +63,7 @@ def _record_training_batches(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int,
 @pytest.mark.slow
 @pytest.mark.parametrize("interrupt_after_steps", [4, 8], ids=["mid-first-epoch", "mid-second-epoch"])
 def test_resume_mid_epoch_matches_uninterrupted_training(
-    ensemble_config: tuple[DictConfig, str],
+    ensemble_config: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
     monkeypatch: pytest.MonkeyPatch,
     interrupt_after_steps: int,
@@ -74,8 +74,9 @@ def test_resume_mid_epoch_matches_uninterrupted_training(
     the ensemble noise matches too. The weights are not compared, because training on
     GPUs is not bitwise reproducible between runs.
     """
-    cfg, url = ensemble_config
-    get_test_archive(url)
+    cfg, urls = ensemble_config
+    for url in urls:
+        get_test_archive(url)
     # Two epochs of 6 batches each.
     cfg.dataloader.batch_size.training = 1
     cfg.dataloader.limit_batches.training = 6
@@ -154,7 +155,7 @@ EMA = {"_target_": "anemoi.training.diagnostics.callbacks.weight_averaging.EMAWe
 @pytest.mark.slow
 @pytest.mark.parametrize(
     ("config_fixture", "weight_averaging"),
-    [("gnn_config", None), ("graphtransformer_config", EMA)],
+    [("global_gnn_base_config", None), ("global_graphtransformer_base_config", EMA)],
     ids=["gnn", "graphtransformer-ema"],
 )
 def test_resumed_run_is_bitwise_identical(
@@ -170,8 +171,9 @@ def test_resumed_run_is_bitwise_identical(
     does not examine the order in which DDP sums the gradients of different GPUs.
     With weight averaging enabled, the final averaged weights must also match bit for bit.
     """
-    cfg, url = request.getfixturevalue(config_fixture)
-    get_test_archive(url)
+    cfg, urls = request.getfixturevalue(config_fixture)
+    for url in urls:
+        get_test_archive(url)
     with open_dict(cfg):
         cfg.training.weight_averaging = weight_averaging
     cfg.training.strategy._target_ = "anemoi.training.distributed.strategy.DDPGroupStrategy"
@@ -291,12 +293,12 @@ def _predict_from_inference_checkpoint(path: Path) -> None:
 
 def _check_inference_checkpoint(
     cfg: DictConfig,
-    urls: str | list[str],
+    urls: list[str],
     get_test_archive: GetTestArchive,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     """Train, then check the run's inference checkpoint: it loads, carries the contract, and predicts."""
-    for url in urls if isinstance(urls, list) else [urls]:
+    for url in urls:
         get_test_archive(url)
     with open_dict(cfg):
         cfg.diagnostics.plot.callbacks = []
@@ -325,7 +327,7 @@ def _check_inference_checkpoint(
 @pytest.mark.slow
 @pytest.mark.parametrize(
     "config_fixture",
-    ["gnn_config", "ensemble_config", "hierarchical_config", "offset_forecaster_tendency_transport_config"],
+    ["global_gnn_base_config", "ensemble_config", "hierarchical_config", "offset_forecaster_tendency_transport_config"],
 )
 def test_inference_checkpoint_round_trips(
     config_fixture: str,
@@ -348,7 +350,7 @@ def test_inference_checkpoint_round_trips(
 @skip_if_offline
 @pytest.mark.slow
 def test_transport_inference_checkpoint_round_trips(
-    edm_transport_config: tuple[DictConfig, str],
+    edm_transport_config: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
@@ -357,20 +359,20 @@ def test_transport_inference_checkpoint_round_trips(
     A separate test because ``edm_transport_config`` is parametrized, which
     ``request.getfixturevalue`` does not support.
     """
-    cfg, url = edm_transport_config
-    _check_inference_checkpoint(cfg, url, get_test_archive, partial_metadata_schema)
+    cfg, urls = edm_transport_config
+    _check_inference_checkpoint(cfg, urls, get_test_archive, partial_metadata_schema)
 
 
 @skip_if_offline
 @pytest.mark.slow
 def test_flow_matching_inference_checkpoint_round_trips(
-    flow_matching_config: tuple[DictConfig, str],
+    flow_matching_config: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     """As ``test_inference_checkpoint_round_trips``, for the flow-matching transport model."""
-    cfg, url = flow_matching_config
-    _check_inference_checkpoint(cfg, url, get_test_archive, partial_metadata_schema)
+    cfg, urls = flow_matching_config
+    _check_inference_checkpoint(cfg, urls, get_test_archive, partial_metadata_schema)
 
 
 @skip_if_offline
@@ -447,7 +449,7 @@ def test_restart_from_existing_checkpoint(
 @pytest.mark.slow
 @pytest.mark.parametrize("loader", ["WeightsOnlyLoader", "ColdStartLoader", "TransferLearningLoader"])
 def test_loading_strategy_loads_real_checkpoint(
-    global_config_with_checkpoint: tuple[DictConfig, str],
+    global_config_with_checkpoint: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
     loader: str,
 ) -> None:
@@ -458,8 +460,9 @@ def test_loading_strategy_loads_real_checkpoint(
     pipeline and trains, asserting the model is marked initialised and the run completes,
     which the synthetic unit tests cannot show for a real model.
     """
-    cfg, url = global_config_with_checkpoint
-    get_test_archive(url)
+    cfg, urls = global_config_with_checkpoint
+    for url in urls:
+        get_test_archive(url)
     with open_dict(cfg):
         cfg.training.checkpoint.loading = {
             "_target_": f"anemoi.training.checkpoint.loading.strategies.{loader}",
@@ -480,7 +483,7 @@ def test_loading_strategy_loads_real_checkpoint(
 @skip_if_offline
 @pytest.mark.slow
 def test_transfer_learning_into_fewer_variables_cycle(
-    global_config_with_checkpoint: tuple[DictConfig, str],
+    global_config_with_checkpoint: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
 ) -> None:
     """Issue #838 end-to-end: load a checkpoint into a model trained on FEWER variables.
@@ -500,8 +503,9 @@ def test_transfer_learning_into_fewer_variables_cycle(
     """
     from anemoi.datasets import open_dataset
 
-    cfg, url = global_config_with_checkpoint
-    get_test_archive(url)
+    cfg, urls = global_config_with_checkpoint
+    for url in urls:
+        get_test_archive(url)
 
     dataset_variables = list(open_dataset(cfg.system.input.dataset).variables)
     protected = (
@@ -543,11 +547,12 @@ def test_transfer_learning_into_fewer_variables_cycle(
 @skip_if_offline
 @pytest.mark.slow
 def test_evaluator(
-    gnn_config: tuple[DictConfig, str],
+    global_gnn_base_config: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
 ) -> None:
-    cfg, url = gnn_config
-    get_test_archive(url)
+    cfg, urls = global_gnn_base_config
+    for url in urls:
+        get_test_archive(url)
     training_cfg = deepcopy(cfg)
     training_cfg.diagnostics.plot.callbacks = []
     training_cfg.dataloader.limit_batches.validation = 0
@@ -573,12 +578,13 @@ def test_evaluator(
 @skip_if_offline
 @pytest.mark.slow
 def test_restart_training_with_rollout(
-    gnn_config_with_rollout: tuple[DictConfig, str, str],
+    gnn_config_with_rollout: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
-    cfg, url = gnn_config_with_rollout
-    get_test_archive(url)
+    cfg, urls = gnn_config_with_rollout
+    for url in urls:
+        get_test_archive(url)
     weights_only_cfg = deepcopy(cfg)
     trainer = AnemoiTrainer(cfg)
     trainer.train()

@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path
@@ -118,19 +119,18 @@ ONE_BATCH_ONE_EPOCH = {
 
 # The test configs, one per use case. The fixtures below add the steps that are not plain config merges.
 # Plotting is tested once per use case and output layout; the other configs remove the plot callbacks.
-GLOBAL = ConfigRecipe(
-    "config",
-    ("test_global.yaml", CONSTANT_IMPUTER, MULTISTEP, OUTPUT_STEP_SCALER),
+GLOBAL_BASE = ConfigRecipe("config", ("test_global.yaml",), plots=False)
+GLOBAL = replace(
+    GLOBAL_BASE.with_overlays(CONSTANT_IMPUTER, MULTISTEP, OUTPUT_STEP_SCALER),
     plots=True,
-    unlocked=("data", "training.scalers.datasets.data"),
+    unlocked=("data", "training.scalers.datasets.data"),  # the imputer and the output-step scaler
 )
-SINGLE_DATASET = ConfigRecipe("config", ("test_global.yaml",), plots=False)
-HIERARCHICAL = ConfigRecipe("hierarchical", ("test_global.yaml",), plots=False)
-POINT_WISE = ConfigRecipe("point_wise", ("test_global.yaml",), plots=False)
+HIERARCHICAL = replace(GLOBAL_BASE, template="hierarchical")
+POINT_WISE = replace(GLOBAL_BASE, template="point_wise")
 AUTOENCODER = ConfigRecipe("autoencoder", ("test_autoencoder.yaml",), plots=True)
 IMERG_TARGET = ConfigRecipe(
     "config",
-    ("test_filtering.yaml",),
+    ("test_imerg_target.yaml",),
     plots=True,
     unlocked=("data", "training.training_loss.datasets.data"),  # the imerg target and its loss
 )
@@ -169,12 +169,9 @@ MULTIDATASETS_TRANSPORT_TENDENCY = MULTIDATASETS_TRANSPORT.with_overrides(
     "model=graphtransformer_multi_transport_tendency",
 ).with_overlays(MULTISTEP)
 # The offset-forecaster task replaces the task of the template, see with_offset_forecaster_task.
-OFFSET_FORECASTER = ConfigRecipe(
-    "config",
-    ("test_global.yaml", CONSTANT_IMPUTER),
-    plots=False,
-    overrides=("model=graphtransformer",),
-    unlocked=("data",),
+OFFSET_FORECASTER = replace(
+    GLOBAL_BASE.with_overlays(CONSTANT_IMPUTER).with_overrides("model=graphtransformer"),
+    unlocked=("data",),  # the imputer
 )
 OFFSET_FORECASTER_TENDENCY_TRANSPORT = EDM_TRANSPORT_TENDENCY.with_overlays(ONE_BATCH_ONE_EPOCH)
 TEMPORAL_DOWNSCALER = ConfigRecipe("temporal_downscaler", ("test_temporal_downscaler.yaml",), plots=False)
@@ -275,66 +272,54 @@ def pin_neighbour_search_backend(cfg: DictConfig, backend: str) -> DictConfig:
     return cfg
 
 
-@pytest.fixture
-def testing_modifications_with_temp_dir(config_with_tempdir: DictConfig) -> DictConfig:
-    testing_modifications = OmegaConf.load(CONFIG_DIR / "testing_modifications.yaml")
-    testing_modifications_with_tempdir = OmegaConf.merge(testing_modifications, config_with_tempdir)
+ComposeConfig = Callable[..., tuple[DictConfig, list[str]]]
 
-    assert isinstance(testing_modifications_with_tempdir, DictConfig)
-    return testing_modifications_with_tempdir
+
+@pytest.fixture
+def compose_config(config_with_tempdir: DictConfig, get_tmp_path: GetTmpPath) -> ComposeConfig:
+    """Return ``compose_test_config`` with the testing modifications and this test's output directory."""
+    testing_modifications = OmegaConf.merge(
+        OmegaConf.load(CONFIG_DIR / "testing_modifications.yaml"),
+        config_with_tempdir,
+    )
+
+    def _compose(recipe: ConfigRecipe, *extra_overlays: dict | DictConfig) -> tuple[DictConfig, list[str]]:
+        return compose_test_config(recipe, testing_modifications, get_tmp_path, *extra_overlays)
+
+    return _compose
 
 
 # Global forecasters
 
 
+@pytest.fixture
+def global_gnn_base_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    """The global GNN forecaster without plots, imputer or multiple output steps, for most non-cycle tests."""
+    return compose_config(GLOBAL_BASE)
+
+
+@pytest.fixture
+def global_graphtransformer_base_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    """The graph transformer variant of ``global_gnn_base_config``."""
+    return compose_config(GLOBAL_BASE.with_overrides("model=graphtransformer"))
+
+
+@pytest.fixture
+def global_gnn_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    """The global GNN forecaster with plots, an imputer and multiple output steps."""
+    return compose_config(GLOBAL.with_overrides("model=gnn"))
+
+
+@pytest.fixture
+def global_graphtransformer_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    """The graph transformer variant of ``global_gnn_config``."""
+    return compose_config(GLOBAL.with_overrides("model=graphtransformer"))
+
+
 @pytest.fixture(params=["gnn", "graphtransformer"])
-def global_config(
-    request: pytest.FixtureRequest,
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str, str]:
-    """The global test config for each model; also returns the model."""
-    recipe = GLOBAL.with_overrides(f"model={request.param}")
-    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url, request.param
-
-
-@pytest.fixture
-def global_gnn_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    """``global_config[gnn]``, for tests that cannot use the parametrized fixture."""
-    recipe = GLOBAL.with_overrides("model=gnn")
-    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
-
-
-@pytest.fixture
-def global_graphtransformer_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    """``global_config[graphtransformer]``, for tests that cannot use the parametrized fixture."""
-    recipe = GLOBAL.with_overrides("model=graphtransformer")
-    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
-
-
-@pytest.fixture
-def gnn_config(testing_modifications_with_temp_dir: DictConfig, get_tmp_path: GetTmpPath) -> tuple[DictConfig, str]:
-    cfg, (url,) = compose_test_config(SINGLE_DATASET, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
-
-
-@pytest.fixture
-def graphtransformer_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    recipe = SINGLE_DATASET.with_overrides("model=graphtransformer")
-    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
+def global_config(request: pytest.FixtureRequest) -> tuple[DictConfig, list[str]]:
+    """``global_gnn_config`` and ``global_graphtransformer_config``."""
+    return request.getfixturevalue(f"global_{request.param}_config")
 
 
 @pytest.fixture(
@@ -346,88 +331,74 @@ def graphtransformer_config(
     ],
     ids=["pydantic_MLflow", "pydantic_no_MLflow", "no_pydantic_MLflow", "no_pydantic_no_MLflow"],
 )
-def gnn_config_mlflow(request: pytest.FixtureRequest, gnn_config: tuple[DictConfig, str]) -> DictConfig:
-    cfg, _ = gnn_config
+def gnn_config_mlflow(
+    request: pytest.FixtureRequest,
+    global_gnn_base_config: tuple[DictConfig, list[str]],
+) -> DictConfig:
+    """``global_gnn_base_config`` with and without config validation and MLflow logging."""
+    cfg, _ = global_gnn_base_config
     cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(request.param))
     assert isinstance(cfg, DictConfig)
     return cfg
 
 
 @pytest.fixture
-def gnn_config_with_rollout(gnn_config: tuple[DictConfig, str]) -> tuple[DictConfig, str]:
-    cfg, url = gnn_config
+def gnn_config_with_rollout(global_gnn_base_config: tuple[DictConfig, list[str]]) -> tuple[DictConfig, list[str]]:
+    """``global_gnn_base_config`` with a rollout that grows from 1 to 4 steps."""
+    cfg, urls = global_gnn_base_config
     cfg.task.rollout = {"start": 1, "epoch_increment": 1, "maximum": 4}
-    return cfg, url
+    return cfg, urls
 
 
 @pytest.fixture
-def mlflow_dry_run_config(gnn_config: tuple[DictConfig, str], mlflow_server: str) -> tuple[DictConfig, str]:
-    cfg, url = gnn_config
+def mlflow_dry_run_config(
+    global_gnn_base_config: tuple[DictConfig, list[str]],
+    mlflow_server: str,
+) -> tuple[DictConfig, list[str]]:
+    """``global_gnn_base_config`` logging to the MLflow test server."""
+    cfg, urls = global_gnn_base_config
     cfg.diagnostics.log.mlflow.enabled = True
     cfg.diagnostics.log.mlflow.tracking_uri = mlflow_server
     cfg.diagnostics.log.mlflow.offline = False
-    return cfg, url
+    return cfg, urls
 
 
 @pytest.fixture
-def hierarchical_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, list[str]]:
-    return compose_test_config(HIERARCHICAL, testing_modifications_with_temp_dir, get_tmp_path)
+def hierarchical_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    return compose_config(HIERARCHICAL)
 
 
 @pytest.fixture
-def point_wise_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    cfg, (url,) = compose_test_config(POINT_WISE, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
+def point_wise_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    return compose_config(POINT_WISE)
 
 
 @pytest.fixture
-def autoencoder_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, list[str]]:
-    return compose_test_config(AUTOENCODER, testing_modifications_with_temp_dir, get_tmp_path)
+def autoencoder_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    return compose_config(AUTOENCODER)
 
 
 @pytest.fixture
-def imerg_target_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    cfg, (url,) = compose_test_config(IMERG_TARGET, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
+def imerg_target_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    return compose_config(IMERG_TARGET)
 
 
 # Regional and multi-domain forecasters
 
 
 @pytest.fixture
-def stretched_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, list[str]]:
-    return compose_test_config(STRETCHED, testing_modifications_with_temp_dir, get_tmp_path)
+def stretched_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    return compose_config(STRETCHED)
 
 
 @pytest.fixture
-def multidomain_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, list[str]]:
-    return compose_test_config(MULTIDOMAIN, testing_modifications_with_temp_dir, get_tmp_path)
+def multidomain_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    return compose_config(MULTIDOMAIN)
 
 
 @pytest.fixture
-def lam_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, list[str]]:
-    cfg, urls = compose_test_config(LAM, testing_modifications_with_temp_dir, get_tmp_path)
+def lam_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    cfg, urls = compose_config(LAM)
     # The 'auto' neighbour search uses pyg-lib when it is installed and sklearn otherwise, and the two
     # can select different edges on the cutout grid. The edges size trainable parameters, so pin the
     # backend for the graph to match the existing LAM checkpoint wherever the tests run.
@@ -449,162 +420,111 @@ def lam_config_with_graph(
 
 
 @pytest.fixture
-def multidatasets_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, list[str]]:
-    return compose_test_config(MULTIDATASETS, testing_modifications_with_temp_dir, get_tmp_path)
+def multidatasets_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    return compose_config(MULTIDATASETS)
 
 
 # Ensemble forecasters
 
 
 @pytest.fixture
-def ensemble_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-    get_test_data: GetTestData,
-) -> tuple[DictConfig, str]:
-    cfg, (url,) = compose_test_config(ENSEMBLE, testing_modifications_with_temp_dir, get_tmp_path)
+def ensemble_config(compose_config: ComposeConfig, get_test_data: GetTestData) -> tuple[DictConfig, list[str]]:
+    cfg, urls = compose_config(ENSEMBLE)
     cfg = handle_truncation_matrices(cfg, get_test_data)
-    return cfg, url
+    return cfg, urls
 
 
 @pytest.fixture
-def ensemble_graph_multiscale_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
+def ensemble_graph_multiscale_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
     """The ensemble config with a multiscale loss whose scales are computed from the graph."""
-    recipe = ENSEMBLE.without_plots()
-    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
+    cfg, urls = compose_config(ENSEMBLE.without_plots())
     multiscale_config = {"num_scales": 4, "base_num_nearest_neighbours": 16, "base_sigma": 0.01570, "scale_factor": 2}
     with_multiscale_loss(cfg, multiscale_config, weights=[1.0] * 5)
-    return cfg, url
+    return cfg, urls
 
 
 @pytest.fixture
-def ensemble_truncated_connection_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
+def ensemble_truncated_connection_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
     """The ensemble config with a truncated residual connection and a single-scale loss."""
-    recipe = ENSEMBLE.without_plots()
-    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
+    cfg, urls = compose_config(ENSEMBLE.without_plots())
     with_multiscale_loss(cfg, multiscale_config=None, weights=[1.0])
     cfg.model.residual = {
         "_target_": "anemoi.models.layers.residual.TruncatedConnection",
         "truncation_config": {"grid": "o32", "num_nearest_neighbours": 3, "sigma": 1.0},
     }
-    return cfg, url
+    return cfg, urls
 
 
 # Transport (diffusion and flow-matching) models
 
 
 @pytest.fixture(
-    params=[True, False],
+    params=[EDM_TRANSPORT, EDM_TRANSPORT_TENDENCY],
     ids=["transport_edm_diffusion", "transport_edm_diffusion_tendency"],
 )
-def edm_transport_config(
-    request: pytest.FixtureRequest,
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    """The EDM entry config with the state model or, through an override, the tendency model.
+def edm_transport_config(request: pytest.FixtureRequest, compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    """The EDM entry config with the state model or the tendency model.
 
     Only the state model plots: the tendency model has the same plot callbacks.
     """
-    is_state = request.param
-    recipe = EDM_TRANSPORT if is_state else EDM_TRANSPORT_TENDENCY
-    cfg, (url,) = compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
+    return compose_config(request.param)
 
 
 @pytest.fixture
-def edm_transport_tendency_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
+def edm_transport_tendency_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
     """The tendency variant of ``edm_transport_config``, for tests that cannot use the parametrized fixture."""
-    cfg, (url,) = compose_test_config(EDM_TRANSPORT_TENDENCY, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
+    return compose_config(EDM_TRANSPORT_TENDENCY)
 
 
 @pytest.fixture
-def flow_matching_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
+def flow_matching_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
     """The flow-matching entry config: one dataset, state model."""
-    cfg, (url,) = compose_test_config(FLOW_MATCHING, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
+    return compose_config(FLOW_MATCHING)
 
 
 @pytest.fixture(
-    params=[False, True],
+    params=[MULTIDATASETS_TRANSPORT, MULTIDATASETS_TRANSPORT_TENDENCY],
     ids=["multi_transport_edm_diffusion", "multi_transport_edm_diffusion_tendency"],
 )
 def multidatasets_transport_config(
     request: pytest.FixtureRequest,
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
+    compose_config: ComposeConfig,
 ) -> tuple[DictConfig, list[str]]:
-    """The two-dataset EDM entry config with the state model or, through an override, the tendency model."""
-    is_tendency = request.param
-    recipe = MULTIDATASETS_TRANSPORT_TENDENCY if is_tendency else MULTIDATASETS_TRANSPORT
-    return compose_test_config(recipe, testing_modifications_with_temp_dir, get_tmp_path)
+    """The two-dataset EDM entry config with the state model or the tendency model."""
+    return compose_config(request.param)
 
 
 # Offset forecasters
 
 
 @pytest.fixture
-def offset_forecaster_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
-    cfg, (url,) = compose_test_config(OFFSET_FORECASTER, testing_modifications_with_temp_dir, get_tmp_path)
+def offset_forecaster_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
+    cfg, urls = compose_config(OFFSET_FORECASTER)
     with_offset_forecaster_task(cfg, rollout=2)
-    return cfg, url
+    return cfg, urls
 
 
 @pytest.fixture
-def offset_forecaster_tendency_transport_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
+def offset_forecaster_tendency_transport_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
     """A multi-output tendency transport model using irregular input offsets."""
-    cfg, (url,) = compose_test_config(
-        OFFSET_FORECASTER_TENDENCY_TRANSPORT,
-        testing_modifications_with_temp_dir,
-        get_tmp_path,
-    )
+    cfg, urls = compose_config(OFFSET_FORECASTER_TENDENCY_TRANSPORT)
     with_offset_forecaster_task(cfg, rollout=1, validation_rollout=1)
-    return cfg, url
+    return cfg, urls
 
 
 # Downscalers
 
 
 @pytest.fixture
-def temporal_downscaler_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
+def temporal_downscaler_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
     """The deterministic temporal downscaling model with multiple output steps."""
-    cfg, (url,) = compose_test_config(TEMPORAL_DOWNSCALER, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
+    return compose_config(TEMPORAL_DOWNSCALER)
 
 
 @pytest.fixture
-def temporal_downscaler_ensemble_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
-) -> tuple[DictConfig, str]:
+def temporal_downscaler_ensemble_config(compose_config: ComposeConfig) -> tuple[DictConfig, list[str]]:
     """The ensemble temporal downscaling model with multiple output steps."""
-    cfg, (url,) = compose_test_config(TEMPORAL_DOWNSCALER_ENSEMBLE, testing_modifications_with_temp_dir, get_tmp_path)
-    return cfg, url
+    return compose_config(TEMPORAL_DOWNSCALER_ENSEMBLE)
 
 
 # tp is learned as a state (model.state_variables), so it needs no tendency statistics.
@@ -618,8 +538,7 @@ SPATIAL_DOWNSCALER_TENDENCY_STATISTICS = {
 
 @pytest.fixture
 def spatial_downscaler_config(
-    testing_modifications_with_temp_dir: DictConfig,
-    get_tmp_path: GetTmpPath,
+    compose_config: ComposeConfig,
     temporary_directory_for_test_data: TemporaryDirectoryForTestData,
     tmp_path: Path,
 ) -> tuple[DictConfig, list[str], list[str]]:
@@ -644,12 +563,7 @@ def spatial_downscaler_config(
             },
         },
     }
-    cfg, urls = compose_test_config(
-        SPATIAL_DOWNSCALER,
-        testing_modifications_with_temp_dir,
-        get_tmp_path,
-        local_inputs,
-    )
+    cfg, urls = compose_config(SPATIAL_DOWNSCALER, local_inputs)
     return cfg, urls, [path_truncation]
 
 
@@ -717,35 +631,42 @@ def stage_existing_checkpoint(cfg: DictConfig, checkpoint: Path | str, migrator:
     return staged
 
 
-@pytest.fixture
-def global_config_with_checkpoint(
+def resume_from_existing_checkpoint(
+    name: str,
+    request: pytest.FixtureRequest,
     migrator: Migrator,
-    global_config: tuple[DictConfig, str, str],
     get_test_data: GetTestData,
-) -> tuple[DictConfig, str]:
-    """``global_config`` resuming a run from the existing checkpoint of its model."""
-    cfg, url, model = global_config
-    _, checkpoint_name = EXISTING_CHECKPOINTS[model]
+) -> tuple[DictConfig, list[str], Path]:
+    """Return the config of ``EXISTING_CHECKPOINTS[name]``, resuming from that checkpoint.
+
+    Returns the config, the URLs of the datasets to download and the staged, migrated checkpoint.
+    """
+    config_fixture, checkpoint_name = EXISTING_CHECKPOINTS[name]
+    cfg, urls = request.getfixturevalue(config_fixture)
     existing_ckpt = get_test_data(f"{EXISTING_CHECKPOINTS_DIR}/{checkpoint_name}")
-    stage_existing_checkpoint(cfg, existing_ckpt, migrator)
-    return cfg, url
+    staged = stage_existing_checkpoint(cfg, existing_ckpt, migrator)
+    return cfg, urls, staged
 
 
-@pytest.fixture(params=list(EXISTING_CHECKPOINTS), ids=list(EXISTING_CHECKPOINTS))
+@pytest.fixture(params=["gnn", "graphtransformer"])
+def global_config_with_checkpoint(
+    request: pytest.FixtureRequest,
+    migrator: Migrator,
+    get_test_data: GetTestData,
+) -> tuple[DictConfig, list[str]]:
+    """``global_config`` resuming a run from the existing checkpoint of its model."""
+    cfg, urls, _ = resume_from_existing_checkpoint(request.param, request, migrator, get_test_data)
+    return cfg, urls
+
+
+@pytest.fixture(params=list(EXISTING_CHECKPOINTS))
 def config_with_existing_checkpoint(
     request: pytest.FixtureRequest,
     migrator: Migrator,
     get_test_data: GetTestData,
 ) -> tuple[DictConfig, list[str], Path]:
-    """A config resuming a run from an existing checkpoint, one per entry of ``EXISTING_CHECKPOINTS``.
-
-    Returns the config, the URLs of the datasets to download and the staged, migrated checkpoint.
-    """
-    config_fixture, checkpoint_name = EXISTING_CHECKPOINTS[request.param]
-    cfg, urls = request.getfixturevalue(config_fixture)
-    existing_ckpt = get_test_data(f"{EXISTING_CHECKPOINTS_DIR}/{checkpoint_name}")
-    staged = stage_existing_checkpoint(cfg, existing_ckpt, migrator)
-    return cfg, urls if isinstance(urls, list) else [urls], staged
+    """A config resuming a run from an existing checkpoint, one per entry of ``EXISTING_CHECKPOINTS``."""
+    return resume_from_existing_checkpoint(request.param, request, migrator, get_test_data)
 
 
 @pytest.fixture(scope="session")
