@@ -10,13 +10,23 @@ dataloader:
       era5:
         end: 2017-01-08 12:00:00
       cerra:
+        dataset_config:
+          thinning: 25 # keeps the graph and the checkpoint small, as in the LAM test
         end: 2017-01-08 12:00:00
   validation:
     datasets:
       era5:
         start: 2017-01-08 18:00:00
       cerra:
+        dataset_config:
+          thinning: 25
         start: 2017-01-08 18:00:00
+
+graph:
+  nodes:
+    hidden:
+      node_builder:
+        resolution: 3 # coarser than the template's 5, keeps the graph and the checkpoint small
 
 data:
   datasets:
