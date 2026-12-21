@@ -150,7 +150,7 @@ class MultiHeadSelfAttention(nn.Module):
 
         # Check if 'ANEMOI_INFERENCE_TRANSFORMER_ATTENTION_BACKEND' env var has been set
         if ATTENTION_BACKEND and self.attention_implementation != "neighbourhood":
-            if ATTENTION_BACKEND == self.attention_implementation:
+            if ATTENTION_BACKEND == self.attention_implementation and hasattr(self, "attention"):
                 # Attention backend has already been updated, return early
                 return
             LOGGER.info(
