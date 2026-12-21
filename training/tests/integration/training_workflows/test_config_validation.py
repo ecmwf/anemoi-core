@@ -174,7 +174,7 @@ def test_config_validation_temporal_downscaler(temporal_downscaler_config: tuple
 @pytest.mark.parametrize(
     "config_fixture",
     ["edm_transport_state_config", "edm_transport_tendency_config"],
-    ids=["transport_edm_diffusion", "transport_edm_diffusion_tendency"],
+    ids=["state", "tendency"],
 )
 def test_config_validation_edm_transport(config_fixture: str, request: pytest.FixtureRequest) -> None:
     cfg, _ = request.getfixturevalue(config_fixture)
@@ -199,7 +199,7 @@ def test_config_validation_rejects_a_training_condition_of_the_other_objective(
 @pytest.mark.parametrize(
     "config_fixture",
     ["multidatasets_transport_state_config", "multidatasets_transport_tendency_config"],
-    ids=["multi_transport_edm_diffusion", "multi_transport_edm_diffusion_tendency"],
+    ids=["state", "tendency"],
 )
 def test_config_validation_multidatasets_transport(config_fixture: str, request: pytest.FixtureRequest) -> None:
     cfg, _ = request.getfixturevalue(config_fixture)

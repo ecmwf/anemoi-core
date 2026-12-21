@@ -336,6 +336,15 @@ def _check_inference_checkpoint(
         "edm_transport_tendency_config",
         "flow_matching_config",
     ],
+    ids=[
+        "gnn",
+        "ensemble",
+        "hierarchical",
+        "offset_forecaster_tendency_transport",
+        "edm_transport_state",
+        "edm_transport_tendency",
+        "flow_matching",
+    ],
 )
 def test_inference_checkpoint_round_trips(
     config_fixture: str,

@@ -221,7 +221,7 @@ def test_training_cycle_temporal_downscaler(
 @pytest.mark.parametrize(
     "config_fixture",
     ["edm_transport_state_config", "edm_transport_tendency_config"],
-    ids=["transport_edm_diffusion", "transport_edm_diffusion_tendency"],
+    ids=["state", "tendency"],
 )
 def test_training_cycle_edm_transport(
     config_fixture: str,
@@ -323,7 +323,7 @@ def test_training_cycle_imerg_target(
 @pytest.mark.parametrize(
     "config_fixture",
     ["multidatasets_transport_state_config", "multidatasets_transport_tendency_config"],
-    ids=["multi_transport_edm_diffusion", "multi_transport_edm_diffusion_tendency"],
+    ids=["state", "tendency"],
 )
 def test_training_cycle_multidatasets_transport(
     config_fixture: str,
