@@ -221,8 +221,7 @@ that we want to predict and appear as both inputs and outputs.
 ``Target`` variables are used only to compute the loss against predicted
 variables, for example observations such as ``imerg`` that the model's
 ``tp`` is compared with (see `Variable Compatibility Checks`_). They are
-neither inputs nor model outputs, and they cannot also be prognostic or
-diagnostic.
+neither inputs nor model outputs.
 
 .. graphviz::
    :align: center
