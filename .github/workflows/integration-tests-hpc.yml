@@ -27,6 +27,11 @@ on:
     types: [synchronize, labeled]
   merge_group:
 
+env:
+  HPC_CI_REMOTE_WORK_DIR: ${{ vars.HPC_CI_REMOTE_WORK_DIR }}
+  # Shared by build-env, the tests, and cleanup-env; keep in step with run-integration-test-hpc.yml.
+  INTEGRATION_ENV_DIR: ${{ vars.HPC_CI_REMOTE_WORK_DIR }}/anemoi-core-integration/${{ github.run_id }}
+
 jobs:
   # The dispatch inputs end up in the HPC shell templates, so only allow the expected formats.
   validate-inputs:
@@ -70,44 +75,47 @@ jobs:
         password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
     timeout-minutes: 120
     steps:
-      - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
+      - uses: ecmwf/ci-infrastructure/actions/submit-to-hpc@main
         with:
-          template: |
+          site: hpc-batch
+          modules: python3/3.12.9-01
+          args: ${{ env.INTEGRATION_ENV_DIR }}
+          env: |
+            SHA=${{ github.sha }}
+            TORCH_MINOR=${{ github.event.inputs.torch_version }}
+          run: |
             env | grep SLURM # helps with debugging
-            set -eux
-            module load python3/3.12.9-01
-            # Shared working dir on $PERM. The clone + virtualenv are built once
-            # here and reused by each test, then removed by cleanup-env or sweep-stale-envs.
-            WORKDIR="$PERM/TESTING/integration-venvs/${{ github.run_id }}"
+            set -x
+            ENV_DIR=$1
+            # The clone + virtualenv are built once here and reused by each test,
+            # then removed by cleanup-env or, after a failure, by the nightly $SCRATCH cleanup.
             REPO_NAME=anemoi-core
-            rm -rf "$WORKDIR"
-            mkdir -p "$WORKDIR"
-            cd "$WORKDIR"
+            rm -rf "$ENV_DIR"
+            mkdir -p "$ENV_DIR"
+            cd "$ENV_DIR"
             # Public repo: no token. The exact commit CI checked out (on a PR its merge
             # commit, so fork PRs work too); a full clone keeps the tags for the versions.
             git clone https://github.com/ecmwf/${REPO_NAME}.git
-            git -C "$REPO_NAME" fetch origin ${{ github.sha }}
+            git -C "$REPO_NAME" fetch origin "$SHA"
             git -C "$REPO_NAME" checkout --detach FETCH_HEAD
             python3 -m venv venv
             source venv/bin/activate
             python3 -m pip install "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
             cd "$REPO_NAME"
             git show -s --format=oneline
-            TORCH_MINOR="${{ github.event.inputs.torch_version }}"
             pip install --no-cache-dir -e ./training[all,tests,profile] -e ./models[all,tests] -e ./graphs[all,tests] ${TORCH_MINOR:+"torch==${TORCH_MINOR}.*"}
             # PyG 2.8+ uses pyg-lib for accelerated graph construction.
             TORCH_VERSION=$(python -c "import torch; print(torch.__version__)")
             pip install pyg-lib -f https://data.pyg.org/whl/torch-${TORCH_VERSION}.html
             pip freeze
             deactivate
-          sbatch_options: |
-            #SBATCH --job-name=anemoi_core_build_env
+          sbatch: |
             #SBATCH --nodes=1
             #SBATCH --cpus-per-task=32
             #SBATCH --time=00:30:00
             #SBATCH --qos=nf
             #SBATCH --mem=64G
-          troika_user: citester
+          cleanup: true
 
   # One job per expensive test. On workflow_dispatch a single test can be picked
   # via the 'tests' input; on every other event all three run. When build-env is
@@ -124,7 +132,6 @@ jobs:
       pytest_cmd: srun python -m pytest -o tmp_path_retention_policy=all -o faulthandler_timeout=3000 -v training/tests/integration/benchmark/ --slow --multigpu --mlflow --mlflow-server=$MLFLOW_TEST_URL ${{ github.event_name == 'schedule' && '--update-reference' || '' }}
       timeout_minutes: 360
       sbatch_options: |
-        #SBATCH --job-name=anemoi_core_benchmark_pytest
         #SBATCH --nodes=1
         #SBATCH --ntasks-per-node=2
         #SBATCH --cpus-per-task=32
@@ -145,7 +152,6 @@ jobs:
       pytest_cmd: python3 -m pytest -n 0 -v -o faulthandler_timeout=600 training/tests/integration/training_workflows/ --slow --mlflow --mlflow-server=$MLFLOW_TEST_URL; python3 -m pytest -n 0 -v models/tests/integration/ --slow; python3 -m pytest -n 0 -v graphs/tests/integration/
       timeout_minutes: 120
       sbatch_options: |
-        #SBATCH --job-name=anemoi_core_pytest_training_cycle
         #SBATCH --time=01:00:00
         #SBATCH --qos=ng
         #SBATCH --gpus=1
@@ -165,7 +171,6 @@ jobs:
       pytest_cmd: python3 -m pytest -n 0 -v -o faulthandler_timeout=1500 training/tests/integration/accuracy/ --slow --mlflow --mlflow-server=$MLFLOW_TEST_URL --accuracy-reference-id=${{ github.event.inputs.accuracy_reference_id }} ${{ github.event_name == 'schedule' && '--update-reference' || '' }}
       timeout_minutes: 120
       sbatch_options: |
-        #SBATCH --job-name=anemoi_core_pytest_accuracy
         #SBATCH --time=00:30:00
         #SBATCH --qos=ng
         #SBATCH --gpus=1
@@ -193,44 +198,10 @@ jobs:
         !contains(needs.*.result, 'cancelled')
       }}
     steps:
-      - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
+      - uses: ecmwf/ci-infrastructure/actions/remove-hpc-tree@main
         with:
-          template: |
-            env | grep SLURM
-            set -eux
-            WORKDIR="$PERM/TESTING/integration-venvs/${{ github.run_id }}"
-            rm -rf "$WORKDIR"
-          sbatch_options: |
-            #SBATCH --job-name=anemoi_core_cleanup_env
-            #SBATCH --time=00:15:00
-            #SBATCH --qos=nf
-            #SBATCH --mem=8G
-          troika_user: citester
-
-  # Remove envs left behind by failed or cancelled runs.
-  sweep-stale-envs:
-    name: sweep-stale-envs
-    runs-on: hpc
-    container:
-      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner-legacy:latest
-      credentials:
-        username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
-        password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
-    timeout-minutes: 30
-    if: github.event_name == 'schedule'
-    steps:
-      - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
-        with:
-          template: |
-            set -eux
-            mkdir -p "$PERM/TESTING/integration-venvs"
-            find "$PERM/TESTING/integration-venvs" -mindepth 1 -maxdepth 1 -type d -mtime +3 -print -exec rm -rf {} +
-          sbatch_options: |
-            #SBATCH --job-name=anemoi_core_sweep_envs
-            #SBATCH --time=00:15:00
-            #SBATCH --qos=nf
-            #SBATCH --mem=8G
-          troika_user: citester
+          site: hpc-batch
+          remote-dir: ${{ env.INTEGRATION_ENV_DIR }}
 
   notify-team:
     needs: [build-env, test_benchmark, test_training_cycle, test_accuracy]

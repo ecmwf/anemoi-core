@@ -2,7 +2,7 @@ name: run-integration-test-hpc
 
 # Reusable workflow: run a single expensive integration test on HPC, reusing the
 # shared clone + virtualenv that the caller's build-env job created under
-# $PERM/TESTING/integration-venvs/${{ github.run_id }}.
+# $HPC_CI_REMOTE_WORK_DIR/anemoi-core-integration/${{ github.run_id }}.
 on:
   workflow_call:
     inputs:
@@ -16,6 +16,11 @@ on:
         required: true
         type: string
 
+env:
+  HPC_CI_REMOTE_WORK_DIR: ${{ vars.HPC_CI_REMOTE_WORK_DIR }}
+  # Keep in step with integration-tests-hpc.yml.
+  INTEGRATION_ENV_DIR: ${{ vars.HPC_CI_REMOTE_WORK_DIR }}/anemoi-core-integration/${{ github.run_id }}
+
 jobs:
   run:
     runs-on: hpc
@@ -26,43 +31,67 @@ jobs:
         password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     steps:
-      - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
+      - id: secrets-file
+        run: echo "name=secrets-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n').env" >> "$GITHUB_OUTPUT"
+
+      # submit-to-hpc writes its program into the job script on disk, so the secrets travel
+      # separately: over ssh's stdin into a file only citester can read, which the job deletes on start.
+      - uses: ecmwf/ci-infrastructure/actions/execute-on-hpc-login@main
         with:
-          template: |
-            env | grep SLURM # helps with debugging
-            set -eux
-            module load python3/3.12.9-01
-            # Reuse the shared clone + virtualenv built by the build-env job.
-            WORKDIR="$PERM/TESTING/integration-venvs/${{ github.run_id }}"
-            if [ ! -f "$WORKDIR/venv/bin/activate" ] || [ ! -d "$WORKDIR/anemoi-core" ]; then
-              set +x
-              echo "ERROR: test env $WORKDIR not found (envs of failed runs are swept after 3 days)." >&2
+          site: hpc-batch
+          args: ${{ env.INTEGRATION_ENV_DIR }}
+          env: |
+            SECRETS_NAME=${{ steps.secrets-file.outputs.name }}
+            REFRESH_TOKEN=${{ secrets.CI_MLFLOW_TEST_REFRESH_TOKEN }}
+            DATASET_ROOT_PATH=${{ secrets.DATASET_ROOT_PATH }}
+          run: |
+            if [ ! -f "$1/venv/bin/activate" ]; then
+              echo "ERROR: test env $1 not found (envs of failed runs are removed a day later)." >&2
               echo "Use 'Re-run all jobs' to rebuild it." >&2
               exit 1
             fi
-            cd "$WORKDIR/anemoi-core"
-            source "$WORKDIR/venv/bin/activate"
-            # Inject the MLflow URL here (not via job-level env:, which does not
-            # propagate to the sbatch job); secrets and vars are valid inside this template.
-            export MLFLOW_TEST_URL=${{ vars.MLFLOW_TEST_URL }}
-            export DATASET_ROOT_PATH=${{ secrets.DATASET_ROOT_PATH }}
+            umask 077
+            printf 'REFRESH_TOKEN=%q\nexport DATASET_ROOT_PATH=%q\n' "$REFRESH_TOKEN" "$DATASET_ROOT_PATH" > "$1/$SECRETS_NAME"
+
+      - uses: ecmwf/ci-infrastructure/actions/submit-to-hpc@main
+        with:
+          site: hpc-batch
+          modules: python3/3.12.9-01
+          args: ${{ env.INTEGRATION_ENV_DIR }}
+          env: |
+            SECRETS_NAME=${{ steps.secrets-file.outputs.name }}
+            MLFLOW_TEST_URL=${{ vars.MLFLOW_TEST_URL }}
+          run: |
+            env | grep SLURM # helps with debugging
+            ENV_DIR=$1
+            source "$ENV_DIR/$SECRETS_NAME"
+            rm -f "$ENV_DIR/$SECRETS_NAME"
+            cd "$ENV_DIR/anemoi-core"
+            source "$ENV_DIR/venv/bin/activate"
 
             # authentication is disabled in the training config so citester doesn't read/write tokens to disk
             # instead we obtain and set the MLflow access token here, it only lives in the environment for the duration of this job
-            set +x
             MLFLOW_TRACKING_TOKEN=$(
-              set -o pipefail
-              printf '{"refresh_token": "%s"}' '${{ secrets.CI_MLFLOW_TEST_REFRESH_TOKEN }}' \
+              printf '{"refresh_token": "%s"}' "$REFRESH_TOKEN" \
                 | curl -sS --fail -X POST -H "Content-Type: application/json" \
                     --data @- "$MLFLOW_TEST_URL/refreshtoken" 2>/dev/null \
                 | jq -er '.response.access_token' 2>/dev/null
             ) || { echo "ERROR: failed to obtain MLflow access token." >&2; exit 1; }
-
+            unset REFRESH_TOKEN
             echo "Setting MLFLOW_TRACKING_TOKEN"
             export MLFLOW_TRACKING_TOKEN
-            set -x
 
+            set -x
             ${{ inputs.pytest_cmd }}
             deactivate
-          sbatch_options: ${{ inputs.sbatch_options }}
-          troika_user: citester
+          sbatch: ${{ inputs.sbatch_options }}
+          timeout: ${{ inputs.timeout_minutes }}
+
+      # The job deletes the file when it starts; this covers a job that never started.
+      - if: always() && steps.secrets-file.outputs.name != ''
+        uses: ecmwf/ci-infrastructure/actions/execute-on-hpc-login@main
+        with:
+          site: hpc-batch
+          args: ${{ env.INTEGRATION_ENV_DIR }}
+          env: SECRETS_NAME=${{ steps.secrets-file.outputs.name }}
+          run: rm -f "$1/$SECRETS_NAME"
