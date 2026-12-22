@@ -260,7 +260,7 @@ by setting ``config.data.datasets.your_dataset_name.forcing``,
 ``config.data.datasets.your_dataset_name.target``. These are
 named strings, as Anemoi datasets enables us to address variables by
 name. Any variable in the dataset which is not listed as either forcing,
-or diagnostic or target (or dropped, see :ref:`Dataloader <user-guide/training:Dataloader>` below),
+diagnostic or target (or dropped, see :ref:`Dataloader <user-guide/training:Dataloader>` below),
 will be classed as a prognostic variable.
 
 .. code:: yaml
