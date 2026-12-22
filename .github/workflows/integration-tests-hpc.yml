@@ -198,10 +198,12 @@ jobs:
         !contains(needs.*.result, 'cancelled')
       }}
     steps:
-      - uses: ecmwf/ci-infrastructure/actions/remove-hpc-tree@main
+      - uses: ecmwf/ci-infrastructure/actions/execute-on-hpc-login@main
         with:
           site: hpc-batch
-          remote-dir: ${{ env.INTEGRATION_ENV_DIR }}
+          args: ${{ env.INTEGRATION_ENV_DIR }}
+          run: rm -rf "${1:?}"
+          cleanup: true
 
   notify-team:
     needs: [build-env, test_benchmark, test_training_cycle, test_accuracy]
