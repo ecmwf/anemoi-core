@@ -61,10 +61,6 @@ graph:
 task:
   validation_rollout: 2
 
-diagnostics:
-  plot:
-    callbacks: []
-
 training:
   max_epochs: 1
   num_sanity_val_steps: 0
