@@ -205,17 +205,18 @@ jobs:
           run: rm -rf "${1:?}"
           cleanup: true
 
-  # Remove envs left behind by failed or cancelled runs.
+  # Remove envs left behind by failed or cancelled runs; whenever the tests run.
   sweep-stale-envs:
     name: sweep-stale-envs
+    needs: validate-inputs
     runs-on: hpc
     container:
       image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner-legacy:latest
       credentials:
         username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
         password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
-    timeout-minutes: 30
-    if: github.event_name == 'schedule'
+    # Generous: a sweep cut off mid-rm leaves dirs with a fresh mtime that -mtime +3 then skips.
+    timeout-minutes: 120
     steps:
       - uses: ecmwf/ci-infrastructure/actions/execute-on-hpc-login@main
         with:
