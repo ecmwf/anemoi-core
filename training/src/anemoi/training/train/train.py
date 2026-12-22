@@ -24,7 +24,6 @@ from omegaconf import DictConfig, OmegaConf
 from packaging import version
 from pytorch_lightning.loggers.logger import Logger
 
-from anemoi.models.utils.config import get_multiple_datasets_config
 from anemoi.training.checkpoint.runner import checkpoint_pipeline_configured, run_checkpoint_pipeline
 from anemoi.training.data.datamodule import AnemoiDatasetsDataModule
 from anemoi.training.diagnostics.callbacks import CallbacksContext, get_callbacks
@@ -168,11 +167,6 @@ class AnemoiTrainer(ABC):
     def profiler(self) -> None:
         """Abstract method to be used for AnemoiProfiler."""
         return None
-
-    @cached_property
-    def _dataset_names(self) -> list[str]:
-        """Dataset names derived from the dataloader training config."""
-        return list(get_multiple_datasets_config(self.config.dataloader.training).keys())
 
     def _validate_transfer_learning_datasets(
         self,
@@ -565,22 +559,6 @@ class AnemoiTrainer(ABC):
                 dataset_name,
                 num_forcing_features,
             )
-
-        # Log learning rate multiplier when running single-node, multi-GPU and/or multi-node
-        total_number_of_model_instances = (
-            self.config.system.hardware.num_nodes
-            * self.config.system.hardware.num_gpus_per_node
-            / self.config.system.hardware.num_gpus_per_model
-        )
-
-        LOGGER.info(
-            "Total GPU count / model group size: %d - NB: the learning rate will be scaled by this factor!",
-            total_number_of_model_instances,
-        )
-        LOGGER.info(
-            "Effective learning rate: %.3e",
-            int(total_number_of_model_instances) * self.config.training.optimization.lr,
-        )
 
         if self.config.training.max_epochs is not None and self.config.training.max_steps not in (None, -1):
             lr_scheduler_cfg = getattr(self.config.training.optimization, "lr_scheduler", None)

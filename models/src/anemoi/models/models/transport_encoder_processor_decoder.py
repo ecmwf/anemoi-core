@@ -235,9 +235,8 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             inputs.append(flag)
         x_data_latent = torch.cat(inputs, dim=-1)
 
-        # A residual connection, when the dataset configures one, is added to the prognostic outputs.
         x_skip = None
-        if dataset_name in self.residual:
+        if self._residual_with_input(dataset_name):
             x_skip = self.residual[dataset_name](
                 x.values,
                 grid_shard_sizes=grid_shard_sizes,
@@ -297,6 +296,13 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
             timedeltas=_join_blocks(x_flat.timedeltas, history_sizes, noisy_target_flat.timedeltas, target_sizes),
         )
         return nodes, values, flag
+
+    def _residual_with_input(self, dataset_name: str) -> bool:
+        """Whether the residual connection of ``dataset_name`` is computed with its encoder input.
+
+        It is, when the dataset has one: it is added to the dataset's prognostic outputs.
+        """
+        return dataset_name in self.residual
 
     def _assemble_output(self, x_out: torch.Tensor, x_skip, target: "Source", dtype: torch.dtype, dataset_name: str):
         # The transport network predicts the noisy target itself, so the output takes its shape and variables.
@@ -895,6 +901,7 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
 
         self.condition_on_residual = model_config.condition_on_residual
         configured_references = dict(model_config.get("tendency_reference") or {})
+        self._configured_references = configured_references
         other_references = {target: ref for target, ref in configured_references.items() if ref != target}
         configured_states = dict(model_config.get("state_variables") or {})
         if self.condition_on_residual and other_references:
@@ -934,6 +941,24 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
                 reference,
                 states,
             )
+
+    def _uses_residual(self, dataset_name: str) -> bool:
+        """Whether the model uses the residual connection of ``dataset_name``.
+
+        The residual connection of a dataset builds, from the dataset's input, the tendency reference of
+        the predicted datasets that take it from this dataset: by default each predicted dataset itself
+        (``model.tendency_reference``). A reference dataset needs no encoder, since the reference is built
+        from the batch.
+        """
+        return dataset_name in {self._configured_references.get(target, target) for target in self.target_datasets}
+
+    def _residual_with_input(self, dataset_name: str) -> bool:
+        """Whether the residual connection of ``dataset_name`` is computed with its encoder input.
+
+        Only with ``condition_on_residual``, to condition the encoder on it. The tendency reference is built
+        separately, in :meth:`reference_state`.
+        """
+        return self.condition_on_residual and dataset_name in self.residual
 
     def _check_predicted_datasets(self, option: str, configured: Mapping) -> None:
         """Check that the keys of the per-dataset ``option`` are datasets the model predicts."""
@@ -989,15 +1014,11 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
             if reference not in self.residual:
                 raise ValueError(
                     f"Dataset '{target}' takes its tendency reference from '{reference}', which needs a residual "
-                    f"connection: add model.residual.datasets.{reference}."
+                    f"connection: add model.residual.datasets.{reference}, e.g. "
+                    "anemoi.models.layers.residual.SkipConnection to build it from the latest input state."
                 )
             if reference == target:
                 continue
-            if target in self.residual:
-                raise ValueError(
-                    f"Dataset '{target}' takes its tendency reference from '{reference}', built by the residual "
-                    f"connection of '{reference}', so nothing uses model.residual.datasets.{target}; remove it."
-                )
             prognostic = list(self.data_indices[target].prognostic)
             if prognostic:
                 raise ValueError(
@@ -1154,9 +1175,6 @@ class AnemoiTransportTendModelEncProcDec(AnemoiTransportModelEncProcDec):
 
         x_skip = None
         if self.condition_on_residual:
-            if residual is None:
-                msg = f"condition_on_residual needs a residual connection for dataset '{dataset_name}'."
-                raise ValueError(msg)
             x_skip = residual[..., self._internal_input_idx[dataset_name]]
             assert x_skip.ndim == 5, "Residual must be (batch, time, ensemble, grid, vars)."
             x_skip = einops.rearrange(x_skip, "batch time ensemble grid vars -> (batch ensemble) grid (time vars)")

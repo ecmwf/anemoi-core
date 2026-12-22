@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
+from pytorch_lightning.trainer.states import TrainerFn
 
 from anemoi.models.preprocessing import Processors
 from anemoi.training.checkpoint.base import CheckpointContext
@@ -25,6 +26,7 @@ from anemoi.training.checkpoint.builder import reject_unsupported_warm_start
 from anemoi.training.checkpoint.exceptions import CheckpointConfigError
 from anemoi.training.checkpoint.runner import checkpoint_pipeline_configured, run_checkpoint_pipeline
 from anemoi.training.data.loading import SynchronizedLoadingPolicy
+from anemoi.training.diagnostics.callbacks.weight_averaging import EMAWeightAveraging
 from anemoi.training.tasks.forecaster import Forecaster
 from anemoi.training.train.methods.base import BaseTrainingModule
 from anemoi.training.train.train import AnemoiTrainer
@@ -138,6 +140,72 @@ def test_on_load_checkpoint_applies_corrections_regardless_of_weights_initialize
 
     assert corrected == [checkpoint]
     assert module._ckpt_model_name_to_index == {"data": DummyIndex().name_to_index}
+
+
+def _averaged_checkpoint() -> dict:
+    """A checkpoint written with weight averaging: the average and the training weights differ."""
+    return {
+        "state_dict": {"weight": torch.tensor(1.0)},
+        "current_model_state": {"weight": torch.tensor(2.0)},
+        "averaging_state": {"n_averaged": torch.tensor(3)},
+        "hyper_parameters": _resume_hyper_parameters(),
+    }
+
+
+def test_resume_without_weight_averaging_continues_from_training_weights(caplog: pytest.LogCaptureFixture) -> None:
+    module = _make_dummy_module(DummyModel(offset=1.0))
+    fitting = SimpleNamespace(fn=TrainerFn.FITTING)
+
+    checkpoint = _averaged_checkpoint()
+    module._trainer = SimpleNamespace(callbacks=[], datamodule=None, state=fitting)
+    with caplog.at_level(logging.WARNING):
+        BaseTrainingModule.on_load_checkpoint(module, checkpoint)
+    assert "weight averaging" in caplog.text
+    assert checkpoint["state_dict"]["weight"].item() == 2.0
+
+
+@pytest.mark.parametrize(
+    ("callbacks", "trainer_fn"),
+    [([EMAWeightAveraging()], TrainerFn.FITTING), ([], TrainerFn.VALIDATING)],
+    ids=["resume-with-averaging", "evaluation"],
+)
+def test_on_load_checkpoint_keeps_the_average_in_state_dict(
+    callbacks: list,
+    trainer_fn: TrainerFn,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module = _make_dummy_module(DummyModel(offset=1.0))
+    checkpoint = _averaged_checkpoint()
+    module._trainer = SimpleNamespace(callbacks=callbacks, datamodule=None, state=SimpleNamespace(fn=trainer_fn))
+
+    with caplog.at_level(logging.WARNING):
+        BaseTrainingModule.on_load_checkpoint(module, checkpoint)
+
+    assert "weight averaging" not in caplog.text
+    assert checkpoint["state_dict"]["weight"].item() == 1.0
+    assert checkpoint["current_model_state"]["weight"].item() == 2.0
+
+
+def test_on_load_checkpoint_corrects_both_weight_copies(monkeypatch: pytest.MonkeyPatch) -> None:
+    from anemoi.training.checkpoint.loading import base as loading_base
+
+    def adds_layout_version(ckpt: dict, _model: torch.nn.Module) -> dict:
+        ckpt["state_dict"]["layout_version"] = torch.tensor(1)
+        return ckpt
+
+    monkeypatch.setattr(loading_base, "_trainable_edge_perm_fix", adds_layout_version)
+    state_dict = {f"model.{key}": value.clone() for key, value in DummyModel(offset=1.0).state_dict().items()}
+    checkpoint = {
+        "state_dict": state_dict,
+        "current_model_state": dict(state_dict),
+        "hyper_parameters": {"data_indices": {"data": DummyIndex()}},
+    }
+    module = _make_dummy_module(DummyModel(offset=1.0))
+
+    BaseTrainingModule.on_load_checkpoint(module, checkpoint)
+
+    assert "layout_version" in checkpoint["state_dict"]
+    assert "layout_version" in checkpoint["current_model_state"]
 
 
 def test_validate_transfer_learning_add_dataset() -> None:

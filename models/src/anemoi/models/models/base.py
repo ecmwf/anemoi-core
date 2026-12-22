@@ -572,29 +572,68 @@ class BaseGraphModel(nn.Module):
         static_graph: HeteroData,
         sparse_projector_config: DotDict,
     ) -> None:
-        """Instantiate the per-dataset residual connection modules."""
+        """Instantiate the per-dataset residual connection modules.
+
+        Only datasets whose residual connection the model uses get one (see :meth:`_uses_residual`). A
+        dataset set to ``null`` in ``model.residual.datasets``, or left out of it, has none.
+        """
         self.residual = torch.nn.ModuleDict()
-        sparse_projector_num_chunks = sparse_projector_config.get("num_chunks", 1)
         for dataset_name, residual_config in residual_configs.items():
-            assert residual_config is not None, f"Residual config for dataset '{dataset_name}' is None."
-            # Only gridded datasets have a static grid, so a dynamic one is tabular.
-            if not self.is_dataset_static.get(dataset_name, True):
+            if dataset_name not in self.dataset_names:
                 msg = (
                     f"model.residual configures a residual connection for dataset '{dataset_name}', which is "
-                    "tabular. Residual connections need a gridded dataset with an explicit "
-                    f"time axis; remove model.residual.datasets.{dataset_name}."
+                    f"not one of the model's datasets {self.dataset_names}."
                 )
                 raise ValueError(msg)
 
-            self.residual[dataset_name] = instantiate(
-                residual_config,
-                graph=static_graph,
-                data_node_name=dataset_name,
-                statistics=self.statistics[dataset_name],
-                data_indices=self.data_indices[dataset_name],
-                dataset_name=dataset_name,
-                sparse_projector_num_chunks=sparse_projector_num_chunks,
+            if residual_config is None:
+                LOGGER.info("Dataset '%s' has no residual connection.", dataset_name)
+            elif not self._uses_residual(dataset_name):
+                LOGGER.warning(
+                    "model.residual configures a residual connection for dataset '%s', which the model does not "
+                    "use. It is not built; remove model.residual.datasets.%s.",
+                    dataset_name,
+                    dataset_name,
+                )
+            else:
+                self.residual[dataset_name] = self._instantiate_residual(
+                    dataset_name, residual_config, static_graph, sparse_projector_config
+                )
+
+    def _uses_residual(self, dataset_name: str) -> bool:
+        """Whether the model uses the residual connection of ``dataset_name``.
+
+        The residual connection is computed from the dataset's input and added to its output, so the
+        dataset must be both encoded and decoded.
+        """
+        return dataset_name in self.input_datasets and dataset_name in self.target_datasets
+
+    def _instantiate_residual(
+        self,
+        dataset_name: str,
+        residual_config: DotDict,
+        static_graph: HeteroData,
+        sparse_projector_config: DotDict,
+    ) -> nn.Module:
+        """Instantiate the residual connection of one gridded dataset."""
+        # Only gridded datasets have a static grid, so a dynamic one is tabular.
+        if not self.is_dataset_static.get(dataset_name, True):
+            msg = (
+                f"model.residual configures a residual connection for dataset '{dataset_name}', which is "
+                "tabular. Residual connections need a gridded dataset with an explicit "
+                f"time axis; remove model.residual.datasets.{dataset_name}."
             )
+            raise ValueError(msg)
+
+        return instantiate(
+            residual_config,
+            graph=static_graph,
+            data_node_name=dataset_name,
+            statistics=self.statistics[dataset_name],
+            data_indices=self.data_indices[dataset_name],
+            dataset_name=dataset_name,
+            sparse_projector_num_chunks=sparse_projector_config.get("num_chunks", 1),
+        )
 
     @abstractmethod
     def forward(

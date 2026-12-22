@@ -38,7 +38,7 @@ training:
   max_epochs: 1
   num_sanity_val_steps: 0
   optimization:
-    lr: 10e-5
+    learning_rate: 10e-5
     lr_scheduler:
       warmup_t: 1
 
@@ -60,9 +60,12 @@ diagnostics:
     system:
       enabled: false #some error about metric key in extract_gpu_metrics being invalid
   log:
+    # The run is logged to the MLflow server given with --mlflow-server (set in conftest.py).
+    # The benchmark results are compared with a reference run in the same experiment.
     mlflow:
       _target_: anemoi.training.diagnostics.mlflow.logger.AnemoiMLflowLogger
       enabled: true
-      offline: True
-      tracking_uri: ""
+      offline: False
+      authentication: False
+      experiment_name: 'anemoi-core benchmark test'
     interval: 1

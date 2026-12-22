@@ -220,13 +220,6 @@ PlotCallbacks = Annotated[
 ]
 
 
-class PlottingFrequency(BaseModel):
-    batch: PositiveInt = Field(example=750)
-    "Frequency of the plotting in number of batches."
-    epoch: PositiveInt = Field(example=5)
-    "Frequency of the plotting in number of epochs."
-
-
 class PlotSettingsSchema(PydanticBaseModel):
     """Rendering settings shared across all plot callbacks in a run.
 

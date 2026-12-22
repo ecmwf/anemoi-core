@@ -11,6 +11,7 @@
 import datetime
 from pathlib import Path
 
+import numpy as np
 import torch
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
@@ -53,7 +54,7 @@ def map_config_to_primitives(config: OmegaConf) -> dict:
         config = {k: map_config_to_primitives(v) for k, v in config.items()}
     elif isinstance(config, DictConfig | ListConfig):
         config = map_config_to_primitives(OmegaConf.to_container(config, resolve=True))
-    elif isinstance(config, torch.Tensor):
+    elif isinstance(config, torch.Tensor | np.generic):
         config = map_config_to_primitives(config.tolist())
     elif isinstance(config, IndexCollection | BaseTensorIndex | BaseIndex):
         config = map_config_to_primitives(config.todict())

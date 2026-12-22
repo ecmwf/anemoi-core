@@ -127,7 +127,6 @@ class MultiscaleLossWrapper(BaseLossWrapper):
         )
         self.weights = weights
         self.supports_sharding = True
-        self.mloss = None
         self.projector = SparseProjector(autocast=autocast)
         self.sparse_projector_num_chunks = sparse_projector_num_chunks
 

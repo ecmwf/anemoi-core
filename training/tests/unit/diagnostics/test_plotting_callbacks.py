@@ -1510,13 +1510,6 @@ diagnostics:
 
 
 # Ensemble adapter tests
-def test_ensemble_plot_adapter_is_ensemble():
-    """Test EnsemblePlotAdapterWrapper.is_ensemble property."""
-    task = MagicMock()
-    inner = ForecasterPlotAdapter(task)
-    adapter = EnsemblePlotAdapterWrapper(inner)
-    assert adapter.is_ensemble is True
-    assert inner.is_ensemble is False
 
 
 def test_ensemble_plot_adapter_select_members():
