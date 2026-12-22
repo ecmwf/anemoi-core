@@ -1,4 +1,4 @@
-# Modifications for the basic template "temporal_downscaler.yaml"
+# Modifications for the temporal downscaler templates "temporal_downscaler.yaml" and "temporal_downscaler_ensemble.yaml"
 system:
   input:
     dataset: anemoi-integration-tests/training/datasets/aifs-od-fc-oper-0001-mars-o48-2017-2017-6h-1h-v5-testing.zarr

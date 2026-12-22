@@ -109,15 +109,16 @@ class _CheckAveraging(pl.Callback):
 @skip_if_offline
 @pytest.mark.slow
 def test_ema_averages_every_parameter_of_a_real_model(
-    graphtransformer_config: tuple[DictConfig, str],
+    global_graphtransformer_base_config: tuple[DictConfig, list[str]],
     get_test_archive: GetTestArchive,
 ) -> None:
     """Check that EMA updates every parameter and copies every buffer at each training step.
 
     The test also checks that validation swaps the training and averaged weights, then restores both exactly.
     """
-    cfg, url = graphtransformer_config
-    get_test_archive(url)
+    cfg, urls = global_graphtransformer_base_config
+    for url in urls:
+        get_test_archive(url)
     cfg.dataloader.limit_batches.validation = 1
     with open_dict(cfg):
         cfg.training.weight_averaging = {
