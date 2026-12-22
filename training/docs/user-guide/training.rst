@@ -583,8 +583,7 @@ The tendency scalers ``stdev_tendency`` (``StdevTendencyScaler``) and
 by the standard deviation or variance of their tendencies, for example of
 the 6-hourly differences. This helps when slowly and quickly evolving
 variables (for example land or ocean and atmosphere) are trained
-together; the ``general_variable`` weights of the prognostic variables
-should then be close to 1.
+together. When using the tendency scalers, the ``general_variable`` weights should be set to 1.
 
 With several datasets, each dataset has its own loss
 (``training.training_loss.datasets.<dataset_name>``) and the total loss
