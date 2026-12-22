@@ -30,7 +30,7 @@ on:
 env:
   HPC_CI_REMOTE_WORK_DIR: ${{ vars.HPC_CI_REMOTE_WORK_DIR }}
   # Shared by build-env, the tests, and cleanup-env; keep in step with run-integration-test-hpc.yml.
-  INTEGRATION_ENV_DIR: ${{ vars.HPC_CI_REMOTE_WORK_DIR }}/anemoi-core-integration/${{ github.run_id }}
+  INTEGRATION_ENV_DIR: $PERM/TESTING/integration-venvs/${{ github.run_id }}
 
 jobs:
   # The dispatch inputs end up in the HPC shell templates, so only allow the expected formats.
@@ -87,8 +87,8 @@ jobs:
             env | grep SLURM # helps with debugging
             set -x
             ENV_DIR=$1
-            # The clone + virtualenv are built once here and reused by each test,
-            # then removed by cleanup-env or, after a failure, by the nightly $SCRATCH cleanup.
+            # The clone + virtualenv are built once here and reused by each test, then removed
+            # by cleanup-env or sweep-stale-envs. On $PERM (NFS): installing the venv on Lustre takes 5x longer.
             REPO_NAME=anemoi-core
             rm -rf "$ENV_DIR"
             mkdir -p "$ENV_DIR"
@@ -203,6 +203,26 @@ jobs:
           site: hpc-batch
           args: ${{ env.INTEGRATION_ENV_DIR }}
           run: rm -rf "${1:?}"
+          cleanup: true
+
+  # Remove envs left behind by failed or cancelled runs.
+  sweep-stale-envs:
+    name: sweep-stale-envs
+    runs-on: hpc
+    container:
+      image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner-legacy:latest
+      credentials:
+        username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
+        password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
+    timeout-minutes: 30
+    if: github.event_name == 'schedule'
+    steps:
+      - uses: ecmwf/ci-infrastructure/actions/execute-on-hpc-login@main
+        with:
+          site: hpc-batch
+          run: |
+            mkdir -p "$PERM/TESTING/integration-venvs"
+            find "$PERM/TESTING/integration-venvs" -mindepth 1 -maxdepth 1 -type d -mtime +3 -print -exec rm -rf {} +
           cleanup: true
 
   notify-team:

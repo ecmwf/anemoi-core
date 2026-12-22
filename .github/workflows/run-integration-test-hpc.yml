@@ -2,7 +2,7 @@ name: run-integration-test-hpc
 
 # Reusable workflow: run a single expensive integration test on HPC, reusing the
 # shared clone + virtualenv that the caller's build-env job created under
-# $HPC_CI_REMOTE_WORK_DIR/anemoi-core-integration/${{ github.run_id }}.
+# $PERM/TESTING/integration-venvs/${{ github.run_id }}.
 on:
   workflow_call:
     inputs:
@@ -19,7 +19,7 @@ on:
 env:
   HPC_CI_REMOTE_WORK_DIR: ${{ vars.HPC_CI_REMOTE_WORK_DIR }}
   # Keep in step with integration-tests-hpc.yml.
-  INTEGRATION_ENV_DIR: ${{ vars.HPC_CI_REMOTE_WORK_DIR }}/anemoi-core-integration/${{ github.run_id }}
+  INTEGRATION_ENV_DIR: $PERM/TESTING/integration-venvs/${{ github.run_id }}
 
 jobs:
   run:
@@ -46,7 +46,7 @@ jobs:
             DATASET_ROOT_PATH=${{ secrets.DATASET_ROOT_PATH }}
           run: |
             if [ ! -f "$1/venv/bin/activate" ]; then
-              echo "ERROR: test env $1 not found (envs of failed runs are removed a day later)." >&2
+              echo "ERROR: test env $1 not found (envs of failed runs are swept after 3 days)." >&2
               echo "Use 'Re-run all jobs' to rebuild it." >&2
               exit 1
             fi
