@@ -377,7 +377,7 @@ and enables the model to learn effectively.
 
 The normaliser is one of the dataset's *processors*. They run in the
 order they are listed in ``data.datasets.<name>.processors`` before the
-model, and are inverted in reverse order on the model output:
+model, and their inverse is applied in reverse order on the model output:
 
 .. graphviz::
    :align: center
