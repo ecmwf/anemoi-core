@@ -12,7 +12,7 @@ Lightning, which Anemoi Training uses under the hood.
 **************************
 
 To troubleshoot errors when trying to train a model for the first time,
-make a small run that trains on a limited number of batches per epoch on
+set-up a small run that trains on a limited number of batches per epoch on
 a single GPU, so that errors show up quickly. Consider making these
 temporary adjustments to your configuration:
 
