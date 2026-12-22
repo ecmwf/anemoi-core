@@ -94,13 +94,12 @@ jobs:
             mkdir -p "$ENV_DIR"
             cd "$ENV_DIR"
             # Public repo: no token. The exact commit CI checked out (on a PR its merge
-            # commit, so fork PRs work too); a full clone keeps the tags for the versions.
-            git clone https://github.com/ecmwf/${REPO_NAME}.git
+            # commit, so fork PRs work too); a blobless clone keeps the history and tags for the versions.
+            git clone --filter=blob:none https://github.com/ecmwf/${REPO_NAME}.git
             git -C "$REPO_NAME" fetch origin "$SHA"
             git -C "$REPO_NAME" checkout --detach FETCH_HEAD
             python3 -m venv venv
             source venv/bin/activate
-            python3 -m pip install "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
             python3 -m pip install "uv @ https://files.pythonhosted.org/packages/82/2e/71128f4d8235d7d82560f0c9ab305f26880a2122e4402f464dff7aae14f1/uv-0.14.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66"
             # Shared between runs, on the venv's filesystem so that uv hardlinks instead of copying.
             export UV_CACHE_DIR="$PERM/uv-cache/anemoi-core-integration" UV_LINK_MODE=hardlink
