@@ -8,7 +8,7 @@ cover various debugging techniques, including those specific to PyTorch
 Lightning, which Anemoi Training uses under the hood.
 
 **************************
- Making a Small Debug Run
+ Setting-up a Small Debug Run
 **************************
 
 To troubleshoot errors when trying to train a model for the first time,
