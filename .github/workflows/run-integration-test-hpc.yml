@@ -31,27 +31,17 @@ jobs:
         password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     steps:
-      - id: secrets-file
-        run: echo "name=secrets-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n').env" >> "$GITHUB_OUTPUT"
-
-      # submit-to-hpc writes its program into the job script on disk, so the secrets travel
-      # separately: over ssh's stdin into a file only citester can read, which the job deletes on start.
+      # Fails before the job queues for a GPU.
       - uses: ecmwf/ci-infrastructure/actions/execute-on-hpc-login@main
         with:
           site: hpc-batch
           args: ${{ env.INTEGRATION_ENV_DIR }}
-          env: |
-            SECRETS_NAME=${{ steps.secrets-file.outputs.name }}
-            REFRESH_TOKEN=${{ secrets.CI_MLFLOW_TEST_REFRESH_TOKEN }}
-            DATASET_ROOT_PATH=${{ secrets.DATASET_ROOT_PATH }}
           run: |
             if [ ! -f "$1/venv/bin/activate" ]; then
               echo "ERROR: test env $1 not found (envs of failed runs are swept after 3 days)." >&2
               echo "Use 'Re-run all jobs' to rebuild it." >&2
               exit 1
             fi
-            umask 077
-            printf 'REFRESH_TOKEN=%q\nexport DATASET_ROOT_PATH=%q\n' "$REFRESH_TOKEN" "$DATASET_ROOT_PATH" > "$1/$SECRETS_NAME"
 
       - uses: ecmwf/ci-infrastructure/actions/submit-to-hpc@main
         with:
@@ -59,13 +49,13 @@ jobs:
           modules: python3/3.12.9-01
           args: ${{ env.INTEGRATION_ENV_DIR }}
           env: |
-            SECRETS_NAME=${{ steps.secrets-file.outputs.name }}
             MLFLOW_TEST_URL=${{ vars.MLFLOW_TEST_URL }}
+          secrets: |
+            REFRESH_TOKEN=${{ secrets.CI_MLFLOW_TEST_REFRESH_TOKEN }}
+            DATASET_ROOT_PATH=${{ secrets.DATASET_ROOT_PATH }}
           run: |
             env | grep SLURM # helps with debugging
             ENV_DIR=$1
-            source "$ENV_DIR/$SECRETS_NAME"
-            rm -f "$ENV_DIR/$SECRETS_NAME"
             cd "$ENV_DIR/anemoi-core"
             source "$ENV_DIR/venv/bin/activate"
 
@@ -86,12 +76,3 @@ jobs:
             deactivate
           sbatch: ${{ inputs.sbatch_options }}
           timeout: ${{ inputs.timeout_minutes }}
-
-      # The job deletes the file when it starts; this covers a job that never started.
-      - if: always() && steps.secrets-file.outputs.name != ''
-        uses: ecmwf/ci-infrastructure/actions/execute-on-hpc-login@main
-        with:
-          site: hpc-batch
-          args: ${{ env.INTEGRATION_ENV_DIR }}
-          env: SECRETS_NAME=${{ steps.secrets-file.outputs.name }}
-          run: rm -f "$1/$SECRETS_NAME"
