@@ -134,9 +134,13 @@ def _ln_rows(x, C: tl.constexpr, C_pad: tl.constexpr, EPS: tl.constexpr):
     return xc * rstd[:, None], rstd
 
 
-# The kernels below work in log2 space (exp2/log2, with log2(e) folded into the score
-# scale): the saved M = m + log2(l) is a log2 normaliser, so forward and backward must
-# agree on it.
+# Softmax bookkeeping. The forward saves two fp32 numbers per (dst, head), the largest raw
+# score m = max_i <q, ke_i> and 1 / l with l = sum_i exp2((s_i - m) * scale), and the
+# backward rebuilds alpha_i = exp2((s_i - m) * scale) / l from them. Both details matter once
+# logits are large (nearly one-hot attention), where the output still looks right but the
+# gradients do not: a single fp32 m * scale + log2(l) rounds log2(l) away, and scaling the
+# scores before subtracting the maximum rounds away the gaps between them. log2(e) is folded
+# into the scale, so that exp2 can be used.
 
 
 @triton.jit
@@ -145,7 +149,7 @@ def _gt_fwd(
     K_ptr,  # [N_src, H, C] (fp32 LN(k) * gamma_k rows if K_PRENORM)
     V_ptr,  # [N_src, H, C]
     E_ptr,  # [M, H, C]
-    M_ptr,  # [N_dst, H] OUT fp32 log2-sum-exp2 normaliser
+    M_ptr,  # [N_dst, 2, H] OUT fp32 (largest raw score m, 1 / l) of the softmax
     ROW_ptr,  # [M]
     COLPTR_ptr,  # [N_dst+1]
     OUT_ptr,  # [N_dst, H, C]
@@ -188,7 +192,8 @@ def _gt_fwd(
 
     if num_edges == 0:
         zeros = tl.zeros((H_pad,), dtype=tl.float32)  # m initialised as torch.float32
-        tl.store(M_ptr + dst_idx * H + tl.arange(0, H_pad), zeros, mask=H_mask)
+        tl.store(M_ptr + dst_idx * 2 * H + tl.arange(0, H_pad), zeros, mask=H_mask)
+        tl.store(M_ptr + dst_idx * 2 * H + H + tl.arange(0, H_pad), zeros, mask=H_mask)
         zeros = tl.zeros((H_pad * C_pad,), dtype=out_dtype)
         tl.store(OUT_ptr + dst_off, zeros, mask=H_C_mask)
         return
@@ -204,7 +209,7 @@ def _gt_fwd(
         q = q_n * gq
     acc = tl.zeros((H_pad, C_pad), dtype=tl.float32)  # output accumulator, pending normalization by l_i
     l_i = tl.zeros((H_pad,), dtype=tl.float32)  # sum of attention weights
-    m_i = tl.full((H_pad,), value=-float("inf"), dtype=tl.float32)  # running max for stability
+    m_i = tl.full((H_pad,), value=-float("inf"), dtype=tl.float32)  # running max of the raw scores
 
     qk_scale: tl.constexpr = (1.0 / tl.sqrt(float(C))) * 1.44269504089
     edge_ptr = E_ptr + neigh_start * H * C + H_C_off  # pointer to first edge_attr
@@ -247,11 +252,12 @@ def _gt_fwd(
             k_n, _k_rstd = _ln_rows(k, C, C_pad, EPS)
             k = k_n * gk
         k_e = k + e
-        qk = tl.sum(q * k_e, axis=-1) * qk_scale  # Shape: [H]
+        qk = tl.sum(q * k_e, axis=-1)  # raw (unscaled) scores, shape: [H]
 
         m_ij = tl.maximum(m_i, qk)  # new running max
-        alpha_ij = tl.math.exp2(qk - m_ij)  # attention weight for current edge
-        correction = tl.math.exp2(m_i - m_ij)  # correction factor for previous accumulations
+        # subtract first, then scale: differences of nearby raw scores are exact
+        alpha_ij = tl.math.exp2((qk - m_ij) * qk_scale)  # attention weight for current edge
+        correction = tl.math.exp2((m_i - m_ij) * qk_scale)  # correction factor for previous accumulations
 
         # update accumulators with correction
         acc = acc * correction[:, None]
@@ -267,12 +273,13 @@ def _gt_fwd(
         e_idx += 1
 
     # final normalization: divide by sum of attention weights
-    acc = acc / l_i[:, None]
+    inv_l = 1.0 / l_i
+    acc = acc * inv_l[:, None]
     tl.store(OUT_ptr + dst_off, acc.to(out_dtype).reshape(H_pad * C_pad), mask=H_C_mask)
 
-    # store m_i + log2(l_i) for backward
-    m_i += tl.math.log2(l_i)
-    tl.store(M_ptr + dst_idx * H + h_off, m_i, mask=H_mask)
+    # store m_i and 1 / l_i for backward, as two numbers
+    tl.store(M_ptr + dst_idx * 2 * H + h_off, m_i, mask=H_mask)
+    tl.store(M_ptr + dst_idx * 2 * H + H + h_off, inv_l, mask=H_mask)
 
 
 @triton.jit
@@ -281,7 +288,7 @@ def _gt_bwd_dst_pass(
     K_ptr,  # (fp32 LN(k) * gamma_k rows if K_PRENORM)
     V_ptr,
     E_ptr,
-    M_ptr,  # saved m_i + log2 l_i
+    M_ptr,  # [N_dst, 2, H] fp32 (m, 1 / l) saved by the forward
     ROW_ptr,  # [M] (edge -> src)
     COLPTR_ptr,  # [N_dst + 1]
     D_OUT_ptr,  # [N_dst * H * C]
@@ -349,17 +356,18 @@ def _gt_bwd_dst_pass(
         q = q_xhat * gq
     # D = <d_out, out> = sum_i alpha_i dalpha_i / sum_i alpha_i is built in the same loop
     # from the very alphas used for dS, so no fp32 copy of the forward output is saved.
-    # dq = sum_i alpha_i (dalpha_i - D) ke_i needs D before the loop ends, so keep
-    # A = sum alpha (dalpha - d) ke for the running weighted mean d of dalpha, re-centred
-    # every edge (A -= delta * B, B = sum alpha ke): A never carries the magnitude of
-    # dalpha, only its spread, as the direct form would.
+    # dq = sum_i alpha_i (dalpha_i - D) ke_i is the alpha-weighted covariance of dalpha and
+    # ke. It is accumulated with Welford's update around the running weighted means of both,
+    # so it carries only their spread: an offset shared by all values or by all keys does not
+    # cost precision, and a node with a single edge gets exactly zero.
     acc_a = tl.zeros((H_pad, C_pad), dtype=tl.float32)
-    acc_b = tl.zeros((H_pad, C_pad), dtype=tl.float32)
+    ke_mean = tl.zeros((H_pad, C_pad), dtype=tl.float32)
     l_sum = tl.zeros((H_pad,), dtype=tl.float32)
     d_mean = tl.zeros((H_pad,), dtype=tl.float32)
 
-    # m_j is per-destination, so it is loaded once instead of on every edge
-    m_j = tl.load(M_ptr + dst_idx * H + h_off, mask=H_mask, other=0.0).to(tl.float32)
+    # m_j and 1 / l_j are per-destination, so they are loaded once instead of on every edge
+    m_j = tl.load(M_ptr + dst_idx * 2 * H + h_off, mask=H_mask, other=0.0)
+    inv_l = tl.load(M_ptr + dst_idx * 2 * H + H + h_off, mask=H_mask, other=0.0)
     edge_ptr = E_ptr + neigh_start * H * C + H_C_off  # pointer to first edge_attr
     e_idx = neigh_start  # first edge index
 
@@ -381,28 +389,44 @@ def _gt_bwd_dst_pass(
             k = k_n * gk
 
         ke = k + e
-        # score and alpha using saved M
-        s_ij = tl.sum(q * ke, axis=-1) * qk_scale
-        alpha_ij = tl.math.exp2(s_ij - m_j)
+        # raw score, and alpha exactly as the forward had it
+        s_ij = tl.sum(q * ke, axis=-1)
+        alpha_ij = tl.math.exp2((s_ij - m_j) * qk_scale) * inv_l
 
         v = v_raw.to(tl.float32).reshape((H_pad, C_pad))
         ve = v + e
 
         dalpha = tl.sum(d_out * ve, axis=-1)
-        at = alpha_ij * (dalpha - d_mean)
-        acc_a += at[:, None] * ke
-        acc_b += alpha_ij[:, None] * ke
-        l_sum += alpha_ij
-        delta = tl.where(l_sum > 0, at / l_sum, 0.0)
-        acc_a -= delta[:, None] * acc_b
-        d_mean += delta
-
         # Hand (alpha, dalpha) over to the src pass in CSR slots (the second loop below
         # turns dalpha into dS): the scattered store is fire-and-forget here, whereas a
-        # scattered load would sit on the critical path of the latency-bound src pass.
+        # scattered load would sit on the critical path of the latency-bound src pass. Storing
+        # before the per-channel updates keeps fewer registers live through them.
         pos = tl.load(CSRPOS_ptr + e_idx)
         tl.store(ALPHA_ptr + pos * AS + h_off, alpha_ij, mask=H_mask)
         tl.store(DS_ptr + pos * AS + h_off, dalpha, mask=H_mask)
+
+        # Welford update; weight = alpha / l_sum and rest = 1 - weight, formed from the weights
+        # themselves because rest is tiny where attention is nearly one-hot. Sums below the
+        # smallest normal fp32 are ignored, as their inverse can overflow. Both branches give
+        # the same values; the operation order is the fastest one measured for each.
+        dalpha_c = dalpha - d_mean
+        at = alpha_ij * dalpha_c
+        l_prev = l_sum
+        l_sum += alpha_ij
+        if QK_NORM:
+            usable = l_sum > 1.2e-38
+            weight = tl.where(usable, alpha_ij / l_sum, 0.0)
+            rest = tl.where(usable, l_prev / l_sum, 0.0)
+            ke_c = ke - ke_mean
+            acc_a += (at * rest)[:, None] * ke_c
+            ke_mean += weight[:, None] * ke_c
+            d_mean += dalpha_c * weight
+        else:
+            inv_l_sum = tl.where(l_sum > 1.2e-38, 1.0 / l_sum, 0.0)
+            ke_c = ke - ke_mean
+            acc_a += (at * (l_prev * inv_l_sum))[:, None] * ke_c
+            ke_mean += (alpha_ij * inv_l_sum)[:, None] * ke_c
+            d_mean += at * inv_l_sum
 
         edge_ptr += H * C
         e_idx += 1
@@ -661,7 +685,7 @@ def _attn_forward(
     N_dst, H, C = q.shape
     M_edges = row.shape[0]
     out = torch.empty_like(q)
-    m = torch.empty((N_dst, H), device=q.device, dtype=torch.float32)
+    m = torch.empty((N_dst, 2, H), device=q.device, dtype=torch.float32)
     kn, kstat = _k_prenorm(k, gk, eps, M_edges)
     # The heuristics below follow the mean degrees (shape-derived, no host sync).
     # Evict-first on the once-read e rows keeps them from pushing the gathered k/v out
@@ -871,7 +895,7 @@ def graph_transformer_attention(
     out : Tensor
         Attention output in ``q.dtype``.
     m : Tensor
-        Float32 log2-sum-exp2 normaliser, kept for the backward pass.
+        Float32 [N_dst, 2, H] softmax state (largest raw score, 1 / sum), kept for the backward pass.
     """
     return _attn_forward(q, k, v, e, row, colptr)
 
@@ -890,7 +914,7 @@ def _graph_transformer_attention_fake(
 ) -> tuple[Tensor, Tensor]:
     N_dst, H, C = q.shape
     out = torch.empty((N_dst, H, C), device=q.device, dtype=q.dtype)
-    m = torch.empty((N_dst, H), device=q.device, dtype=torch.float32)
+    m = torch.empty((N_dst, 2, H), device=q.device, dtype=torch.float32)
     return out, m
 
 
@@ -1004,7 +1028,7 @@ def graph_transformer_attention_qk_norm(
     out : Tensor
         Attention output in ``q.dtype``.
     m : Tensor
-        Float32 log2-sum-exp2 normaliser, kept for the backward pass.
+        Float32 [N_dst, 2, H] softmax state (largest raw score, 1 / sum), kept for the backward pass.
     """
     gq, gk = (g.float().contiguous() for g in (gamma_q, gamma_k))
     return _attn_forward(q, k, v, e, row, colptr, gq, gk, eps)
@@ -1027,7 +1051,7 @@ def _graph_transformer_attention_qk_norm_fake(
 ) -> tuple[Tensor, Tensor]:
     N_dst, H, C = q.shape
     out = torch.empty((N_dst, H, C), device=q.device, dtype=q.dtype)
-    m = torch.empty((N_dst, H), device=q.device, dtype=torch.float32)
+    m = torch.empty((N_dst, 2, H), device=q.device, dtype=torch.float32)
     return out, m
 
 
