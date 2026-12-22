@@ -32,8 +32,7 @@ def test_training_cycle_global(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = request.getfixturevalue(config_fixture)
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -46,8 +45,7 @@ def test_training_cycle_without_config_validation(
     get_test_archive: GetTestArchive,
 ) -> None:
     cfg, urls = global_gnn_base_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
 
     cfg.config_validation = False
     cfg.system.input.graph = "dummpy.pt"  # Mandatory input when running without config validation
@@ -62,8 +60,7 @@ def test_training_cycle_stretched(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = stretched_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -77,8 +74,7 @@ def test_training_cycle_multidatasets(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = multidatasets_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -92,8 +88,7 @@ def test_training_cycle_multidomain(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = multidomain_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
 
     trainer = AnemoiTrainer(cfg)
     trainer.train()
@@ -121,8 +116,7 @@ def test_training_cycle_lam(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = lam_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -135,8 +129,7 @@ def test_training_cycle_lam_with_existing_graph(
     get_test_archive: GetTestArchive,
 ) -> None:
     cfg, urls = lam_config_with_graph
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     AnemoiTrainer(cfg).train()
 
 
@@ -148,8 +141,7 @@ def test_training_cycle_ensemble(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = ensemble_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -162,8 +154,7 @@ def test_training_cycle_hierarchical(
     get_test_archive: GetTestArchive,
 ) -> None:
     cfg, urls = hierarchical_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     AnemoiTrainer(cfg).train()
 
 
@@ -176,8 +167,7 @@ def test_training_cycle_point_wise(
 ) -> None:
     """Training cycle of the point-wise model, which encodes, processes and decodes each grid point independently."""
     cfg, urls = point_wise_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
 
@@ -193,8 +183,7 @@ def test_training_cycle_autoencoder(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = autoencoder_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -209,8 +198,7 @@ def test_training_cycle_temporal_downscaler(
 ) -> None:
     """Full training-cycle smoke-test for the temporal downscaler task."""
     cfg, urls = temporal_downscaler_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -226,12 +214,11 @@ def test_training_cycle_temporal_downscaler(
 def test_training_cycle_edm_transport(
     config_fixture: str,
     request: pytest.FixtureRequest,
-    get_test_archive: callable,
+    get_test_archive: GetTestArchive,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = request.getfixturevalue(config_fixture)
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -241,12 +228,11 @@ def test_training_cycle_edm_transport(
 @pytest.mark.slow
 def test_training_cycle_flow_matching(
     flow_matching_config: tuple[DictConfig, list[str]],
-    get_test_archive: callable,
+    get_test_archive: GetTestArchive,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = flow_matching_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -256,7 +242,7 @@ def test_training_cycle_flow_matching(
 @pytest.mark.slow
 def test_training_cycle_flow_matching_with_residual(
     flow_matching_config: tuple[DictConfig, list[str]],
-    get_test_archive: callable,
+    get_test_archive: GetTestArchive,
 ) -> None:
     """The state transport model adds a configured residual connection to its prognostic outputs."""
     cfg, urls = flow_matching_config
@@ -264,8 +250,7 @@ def test_training_cycle_flow_matching_with_residual(
         cfg.model.residual = {
             "datasets": {"data": {"_target_": "anemoi.models.layers.residual.SkipConnection", "step": -1}},
         }
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     AnemoiTrainer(cfg).train()
 
 
@@ -298,8 +283,7 @@ def test_training_cycle_mlflow_dry_run(
         }
 
     # Get training data
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
 
     # Run training
     AnemoiTrainer(cfg).train()
@@ -312,8 +296,7 @@ def test_training_cycle_imerg_target(
     get_test_archive: GetTestArchive,
 ) -> None:
     cfg, urls = imerg_target_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     AnemoiTrainer(cfg).train()
 
 
@@ -327,12 +310,11 @@ def test_training_cycle_imerg_target(
 def test_training_cycle_multidatasets_transport(
     config_fixture: str,
     request: pytest.FixtureRequest,
-    get_test_archive: callable,
+    get_test_archive: GetTestArchive,
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = request.getfixturevalue(config_fixture)
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -348,8 +330,7 @@ def test_training_cycle_spatial_downscaler(
 ) -> None:
     """Training cycle of the spatial downscaler (O48 to O96, two snapshots)."""
     cfg, urls, test_data_paths = spatial_downscaler_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     for path in test_data_paths:
         get_test_data(path)
     trainer = AnemoiTrainer(cfg)
@@ -365,8 +346,7 @@ def test_training_cycle_temporal_downscaler_ensemble(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = temporal_downscaler_ensemble_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -380,8 +360,7 @@ def test_training_cycle_offset_forecaster(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = offset_forecaster_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
     assert_keys_exist(trainer.metadata, partial_metadata_schema)
@@ -396,8 +375,7 @@ def test_training_cycle_offset_forecaster_tendency_transport(
 ) -> None:
     """Train the tendency transport path with irregular inputs and two forecast lead times."""
     cfg, urls = offset_forecaster_tendency_transport_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
 
     trainer = AnemoiTrainer(cfg)
     trainer.train()
