@@ -20,7 +20,7 @@ from anemoi.utils.schemas import BaseModel
 
 
 class NormalizerSchema(BaseModel):
-    default: Union[str, None] = Field(literals=list(NORMALIZATION_STATISTICS))
+    default: Union[str, None] = Field(examples=list(NORMALIZATION_STATISTICS))
     """Normalizer default method to apply"""
     remap: Union[dict[str, str], None] = Field(default_factory=dict)
     """Dictionary for remapping variables"""
@@ -37,7 +37,7 @@ class NormalizerSchema(BaseModel):
 
 
 class ImputerSchema(BaseModel):
-    default: str = Field(literals=["none", "mean", "stdev"])
+    default: str = Field(examples=["none", "mean", "stdev"])
     "Imputer default method to apply."
     maximum: Union[list[str], None] = Field(default_factory=list)
     minimum: Union[list[str], None] = Field(default_factory=list)
@@ -99,7 +99,7 @@ class ConstantImputerSchema(RootModel[dict[Any, Any]]):
 
 
 class PostprocessorSchema(BaseModel):
-    default: str = Field(literals=["none", "relu", "hardtanh", "hardtanh_0_1"])
+    default: str = Field(examples=["none", "relu", "hardtanh", "hardtanh_0_1"])
     "Postprocessor default method to apply."
     relu: Union[list[str], None] = Field(default_factory=list)
     "Variables to postprocess with relu."
@@ -211,7 +211,7 @@ class ConditionalZeroPostprocessorSchema(RootModel[dict[Any, Any]]):
 
 
 class ConditionalNaNPostprocessorSchema(BaseModel):
-    default: str = Field(literals=["none", "nan"], default="none")
+    default: str = Field(examples=["none", "nan"], default="none")
     "Postprocessor default method to apply."
     remap: str
     "Name of conditional variable."

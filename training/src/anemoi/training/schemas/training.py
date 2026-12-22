@@ -63,7 +63,7 @@ class GradientClip(BaseModel):
     val: float = 32.0
     "Gradient clipping value."
     algorithm: Annotated[str, AfterValidator(partial(allowed_values, values=["value", "norm"]))] = Field(
-        example="value",
+        examples=["value"],
     )
     "The gradient clipping algorithm to use"
 
@@ -85,15 +85,15 @@ class WeightAveragingSchema(GenericSchema):
 class OptimizationSchema(BaseModel):
     """Optimizer and LR scheduler configuration."""
 
-    learning_rate: NonNegativeFloat | None = Field(default=None, example=1.0e-3)
+    learning_rate: NonNegativeFloat | None = Field(default=None, examples=[1.0e-3])
     "Peak learning rate for the whole run. Set this or learning_rate_per_replica."
-    learning_rate_per_replica: NonNegativeFloat | None = Field(default=None, example=6.25e-5)
+    learning_rate_per_replica: NonNegativeFloat | None = Field(default=None, examples=[6.25e-5])
     """Peak learning rate per model replica, multiplied by the number of model replicas.
     Set this or learning_rate."""
-    learning_rate_minimum: NonNegativeFloat | None = Field(default=None, example=3.0e-7)
+    learning_rate_minimum: NonNegativeFloat | None = Field(default=None, examples=[3.0e-7])
     """Minimum learning rate for the whole run, passed to the scheduler as lr_min.
     Set this, learning_rate_per_replica_minimum or neither."""
-    learning_rate_per_replica_minimum: NonNegativeFloat | None = Field(default=None, example=3.0e-7)
+    learning_rate_per_replica_minimum: NonNegativeFloat | None = Field(default=None, examples=[3.0e-7])
     """Minimum learning rate per model replica, multiplied by the number of model replicas and
     passed to the scheduler as lr_min. Set this, learning_rate_minimum or neither."""
     optimizer: OptimizerSchema
@@ -112,9 +112,9 @@ class GeneralVariableLossScalerSchema(BaseModel):
 
 class VariableMaskingScalerSchema(BaseModel):
     target_: Literal["anemoi.training.losses.scalers.VariableMaskingLossScaler"] = Field(..., alias="_target_")
-    variables: list[str] = Field(defaultexample=["tp"])
+    variables: list[str] = Field(examples=[["tp"]])
     "Variables to compute the loss over."
-    invert: bool = Field(examples=False)
+    invert: bool = Field(examples=[False])
     "Flag to invert the variable mask."
 
 
@@ -125,10 +125,10 @@ class TendencyScalerTargets(StrEnum):
 
 class TendencyScalerSchema(BaseModel):
     target_: TendencyScalerTargets = Field(
-        example="anemoi.training.losses.scalers.StdevTendencyScaler",
+        examples=["anemoi.training.losses.scalers.StdevTendencyScaler"],
         alias="_target_",
     )
-    timestep: str | None = Field(default=None, example="6h")
+    timestep: str | None = Field(default=None, examples=["6h"])
     "Timestep key used to select tendency statistics for scalers."
 
 
@@ -141,30 +141,30 @@ class VariableLevelScalerTargets(StrEnum):
 
 class VariableLevelScalerSchema(BaseModel):
     target_: VariableLevelScalerTargets = Field(
-        example="anemoi.training.losses.scalers.ReluVariableLevelScaler",
+        examples=["anemoi.training.losses.scalers.ReluVariableLevelScaler"],
         alias="_target_",
     )
-    group: str = Field(example="pl")
+    group: str = Field(examples=["pl"])
     "Group of variables to scale."
-    slope: float = Field(example=1.0)
+    slope: float = Field(examples=[1.0])
     "Slope of scaling function."
-    y_intercept: float = Field(example=0.001)
+    y_intercept: float = Field(examples=[0.001])
     "Y-axis shift of scaling function."
 
 
 class GraphNodeAttributeScalerSchema(BaseModel):
     target_: Literal["anemoi.training.losses.scalers.GraphNodeAttributeScaler"] = Field(..., alias="_target_")
-    nodes_attribute_name: str = Field(example="area_weight")
+    nodes_attribute_name: str = Field(examples=["area_weight"])
     "Name of the node attribute to return."
-    norm: Literal["unit-max", "unit-sum"] | None = Field(example="unit-sum")
+    norm: Literal["unit-max", "unit-sum"] | None = Field(examples=["unit-sum"])
     "Normalisation method applied to the node attribute."
 
 
 class TimeStepScalerSchema(BaseModel):
     target_: Literal["anemoi.training.losses.scalers.TimeStepScaler"] = Field(..., alias="_target_")
-    norm: Literal["unit-max", "unit-sum"] | None = Field(default="unit-sum", example="unit-sum")
+    norm: Literal["unit-max", "unit-sum"] | None = Field(default="unit-sum", examples=["unit-sum"])
     "Normalisation method applied to the weights."
-    weights: list[float] = Field(example=[1.0, 1.0])
+    weights: list[float] = Field(examples=[[1.0, 1.0]])
     "Weights for each time step."
 
 
@@ -174,17 +174,17 @@ class UniformTimeStepScalerSchema(BaseModel):
 
 class LeadTimeDecayScalerSchema(BaseModel):
     target_: Literal["anemoi.training.losses.scalers.LeadTimeDecayScaler"] = Field(..., alias="_target_")
-    output_lead_times: list[int] = Field(example=[0, 6, 12, 18, 24])
+    output_lead_times: list[int] = Field(examples=[[0, 6, 12, 18, 24]])
     "Lead times corresponding to each output step."
-    decay_factor: float = Field(example=0.1)
+    decay_factor: float = Field(examples=[0.1])
     "Decay factor for the lead time weights."
-    max_lead_time: int = Field(example=24)
+    max_lead_time: int = Field(examples=[24])
     "Maximum lead time for decay calculation."
-    decay_type: Literal["linear", "exponential"] | None = Field(default="linear", example="linear")
+    decay_type: Literal["linear", "exponential"] | None = Field(default="linear", examples=["linear"])
     "Type of decay to apply."
-    inverse: bool | None = Field(default=False, example=False)
+    inverse: bool | None = Field(default=False, examples=[False])
     "If true, weights increase with lead time."
-    norm: Literal["unit-max", "unit-sum"] | None = Field(default="unit-sum", example="unit-sum")
+    norm: Literal["unit-max", "unit-sum"] | None = Field(default="unit-sum", examples=["unit-sum"])
     "Normalisation method applied to the weights."
 
 
@@ -193,27 +193,27 @@ class ReweightedGraphNodeAttributeScalerSchema(BaseModel):
         ...,
         alias="_target_",
     )
-    nodes_attribute_name: str = Field(example="area_weight")
+    nodes_attribute_name: str = Field(examples=["area_weight"])
     "Name of the node attribute to return."
-    scaling_mask_attribute_name: str = Field(example="cutout_mask")
+    scaling_mask_attribute_name: str = Field(examples=["cutout_mask"])
     "Name of the node attribute to use as a mask to reweight the reference values."
-    weight_frac_of_total: float = Field(example=0.5)
+    weight_frac_of_total: float = Field(examples=[0.5])
     "Fraction of total weight to assign to nodes within the scaling mask. The remaining weight is distributed among "
     "nodes outside the mask."
-    norm: Literal["unit-max", "unit-sum"] | None = Field(example="unit-sum")
+    norm: Literal["unit-max", "unit-sum"] | None = Field(examples=["unit-sum"])
     "Normalisation method applied to the node attribute."
 
 
 class SpectralDimensionScalerSchema(BaseModel):
     target_: Literal["anemoi.training.losses.scalers.SpectralDimensionScaler"] = Field(..., alias="_target_")
-    n_spectral_modes: PositiveInt = Field(example=192)
+    n_spectral_modes: PositiveInt = Field(examples=[192])
     "Number of modes to average over. For SHT-based losses this is ``truncation + 1`` for PowerSpectrumLoss and "
     "SpectralAMSELoss, and ``(truncation + 1)**2`` for SpectralCRPSLoss, LogSpectralDistance and "
     "FourierCorrelationLoss."
-    spectral_dims: PositiveInt | None = Field(default=None, example=192)
+    spectral_dims: PositiveInt | None = Field(default=None, examples=[192])
     "Length of the spectral dimension as seen by the loss. Defaults to ``n_spectral_modes``. "
     "Set explicitly for losses that keep the full (L, M) dimension flattened."
-    norm: Literal["unit-sum", "unit-mean", "l1"] | None = Field(default=None, example=None)
+    norm: Literal["unit-sum", "unit-mean", "l1"] | None = Field(default=None, examples=[None])
     "Normalisation method applied to the scaler values."
 
 
@@ -273,7 +273,7 @@ class CheckVariablesCompatibilitySchema(BaseModel):
 class BaseLossSchema(BaseModel):
     target_: ImplementedLossesUsingBaseLossSchema = Field(..., alias="_target_")
     "Loss function object from anemoi.training.losses."
-    scalers: list[str] = Field(example=["variable"])  # TODO(Mario): Validate scalers are defined
+    scalers: list[str] = Field(examples=[["variable"]])  # TODO(Mario): Validate scalers are defined
     "Scalers to include in loss calculation"
     ignore_nans: bool = False
     "Allow nans in the loss and apply methods ignoring nans for measuring the loss."
@@ -314,7 +314,7 @@ class EnsembleScoreLossSchema(BaseModel):
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    scalers: list[str] = Field(default_factory=list, example=["variable"])
+    scalers: list[str] = Field(default_factory=list, examples=[["variable"]])
     ignore_nans: bool = False
     gradient_checkpointing: bool = False
     "Recompute this loss in the backward pass instead of keeping its intermediate results."
@@ -607,7 +607,10 @@ class SpectralProjectionConfigSchema(BaseModel):
 class SpectralLossSchema(BaseLossSchema):
     """Spectral loss class."""
 
-    transform: Literal["fft2d", "dct2d", "regular_sht", "reduced_sht", "octahedral_sht"] = Field(..., example="fft2d")
+    transform: Literal["fft2d", "dct2d", "regular_sht", "reduced_sht", "octahedral_sht"] = Field(
+        ...,
+        examples=["fft2d"],
+    )
     """Type of spectral transform to use."""
     subgrid: tuple[int, int | None] | Literal["output_mask"] | None = None
     """Optional slice or string to select a subgrid before the transform."""
@@ -626,10 +629,7 @@ class SpectralLossSchema(BaseLossSchema):
             raise ValueError(msg)
         return self
 
-    class Config(BaseModel.Config):
-        """Override to allow extra parameters for spectral transforms."""
-
-        extra = "allow"
+    model_config = ConfigDict(extra="allow")  # extra parameters are passed on to the spectral transform
 
 
 class WaveletProjectionConfigSchema(SpectralProjectionConfigSchema):
@@ -752,7 +752,7 @@ class CombinedLossSchema(BaseLossSchema):
 
     target_: Literal["anemoi.training.losses.combined.CombinedLoss"] = Field(..., alias="_target_")
     "CombinedLoss target."
-    scalers: list[str] = Field(default_factory=list, example=["variable"])
+    scalers: list[str] = Field(default_factory=list, examples=[["variable"]])
     "Optional top-level scalers propagated to sub-losses that don't define their own."
     losses: list[
         Annotated[
@@ -856,18 +856,18 @@ class BaseDDPStrategySchema(BaseModel):
     """Strategy configuration."""
 
     target_: ImplementedStrategiesUsingBaseDDPStrategySchema = Field(..., alias="_target_")
-    num_gpus_per_model: PositiveInt = Field(example=2)
+    num_gpus_per_model: PositiveInt = Field(examples=[2])
     "Number of GPUs per model."
-    read_group_size: PositiveInt = Field(example=1)
+    read_group_size: PositiveInt = Field(examples=[1])
     "Number of GPUs per reader group. Defaults to number of GPUs."
-    use_local_synchronization: bool = Field(default=True, example=True)
+    use_local_synchronization: bool = Field(default=True, examples=[True])
     "Use synchronization local to the group when creating process groups."
-    broadcast_buffers: bool = Field(default=False, example=False)
+    broadcast_buffers: bool = Field(default=False, examples=[False])
     "Broadcast model buffers at the start of each iteration. Defaults to False."
-    static_graph: bool = Field(default=False, example=False)
+    static_graph: bool = Field(default=False, examples=[False])
     """Tell DDP that the same parameters are trained in every step. Can be faster for large models, but must be
     false when training.accum_grad_batches > 1."""
-    find_unused_parameters: bool = Field(default=True, example=True)
+    find_unused_parameters: bool = Field(default=True, examples=[True])
     """Let DDP check every step for parameters that receive no gradient. Together with static_graph: false,
     DDP sums the gradients in the same groups in every step, so a resumed run continues bitwise identically."""
 
@@ -875,7 +875,7 @@ class BaseDDPStrategySchema(BaseModel):
 class DDPEnsGroupStrategyStrategySchema(BaseDDPStrategySchema):
     """Strategy object from anemoi.training.strategy."""
 
-    num_gpus_per_ensemble: PositiveInt = Field(example=2)
+    num_gpus_per_ensemble: PositiveInt = Field(examples=[2])
     "Number of GPUs per ensemble."
 
 
@@ -912,7 +912,7 @@ class LossGradientScalingSchema(BaseModel):
 class BaseTrainingSchema(BaseModel):
     """Training configuration."""
 
-    seed: NonNegativeInt | None = Field(default=None, example=None)
+    seed: NonNegativeInt | None = Field(default=None, examples=[None])
     """Base seed of all random number generators. If null, a run continuing from a checkpoint takes the
     checkpoint's seed and a new run draws one. A seed that differs from the checkpoint's changes the rest of the
     interrupted epoch."""
@@ -943,7 +943,7 @@ class BaseTrainingSchema(BaseModel):
     accum_grad_batches: PositiveInt = Field(default=1)
     """Accumulates gradients over k batches before stepping the optimizer.
     K >= 1 (if K == 1 then no accumulation). The effective bacthsize becomes num-device * k."""
-    num_sanity_val_steps: NonNegativeInt = Field(example=6)
+    num_sanity_val_steps: NonNegativeInt = Field(examples=[6])
     "Sanity check runs n batches of val before starting the training routine."
     gradient_clip: GradientClip
     "Config for gradient clipping."

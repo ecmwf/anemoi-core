@@ -10,15 +10,15 @@
 from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel as PydanticBaseModel
-from pydantic import Discriminator, Field, NonNegativeInt, PositiveFloat, PositiveInt, Tag, field_validator
+from pydantic import ConfigDict, Discriminator, Field, NonNegativeInt, PositiveFloat, PositiveInt, Tag, field_validator
 
 from anemoi.utils.schemas import BaseModel
 
 
 class NeighbourhoodSchema(BaseModel):
-    grid: str = Field(example="octahedral")
+    grid: str = Field(examples=["octahedral"])
     "Grid family of the nodes: 'octahedral' or 'healpix'."
-    kernel_size: tuple[PositiveInt, PositiveInt] = Field(example=(7, 13))
+    kernel_size: tuple[PositiveInt, PositiveInt] = Field(examples=[(7, 13)])
     "Latitude rows and points per row each query attends to; both odd."
     backend: Literal["triton", "sdpa"] = Field(default="triton")
     "Kernels to use: 'triton' (GPU) or 'sdpa' (dense mask; CPUs and small grids). Default to 'triton'."
@@ -47,9 +47,9 @@ class NeighbourhoodSchema(BaseModel):
 
 
 class IcosahedralNeighbourhoodSchema(BaseModel):
-    grid: Literal["icosahedral"] = Field(example="icosahedral")
+    grid: Literal["icosahedral"] = Field(examples=["icosahedral"])
     "The refined icosahedron, nodes built with anemoi-graphs TriNodes and 'ordering: diamonds'."
-    radius: PositiveInt = Field(example=5)
+    radius: PositiveInt = Field(examples=[5])
     "Each node attends to the nodes within this many hops."
     backend: Literal["triton", "sdpa"] = Field(default="triton")
     "Kernels to use: 'triton' (GPU) or 'sdpa' (dense mask, small meshes). Default to 'triton'."
@@ -71,7 +71,7 @@ ProcessorNeighbourhoodSchema = Annotated[
 
 
 class RotaryEmbeddingsSchema(BaseModel):
-    max_frequency: float = Field(ge=1.0, example=10000.0)
+    max_frequency: float = Field(ge=1.0, examples=[10000.0])
     "Highest frequency in radians per Earth radius; it repeats every 40,000 km / max_frequency. The lowest is 1."
     backend: Literal["triton", "torch"] = Field(default="triton")
     "Rotate with a Triton kernel ('triton', GPU) or with PyTorch ('torch', any device). Default to 'triton'."
@@ -91,28 +91,27 @@ def check_neighbourhood_attention(component: Any) -> Any:
 
 
 class TransformerModelComponent(PydanticBaseModel):
-    class Config:
-        """Pydantic BaseModel configuration."""
-
-        use_attribute_docstrings = True
-        use_enum_values = True
-        validate_assignment = True
-        validate_default = True
-        extra = "allow"  # Beware this allows extra fields in the config, typos are less likely to be spotted
+    model_config = ConfigDict(
+        use_attribute_docstrings=True,
+        use_enum_values=True,
+        validate_assignment=True,
+        validate_default=True,
+        extra="allow",  # Beware this allows extra fields in the config, typos are less likely to be spotted
+    )
 
     convert_: str = Field("all", alias="_convert_")
     "Target's parameters to convert to primitive containers. Other parameters will use OmegaConf. Default to all."
-    cpu_offload: bool = Field(example=False)
+    cpu_offload: bool = Field(examples=[False])
     "Offload to CPU. Default to False."
     gradient_checkpointing: bool = Field(default=True)
     "Enable gradient checkpointing to reduce memory usage. Default to True."
-    num_chunks: NonNegativeInt = Field(example=1)
+    num_chunks: NonNegativeInt = Field(examples=[1])
     "Number of chunks to divide the layer into. Default to 1."
-    mlp_hidden_ratio: PositiveFloat = Field(example=4)
+    mlp_hidden_ratio: PositiveFloat = Field(examples=[4])
     "Ratio of MLP hidden dimension to embedding dimension. Use 4 for `mlp`, and ~2.67 for gated variants (`glu`, `swiglu`, `geglu`, `reglu`) to keep model size similar."
-    mlp_implementation: Literal["mlp", "glu", "swiglu", "geglu", "reglu"] = Field(default="mlp", example="mlp")
+    mlp_implementation: Literal["mlp", "glu", "swiglu", "geglu", "reglu"] = Field(default="mlp", examples=["mlp"])
     "Implementation of feed-forward blocks (`mlp`, `glu`, `swiglu`, `geglu`, `reglu`). Default to `mlp`."
-    num_heads: NonNegativeInt = Field(example=16)
+    num_heads: NonNegativeInt = Field(examples=[16])
     "Number of attention heads. Default to 16."
     attn_channels: Union[PositiveInt, None] = Field(default=None)
     "Internal attention width used for q/k/v projections. Default to None, which keeps the embedding dimension."
@@ -123,21 +122,21 @@ class TransformerModelComponent(PydanticBaseModel):
 class GNNModelComponent(BaseModel):
     convert_: str = Field("all", alias="_convert_")
     "Target's parameters to convert to primitive containers. Other parameters will use OmegaConf. Default to all."
-    trainable_size: NonNegativeInt = Field(example=8)
+    trainable_size: NonNegativeInt = Field(examples=[8])
     "Size of trainable parameters vector. Default to 8."
-    num_chunks: NonNegativeInt = Field(example=1)
+    num_chunks: NonNegativeInt = Field(examples=[1])
     "Number of chunks to divide the layer into. Default to 1."
-    cpu_offload: bool = Field(example=False)
+    cpu_offload: bool = Field(examples=[False])
     "Offload to CPU. Default to False."
     gradient_checkpointing: bool = Field(default=True)
     "Enable gradient checkpointing to reduce memory usage. Default to True."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
-    mlp_extra_layers: NonNegativeInt = Field(example=0)
+    mlp_extra_layers: NonNegativeInt = Field(examples=[0])
     "The number of extra hidden layers in MLP. Default to 0."
-    mlp_hidden_ratio: PositiveFloat = Field(default=1.0, example=1.0)
+    mlp_hidden_ratio: PositiveFloat = Field(default=1.0, examples=[1.0])
     "Ratio of MLP hidden dimension to channel width. Use 1.0 for no expansion, ~2.67 for gated variants to match transformer parameter counts."
-    mlp_implementation: Literal["mlp", "glu", "swiglu", "geglu", "reglu"] = Field(default="mlp", example="mlp")
+    mlp_implementation: Literal["mlp", "glu", "swiglu", "geglu", "reglu"] = Field(default="mlp", examples=["mlp"])
     "Implementation of feed-forward blocks (`mlp`, `glu`, `swiglu`, `geglu`, `reglu`). Default to `mlp`."
     layer_kernels: Union[dict[str, dict], None] = Field(default_factory=dict)
     "Settings related to custom kernels for encoder processor and decoder blocks"
@@ -146,9 +145,9 @@ class GNNModelComponent(BaseModel):
 class PointWiseModelComponent(BaseModel):
     convert_: str = Field("all", alias="_convert_")
     "Target's parameters to convert to primitive containers. Other parameters will use OmegaConf. Default to all."
-    num_chunks: NonNegativeInt = Field(example=1)
+    num_chunks: NonNegativeInt = Field(examples=[1])
     "Number of chunks to divide the layer into. Default to 1."
-    cpu_offload: bool = Field(example=False)
+    cpu_offload: bool = Field(examples=[False])
     "Offload to CPU. Default to False."
     gradient_checkpointing: bool = Field(default=True)
     "Enable gradient checkpointing to reduce memory usage. Default to True."
@@ -159,7 +158,7 @@ class PointWiseModelComponent(BaseModel):
 class PointWiseMapperComponent(BaseModel):
     convert_: str = Field("all", alias="_convert_")
     "Target's parameters to convert to primitive containers. Other parameters will use OmegaConf. Default to all."
-    cpu_offload: bool = Field(example=False)
+    cpu_offload: bool = Field(examples=[False])
     "Offload to CPU. Default to False."
     gradient_checkpointing: bool = Field(default=True)
     "Enable gradient checkpointing to reduce memory usage. Default to True."

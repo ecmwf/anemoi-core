@@ -48,7 +48,7 @@ class BaseGraphSchema(PydanticBaseModel):
     "Nodes schema for all types of nodes (ex. data, hidden)."
     edges: list[EdgeSchema] | None = Field(default=None)
     "List of edges schema."
-    overwrite: bool = Field(example=True)
+    overwrite: bool = Field(examples=[True])
     "whether to overwrite existing graph file. Default to True."
     post_processors: list[ProcessorSchemas] = Field(default_factory=list)
     # TODO(Helen): Needs to be adjusted for more complex graph setups

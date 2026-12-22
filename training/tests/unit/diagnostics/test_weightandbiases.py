@@ -76,3 +76,19 @@ def test_weights_and_biases_schema_backward_compatibility() -> None:
     schema = WandbSchema(**config)
 
     assert not schema.enabled
+
+
+@pytest.mark.parametrize(("enabled", "expected_entity"), [(True, "Anemoi"), (False, None)])
+def test_weights_and_biases_schema_clears_entity_when_disabled(enabled: bool, expected_entity: str | None) -> None:
+    config = {
+        "enabled": enabled,
+        "offline": True,
+        "log_model": False,
+        "project": "Anemoi",
+        "entity": "Anemoi",
+        "gradients": False,
+        "parameters": False,
+    }
+    schema = WandbSchema(**config)
+
+    assert schema.entity == expected_entity

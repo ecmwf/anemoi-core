@@ -9,6 +9,7 @@
 
 import numpy as np
 import pytest
+from pydantic import ValidationError
 
 from anemoi.training.diagnostics.evaluation.geospatial.focus_area import (
     BoundingBoxSpatialMask,
@@ -16,6 +17,7 @@ from anemoi.training.diagnostics.evaluation.geospatial.focus_area import (
     NoOpSpatialMask,
     build_spatial_mask,
 )
+from anemoi.training.schemas.diagnostics import FocusAreaSchema
 
 _rng = np.random.default_rng()
 
@@ -63,3 +65,13 @@ def test_build_spatial_mask_factory() -> None:
     assert isinstance(build_spatial_mask(), NoOpSpatialMask)
     assert isinstance(build_spatial_mask(node_attribute_name="a"), NodeAttributeSpatialMask)
     assert isinstance(build_spatial_mask(latlon_bbox=(0, 0, 1, 1)), BoundingBoxSpatialMask)
+
+
+def test_focus_area_schema_accepts_four_bbox_values() -> None:
+    assert FocusAreaSchema(latlon_bbox=[0, 0, 1, 1]).latlon_bbox == [0, 0, 1, 1]
+
+
+@pytest.mark.parametrize("latlon_bbox", [[0, 0, 1], [0, 0, 1, 1, 2]])
+def test_focus_area_schema_rejects_bbox_of_wrong_length(latlon_bbox: list[float]) -> None:
+    with pytest.raises(ValidationError, match="latlon_bbox"):
+        FocusAreaSchema(latlon_bbox=latlon_bbox)

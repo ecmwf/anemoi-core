@@ -24,9 +24,9 @@ from .common_components import (
 class GNNEncoderSchema(GNNModelComponent):
     target_: Literal["anemoi.models.layers.mapper.GNNForwardMapper"] = Field(..., alias="_target_")
     "GNN encoder object from anemoi.models.layers.mapper."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Hidden dimension of the GNN encoder. Default to 512."
-    trainable_size: NonNegativeInt = Field(default=0, example=8)
+    trainable_size: NonNegativeInt = Field(default=0, examples=[8])
     "Size of trainable parameters vector. Default to 0."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
@@ -35,13 +35,13 @@ class GNNEncoderSchema(GNNModelComponent):
 class GraphTransformerEncoderSchema(TransformerModelComponent):
     target_: Literal["anemoi.models.layers.mapper.GraphTransformerForwardMapper"] = Field(..., alias="_target_")
     "Graph Transfromer Encoder object from anemoi.models.layers.mapper."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Hidden dimension of the Graph Transformer encoder. Default to 512."
-    trainable_size: NonNegativeInt = Field(default=0, example=8)
+    trainable_size: NonNegativeInt = Field(default=0, examples=[8])
     "Size of trainable parameters vector. Default to 0."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
-    qk_norm: bool = Field(example=False)
+    qk_norm: bool = Field(examples=[False])
     "Normalize the query and key vectors. Default to False."
 
     @model_validator(mode="after")
@@ -70,15 +70,15 @@ class TransformerEncoderSchema(TransformerModelComponent):
 
     target_: Literal["anemoi.models.layers.mapper.TransformerForwardMapper"] = Field(..., alias="_target_")
     "Transformer Encoder object from anemoi.models.layers.mapper."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Hidden dimension of the Transformer encoder. Default to 512."
-    window_size: Union[NonNegativeInt, None] = Field(example=512)
+    window_size: Union[NonNegativeInt, None] = Field(examples=[512])
     "Attention window size along the longitude axis. Default to 512."
-    dropout_p: NonNegativeFloat = Field(example=0.0)
+    dropout_p: NonNegativeFloat = Field(examples=[0.0])
     "Dropout probability used for multi-head self attention, default 0.0"
     qk_norm: bool = Field(default=False)
     "Normalize the query and key vectors. Default to False."
-    attention_implementation: str = Field(example="scaled_dot_product_attention")
+    attention_implementation: str = Field(examples=["scaled_dot_product_attention"])
     "Attention implementation to use. Default to 'scaled_dot_product_attention'."
     neighbourhood: Optional[NeighbourhoodSchema] = Field(default=None)
     "Grid and neighbourhood size for attention_implementation 'neighbourhood'. Default to None."
@@ -93,5 +93,5 @@ class TransformerEncoderSchema(TransformerModelComponent):
 class PointWiseForwardMapperSchema(PointWiseMapperComponent):
     target_: Literal["anemoi.models.layers.mapper.PointWiseForwardMapper"] = Field(..., alias="_target_")
     "Point-wise encoder object from anemoi.models.layers.mapper."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Hidden dimension of the Point-wise encoder. Default to 512."

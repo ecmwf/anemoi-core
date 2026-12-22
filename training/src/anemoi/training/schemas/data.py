@@ -44,7 +44,7 @@ class DatasetDataSchema(PydanticBaseModel):
 class DataSchema(PydanticBaseModel):
     """A class used to represent the overall configuration of the dataset(s)."""
 
-    format: str = Field(example=None)
+    format: str = Field(examples=[None])
     "Format of the data."
     frequency: str | None = Field(default=None)
     "Time frequency requested from the dataset. Must be null when using trajectory (forecast) datasets."

@@ -117,11 +117,11 @@ class TrajectoryDataReaderSchema(NativeDatasetSchema):
 
 
 class LoaderSet(BaseModel):
-    training: NonNegativeInt | None = Field(example=None)
+    training: NonNegativeInt | None = Field(examples=[None])
     "Value for training dataset"
-    validation: NonNegativeInt | None = Field(example=None)
+    validation: NonNegativeInt | None = Field(examples=[None])
     "Value for validation dataset"
-    test: NonNegativeInt | None = Field(example=None)
+    test: NonNegativeInt | None = Field(examples=[None])
     "Value for test dataset"
 
 
@@ -135,9 +135,9 @@ class DataLoadingPolicySchema(GenericSchema):
 class DataLoaderSchema(PydanticBaseModel):
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
-    prefetch_factor: int = Field(example=2, ge=0)
+    prefetch_factor: int = Field(examples=[2], ge=0)
     "Number of batches loaded in advance by each worker."
-    pin_memory: bool = Field(example=True)
+    pin_memory: bool = Field(examples=[True])
     "If True, the data loader will copy Tensors into device/CUDA pinned memory before returning them."
     persistent_workers: bool = Field(default=False)
     "Keep dataloader workers alive between epochs instead of starting new ones every epoch."
@@ -149,7 +149,7 @@ class DataLoaderSchema(PydanticBaseModel):
     "Number of process per-GPU for batch distribution."
     batch_size: LoaderSet
     "Per-GPU batch size."
-    limit_batches: LoaderSet = Field(example=None)
+    limit_batches: LoaderSet = Field(examples=[None])
     "Limit number of batches to run. Default value null, will run on all the batches."
     training: DatasetDict[NativeDatasetSchema | TrajectoryDataReaderSchema]
     "Training DatasetSchema."
@@ -157,7 +157,7 @@ class DataLoaderSchema(PydanticBaseModel):
     "Validation DatasetSchema."
     test: DatasetDict[NativeDatasetSchema | TrajectoryDataReaderSchema]
     "Test DatasetSchema."
-    read_group_size: PositiveInt = Field(example=None)
+    read_group_size: PositiveInt = Field(examples=[None])
     "Number of GPUs per reader group. Defaults to number of GPUs (see BaseSchema validators)."
     trajectory_sampling: TrajectorySamplingSchema | None = Field(default=None)
     "Default trajectory anchor sampling used across all splits. stride=None → non-overlapping; stride=N → step N."

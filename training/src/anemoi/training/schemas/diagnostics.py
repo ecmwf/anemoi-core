@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 
 from omegaconf import OmegaConf
 from pydantic import BaseModel as PydanticBaseModel
-from pydantic import Field, NonNegativeInt, PositiveInt, field_validator, model_validator, root_validator
+from pydantic import Field, NonNegativeInt, PositiveInt, field_validator, model_validator
 
 from anemoi.training.diagnostics.mlflow import MAX_PARAMS_LENGTH
 from anemoi.training.schemas.training import GenericSchema
@@ -92,7 +92,7 @@ class FocusAreaSchema(BaseModel):
     "Name of the focus_area, will be used for plot naming."
     mask_attr_name: str | None = Field(default=None)
     "Name of the node attribute to use as masking. eg. cutout_mask"
-    latlon_bbox: list[float] | None = Field(default=None, min_items=4, max_items=4)
+    latlon_bbox: list[float] | None = Field(default=None, min_length=4, max_length=4)
     "Latitude and longitude bounds as [lat_min, lon_min, lat_max, lon_max]."
 
     @model_validator(mode="after")
@@ -256,7 +256,7 @@ class PlotSettingsSchema(PydanticBaseModel):
 class PlotSchema(PydanticBaseModel):
     settings: PlotSettingsSchema = Field(default_factory=PlotSettingsSchema)
     "Rendering settings (datashader, projection, colormaps, etc.)."
-    callbacks: list[PlotCallbacks] = Field(example=[])
+    callbacks: list[PlotCallbacks] = Field(examples=[[]])
     "List of plotting functions to call."
     focus_areas: dict | None = None
     "Named spatial focus areas (lat/lon bounding boxes or node attribute masks)."
@@ -415,8 +415,9 @@ class WandbSchema(BaseModel):
     interval: PositiveInt | None = Field(default=100)
     "Logging frequency in batches."
 
-    @root_validator(pre=True)
-    def clean_entity(cls: type["WandbSchema"], values: dict[str, Any]) -> dict[str, Any]:  # noqa: N805
+    @model_validator(mode="before")
+    @classmethod
+    def clean_entity(cls, values: dict[str, Any]) -> dict[str, Any]:
         if values["enabled"] is False:
             values["entity"] = None
         return values
@@ -456,15 +457,16 @@ class MlflowSchema(BaseModel):
     "Whether to create a child run when resuming a run."
     expand_hyperparams: list[str] = Field(default_factory=lambda: ["config"])
     "Keys to expand within params. Any key being expanded will have lists converted according to `expand_iterables`."
-    http_max_retries: PositiveInt = Field(example=35)
+    http_max_retries: PositiveInt = Field(examples=[35])
     "Specifies the maximum number of retries for MLflow HTTP requests, default 35."
     max_params_length: int = MAX_PARAMS_LENGTH
     "Maximum number of hpParams to be logged with mlflow"
     save_dir: str | None = None
     "Directory to save logs to when offline=True, default={system.output.root}/{system.output.logs.mlflow}"
 
-    @root_validator(pre=True)
-    def clean_entity(cls: type["MlflowSchema"], values: dict[str, Any]) -> dict[str, Any]:  # noqa: N805
+    @model_validator(mode="before")
+    @classmethod
+    def clean_entity(cls, values: dict[str, Any]) -> dict[str, Any]:
         if values["enabled"] is False:
             values["tracking_uri"] = None
         return values
@@ -529,29 +531,29 @@ class LoggingSchema(BaseModel):
 
 
 class MemorySchema(BaseModel):
-    enabled: bool = Field(example=False)
+    enabled: bool = Field(examples=[False])
     "Enable memory report. Default to false."
-    steps: PositiveInt = Field(example=5)
+    steps: PositiveInt = Field(examples=[5])
     "Frequency of memory profiling. Default to 5."
-    warmup: NonNegativeInt = Field(example=2)
+    warmup: NonNegativeInt = Field(examples=[2])
     "Number of step to discard before the profiler starts to record traces. Default to 2."
-    extra_plots: bool = Field(example=False)
+    extra_plots: bool = Field(examples=[False])
     "Save plots produced with torch.cuda._memory_viz.profile_plot if available. Default to false."
-    trace_rank0_only: bool = Field(example=False)
+    trace_rank0_only: bool = Field(examples=[False])
     "Trace only rank 0 from SLURM_PROC_ID. Default to false."
 
 
 class Snapshot(BaseModel):
-    enabled: bool = Field(example=False)
+    enabled: bool = Field(examples=[False])
     "Enable memory snapshot recording. Default to false."
-    steps: PositiveInt = Field(example=4)
+    steps: PositiveInt = Field(examples=[4])
     "Frequency of snapshot. Default to 4."
-    warmup: NonNegativeInt = Field(example=0)
+    warmup: NonNegativeInt = Field(examples=[0])
     "Number of step to discard before the profiler starts to record traces. Default to 0."
 
 
 class Profiling(BaseModel):
-    enabled: bool = Field(example=False)
+    enabled: bool = Field(examples=[False])
     "Enable component profiler. Default to false."
     verbose: bool | None = None
     "Set to true to include the full list of profiled action or false to keep it concise."
@@ -586,7 +588,7 @@ class ProgressBarSchema(BaseModel):
 class DiagnosticsSchema(BaseModel):
     plot: PlotSchema | None = None
     "Plot schema."
-    callbacks: list = Field(default_factory=list, example=[])
+    callbacks: list = Field(default_factory=list, examples=[[]])
     "Callbacks schema."
     benchmark_profiler: BenchmarkProfilerSchema
     "Benchmark profiler schema for `profile` command."
@@ -604,5 +606,5 @@ class DiagnosticsSchema(BaseModel):
     "Allow model to save checkpoints."
     checkpoint: CheckpointSchema = Field(default_factory=CheckpointSchema)
     "Checkpoint settings: save frequencies (every_n_minutes, every_n_epochs, ...) and exclude_hyperparameters."
-    check_val_every_n_epoch: PositiveInt = Field(default=1, example=1)
+    check_val_every_n_epoch: PositiveInt = Field(default=1, examples=[1])
     "Run validation every n epochs."
