@@ -19,6 +19,8 @@ and rank count.
 
 from __future__ import annotations
 
+import io
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -168,4 +170,72 @@ def test_processor_matches_single_process(
         graph=graph,
         pre_sharded=pre_sharded,
         debug=debug,
+    )
+
+
+def _test_halo_cache_checkpoint_rank(
+    *,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    group: dist.ProcessGroup,
+    graph: str,
+) -> None:
+    processor, x, edge_attr, edge_index, _ = _build_case(graph, world_size, device)
+
+    sizes = get_balanced_partition_sizes(NUM_NODES, world_size)
+    start, stop = sum(sizes[:rank]), sum(sizes[: rank + 1])
+    x_local = x[start:stop]
+    shard_info = GraphShardInfo(nodes=sizes)
+
+    with torch.no_grad():
+        expected = processor(x_local, 1, shard_info, edge_attr, edge_index, model_comm_group=group)
+
+    assert processor._cached_halo_info is not None
+
+    # Simulate a legacy checkpoint containing the rank-zero halo cache.
+    payload = [None]
+    if rank == 0:
+        buffer = io.BytesIO()
+        original_getstate = GraphTransformerProcessor.__getstate__
+        try:
+            GraphTransformerProcessor.__getstate__ = torch.nn.Module.__getstate__
+            torch.save(processor, buffer)
+        finally:
+            GraphTransformerProcessor.__getstate__ = original_getstate
+        payload[0] = buffer.getvalue()
+
+    dist.broadcast_object_list(payload, src=0, group=group, device=device)
+
+    restored = torch.load(io.BytesIO(payload[0]), map_location=device, weights_only=False)
+
+    # Check every rank before entering any halo collective.
+    cache_invalid = torch.tensor(
+        int(restored._cached_halo_info is None and restored._cached_halo_cache_specs is None),
+        device=device,
+    )
+    dist.all_reduce(cache_invalid, op=dist.ReduceOp.MIN, group=group)
+    assert cache_invalid.item() == 1
+
+    with torch.no_grad():
+        actual = restored(x_local, 1, shard_info, edge_attr, edge_index, model_comm_group=group)
+
+        halo_info = restored._cached_halo_info
+        assert halo_info is not None
+
+        repeated = restored(x_local, 1, shard_info, edge_attr, edge_index, model_comm_group=group)
+
+    assert restored._cached_halo_info is halo_info
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(repeated, actual)
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("graph", list(GRAPHS))
+def test_halo_cache_checkpoint(distributed_backend: str, distributed_world_size: int, graph: str) -> None:
+    _run_distributed_test(
+        _test_halo_cache_checkpoint_rank,
+        backend=distributed_backend,
+        world_size=distributed_world_size,
+        graph=graph,
     )
