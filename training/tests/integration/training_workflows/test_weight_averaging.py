@@ -117,8 +117,7 @@ def test_ema_averages_every_parameter_of_a_real_model(
     The test also checks that validation swaps the training and averaged weights, then restores both exactly.
     """
     cfg, urls = global_graphtransformer_base_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     cfg.dataloader.limit_batches.validation = 1
     with open_dict(cfg):
         cfg.training.weight_averaging = {
