@@ -12,21 +12,66 @@ data sources to improve model generalisation.
 
 When multiple datasets are configured:
 
-#. Each dataset has its own encoder and decoder, allowing dataset-specific input and output representations.
+#. Encoders and decoders are defined by name under ``model.encoders`` and
+   ``model.decoders``. Each one lists the datasets it reads
+   (``source_datasets``) or predicts (``target_datasets``), so a dataset can
+   have its own encoder and decoder, or several datasets can share one
+   (for example the ``joint`` encoder of ``spatial_downscaler.yaml``).
 
 #. Encoded representations from all datasets are combined in a shared latent space.
 
 #. A single shared processor operates on the combined latent representation.
 
-.. warning::
-    All datasets must share the same time resolution and forecast horizon or target times.
+#. Each dataset has its own loss; the total loss is the sum of the
+   per-dataset losses.
 
+.. warning::
+    All datasets share the time offsets of the task (inputs and targets).
+    Every offset must be a multiple of the frequency of every dataset, so a
+    dataset with a coarser frequency than the task's timestep cannot be
+    used.
+
+By default every training sample contains all datasets
+(``SynchronizedLoadingPolicy``). To train on datasets that cover different
+regions or periods, with one dataset per batch, see
+:doc:`multi-domain-training`.
+
+
+.. graphviz::
+   :align: center
+   :caption: The two loading policies (``dataloader.loading_policy``) and what the model receives. See :doc:`multi-domain-training` for the multi-domain policy.
+
+   digraph loading {
+     rankdir=TB;
+     node [width=1.3];
+
+     subgraph cluster_sync {
+       label="SynchronizedLoadingPolicy (default)\nevery sample holds every dataset"; fontsize=10; color="#4a78a8"; style=rounded;
+       sa [label="era5 reader"]; sb [label="obs reader"];
+       sbatch [label="batch\n{era5, obs}", fillcolor="#d6e6f7"];
+       sa -> sbatch; sb -> sbatch;
+     }
+
+     subgraph cluster_dom {
+       label="MultiDomainLoadingPolicy\neach batch comes from one dataset (domain)"; fontsize=10; color="#4a78a8"; style=rounded;
+       da [label="domain A reader"]; db [label="domain B reader"];
+       b1 [label="batch 1\n{domain A}", fillcolor="#d6e6f7"];
+       b2 [label="batch 2\n{domain B}", fillcolor="#d6e6f7"];
+       da -> b1; db -> b2;
+     }
+
+     model [label="model: named encoders / decoders mapped to datasets\n(source_datasets / target_datasets, can be shared)\nand one shared processor", width=4];
+     loss  [label="per-dataset losses, summed", fillcolor="#fbe9e7", color="#c0504d", width=3];
+
+     sbatch -> model; b1 -> model; b2 -> model;
+     model -> loss;
+   }
 
 Dataset-Specific Configuration
 ------------------------------
 
 Any training component that must be configured per dataset (e.g. normalisation, dataset-specific options) is now defined under a dataset-specific configuration block. This makes it possible to mix datasets with different preprocessing requirements while still benefiting from shared representation learning.
-Similarly, dataset-specific encoders and decoders can handle differing input/output variable sets.
+Similarly, encoders and decoders can be specific to a dataset to handle differing input/output variable sets.
 
 .. image:: ../images/multi-dataset/prog-forc-diag.png
     :scale: 50%
@@ -58,8 +103,10 @@ For example, a configuration that previously looked like this:
 .. code:: yaml
 
     processors:
-        normaliser:
-            default: mean-std
+        normalizer:
+            _target_: anemoi.models.preprocessing.normalizer.InputNormalizer
+            config:
+                default: mean-std
 
 
 now becomes:
@@ -69,8 +116,10 @@ now becomes:
     datasets:
         your_dataset_name:
             processors:
-                normaliser:
-                    default: mean-std
+                normalizer:
+                    _target_: anemoi.models.preprocessing.normalizer.InputNormalizer
+                    config:
+                        default: mean-std
 
 
 Each dataset is identified by a unique name, and all configuration that applies specifically to that dataset is defined within its block.
@@ -111,7 +160,7 @@ where ``dataset_config`` is passed to ``open_dataset`` as a dictionary, i.e.:
     open_dataset({"dataset": ..., "frequency": ..., "drop": ..., "select": ..., "statistics": ...})
 
 
-Previous format (no longer supported in validated configurations):
+Previous format (no longer supported; rejected by config validation):
 
 .. code:: yaml
 
@@ -146,8 +195,11 @@ In the configuration templates provided with the framework, we use "data" as a g
 
     datasets:
         data:
-            normaliser:
-                default: mean-std
+            processors:
+                normalizer:
+                    _target_: anemoi.models.preprocessing.normalizer.InputNormalizer
+                    config:
+                        default: mean-std
 
 
 The key under datasets can be any user-defined name and serves only as an identifier for that dataset within the configuration. When adapting a template, you may rename "data" to something more descriptive (e.g. `era5`, or `cerra`), or define multiple dataset entries as needed.
@@ -158,7 +210,7 @@ All dataset-specific configuration must be nested under the corresponding datase
  Example Multi-Dataset Configuration
 *************************************
 
-Here is an example configuration snippet for two datasets, `era5` and `cerra`:
+Here is an example configuration snippet for two datasets, ``era5`` and ``cerra``:
 
 .. code:: yaml
 
@@ -246,6 +298,6 @@ Since they have different variables, each dataset has its own lists of forcing a
 
 #. All configuration snippets throughout the documentation have been updated to reflect the new structure.
 
-#. For dataloader dataset readers, use ``dataset_config`` (outer key) and ``dataset`` (inner key). The old ``dataset``/``name`` shape is deprecated and should be migrated.
+#. For dataloader dataset readers, use ``dataset_config`` (outer key) and ``dataset`` (inner key). The old ``dataset``/``name`` shape is no longer supported and must be migrated.
 
 #. We strongly recommend updating configurations to the new datasets-based layout, as this is the forward-compatible and fully supported format.

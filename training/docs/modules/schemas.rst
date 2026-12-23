@@ -14,10 +14,11 @@ yaml matches the BaseSchema.
 
 .. py:attribute:: anemoi.training.schemas.base_schema.BaseSchema.task
 
-   Task configuration.
+   Task configuration, one of the schemas in
+   :mod:`anemoi.training.schemas.tasks` (see :ref:`modules/schemas:Task`).
 
-The below schemas are organised below identically to the training config
-files,
+The schemas below are organised like the config groups of a training
+configuration.
 
 ******
  Data
@@ -69,6 +70,19 @@ files,
 *******
 
 .. automodule:: anemoi.models.schemas.models
+   :members:
+   :no-undoc-members:
+   :show-inheritance:
+
+******
+ Task
+******
+
+The ``task`` entry is validated against ``TaskSchema``, a union of one
+schema per task (forecaster, offset forecaster, temporal downscaler,
+spatial downscaler, autoencoder) discriminated by ``_target_``.
+
+.. automodule:: anemoi.training.schemas.tasks
    :members:
    :no-undoc-members:
    :show-inheritance:
