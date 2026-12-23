@@ -33,7 +33,7 @@ processor:
   mlp_hidden_ratio: 4 # GraphTransformer/Transformer only; use 4 (mlp) or ~2.67 (glu/swiglu/geglu/reglu)
   mlp_implementation: mlp
   num_heads: 16 # GraphTransformer or Transformer only
-  qk_norm: False
+  qk_norm: False # False/"off", True/"unfused" or "fused" (QK LayerNorm inside the triton kernels)
   cpu_offload: ${model.cpu_offload}
   gradient_checkpointing: True
   layer_kernels: ${model.layer_kernels}
@@ -56,7 +56,7 @@ encoders:
       mlp_hidden_ratio: 4 # GraphTransformer/Transformer only; use 4 (mlp) or ~2.67 (glu/swiglu/geglu/reglu)
       mlp_implementation: mlp
       num_heads: 16 # GraphTransformer or Transformer only
-      qk_norm: False
+      qk_norm: False # False/"off", True/"unfused" or "fused"
       cpu_offload: ${model.cpu_offload}
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}
@@ -85,7 +85,7 @@ decoders:
       data_extractor:
         _target_: anemoi.models.layers.data_extractor.LinearDataExtractor # options: LinearDataExtractor, GainDataExtractor (learned output gain, max_log_gain defaults to 2.0)
       data_extractor_precision: autocast # options: autocast (follow training precision), float64, float32, bfloat16, float16
-      qk_norm: False
+      qk_norm: False # False/"off", True/"unfused" or "fused"
       cpu_offload: ${model.cpu_offload}
       gradient_checkpointing: True
       layer_kernels: ${model.layer_kernels}

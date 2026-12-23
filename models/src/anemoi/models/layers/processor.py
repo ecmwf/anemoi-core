@@ -10,7 +10,7 @@
 
 import logging
 from abc import ABC
-from typing import Optional
+from typing import Optional, Union
 
 from torch import Tensor, nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import offload_wrapper
@@ -32,6 +32,7 @@ from anemoi.models.layers.block import (
     GraphConvProcessorBlock,
     GraphTransformerProcessorBlock,
     PointWiseMLPProcessorBlock,
+    QKNormMode,
     TransformerProcessorBlock,
 )
 from anemoi.models.layers.mlp import MLPImplementation
@@ -529,7 +530,7 @@ class GraphTransformerProcessor(BaseProcessor):
         mlp_hidden_ratio: float,
         edge_dim: int,
         attn_channels: Optional[int] = None,
-        qk_norm: bool = False,
+        qk_norm: Union[bool, QKNormMode] = False,
         mlp_implementation: MLPImplementation = "mlp",
         cpu_offload: bool = False,
         layer_kernels: DotDict,
@@ -559,7 +560,7 @@ class GraphTransformerProcessor(BaseProcessor):
             None, defaults to num_channels. This allows reducing the number
             of channels used for the attention computation without changing
             the width of the surrounding MLPs.
-        qk_norm: bool, optional
+        qk_norm: bool or {"off", "unfused", "fused"}, optional
             Normalize query and key, by default False
         mlp_implementation: MLPImplementation
             Implementation of feed-forward blocks in processor layers.
