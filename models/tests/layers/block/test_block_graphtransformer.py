@@ -825,3 +825,47 @@ def test_GraphTransformerMapperBlock_forward_backward(init_mapper, mapper_block)
         assert param.grad.shape == param.shape, (
             f"param.grad.shape ({param.grad.shape}) != param.shape ({param.shape}) for {param}"
         )
+
+
+@pytest.mark.parametrize("fixture_name", ["block", "mapper_block"])
+def test_matching_backend_override_initializes_conv(monkeypatch, request, fixture_name):
+    monkeypatch.setattr(anemoi.models.layers.block, "ATTENTION_BACKEND", "pyg")
+    block = request.getfixturevalue(fixture_name)
+
+    assert block.graph_attention_backend == "pyg"
+    assert isinstance(block.conv, GraphTransformerConv)
+
+
+@pytest.mark.parametrize("initial,target", [("pyg", "triton"), ("triton", "pyg")])
+def test_graph_attention_backend_switch(monkeypatch, request, initial, target):
+    module = anemoi.models.layers.block
+
+    def triton_conv(*args, **kwargs):
+        raise AssertionError("Triton kernel must not run in this test")
+
+    monkeypatch.setattr(module, "is_triton_available", lambda: True)
+    monkeypatch.setattr(module, "graph_transformer_attention_conv", triton_conv, raising=False)
+    monkeypatch.setattr(module, "ATTENTION_BACKEND", "")
+
+    block = request.getfixturevalue("block")
+
+    if initial == "triton":
+        monkeypatch.setattr(module, "ATTENTION_BACKEND", "triton")
+        # Emulate a block originally constructed with Triton.
+        del block.conv
+        block.set_attention_function()
+
+    assert block.graph_attention_backend == initial
+    if initial == "pyg":
+        assert isinstance(block.conv, GraphTransformerConv)
+    else:
+        assert block.conv is triton_conv
+
+    monkeypatch.setattr(module, "ATTENTION_BACKEND", target)
+    block.set_attention_function()
+
+    assert block.graph_attention_backend == target
+    if target == "pyg":
+        assert isinstance(block.conv, GraphTransformerConv)
+    else:
+        assert block.conv is module.graph_transformer_attention_conv
