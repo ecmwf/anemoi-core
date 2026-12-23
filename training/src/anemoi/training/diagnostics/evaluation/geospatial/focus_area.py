@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 import numpy as np
+import torch
 
 
 class SpatialMask(ABC):
@@ -67,7 +68,10 @@ class NodeAttributeSpatialMask(SpatialMask):
         self.verify_mask(graph_data)
         self.mask_attr_name_idxs = graph_data["data"][self.node_attribute_name]
         self.focus_mask = np.zeros(latlons.shape[0], dtype=bool)
-        self.focus_mask[self.mask_attr_name_idxs.squeeze()] = True
+        indices = self.mask_attr_name_idxs.squeeze()
+        if isinstance(indices, torch.Tensor):
+            indices = indices.detach().cpu().numpy()
+        self.focus_mask[indices] = True
 
 
 class BoundingBoxSpatialMask(SpatialMask):
