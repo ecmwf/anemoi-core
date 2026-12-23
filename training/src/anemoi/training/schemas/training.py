@@ -19,6 +19,7 @@ from pydantic import (
     Field,
     NonNegativeFloat,
     NonNegativeInt,
+    PositiveFloat,
     PositiveInt,
     Tag,
     field_validator,
@@ -82,6 +83,42 @@ class WeightAveragingSchema(GenericSchema):
     """
 
 
+class ParameterGroupSchema(BaseModel):
+    """Rule that gives optimizer options to the parameters it matches.
+
+    Any extra key is an option of the optimizer, for example ``weight_decay``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str = Field(example="no_decay", pattern=r"^[A-Za-z0-9_-]+$")
+    """Name of the rule in the logs: letters, digits, ``_`` and ``-``, which MLflow keeps in metric names."""
+    match: list[str] | None = None
+    """Patterns of parameter names, with the wildcards of ``fnmatch``. One of them must match."""
+    ndim: list[NonNegativeInt] | None = None
+    """Numbers of dimensions of the parameters. Without ``match``, parameters are selected by this alone."""
+    lr_scale: PositiveFloat | None = None
+    """Factor on the learning rate of the run."""
+    optimizer: str | None = None
+    """Name of the child optimizer. Needs ``anemoi.training.optimizers.CompositeOptimizer``."""
+
+    @model_validator(mode="after")
+    def check_keys(self) -> Self:
+        if not self.match and not self.ndim:
+            msg = f"Parameter group '{self.name}' needs 'match' or 'ndim'."
+            raise ValueError(msg)
+        if reserved := {"lr", "params", "param_names"} & self.model_extra.keys():
+            msg = f"Parameter group '{self.name}' cannot set {sorted(reserved)}. Set the learning rate with 'lr_scale'."
+            raise ValueError(msg)
+        return self
+
+    @property
+    def options(self) -> dict[str, Any]:
+        """Options that the rule sets."""
+        own = {"lr_scale": self.lr_scale, "optimizer": self.optimizer}
+        return {key: value for key, value in own.items() if value is not None} | self.model_extra
+
+
 class OptimizationSchema(BaseModel):
     """Optimizer and LR scheduler configuration."""
 
@@ -98,6 +135,8 @@ class OptimizationSchema(BaseModel):
     passed to the scheduler as lr_min. Set this, learning_rate_minimum or neither."""
     optimizer: OptimizerSchema
     """Hydra instantiation config for the optimizer."""
+    parameter_groups: list[ParameterGroupSchema] = Field(default_factory=list)
+    """Optimizer options for parts of the model. All matching rules apply, later ones override earlier ones."""
     lr_scheduler: LRSchedulerSchema | None = None
     """Hydra instantiation config for the LR scheduler. If None, no scheduler is used."""
     pl_lr_scheduler: PLSchedulerSchema = Field(default_factory=PLSchedulerSchema)
