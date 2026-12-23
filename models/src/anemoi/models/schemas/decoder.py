@@ -51,9 +51,9 @@ def _default_data_extractor() -> LinearDataExtractorSchema:
 class GNNDecoderSchema(GNNModelComponent):
     target_: Literal["anemoi.models.layers.mapper.GNNBackwardMapper"] = Field(..., alias="_target_")
     "GNN decoder object from anemoi.models.layers.mapper."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Hidden dimension of the GNN decoder. Default to 512."
-    trainable_size: NonNegativeInt = Field(default=0, example=8)
+    trainable_size: NonNegativeInt = Field(default=0, examples=[8])
     "Size of trainable parameters vector. Default to 0."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
@@ -64,15 +64,15 @@ class GNNDecoderSchema(GNNModelComponent):
 class GraphTransformerDecoderSchema(TransformerModelComponent):
     target_: Literal["anemoi.models.layers.mapper.GraphTransformerBackwardMapper"] = Field(..., alias="_target_")
     "Graph Transformer Decoder object from anemoi.models.layers.mapper."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Hidden dimension of the Graph Transformer decoder. Default to 512."
-    trainable_size: NonNegativeInt = Field(default=0, example=8)
+    trainable_size: NonNegativeInt = Field(default=0, examples=[8])
     "Size of trainable parameters vector. Default to 0."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
-    qk_norm: bool = Field(example=False)
+    qk_norm: bool = Field(examples=[False])
     "Normalize the query and key vectors. Default to False."
-    initialise_data_extractor_zero: bool = Field(example=False)
+    initialise_data_extractor_zero: bool = Field(examples=[False])
     "Initialise the data extractor with zeros. Default to False."
     data_extractor: DataExtractorSchemas = Field(default_factory=_default_data_extractor)
     "Layer that maps hidden channels to output variables. Default to LinearDataExtractor."
@@ -105,15 +105,15 @@ class TransformerDecoderSchema(TransformerModelComponent):
 
     target_: Literal["anemoi.models.layers.mapper.TransformerBackwardMapper"] = Field(..., alias="_target_")
     "Transformer Decoder object from anemoi.models.layers.mapper."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Hidden dimension of the Transformer decoder. Default to 512."
-    window_size: Union[NonNegativeInt, None] = Field(example=512)
+    window_size: Union[NonNegativeInt, None] = Field(examples=[512])
     "Attention window size along the longitude axis. Default to 512."
-    dropout_p: NonNegativeFloat = Field(example=0.0)
+    dropout_p: NonNegativeFloat = Field(examples=[0.0])
     "Dropout probability used for multi-head self attention, default 0.0"
     qk_norm: bool = Field(default=False)
     "Normalize the query and key vectors. Default to False."
-    attention_implementation: str = Field(example="scaled_dot_product_attention")
+    attention_implementation: str = Field(examples=["scaled_dot_product_attention"])
     "Attention implementation to use. Default to 'scaled_dot_product_attention'."
     neighbourhood: Optional[NeighbourhoodSchema] = Field(default=None)
     "Grid and neighbourhood size for attention_implementation 'neighbourhood'. Default to None."
@@ -132,7 +132,7 @@ class TransformerDecoderSchema(TransformerModelComponent):
 class PointWiseBackwardMapperSchema(PointWiseMapperComponent):
     target_: Literal["anemoi.models.layers.mapper.PointWiseBackwardMapper"] = Field(..., alias="_target_")
     "Point-wise decoder object from anemoi.models.layers.mapper."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Hidden dimension of the Point-wise decoder. Default to 512."
     initialise_data_extractor_zero: bool = Field(default=False)
     "Initialise the data extractor with zeros. Default to False."

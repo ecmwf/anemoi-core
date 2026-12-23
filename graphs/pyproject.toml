@@ -39,6 +39,7 @@ dependencies = [
   "numpy>=1.26",
   "packaging>=20",
   "plotly>=5.19",
+  "pydantic>=2.9",
   "scikit-learn>=1.5",
   "scipy>=1.6",
   "torch>=2.6,<2.12",

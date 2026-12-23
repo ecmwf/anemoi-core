@@ -11,6 +11,7 @@ import pytest
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
+from anemoi.models.preprocessing.normalization import NORMALIZATION_STATISTICS
 from anemoi.models.schemas.data_processor import (
     ImputerSchema,
     NormalizerSchema,
@@ -94,6 +95,32 @@ def test_preprocessor_with_remapper_instance():
     schema = PreprocessorSchema(_target_=PreprocessorTarget.remapper, config=instance)
     assert isinstance(schema.config, RemapperSchema)
     assert "d" in schema.config.none
+
+
+VALID_DEFAULTS = [
+    *((PreprocessorTarget.normalizer, {}, method) for method in NORMALIZATION_STATISTICS),
+    *((PreprocessorTarget.imputer, {}, method) for method in ("none", "mean", "stdev", "minimum", "maximum")),
+    *((PreprocessorTarget.postprocessor, {}, method) for method in ("none", "relu", "hardtanh", "hardtanh_0_1")),
+    *((PreprocessorTarget.conditional_nan_postprocessor, {"remap": "x"}, method) for method in ("none", "nan")),
+]
+
+INVALID_DEFAULTS = [
+    (PreprocessorTarget.normalizer, {}, "meanstd"),
+    (PreprocessorTarget.imputer, {}, "median"),
+    (PreprocessorTarget.postprocessor, {}, "sigmoid"),
+    (PreprocessorTarget.conditional_nan_postprocessor, {"remap": "x"}, "zero"),
+]
+
+
+@pytest.mark.parametrize(("target", "config", "default"), VALID_DEFAULTS)
+def test_preprocessor_accepts_default_method(target: PreprocessorTarget, config: dict, default: str) -> None:
+    PreprocessorSchema(_target_=target, config={**config, "default": default})
+
+
+@pytest.mark.parametrize(("target", "config", "default"), INVALID_DEFAULTS)
+def test_preprocessor_rejects_unknown_default_method(target: PreprocessorTarget, config: dict, default: str) -> None:
+    with pytest.raises(ValidationError, match="default"):
+        PreprocessorSchema(_target_=target, config={**config, "default": default})
 
 
 VALID_REMAPPER_CONFIGS = {

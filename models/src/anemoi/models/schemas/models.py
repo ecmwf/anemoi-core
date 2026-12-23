@@ -117,7 +117,7 @@ class NoOutputMaskSchema(BaseModel):
 
 class Boolean1DSchema(BaseModel):
     target_: Literal["anemoi.training.utils.masks.Boolean1DMask"] = Field(..., alias="_target_")
-    attribute_name: str = Field(example="cutout_mask")
+    attribute_name: str = Field(examples=["cutout_mask"])
 
 
 OutputMaskSchemas = Union[NoOutputMaskSchema, Boolean1DSchema]
@@ -133,7 +133,7 @@ class LinearNodeEmbedderSchema(BaseModel):
     """Linear node embedder: one linear projection per source dataset onto ``num_channels``."""
 
     target_: Literal["anemoi.models.layers.node_embedder.LinearNodeEmbedder"] = Field(..., alias="_target_")
-    num_channels: PositiveInt = Field(example=512)
+    num_channels: PositiveInt = Field(examples=[512])
     "Number of channels the source datasets are projected to; the input channels of the encoder mapper."
     layer_kernels: Union[dict[str, dict], None] = Field(default=None)
     "Layer implementations for the projections. Defaults to the encoder mapper's layer_kernels."
@@ -145,7 +145,7 @@ NodeEmbedderSchemas = Annotated[Union[NoOpNodeEmbedderSchema, LinearNodeEmbedder
 class EncodersSchema(BaseModel):
     """Encoder schema"""
 
-    source_datasets: list[str] = Field(..., example=["dataset1", "dataset2"])
+    source_datasets: list[str] = Field(..., examples=[["dataset1", "dataset2"]])
     "List of datasets for which the encoder is applicable."
     dataset_fusing_strategy: DatasetFusingStrategy = Field(default=DatasetFusingStrategy.NONE)
     """How the source datasets of this encoder are combined.
@@ -209,7 +209,7 @@ class EncodersSchema(BaseModel):
 class DecodersSchema(BaseModel):
     """Decoder schema"""
 
-    target_datasets: list[str] = Field(..., example=["dataset1", "dataset2"])
+    target_datasets: list[str] = Field(..., examples=[["dataset1", "dataset2"]])
     "List of datasets for which the decoder is applicable."
     target_node_features: list[Literal[tuple(sorted(VALID_TARGET_FEATURES))]] = Field(
         default_factory=lambda: ["encoded_data"]
@@ -311,11 +311,11 @@ class NoiseConditioningSchema(BaseModel):
 
     target_: Literal["anemoi.models.layers.ensemble.NoiseConditioning"] = Field(..., alias="_target_")
     "Noise conditioning layer class"
-    noise_std: NonNegativeInt = Field(example=1)
+    noise_std: NonNegativeInt = Field(examples=[1])
     "Standard deviation of the noise to be injected."
-    noise_channels_dim: NonNegativeInt = Field(example=4)
+    noise_channels_dim: NonNegativeInt = Field(examples=[4])
     "Number of channels in the noise tensor."
-    noise_mlp_hidden_dim: NonNegativeInt = Field(example=8)
+    noise_mlp_hidden_dim: NonNegativeInt = Field(examples=[8])
     "Hidden dimension of the MLP used to process the noise."
     layer_kernels: Union[dict[str, dict], None] = Field(default_factory=dict)
     "Settings related to custom kernels for encoder processor and decoder blocks"
@@ -336,11 +336,11 @@ class NoiseInjectorSchema(BaseModel):
 
     target_: Literal["anemoi.models.layers.ensemble.NoiseInjector"] = Field(..., alias="_target_")
     "Noise injector layer class"
-    noise_std: NonNegativeInt = Field(example=1)
+    noise_std: NonNegativeInt = Field(examples=[1])
     "Standard deviation of the noise to be injected."
-    noise_channels_dim: NonNegativeInt = Field(example=4)
+    noise_channels_dim: NonNegativeInt = Field(examples=[4])
     "Number of channels in the noise tensor."
-    noise_mlp_hidden_dim: NonNegativeInt = Field(example=8)
+    noise_mlp_hidden_dim: NonNegativeInt = Field(examples=[8])
     "Hidden dimension of the MLP used to process the noise."
     layer_kernels: Union[dict[str, dict], None] = Field(default_factory=dict)
     "Settings related to custom kernels for encoder processor and decoder blocks"

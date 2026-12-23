@@ -27,25 +27,25 @@ class PlanarAreaWeightSchema(BaseModel):
         "anemoi.graphs.nodes.attributes.IsolatitudeAreaWeights",
     ] = Field(..., alias="_target_")
     "Implementation of the area of the nodes as the weights from anemoi.graphs.nodes.attributes."
-    norm: ImplementedNormalisationSchema = Field(example="unit-max")
+    norm: ImplementedNormalisationSchema = Field(examples=["unit-max"])
     "Normalisation of the weights."
 
 
 class MaskedPlanarAreaWeightsSchema(BaseModel):
     target_: Literal["anemoi.graphs.nodes.attributes.MaskedPlanarAreaWeights"] = Field(..., alias="_target_")
     "Implementation of the area of the nodes as the weights from anemoi.graphs.nodes.attributes."
-    mask_node_attr_name: str = Field(examples="cutout_mask")
+    mask_node_attr_name: str = Field(examples=["cutout_mask"])
     "Attribute name to mask the area weights."
-    norm: ImplementedNormalisationSchema = Field(example="unit-max")
+    norm: ImplementedNormalisationSchema = Field(examples=["unit-max"])
     "Normalisation of the weights."
 
 
 class SphericalAreaWeightSchema(BaseModel):
     target_: Literal["anemoi.graphs.nodes.attributes.SphericalAreaWeights"] = Field(..., alias="_target_")
     "Implementation of the 3D area of the nodes as the weights from anemoi.graphs.nades.attributes."
-    norm: ImplementedNormalisationSchema = Field(example="unit-max")
+    norm: ImplementedNormalisationSchema = Field(examples=["unit-max"])
     "Normalisation of the weights."
-    fill_value: float = Field(example=0)
+    fill_value: float = Field(examples=[0])
     "Value to fill the empty regions."
 
 

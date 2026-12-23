@@ -26,7 +26,7 @@ class ImplementedEdgeAttributeSchema(str, Enum):
 class BaseEdgeAttributeSchema(BaseModel):
     target_: ImplementedEdgeAttributeSchema = Field(..., alias="_target_")
     "Edge attribute builder object from anemoi.graphs.edges.attributes"
-    norm: ImplementedNormalisationSchema = Field(example="unit-std")
+    norm: ImplementedNormalisationSchema = Field(examples=["unit-std"])
     "Normalisation method applied to the edge attribute."
 
 
@@ -36,7 +36,7 @@ class EdgeAttributeFromNodeSchema(BaseModel):
         "anemoi.graphs.edges.attributes.AttributeFromTargetNode",
     ] = Field(..., alias="_target_")
     "Edge attributes from node attribute"
-    node_attr_name: str = Field(example="uniform")
+    node_attr_name: str = Field(examples=["uniform"])
     "Name of the node attribute to copy to the edges."
 
 
@@ -48,7 +48,7 @@ class EdgeDirectionSchema(BaseModel):
         description="True uses the old behaviour, where the vector turns with target longitude. "
         "False uses the new behaviour, with east and north at the target.",
     )
-    norm: ImplementedNormalisationSchema = Field(example="unit-std")
+    norm: ImplementedNormalisationSchema = Field(examples=["unit-std"])
     "Normalisation method applied to the edge attribute."
 
 
