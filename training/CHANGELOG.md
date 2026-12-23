@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Please add your functional changes to the appropriate section in the PR.
 Keep it human-readable, your future self will thank you!
 
+## [0.19.1](https://github.com/ecmwf/anemoi-core/compare/training-0.19.0...training-0.19.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **training:** Resuming training with weight averaging. ([#1373](https://github.com/ecmwf/anemoi-core/issues/1373)) ([dcba4d1](https://github.com/ecmwf/anemoi-core/commit/dcba4d17c1187848711195a8cf4dd60aca6bed3a))
+
+
+### Documentation
+
+* Add user guide for spatial downscaler ([#1687](https://github.com/ecmwf/anemoi-core/issues/1687)) ([d5224d1](https://github.com/ecmwf/anemoi-core/commit/d5224d12c123959893e53cdf39a06beedc4ae6c9))
+
 ## [0.19.0](https://github.com/ecmwf/anemoi-core/compare/training-0.18.1...training-0.19.0) (2026-12-16)
 
 
