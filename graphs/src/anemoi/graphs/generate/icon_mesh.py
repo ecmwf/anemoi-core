@@ -12,7 +12,6 @@ import logging
 import uuid
 from functools import cached_property
 
-import netCDF4
 import numpy as np
 import scipy
 from typeguard import typechecked
@@ -82,6 +81,8 @@ class ICONMultiMesh:
     nodeset: NodeSet  # set of ICON grid vertices
 
     def __init__(self, icon_grid_filename: str, max_level: int | None = None):
+        import netCDF4
+
         self.grid_filename = icon_grid_filename
 
         # open file, representing the finest level
@@ -132,6 +133,8 @@ class ICONMultiMesh:
         return np.concatenate([edges, np.fliplr(edges)])
 
     def _read_vertices_data(self):
+        import netCDF4
+
         LOGGER.debug(f"{type(self).__name__}: read vertices data from ICON grid file '{self.grid_filename}'")
         with netCDF4.Dataset(self.grid_filename, "r") as ncfile:
             edge_vertices_fine = np.asarray(ncfile.variables["edge_vertices"][:] - 1, dtype=np.int64).transpose()
@@ -272,6 +275,8 @@ class ICONCellDataGrid:
     select_c: np.ndarray
 
     def __init__(self, icon_grid_filename: str, max_level: int | None = None):
+        import netCDF4
+
         self.grid_filename = icon_grid_filename
 
         # open file, representing the finest level

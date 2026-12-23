@@ -15,7 +15,6 @@ import numpy as np
 import torch
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.datasets import open_dataset
 from anemoi.graphs.nodes.attributes.base_attributes import BooleanBaseNodeAttribute
 
 LOGGER = logging.getLogger(__name__)
@@ -46,6 +45,8 @@ class BaseAnemoiDatasetVariable(BooleanBaseNodeAttribute):
     def _get_mask(self, ds) -> np.ndarray: ...
 
     def _read_data(self, nodes: NodeStorage, **kwargs) -> np.ndarray:
+        from anemoi.datasets import open_dataset
+
         return open_dataset(nodes["_dataset"], select=self.variable)[0].squeeze()
 
     def _get_raw_values(self, nodes: NodeStorage, **kwargs) -> torch.Tensor:
