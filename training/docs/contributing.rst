@@ -48,7 +48,7 @@ be used to validate a training configuration:
    from pydantic import BaseModel, Field, PositiveFloat
 
    class TrainingSchema(BaseModel):
-       model: Literal["AlexNet", "ResNet", "VGG"] = Field(default="AlexNet")
+       model: Literal["gnn", "graphtransformer", "transformer"] = Field(default="graphtransformer")
        """Model architecture to use for training."""
        learning_rate: PositiveFloat = Field(default=0.01)
        """Learning rate."""
@@ -214,7 +214,7 @@ Hydra supports running multiple configurations in a single execution:
 
 .. code:: bash
 
-   anemoi-training train --multirun training.optimization.lr=0.0001,0.001
+   anemoi-training train --multirun training.optimization.learning_rate=0.0001,0.001
 
 3. Sweeps
 =========
@@ -236,7 +236,7 @@ mature:
        direction: minimize
        n_trials: 20
        params:
-         training.optimization.lr: range(0.0001, 0.1, log=true)
+         training.optimization.learning_rate: range(0.0001, 0.1, log=true)
 
 This requires the ``hydra-optuna-sweeper`` plugin, which is not a
 dependency of anemoi-training. Run the sweep:

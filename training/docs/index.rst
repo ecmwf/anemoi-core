@@ -10,8 +10,8 @@
 
    This documentation is work in progress.
 
-*Anemoi* is a framework for developing machine learning weather
-forecasting models. It comprises packages for preparing
+*Anemoi* is a framework for developing machine learning models for
+weather and climate applications. It comprises packages for preparing
 training datasets, conducting ML model training and a registry for
 datasets and trained models. *Anemoi* provides tools for operational
 inference, including interfacing to verification software. As a

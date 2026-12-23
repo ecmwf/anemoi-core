@@ -775,7 +775,7 @@ such as fronts. It is usually added with a small weight next to a pointwise loss
            loss_weights: [1.0, 0.05]
            losses:
              - _target_: anemoi.training.losses.MSELoss
-               scalers: [pressure_level, general_variable, nan_mask_weights, node_weights]
+               scalers: [pressure_level, general_variable, node_weights]
              - _target_: anemoi.training.losses.GraphLaplacianSmoothnessLoss
                scalers: [node_weights]
                predicted_variables: [z_500, t_850]
@@ -1306,7 +1306,7 @@ contributions at those levels by weighting them with the pooled validity
 fraction.
 
 Projecting onto a rectangular target grid
-========================================
+=========================================
 
 Set ``projection_config`` to interpolate source nodes before the DTCWT.
 Projection modes are described in :ref:`spectral-projections` above.
@@ -1467,8 +1467,9 @@ configuration would look like this:
 This will scale all variables in the ``pl`` group by max(0.2, 0.001 *
 level), where ``level`` is the pressure level of the variable.
 
-The other variable level scalers take the same ``slope`` and
-``y_intercept``:
+The other variable level scalers, ``LinearVariableLevelScaler``,
+``PolynomialVariableLevelScaler`` and ``NoVariableLevelScaler``, take the
+same ``slope`` and ``y_intercept`` as ``ReluVariableLevelScaler``:
 
 .. plot:: level_scalers.py
    :align: center

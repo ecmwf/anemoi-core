@@ -365,7 +365,12 @@ default ``system/hardware`` presets: add it to your hardware config (the
 
 For runs on a single device without any distribution,
 ``anemoi.training.distributed.single.SingleDeviceStrategy`` accepts the same
-arguments and ignores the distributed ones.
+arguments, but requires ``system.hardware.num_gpus_per_model``,
+``system.hardware.num_gpus_per_ensemble`` and
+``dataloader.read_group_size`` to all equal 1, and
+ignores the supported DDP keyword arguments. When switching from a sharded
+configuration, reset the group sizes as well as changing ``_target_`` (see
+:doc:`../modules/strategy`).
 
 .. _ddp-static-graph:
 

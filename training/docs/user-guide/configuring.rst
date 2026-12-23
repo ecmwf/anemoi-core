@@ -158,7 +158,7 @@ disabled).
 
    training:
       optimization:
-         lr: 1e-3
+         learning_rate: 1e-3
 
    system:
       hardware:
@@ -313,7 +313,7 @@ is reported as:
    diagnostics.log.mlflow.`anemoi.training.diagnostics.mlflow.logger.AnemoiMLflowLogger`.ofline
      Extra inputs are not permitted [type=extra_forbidden, input_value=True, input_type=bool]
 
-Please note there might still be cases not captured by the current
+Please note there may still be cases that are not captured by the current
 schemas. For example, the ``data`` section accepts unknown entries, so a
 misspelled key there is silently ignored. It is always good to double
 check the configuration file before running the training. If you

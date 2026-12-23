@@ -272,9 +272,10 @@ The following config options have no default value and must be set by users:
    specify its filename here. Otherwise, a new graph will be constructed
    on the fly and written to the filename given.
 
--  ``diagnostics.log.mlflow.tracking_uri``: URI of the MLflow server. The
-   MLflow logger is disabled by default; set this to ``null`` if you do
-   not use MLflow.
+-  ``diagnostics.log.mlflow.tracking_uri``: URI of the MLflow server,
+   used once MLflow is enabled with ``diagnostics.log.mlflow.enabled:
+   True``. The MLflow logger is disabled by default, but the key has no
+   default value, so set it to ``null`` if you do not use MLflow.
 
 For datasets you can either pass an absolute path or a relative path
 (excluding the file format (ex: .zarr)). This functionality requires to

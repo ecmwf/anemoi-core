@@ -30,7 +30,15 @@ https://data.ecmwf.int/anemoi-datasets/era5-o96-1979-2023-6h-v8.zarr.
 
 To download the dataset, you can use the ``anemoi-datasets`` :ref:`copy
 <anemoi-datasets:copy_command>` command. The ``anemoi-datasets`` version
-installed with anemoi-training already supports it:
+installed with anemoi-training already supports it. To download the
+dataset without installing anemoi-training, install ``anemoi-datasets``
+version ``0.5.22`` or above:
+
+.. code:: bash
+
+   pip install "anemoi-datasets>=0.5.22"
+
+Then run:
 
 .. code:: bash
 

@@ -89,7 +89,10 @@ Make sure you have a GPU available and simply call:
 
 .. code:: bash
 
-   anemoi-training train
+   anemoi-training train --config-name=<your_config>
+
+``--config-name`` selects your config file (see
+:doc:`configuring`). Without it, the default ``config.yaml`` is used.
 
 *****************
  Parallelization

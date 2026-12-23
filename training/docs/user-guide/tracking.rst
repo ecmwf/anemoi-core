@@ -6,8 +6,9 @@ MLflow is the default experiment tracker for Anemoi: the default
 diagnostics config selects the ``mlflow`` logger
 (``diagnostics/log: mlflow``), but it is disabled until you set
 ``config.diagnostics.log.mlflow.enabled: True``. Weights & Biases is also
-supported (``config.diagnostics.log.wandb``), as is logging to Azure ML
-through ``anemoi.training.diagnostics.mlflow.azureml.AnemoiAzureMLflowLogger``.
+supported (``config.diagnostics.log.wandb``), as is logging to the MLflow
+server of Azure ML (Azure MLflow) through
+``anemoi.training.diagnostics.mlflow.azureml.AnemoiAzureMLflowLogger``.
 
 *******************
  MLflow quickstart

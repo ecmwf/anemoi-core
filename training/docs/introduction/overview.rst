@@ -136,6 +136,13 @@ separate config group, so you can change one without touching the others:
    gridded data (:doc:`../user-guide/multi-datasets`,
    :doc:`../user-guide/multi-domain-training`).
 
+-  **Common API for gridded and tabular data**: gridded fields (regular
+   and reduced Gaussian grids, unstructured meshes, limited-area
+   cutouts) and tabular data (such as point observations) are handled
+   through the same interface. Models operate on graphs, so the same
+   configuration and training pipeline apply to both
+   (:doc:`../user-guide/models`).
+
 -  **Flexible losses**: a library of losses including multiscale and spectral losses, that can be combined with per-variable, per-node and per-timestep scalers (:doc:`../modules/losses`).
 
 -  **Distributed training**: data parallelism, model sharding across GPUs

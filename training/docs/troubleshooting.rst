@@ -7,9 +7,9 @@ this guide will help you identify and resolve common problems. We'll
 cover various debugging techniques, including those specific to PyTorch
 Lightning, which Anemoi Training uses under the hood.
 
-**************************
+******************************
  Setting-up a Small Debug Run
-**************************
+******************************
 
 To troubleshoot errors when trying to train a model for the first time,
 set-up a small run that trains on a limited number of batches per epoch on
