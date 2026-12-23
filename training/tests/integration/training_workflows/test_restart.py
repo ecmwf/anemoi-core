@@ -75,8 +75,7 @@ def test_resume_mid_epoch_matches_uninterrupted_training(
     GPUs is not bitwise reproducible between runs.
     """
     cfg, urls = ensemble_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     # Two epochs of 6 batches each.
     cfg.dataloader.batch_size.training = 1
     cfg.dataloader.limit_batches.training = 6
@@ -172,8 +171,7 @@ def test_resumed_run_is_bitwise_identical(
     With weight averaging enabled, the final averaged weights must also match bit for bit.
     """
     cfg, urls = request.getfixturevalue(config_fixture)
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     with open_dict(cfg):
         cfg.training.weight_averaging = weight_averaging
     cfg.training.strategy._target_ = "anemoi.training.distributed.strategy.DDPGroupStrategy"
@@ -298,8 +296,7 @@ def _check_inference_checkpoint(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     """Train, then check the run's inference checkpoint: it loads, carries the contract, and predicts."""
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     with open_dict(cfg):
         cfg.diagnostics.plot.callbacks = []
         cfg.diagnostics.callbacks = []
@@ -375,8 +372,7 @@ def test_loading_checkpoint(
     rather than at the resume pipeline.
     """
     cfg, urls, checkpoint_path = config_with_existing_checkpoint
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     model = AnemoiTrainer(cfg).model
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
 
@@ -398,8 +394,7 @@ def test_restart_from_existing_checkpoint(
     if only this test fails, a checkpoint migration is likely missing.
     """
     cfg, urls, checkpoint_path = config_with_existing_checkpoint
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
 
     # Sanity check. The checkpoints are the last.ckpt of a training-cycle test with max_epochs=2,
@@ -451,8 +446,7 @@ def test_loading_strategy_loads_real_checkpoint(
     which the synthetic unit tests cannot show for a real model.
     """
     cfg, urls, _ = config_with_existing_checkpoint
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     with open_dict(cfg):
         cfg.training.checkpoint.loading = {
             "_target_": f"anemoi.training.checkpoint.loading.strategies.{loader}",
@@ -495,8 +489,7 @@ def test_transfer_learning_into_fewer_variables_cycle(
     from anemoi.datasets import open_dataset
 
     cfg, urls, _ = config_with_existing_checkpoint
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
 
     dataset_variables = list(open_dataset(cfg.system.input.dataset).variables)
     protected = (
@@ -542,8 +535,7 @@ def test_evaluator(
     get_test_archive: GetTestArchive,
 ) -> None:
     cfg, urls = global_gnn_base_config
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     training_cfg = deepcopy(cfg)
     training_cfg.diagnostics.plot.callbacks = []
     training_cfg.dataloader.limit_batches.validation = 0
@@ -574,8 +566,7 @@ def test_restart_training_with_rollout(
     partial_metadata_schema: dict[str, Any],
 ) -> None:
     cfg, urls = global_gnn_base_config_with_rollout
-    for url in urls:
-        get_test_archive(url)
+    get_test_archive(urls)
     weights_only_cfg = deepcopy(cfg)
     trainer = AnemoiTrainer(cfg)
     trainer.train()
