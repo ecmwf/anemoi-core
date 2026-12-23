@@ -42,21 +42,14 @@ latitude and longitude coordinates of the source and target nodes.
        target_name: ...
        edge_builders: ...
        attributes:
-         edge_length:
+         edge_dirs:
             _target_: anemoi.graphs.edges.attributes.EdgeDirection
 
-.. warning::
-
-   The result of this class, `EdgeDirection` is fixed with
-   `anemoi-graphs=0.8`. If you train a model on a graph using a version
-   before 0.8 and then run inference or finetuning with `anemoi-graphs`
-   version 0.8 or later, results may be inconsistent or incorrect.
-   Previously edge directions were wrong by 90 degrees. Ensure that the
-   same version of `anemoi-graphs` is used for both training and
-   inference/finetuning to avoid compatibility issues.
-
-With the old behaviour (``legacy: True``, the default), the vector
+``EdgeDirection`` has two behaviours, selected with the ``legacy``
+flag. With the old behaviour (``legacy: True``, the default), the vector
 for a given compass bearing turns with the target node's longitude.
+Keep the default to reproduce graphs used by existing models: changing
+it changes the edge features a trained model expects.
 
 The new behaviour (``legacy: False``) gives a unit vector (east,
 north) at the target node pointing towards the source node. These are
@@ -121,7 +114,7 @@ default, per-node adaptive scaling is used.
        attributes:
          rbf_features:
             _target_: anemoi.graphs.edges.attributes.RadialBasisFeatures
-            r_scale: auto
+            r_scale: null  # null (default): per-node adaptive scaling; or a fixed float
             centers: [0.0, 0.25, 0.5, 0.75, 1.0]
             sigma: 0.2
 

@@ -1,0 +1,33 @@
+overwrite: true
+
+nodes:
+  data:
+    node_builder:
+      _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+      dataset: era5-o96.zarr
+    attributes:
+      abs_lat:
+        _target_: my_graphs.AbsLatitude
+        norm: unit-max
+  hidden:
+    node_builder:
+      _target_: my_graphs.RegularLatLonNodes
+      spacing_deg: 5.0
+
+edges:
+  - source_name: data
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 6
+    attributes:
+      edge_length:
+        _target_: anemoi.graphs.edges.attributes.EdgeLength
+      dlat:
+        _target_: my_graphs.LatitudeDifference
+
+post_processors:
+  - _target_: my_graphs.DropEdgeAttributes
+    source_name: data
+    target_name: hidden
+    attributes: [edge_length]

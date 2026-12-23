@@ -54,7 +54,7 @@ class Create(Command):
                 GraphDescriptor(args.save_path).describe()
             return
 
-        graph_creator = GraphCreator.initialize_from_config(config_path=args.config)
+        graph_creator = GraphCreator.initialize_from_config(args.config)
         graph_creator.create_graph(save_path=args.save_path, overwrite=args.overwrite)
 
         if args.description:

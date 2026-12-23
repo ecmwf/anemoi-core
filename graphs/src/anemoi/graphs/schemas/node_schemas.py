@@ -20,9 +20,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class AnemoiDatasetNodeSchema(BaseModel):
-    target_: Literal["anemoi.graphs.nodes.AnemoiDatasetNodes", "anemoi.graphs.nodes.ZarrDatasetNodes"] = Field(
-        ..., alias="_target_"
-    )
+    target_: Literal["anemoi.graphs.nodes.AnemoiDatasetNodes"] = Field(..., alias="_target_")
     "Nodes from Anemoi dataset class implementation from anemoi.graphs.nodes."
     dataset: str | list | dict | None  # TODO(Helen): Discuss schema with Baudouin
     "The dataset containing the nodes."
@@ -55,9 +53,9 @@ class XArrayNodeSchema(BaseModel):
     "Nodes from xarray dataset class implementation from anemoi.graphs.nodes."
     dataset: str | Path
     "The path to xarray dataset containing the coordinates of the nodes."
-    lon_key: str
+    lon_key: str = "lon"
     "The key name of the longitude field."
-    lat_key: str
+    lat_key: str = "lat"
     "The key name of the latitude field."
 
 
@@ -172,6 +170,7 @@ NodeBuilderSchemas = Annotated[
     AnemoiDatasetNodeSchema
     | NPZnodeSchema
     | TextNodeSchema
+    | XArrayNodeSchema
     | ICONMeshNodeSchema
     | LimitedAreaNPZFileNodesSchema
     | ReducedGaussianGridNodeSchema

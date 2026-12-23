@@ -30,16 +30,13 @@ def parse_str_area(area_str: str) -> tuple[float, float, float, float]:
 class Inspect(Command):
     """Inspect a graph.
 
-    Example
-    -------
-    To save all visualizations in a folder, use the following command:
-    ```
-    anemoi-graphs inspect graph.pt output_dir/
-    ```
-    For high-resolution graphs, you can specify an area to crop the graph using the `--area` option:
-    ```
-    anemoi-graphs inspect graph.pt output_dir/ --area=40,10,20,30
-    ```
+    To save all visualizations in a folder, use the following command::
+
+        anemoi-graphs inspect graph.pt output_dir/
+
+    For high-resolution graphs, you can specify an area to crop the graph using the ``--area`` option::
+
+        anemoi-graphs inspect graph.pt output_dir/ --area=40,10,20,30
     """
 
     internal = True

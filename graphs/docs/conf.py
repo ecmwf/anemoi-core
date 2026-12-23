@@ -129,3 +129,25 @@ html_css_files = ["style.css"]
 todo_include_todos = not read_the_docs_build
 
 autodoc_member_order = "bysource"  # Keep file order
+
+# Render graphviz diagrams as SVG and give every diagram the same look as in
+# anemoi-training, so that ``.. graphviz::`` blocks only describe structure.
+graphviz_output_format = "svg"
+graphviz_dot_args = [
+    "-Gfontname=Helvetica",
+    "-Gfontsize=11",
+    "-Gbgcolor=transparent",
+    "-Gnodesep=0.3",
+    "-Granksep=0.35",
+    "-Nfontname=Helvetica",
+    "-Nfontsize=11",
+    "-Nshape=box",
+    "-Nstyle=rounded,filled",
+    "-Nfillcolor=#eef4fb",
+    "-Ncolor=#4a78a8",
+    "-Nmargin=0.15,0.06",
+    "-Efontname=Helvetica",
+    "-Efontsize=9",
+    "-Ecolor=#555555",
+    "-Earrowsize=0.7",
+]

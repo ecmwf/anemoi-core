@@ -4,13 +4,15 @@ nodes:
       _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
       dataset:
         cutout:
-          - dataset: regional-dataset.zarr
+          - dataset: /path/to/regional-dataset.zarr
             thinning: 25
           - dataset: /path/to/global-dataset.zarr
         adjust: all
         min_distance_km: 10
         max_distance_km: null
-    attributes: ...
+    attributes:
+      cutout_mask:
+        _target_: anemoi.graphs.nodes.attributes.CutOutMask
   hidden: ...
 
 edges: ...

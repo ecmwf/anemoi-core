@@ -8,9 +8,8 @@
  Python Version
 ****************
 
--  Python (> 3.9)
-
-We require at least Python 3.9.
+anemoi-graphs supports Python 3.11, 3.12 and 3.13 (``requires-python =
+">=3.11,<3.14"``).
 
 **************
  Installation
@@ -38,17 +37,54 @@ To install the package, you can use the following command:
 
    python -m pip install anemoi-graphs
 
-We also maintain other dependency sets for different subsets of
-functionality:
+Some node builders and attributes need optional dependencies, grouped
+in extras:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 25 60
+
+   -  -  Extra
+      -  Installs
+      -  Needed for
+   -  -  ``anemoi``
+      -  ``anemoi-datasets``
+      -  ``AnemoiDatasetNodes`` and the attributes that read an anemoi
+         dataset (``CutOutMask``, ``GridsMask``,
+         ``NonmissingAnemoiDatasetVariable``,
+         ``NonzeroAnemoiDatasetVariable``,
+         ``AnemoiDatasetVariableWeights``)
+   -  -  ``tri``
+      -  ``trimesh``
+      -  ``TriNodes``, ``LimitedAreaTriNodes``, ``StretchedTriNodes`` and
+         ``MultiScaleEdges`` on them
+   -  -  ``hex``
+      -  ``h3``
+      -  ``HexNodes``, ``LimitedAreaHexNodes`` and ``MultiScaleEdges`` on
+         them
+   -  -  ``healpix``
+      -  ``healpy``
+      -  ``HEALPixNodes``, ``LimitedAreaHEALPixNodes`` and
+         ``HEALPixMultiScaleEdges``
+   -  -  ``xarray``
+      -  ``xarray``, ``netcdf4``, ``zarr``
+      -  ``XArrayNodes``, and the ICON builders (``ICONCellGridNodes``,
+         ``ICONMultiMeshNodes``, ``ICONTopological*Edges``), which read
+         NetCDF grid files
+   -  -  ``all``
+      -  all of the above
+      -
+   -  -  ``docs``, ``tests``, ``dev``
+      -  documentation, test and development tools (``dev`` = ``docs`` +
+         ``tests``)
+      -
+
+For example:
 
 .. code:: bash
 
-   python -m pip install "anemoi-graphs[docs]" # Install optional dependencies for generating docs
-
-.. literalinclude:: ../pyproject.toml
-   :language: toml
-   :start-at: optional-dependencies.all
-   :end-before: urls.Documentation
+   python -m pip install "anemoi-graphs[all]"     # all optional builders
+   python -m pip install "anemoi-graphs[anemoi,tri]"  # anemoi datasets + TriNodes
 
 **********************
  Development versions

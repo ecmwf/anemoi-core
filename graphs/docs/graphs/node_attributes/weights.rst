@@ -58,7 +58,7 @@ not influenced by the nodes outside it.
 
 This is useful for comparing the performance of a limited area model
 (LAM) with that of a stretched model, since the masking occurs before
-normalisation. If you use ``norm: unit-sum``, all the weights inside the
+normalisation. If you use ``norm: l1``, all the weights inside the
 area of interest will add up to 1.
 
 .. literalinclude:: ../yaml/attributes_masked_planar_area_weights.yaml

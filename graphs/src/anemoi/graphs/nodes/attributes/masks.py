@@ -15,7 +15,6 @@ import numpy as np
 import torch
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.datasets import open_dataset
 from anemoi.graphs.nodes.attributes.base_attributes import BooleanBaseNodeAttribute
 
 LOGGER = logging.getLogger(__name__)
@@ -46,14 +45,15 @@ class BaseAnemoiDatasetVariable(BooleanBaseNodeAttribute):
     def _get_mask(self, ds) -> np.ndarray: ...
 
     def _read_data(self, nodes: NodeStorage, **kwargs) -> np.ndarray:
+        from anemoi.datasets import open_dataset
+
         return open_dataset(nodes["_dataset"], select=self.variable)[0].squeeze()
 
     def _get_raw_values(self, nodes: NodeStorage, **kwargs) -> torch.Tensor:
 
-        assert nodes["node_type"] in [
-            "ZarrDatasetNodes",
-            "AnemoiDatasetNodes",
-        ], f"{self.__class__.__name__} can only be used with AnemoiDatasetNodes."
+        assert nodes["node_type"] == "AnemoiDatasetNodes", (
+            f"{self.__class__.__name__} can only be used with AnemoiDatasetNodes."
+        )
         ds = self._read_data(nodes)
         return torch.from_numpy(self._get_mask(ds))
 
@@ -132,11 +132,11 @@ class BaseCombineAnemoiDatasetsMask(BooleanBaseNodeAttribute, ABC):
             raise AttributeError(f"{self.__class__.__name__} class must set 'grids' attribute.")
 
     def _get_grid_sizes(self, nodes):
-        from anemoi.datasets import open_dataset
-
         assert "_dataset" in nodes and isinstance(nodes["_dataset"], (dict, str)), (
             "The '_dataset' attribute must be a dictionary or string."
         )
+
+        from anemoi.datasets import open_dataset
 
         return open_dataset(nodes["_dataset"]).grids
 

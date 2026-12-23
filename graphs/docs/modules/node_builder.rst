@@ -6,17 +6,30 @@
 
 .. automodule:: anemoi.graphs.nodes.builders.from_file
    :members:
+   :exclude-members: get_coordinates
+   :no-undoc-members:
+   :show-inheritance:
+
+.. automodule:: anemoi.graphs.nodes.builders.from_vectors
+   :members:
+   :exclude-members: get_coordinates
+   :no-undoc-members:
+   :show-inheritance:
+
+.. automodule:: anemoi.graphs.nodes.builders.from_reduced_gaussian
+   :members:
+   :exclude-members: get_coordinates
    :no-undoc-members:
    :show-inheritance:
 
 .. automodule:: anemoi.graphs.nodes.builders.from_icon
    :members:
    :no-undoc-members:
-   :exclude-members: ICONTopologicalBaseEdgeConnectionBuilder
    :show-inheritance:
 
 .. automodule:: anemoi.graphs.nodes.builders.from_healpix
    :members:
+   :exclude-members: get_coordinates
    :no-undoc-members:
    :show-inheritance:
 

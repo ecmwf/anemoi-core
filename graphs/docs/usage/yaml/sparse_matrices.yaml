@@ -1,8 +1,8 @@
 nodes:
   data:
     node_builder:
-      _target_: anemoi.graphs.nodes.ReducedGaussianGridNodes
-      grid: o96
+      _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+      dataset: era5-o96.zarr
   down:
     node_builder:
       _target_: anemoi.graphs.nodes.ReducedGaussianGridNodes

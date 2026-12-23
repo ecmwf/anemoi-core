@@ -8,7 +8,7 @@ following YAML configuration:
 .. code:: yaml
 
    nodes:
-     data: # name of the nodes
+     hidden: # name of the nodes
        node_builder:
          _target_: anemoi.graphs.nodes.NPZFileNodes
          npz_file: /path/to/folder/with/grids/my_grid.npz

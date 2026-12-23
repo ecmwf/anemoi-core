@@ -31,7 +31,7 @@ functionality to store the indices of the pruned nodes (mask). This
 feature is particularly valuable for workflows involving training or
 inference, as it enables users to repeat the same masking operation
 consistently across different stages of analysis. To enable this
-feature, the user can specify the ``save_indices_mask_attr`` parameter.
+feature, the user can specify the ``save_mask_indices_to_attr`` parameter.
 This parameter takes a string that represents the name of the new node
 attribute where the masking indices will be stored.
 
@@ -89,6 +89,7 @@ retained in the graph.
    - _target_: anemoi.graphs.processors.SubsetNodesInArea
      nodes_name: [data, hidden]
      area: [40, 10, 20, 30] # (north, west, south, east)
+     save_mask_indices_to_attr: indices_in_area # optional
 
 The area is defined by four values representing the northern, western,
 southern, and eastern boundaries, in that order: `(north, west, south,
@@ -101,7 +102,7 @@ graph.
 
 The ``RestrictEdgeLength`` post-processor will remove edges longer than
 a certain threshold (set in km). This can be useful when one or multiple
-edge connection builders create edges of various lenghts, some of which are
+edge connection builders create edges of various lengths, some of which are
 undesirable. For example when using ``KNNEdges`` applied to all of the
 hidden mesh but only a subset of the data nodes (e.g. those in a LAM
 region) also connections are made to hidden mesh nodes very far away
@@ -135,16 +136,20 @@ the threshold. An example usage:
 
 .. code:: yaml
 
-   nodes: ...
-      attributes:
+   nodes:
+     data:
+       node_builder: ...
+       attributes:
          cutout:
-            _target_: anemoi.graphs.nodes.attributes.CutOutMask
+           _target_: anemoi.graphs.nodes.attributes.CutOutMask
+     hidden: ...
    edges: ...
-   postprocessors:
+
+   post_processors:
    - _target_: anemoi.graphs.processors.RestrictEdgeLength
      source_name: data                #source nodes of the edges to be processed
      target_name: hidden              #target nodes of the edges to be processed
-     max_length_km: 20                    #edges longer than this threshold (in km) will be removed
+     max_length_km: 20                #edges longer than this threshold (in km) will be removed
      source_mask_attr_name: cutout    #optional
 
 With this configuration only edges whose source is in the cutout region

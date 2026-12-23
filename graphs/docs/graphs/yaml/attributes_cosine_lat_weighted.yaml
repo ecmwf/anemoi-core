@@ -6,5 +6,5 @@ nodes:
         _target_: anemoi.graphs.nodes.attributes.CosineLatWeightedAttribute
         min_value: 0.001
         max_value: 1
-        norm: unit-max # options: unit-max, unit-sum, unit-std
+        norm: unit-max # options: l1, l2, unit-max, unit-range, unit-std, log1p
   hidden: ...

@@ -5,6 +5,6 @@ nodes:
       dataset: /path/to/dataset.zarr
     attributes:
       weights:
-        _target_: anemoi.graphs.nodes.attributes.AreaWeights
+        _target_: anemoi.graphs.nodes.attributes.SphericalAreaWeights
         norm: unit-max
   hidden: ...

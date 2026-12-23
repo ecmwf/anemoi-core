@@ -1,0 +1,53 @@
+overwrite: true
+
+nodes:
+  data:
+    node_builder:
+      _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+      dataset:
+        cutout:
+          - dataset: regional-dataset.zarr   # high-resolution region
+          - dataset: global-dataset.zarr     # lower-resolution rest of the globe
+        adjust: all
+    attributes:
+      cutout_mask:  # True on the nodes coming from the regional dataset
+        _target_: anemoi.graphs.nodes.attributes.CutOutMask
+      area_weight:
+        _target_: anemoi.graphs.nodes.attributes.SphericalAreaWeights
+        norm: unit-max
+        fill_value: 0
+  hidden:
+    node_builder:
+      _target_: anemoi.graphs.nodes.StretchedTriNodes
+      lam_resolution: 8      # refinement inside the region
+      global_resolution: 5   # refinement elsewhere
+      reference_node_name: data
+      mask_attr_name: cutout_mask
+      margin_radius_km: 11   # how far around the region the fine mesh extends
+
+edges:
+  - source_name: data
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 12
+    attributes: &edge_attrs
+      edge_length:
+        _target_: anemoi.graphs.edges.attributes.EdgeLength
+        norm: unit-std
+      edge_dirs:
+        _target_: anemoi.graphs.edges.attributes.EdgeDirection
+        norm: unit-std
+  - source_name: hidden
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.MultiScaleEdges
+        x_hops: 1
+        scale_resolutions: 8
+    attributes: *edge_attrs
+  - source_name: hidden
+    target_name: data
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 3
+    attributes: *edge_attrs

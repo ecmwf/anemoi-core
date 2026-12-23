@@ -12,11 +12,10 @@ edges:
   # B) Decoder connections
   - source_name: hidden
     target_name: data
-    target_mask_attr_name: cutout
     edge_builders:
     - _target_: anemoi.graphs.edges.KNNEdges
       num_nearest_neighbours: 3
- # C) Processor connections
+  # C) Processor connections
   - source_name: hidden
     target_name: hidden
     edge_builders:

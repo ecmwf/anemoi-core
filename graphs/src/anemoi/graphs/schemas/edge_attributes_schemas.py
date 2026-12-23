@@ -26,8 +26,8 @@ class ImplementedEdgeAttributeSchema(str, Enum):
 class BaseEdgeAttributeSchema(BaseModel):
     target_: ImplementedEdgeAttributeSchema = Field(..., alias="_target_")
     "Edge attribute builder object from anemoi.graphs.edges.attributes"
-    norm: ImplementedNormalisationSchema = Field(example="unit-std")
-    "Normalisation method applied to the edge attribute."
+    norm: ImplementedNormalisationSchema | None = Field(default=None, examples=["unit-std"])
+    "Normalisation method applied to the edge attribute. Defaults to no normalisation."
 
 
 class EdgeAttributeFromNodeSchema(BaseModel):
@@ -48,8 +48,8 @@ class EdgeDirectionSchema(BaseModel):
         description="True uses the old behaviour, where the vector turns with target longitude. "
         "False uses the new behaviour, with east and north at the target.",
     )
-    norm: ImplementedNormalisationSchema = Field(example="unit-std")
-    "Normalisation method applied to the edge attribute."
+    norm: ImplementedNormalisationSchema | None = Field(default=None, examples=["unit-std"])
+    "Normalisation method applied to the edge attribute. Defaults to no normalisation."
 
 
 class DirectionalHarmonicsSchema(BaseModel):

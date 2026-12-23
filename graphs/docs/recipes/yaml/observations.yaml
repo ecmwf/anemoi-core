@@ -1,0 +1,76 @@
+overwrite: true
+
+nodes:
+  era5:        # gridded dataset: static nodes, built once
+    node_builder:
+      _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+      dataset: era5-o96.zarr
+    attributes:
+      area_weight:
+        _target_: anemoi.graphs.nodes.attributes.SphericalAreaWeights
+        norm: unit-max
+        fill_value: 0
+  hidden:
+    node_builder:
+      _target_: anemoi.graphs.nodes.ReducedGaussianGridNodes
+      grid: o48
+  observations:  # tabular dataset: the nodes are placed from each sample during training
+    node_builder:
+      _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+      dataset: observations.zarr
+    attributes:
+      timedeltas:  # runtime-only node feature
+        _target_: anemoi.graphs.nodes.attributes.Timedeltas
+        scale_seconds: 3600
+        periods: [24]
+
+edges:
+  # static part: built by anemoi-graphs and stored in the graph file
+  - source_name: era5
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.CutOffEdges
+        cutoff_factor: 0.6
+    attributes: &edge_attrs
+      edge_length:
+        _target_: anemoi.graphs.edges.attributes.EdgeLength
+        norm: unit-std
+      edge_dirs:
+        _target_: anemoi.graphs.edges.attributes.EdgeDirection
+        norm: unit-std
+  - source_name: hidden
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 16
+    attributes: *edge_attrs
+  - source_name: hidden
+    target_name: era5
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 3
+    attributes: *edge_attrs
+
+  # dynamic part: rebuilt by the model for every batch
+  - source_name: observations
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.ReversedKNNEdges
+        num_nearest_neighbours: 1   # each observation is sent to its nearest hidden node
+    attributes:
+      <<: *edge_attrs
+      timedeltas:
+        _target_: anemoi.graphs.edges.attributes.Timedeltas
+        node_axis: source
+        scale_seconds: 3600
+  - source_name: hidden
+    target_name: observations
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 3
+    attributes:
+      <<: *edge_attrs
+      timedeltas:
+        _target_: anemoi.graphs.edges.attributes.Timedeltas
+        node_axis: target
+        scale_seconds: 3600

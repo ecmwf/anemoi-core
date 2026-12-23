@@ -12,7 +12,6 @@ import logging
 import uuid
 from functools import cached_property
 
-import netCDF4
 import numpy as np
 import scipy
 from typeguard import typechecked
@@ -25,6 +24,17 @@ from anemoi.graphs.generate.utils import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _open_grid_file(filename: str):
+    """Open an ICON grid file. netCDF4 is an optional dependency, imported only when it is needed."""
+    try:
+        import netCDF4
+    except ImportError as e:
+        raise ImportError(
+            "Reading ICON grid files requires netCDF4. Install it with `pip install anemoi-graphs[xarray]`."
+        ) from e
+    return netCDF4.Dataset(filename, "r")
 
 
 @typechecked
@@ -86,7 +96,7 @@ class ICONMultiMesh:
 
         # open file, representing the finest level
         LOGGER.debug(f"{type(self).__name__}: read coordinates from ICON grid file '{self.grid_filename}'")
-        with netCDF4.Dataset(self.grid_filename, "r") as ncfile:
+        with _open_grid_file(self.grid_filename) as ncfile:
             # read vertex coordinates
             vlon = read_coordinate_array(ncfile, "vlon", "vertex")
             vlat = read_coordinate_array(ncfile, "vlat", "vertex")
@@ -133,7 +143,7 @@ class ICONMultiMesh:
 
     def _read_vertices_data(self):
         LOGGER.debug(f"{type(self).__name__}: read vertices data from ICON grid file '{self.grid_filename}'")
-        with netCDF4.Dataset(self.grid_filename, "r") as ncfile:
+        with _open_grid_file(self.grid_filename) as ncfile:
             edge_vertices_fine = np.asarray(ncfile.variables["edge_vertices"][:] - 1, dtype=np.int64).transpose()
             assert ncfile.variables["edge_vertices"].dimensions == ("nc", "edge")
 
@@ -276,7 +286,7 @@ class ICONCellDataGrid:
 
         # open file, representing the finest level
         LOGGER.debug(f"{type(self).__name__}: read ICON grid file '{self.grid_filename}'")
-        with netCDF4.Dataset(self.grid_filename, "r") as ncfile:
+        with _open_grid_file(self.grid_filename) as ncfile:
             # read cell circumcenter coordinates
             clon = read_coordinate_array(ncfile, "clon", "cell")
             clat = read_coordinate_array(ncfile, "clat", "cell")

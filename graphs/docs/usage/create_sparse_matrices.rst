@@ -31,41 +31,42 @@ examples in the :ref:`usage-getting_started` and
 *****************************************
 
 To export the sparse matrices, use the ``anemoi-graphs
-export_to_sparse`` command as shown below. This command will process
-your graph recipe and generate one sparse matrix for each edge attribute
-in each subgraph of your graph.
+export_to_sparse`` command as shown below. The first argument is either a
+graph recipe or an existing graph (``.pt`` file). The command generates
+one sparse matrix for each subgraph (set of edges) of your graph.
 
 Each sparse matrix is saved as an independent NPZ file in the specified
-output directory. This allows for easy loading and use of the matrices
-in downstream applications.
+output directory, named ``<attribute>-<source>_to_<target>.npz``. This
+allows for easy loading and use of the matrices in downstream
+applications.
 
 For example, running the following command:
 
 .. code:: bash
 
-   % anemoi-graphs export_to_sparse graph_recipe.yaml truncation_matrices/
+   % anemoi-graphs export_to_sparse graph_recipe.yaml truncation_matrices/ \
+       --edge-attribute-name gauss_weight
 
-will create a set of NPZ files in the ``truncation_matrices/``
-directory, with each file corresponding to a specific edge attribute in
-a subgraph.
+will create one NPZ file per subgraph in the ``truncation_matrices/``
+directory, whose non-zero values are the ``gauss_weight`` edge attribute.
 
 ***********************************************
  Select specific edges or attributes to export
 ***********************************************
 
-By default, the ``export_to_sparse`` command will export sparse matrices
-for all edge attributes in all subgraphs defined in your graph recipe.
-However, you can restrict the export to only a subset of edge attributes
-or subgraphs using the optional arguments ``--edges-attributes-name``
-and ``--edges-name``.
+The optional arguments ``--edge-attribute-name`` and ``--edges-name``
+control what is exported:
 
--  ``--edges-attributes-name``: Only export sparse matrices for the
-   specified edge attribute(s). You can provide this argument multiple
-   times to select several attributes.
+-  ``--edge-attribute-name``: Name of the edge attribute used as the
+   values of the sparse matrices. Only one attribute can be given; the
+   attribute must exist in every exported subgraph and be 1-dimensional.
+   If omitted, every edge gets the value 1 (adjacency matrix) and the
+   files are prefixed with ``None``.
 
 -  ``--edges-name``: Only export sparse matrices for the specified
-   subgraph(s) (i.e., specific edge sets as defined in your recipe). You
-   can provide this argument multiple times to select several subgraphs.
+   subgraph(s), given by their source and target node names. You can
+   provide this argument multiple times to select several subgraphs. By
+   default, all subgraphs are exported.
 
 For example, to export only the ``gauss_weight`` attribute for the
 ``data->down`` subgraph, you can run:
@@ -73,17 +74,15 @@ For example, to export only the ``gauss_weight`` attribute for the
 .. code:: bash
 
    % anemoi-graphs export_to_sparse graph_recipe.yaml output_dir/ \
-       --edges-attributes-name gauss_weight \
+       --edge-attribute-name gauss_weight \
        --edges-name data down
 
-You can specify multiple attributes or subgraphs by repeating the
-arguments:
+You can select multiple subgraphs by repeating ``--edges-name``:
 
 .. code:: bash
 
    % anemoi-graphs export_to_sparse graph_recipe.yaml output_dir/ \
-       --edges-attributes-name gauss_weight \
-       --edges-attributes-name another_weight \
+       --edge-attribute-name gauss_weight \
        --edges-name data down \
        --edges-name down data
 

@@ -13,7 +13,7 @@ first timestep of the ``lsm`` variable and store it in the attribute
    :language: yaml
 
 Alternatively, to create a mask of non-zero values in the first timestep
-of the ``lsm`` variable, use the ``NonzeroAnemoiDatasetNodes`` class:
+of the ``lsm`` variable, use the ``NonzeroAnemoiDatasetVariable`` class:
 
 .. literalinclude:: ../yaml/attributes_nonzerozarr.yaml
    :language: yaml

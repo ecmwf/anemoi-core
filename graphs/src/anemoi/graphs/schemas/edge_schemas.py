@@ -128,15 +128,6 @@ class DelaunayEdgeSchema(BaseModel):
     "Mask to apply to target nodes of the edges. Default to None."
 
 
-class EdgeAttributeSchema(BaseModel):
-    target_: Literal["anemoi.graphs.edges.attributes.EdgeLength", "anemoi.graphs.edges.attributes.EdgeDirection"] = (
-        Field("anemoi.graphs.edges.attributes.EdgeLength", alias="_target_")
-    )
-    "Edge attributes object from anemoi.graphs.edges."
-    norm: Literal["unit-max", "l1", "l2", "unit-sum", "unit-std"] = Field(example="unit-std")
-    "Normalisation method applied to the edge attribute."
-
-
 EdgeBuilderSchemas = Annotated[
     KNNEdgeSchema
     | MutualKNNEdgeSchema

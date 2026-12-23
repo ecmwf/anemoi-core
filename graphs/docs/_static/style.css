@@ -46,3 +46,15 @@ Set logo size
 .wy-side-nav-search .wy-dropdown > a img.logo, .wy-side-nav-search > a img.logo {
     width: 200px;
 }
+
+/* centre graphviz diagrams and keep them within the page width */
+div.graphviz {
+    text-align: center;
+    margin: 1em 0 1.5em;
+}
+
+div.graphviz object,
+div.graphviz img {
+    max-width: 100%;
+    height: auto;
+}

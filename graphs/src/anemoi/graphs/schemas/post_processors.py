@@ -23,21 +23,21 @@ class RemoveUnconnectedNodesSchema(BaseModel):
     "Post processor to remove unconnected nodes."
     nodes_name: str | Iterable[str]
     "Nodes from which to remove the unconnected nodes."
-    ignore: str = Field(example=None)
-    "Attribute name of nodes to be ignored."
-    save_mask_indices_to_attr: str = Field(example=None)
-    "New attribute name to store the mask indices."
+    ignore: str | None = Field(default=None, examples=["cutout_mask"])
+    "Boolean attribute of the nodes to keep even if unconnected. Defaults to None."
+    save_mask_indices_to_attr: str | None = Field(default=None, examples=["indices_connected_nodes"])
+    "New attribute name to store the indices of the kept nodes. Defaults to None."
 
 
 class SubsetNodesInAreaSchema(BaseModel):
     target_: Literal["anemoi.graphs.processors.SubsetNodesInArea"] = Field(..., alias="_target_")
-    "Post processor to remove unconnected nodes."
+    "Post processor to keep only the nodes inside an area."
     nodes_name: str | Iterable[str]
-    "Nodes from which to remove the unconnected nodes."
-    area: tuple[float, float, float, float] = Field(default=(40, 10, 30, 20))
+    "Nodes to crop."
+    area: tuple[float, float, float, float] = Field(examples=[(40, 10, 30, 20)])
     "Area of interest to crop the nodes, (north, west, south, east)."
-    save_mask_indices_to_attr: str = Field(example=None)
-    "New attribute name to store the mask indices."
+    save_mask_indices_to_attr: str | None = Field(default=None, examples=["indices_in_area"])
+    "New attribute name to store the indices of the kept nodes. Defaults to None."
 
 
 class RestrictEdgeLengthSchema(BaseModel):

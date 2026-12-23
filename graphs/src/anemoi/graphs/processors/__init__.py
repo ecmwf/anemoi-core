@@ -15,6 +15,7 @@ from .post_process import (
     RestrictEdgeLength,
     SortEdgeIndexBySourceNodes,
     SortEdgeIndexByTargetNodes,
+    SubsetNodesInArea,
 )
 
 __all__ = [
@@ -25,4 +26,5 @@ __all__ = [
     "RestrictEdgeLength",
     "SortEdgeIndexByTargetNodes",
     "SortEdgeIndexBySourceNodes",
+    "SubsetNodesInArea",
 ]

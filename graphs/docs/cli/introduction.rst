@@ -38,11 +38,9 @@ at each layer, the geographic boundaries, and statistics about the edge lengths:
 .. literalinclude:: ../usage/yaml/global_wo-proc.txt
    :language: console
 
-A set of interactive and static visualisations are generated to allow visual inspection
-of the graph design.
-
-Finally, the ``inspect`` command will generate a set of interactive and static visualisations
-for visual inspection of the graph design:
+Finally, the ``inspect`` command prints the same summary and writes a set of interactive
+(HTML) and static (PNG) visualisations of the graph to an output folder, for visual
+inspection of the graph design:
 
 .. code:: console
 
@@ -86,6 +84,7 @@ Inspect Command
     :path: inspect
 
 .. _export-to-sparse-command:
+
 Export To Sparse Command
 ------------------------
 .. argparse::

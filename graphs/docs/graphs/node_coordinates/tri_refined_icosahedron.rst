@@ -35,7 +35,16 @@ The class `TriNodes` allows us to define the nodes over the entire globe
        attributes: ...
 
 where `resolution` is the number of refinements to be applied to the
-icosahedron.
+icosahedron. Each refinement multiplies the number of nodes by about
+four: resolution :math:`r` has :math:`10 \cdot 4^r + 2` nodes, and
+halves the distance between neighbouring nodes.
+
+.. figure:: ../../_static/figures/tri_refinement.svg
+   :alt: TriNodes and their processor edges for resolutions 1 to 3
+   :align: center
+
+   ``TriNodes`` and the ``MultiScaleEdges`` of their finest level, for
+   resolutions 1 to 3 (drawn by ``docs/_scripts/make_figures.py``).
 
 By default the nodes are sorted by latitude and longitude. With
 ``ordering: diamonds`` they are stored diamond by diamond instead: the

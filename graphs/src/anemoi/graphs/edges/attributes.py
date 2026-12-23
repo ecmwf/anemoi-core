@@ -32,24 +32,29 @@ class BaseEdgeAttributeBuilder(MessagePassing, NormaliserMixin, ABC):
     It uses the information provided in the config to describe how the attribute is computed.
 
     It expects the following attributes to be defined:
+
     - `name` defines the name of the edge attribute being created. This will be used to store the computed edge
-    attributes in the graph data structure (`:class:torch_geometric.data.HeteroData`).
+      attributes in the graph data structure (`:class:torch_geometric.data.HeteroData`).
     - `node_attr_name` defines the name of the node attribute needed from the node storage object
-    (provided to `.forward()`) from which edge attributes are derived. The coordinates are stored in the `x` attribute
-    of the node storage. All the other node attributes are user-defined.
+      (provided to `.forward()`) from which edge attributes are derived. The coordinates are stored in the `x`
+      attribute of the node storage. All the other node attributes are user-defined.
 
     There are other arguments that can be specified too:
+
     - `norm_by_group` specifies whether the edge attribute should be normalized by group. This is useful when
-    the graph has multiple groups of nodes and you want to normalize the edge attributes within each group separately.
+      the graph has multiple groups of nodes and you want to normalize the edge attributes within each group
+      separately.
     - `dtype` specifies the data type of the edge attribute. The default is "torch.float32".
     - `norm` specifies the normalization method to be applied to the edge attribute. The default is None, meaning
-    no normalization is applied. Options are:
-        - "unit-range": scales the edge attribute to the range [0, 1].
-        - "unit-std": standardizes the edge attribute to have zero mean and unit variance.
-        - "unit-max": scales the edge attribute by its maximum value.
-        - "l1": normalizes the edge attribute using the L1 norm.
-        - "l2": normalizes the edge attribute using the L2 norm.
-        - None: no normalization is applied.
+      no normalization is applied. Options are:
+
+      - "unit-range": scales the edge attribute to the range [0, 1].
+      - "unit-std": standardizes the edge attribute to have zero mean and unit variance.
+      - "unit-max": scales the edge attribute by its maximum value.
+      - "l1": normalizes the edge attribute using the L1 norm.
+      - "l2": normalizes the edge attribute using the L2 norm.
+      - "log1p": applies log(1 + x) to the edge attribute.
+      - None: no normalization is applied.
 
     The `_compute_edge_attribute` method must be implemented by subclasses to define how the edge attribute
     is computed from the specified node features.

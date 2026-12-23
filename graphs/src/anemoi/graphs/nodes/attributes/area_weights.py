@@ -16,12 +16,12 @@ import torch
 from scipy.spatial import ConvexHull, QhullError, SphericalVoronoi, Voronoi, cKDTree
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.datasets import open_dataset
 from anemoi.graphs import EARTH_RADIUS
 from anemoi.graphs.generate.transforms import latlon_rad_to_cartesian_np
 from anemoi.graphs.nodes.attributes.base_attributes import BaseNodeAttribute
 
 LOGGER = logging.getLogger(__name__)
+
 
 # Max vertex distance, in units of a node's median neighbour distance, for its Voronoi
 # cell to be trusted. Interior lattice cells pass at any aspect ratio; edge cells fail.
@@ -581,6 +581,8 @@ class AnemoiDatasetVariableWeights(BaseNodeAttribute):
 
     def _read_data(self, nodes: NodeStorage, **kwargs) -> np.ndarray:
         """Read the weighting variable from the dataset."""
+        from anemoi.datasets import open_dataset
+
         return open_dataset(nodes["_dataset"], select=self.variable)[0].squeeze()
 
     def _get_raw_values(self, nodes: NodeStorage, **kwargs) -> torch.Tensor:
@@ -598,9 +600,8 @@ class AnemoiDatasetVariableWeights(BaseNodeAttribute):
         torch.Tensor
             Area weights for the nodes.
         """
-        assert nodes["node_type"] in [
-            "ZarrDatasetNodes",
-            "AnemoiDatasetNodes",
-        ], f"{self.__class__.__name__} can only be used with AnemoiDatasetNodes."
+        assert nodes["node_type"] == "AnemoiDatasetNodes", (
+            f"{self.__class__.__name__} can only be used with AnemoiDatasetNodes."
+        )
         data = torch.from_numpy(self._read_data(nodes))
         return self._post_process(data)

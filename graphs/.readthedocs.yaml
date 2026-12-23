@@ -4,6 +4,9 @@ build:
   os: ubuntu-22.04
   tools:
     python: "3.11"
+  # the `dot` binary renders the ``.. graphviz::`` diagrams
+  apt_packages:
+    - graphviz
   jobs:
     post_checkout:
       # Cancel building pull requests when there aren't changed in the docs directory or YAML file.
@@ -25,3 +28,6 @@ python:
       path: graphs/
       extra_requirements:
         - docs
+        # the node builders import anemoi-datasets, netCDF4, trimesh, ... at module
+        # level; without them autodoc cannot import them and the API pages are empty
+        - all

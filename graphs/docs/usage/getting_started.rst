@@ -4,46 +4,25 @@
  Create your first graph
 #########################
 
-The simplest use case is to build an encoder-processor-decoder graph for
-a global weather model.
-
-.. image:: ../_static/enc_proc_dec.png
-   :alt: Encoder-processor-decoder graph
-   :align: center
-
-The following is an expanded version of the examples given in the
-:ref:`graphs introduction <graphs-introduction>`.
+In this tutorial you build the graph of a global model step by step:
+first the nodes, then the encoder and decoder edges, then the processor
+edges, and finally the attributes. :ref:`overview` explains what each
+part is for, and :ref:`graphs-introduction` describes the sections of
+a recipe.
 
 *****************
  Nodes and edges
 *****************
 
-In this case, the recipe must contain a ``nodes`` section where the keys
-will be the names of the sets of `nodes`, that will later be used to
-build the connections. Each `nodes` configuration must include a
-``node_builder`` section describing how to generate the `nodes`, and it
-may include an optional ``attributes`` section to define additional
-attributes (weights, mask, ...).
+Start with two sets of nodes: ``data``, where the input and output
+fields live, and ``hidden``, where the model works.
 
 .. literalinclude:: yaml/nodes.yaml
    :language: yaml
 
-Once the `nodes` have been defined, you need to create the edges between
-them through which information will flow. To this aim, the recipe file
-must contain a ``edges`` section. These connections are defined between
-pairs of `nodes` (source and target, specified by `source_name` and
-`target_name`).
-
-There are several methods to build these edges such as cutoff
-(`CutOffEdges`) or nearest neighbours (`KNNEdges`). For an
-encoder-processor-decoder graph you will need to build two sets of
-`edges`. The first set of edges will connect the `data` nodes with the
-`hidden` nodes to encode the input data into the latent space, normally
-referred to as the `encoder edges` and represented here by the first
-element of the ``edges`` section. The second set of `edges` will connect
-the `hidden` nodes with the `data` nodes to decode the latent space into
-the output data, normally referred to as `decoder edges` and represented
-here by the second element of the ``edges`` section.
+Then connect them: the first entry of ``edges`` is the encoder
+(``data`` to ``hidden``), the second the decoder (``hidden`` to
+``data``).
 
 .. literalinclude:: yaml/global_wo-proc.yaml
    :language: yaml
@@ -59,24 +38,26 @@ To create the graph, run the following command:
 
    $ anemoi-graphs create recipe.yaml graph.pt
 
-Once the build is complete, you can inspect the dataset using the
-following command:
+Once the build is complete, you can print a summary of the graph using
+the following command:
 
 .. code:: console
 
-   $ anemoi-graphs inspect graph.pt
+   $ anemoi-graphs describe graph.pt
 
-This will generate the following graph:
+This will print the following summary:
 
 .. literalinclude:: yaml/global_wo-proc.txt
    :language: console
 
+To also generate interactive plots of the graph, run ``anemoi-graphs
+inspect graph.pt output_folder/`` (see :ref:`cli-introduction`).
+
 .. note::
 
-   Note that that the resulting graph will only work with a Transformer
-   processor because there are no connections between the `hidden
-   nodes`. This is the default behaviour for :ref:`anemoi-training
-   <anemoi-training:index-page>`.
+   This graph has no edges between the hidden nodes, so it only works
+   with a processor that does not need them, such as the transformer
+   processor of anemoi-models.
 
 ******************************
  Adding processor connections
@@ -84,8 +65,8 @@ This will generate the following graph:
 
 To add connections within the ``hidden`` nodes, to be used in the
 processor, you need to add a new set of `edges` to the recipe file.
-These connections are normally referred to as `processor edges` and are
-represented here by the third element of the ``edges`` section.
+These are the `processor edges`, the third element of the ``edges``
+section below.
 
 .. literalinclude:: yaml/global.yaml
    :language: yaml
@@ -109,9 +90,9 @@ attributes to weight the loss function, or add edge attributes to
 represent the direction of the edges.
 
 To add attributes to the `nodes`, you must include the `attributes`
-section in the `nodes` configuration. The attributes can be defined as a
-list of dictionaries, where each dictionary contains the name of the
-attribute and the type of the attribute.
+section in the `nodes` configuration. The attributes are defined as a
+dictionary, where each key is the name of the attribute and each value
+configures the attribute builder (``_target_`` and its arguments).
 
 .. literalinclude:: yaml/nodes_with-attrs.yaml
    :language: yaml

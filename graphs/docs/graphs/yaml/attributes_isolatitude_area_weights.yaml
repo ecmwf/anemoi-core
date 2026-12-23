@@ -4,5 +4,5 @@ nodes:
     attributes:
       weights:
         _target_: anemoi.graphs.nodes.attributes.IsolatitudeAreaWeights
-        norm: unit-max # options: unit-max, unit-sum, unit-std
+        norm: unit-max # options: l1, l2, unit-max, unit-range, unit-std, log1p
   hidden: ...

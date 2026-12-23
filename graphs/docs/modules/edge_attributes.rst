@@ -6,6 +6,6 @@
 
 .. automodule:: anemoi.graphs.edges.attributes
    :members:
-   :exclude-members: BaseEdgeAttribute
+   :exclude-members: BaseEdgeAttribute,forward,aggregate
    :no-undoc-members:
    :show-inheritance:

@@ -1,0 +1,63 @@
+overwrite: true
+
+nodes:
+  era5:     # one node set per dataset; the name must match the dataset name in training
+    node_builder:
+      _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+      dataset: era5-o96.zarr
+    attributes: &node_attrs
+      area_weight:
+        _target_: anemoi.graphs.nodes.attributes.SphericalAreaWeights
+        norm: unit-max
+        fill_value: 0
+  land:
+    node_builder:
+      _target_: anemoi.graphs.nodes.AnemoiDatasetNodes
+      dataset: land-o48.zarr
+    attributes: *node_attrs
+  hidden:   # one shared latent mesh
+    node_builder:
+      _target_: anemoi.graphs.nodes.TriNodes
+      resolution: 5
+
+edges:
+  # one encoder per dataset
+  - source_name: era5
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 12
+    attributes: &edge_attrs
+      edge_length:
+        _target_: anemoi.graphs.edges.attributes.EdgeLength
+        norm: unit-std
+      edge_dirs:
+        _target_: anemoi.graphs.edges.attributes.EdgeDirection
+        norm: unit-std
+  - source_name: land
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 12
+    attributes: *edge_attrs
+  # one processor on the shared mesh
+  - source_name: hidden
+    target_name: hidden
+    edge_builders:
+      - _target_: anemoi.graphs.edges.MultiScaleEdges
+        x_hops: 1
+        scale_resolutions: 5
+    attributes: *edge_attrs
+  # one decoder per dataset that is predicted
+  - source_name: hidden
+    target_name: era5
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 4
+    attributes: *edge_attrs
+  - source_name: hidden
+    target_name: land
+    edge_builders:
+      - _target_: anemoi.graphs.edges.KNNEdges
+        num_nearest_neighbours: 3
+    attributes: *edge_attrs

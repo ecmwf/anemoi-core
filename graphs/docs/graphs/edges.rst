@@ -53,6 +53,36 @@ connections from the data nodes in a limited area (marked by the
          edge_length:
            _target_: anemoi.graphs.edges.attributes.EdgeLength
 
+********************
+ Choosing a method
+********************
+
+The methods differ in what they guarantee when the density of the
+source nodes changes, as at the border of a stretched or limited-area
+grid:
+
+.. figure:: ../_static/figures/edge_methods.svg
+   :alt: KNNEdges, CutOffEdges and ReversedKNNEdges on the same nodes
+   :align: center
+
+   The same source nodes, four times denser east of the dashed line,
+   connected to the same target nodes by three methods (drawn by
+   ``docs/_scripts/make_figures.py``).
+
+-  ``KNNEdges`` gives every target node the same number of edges, but
+   in dense areas some source nodes are connected to no target: their
+   information never reaches the hidden nodes.
+-  ``CutOffEdges`` connects every source node within the radius, so the
+   number of edges per target node grows with the source density.
+-  ``ReversedKNNEdges`` connects every source node to its nearest target
+   nodes, so no source node is left out, with fewer edges than a cut-off
+   radius large enough to cover all of them.
+
+For an encoder, every data node should reach the hidden nodes, which
+rules out ``KNNEdges`` when the data nodes are denser than the hidden
+nodes. For a decoder, ``KNNEdges`` gives every data node the same
+number of hidden nodes to read from.
+
 Below are the available methods for defining the edge connections:
 
 .. toctree::

@@ -27,8 +27,8 @@ class PlanarAreaWeightSchema(BaseModel):
         "anemoi.graphs.nodes.attributes.IsolatitudeAreaWeights",
     ] = Field(..., alias="_target_")
     "Implementation of the area of the nodes as the weights from anemoi.graphs.nodes.attributes."
-    norm: ImplementedNormalisationSchema = Field(example="unit-max")
-    "Normalisation of the weights."
+    norm: ImplementedNormalisationSchema | None = Field(default=None, examples=["unit-max"])
+    "Normalisation of the weights. Defaults to no normalisation."
 
 
 class MaskedPlanarAreaWeightsSchema(BaseModel):
@@ -36,16 +36,16 @@ class MaskedPlanarAreaWeightsSchema(BaseModel):
     "Implementation of the area of the nodes as the weights from anemoi.graphs.nodes.attributes."
     mask_node_attr_name: str = Field(examples="cutout_mask")
     "Attribute name to mask the area weights."
-    norm: ImplementedNormalisationSchema = Field(example="unit-max")
-    "Normalisation of the weights."
+    norm: ImplementedNormalisationSchema | None = Field(default=None, examples=["unit-max"])
+    "Normalisation of the weights. Defaults to no normalisation."
 
 
 class SphericalAreaWeightSchema(BaseModel):
     target_: Literal["anemoi.graphs.nodes.attributes.SphericalAreaWeights"] = Field(..., alias="_target_")
     "Implementation of the 3D area of the nodes as the weights from anemoi.graphs.nades.attributes."
-    norm: ImplementedNormalisationSchema = Field(example="unit-max")
-    "Normalisation of the weights."
-    fill_value: float = Field(example=0)
+    norm: ImplementedNormalisationSchema | None = Field(default=None, examples=["unit-max"])
+    "Normalisation of the weights. Defaults to no normalisation."
+    fill_value: float = Field(default=0.0, examples=[0])
     "Value to fill the empty regions."
 
 
@@ -63,14 +63,23 @@ class GridsMaskSchema(BaseModel):
     "Position of the grids to consider as True."
 
 
-class NonmissingAnemoiDatasetVariableSchema(BaseModel):
-    target_: Literal["anemoi.graphs.nodes.attributes.NonmissingAnemoiDatasetVariable"] = Field(..., alias="_target_")
-    (
-        "Implementation of a mask from the nonmissing values of a anemoi-datasets variable "
-        "from anemoi.graphs.nodes.attributes."
-    )
+class AnemoiDatasetVariableMaskSchema(BaseModel):
+    target_: Literal[
+        "anemoi.graphs.nodes.attributes.NonmissingAnemoiDatasetVariable",
+        "anemoi.graphs.nodes.attributes.NonzeroAnemoiDatasetVariable",
+    ] = Field(..., alias="_target_")
+    "Mask from the non-missing or non-zero values of an anemoi-datasets variable, from anemoi.graphs.nodes.attributes."
     variable: str
     "The anemoi-datasets variable to use."
+
+
+class AnemoiDatasetVariableWeightsSchema(BaseModel):
+    target_: Literal["anemoi.graphs.nodes.attributes.AnemoiDatasetVariableWeights"] = Field(..., alias="_target_")
+    "Weights read from an anemoi-datasets variable, from anemoi.graphs.nodes.attributes."
+    variable: str
+    "The anemoi-datasets variable to use as weights."
+    norm: ImplementedNormalisationSchema | None = Field(default=None, examples=["unit-max"])
+    "Normalisation of the weights. Defaults to no normalisation."
 
 
 class TimedeltasSchema(BaseModel):
@@ -90,7 +99,8 @@ SingleAttributeSchema = (
     | SphericalAreaWeightSchema
     | CutOutMaskSchema
     | GridsMaskSchema
-    | NonmissingAnemoiDatasetVariableSchema
+    | AnemoiDatasetVariableMaskSchema
+    | AnemoiDatasetVariableWeightsSchema
     | TimedeltasSchema
 )
 

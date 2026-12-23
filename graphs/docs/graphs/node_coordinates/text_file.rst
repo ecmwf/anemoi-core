@@ -8,7 +8,7 @@ configure the `.yaml` as follows:
 .. code:: yaml
 
    nodes:
-     data: # name of the nodes
+     hidden: # name of the nodes
        node_builder:
          _target_: anemoi.graphs.nodes.TextNodes
          dataset: my_file.txt

@@ -15,7 +15,7 @@ use the following YAML configuration:
 .. code:: yaml
 
    nodes:
-     data: # name of the nodes
+     hidden: # name of the nodes
        node_builder:
          _target_: anemoi.graphs.nodes.ReducedGaussianGridNodes
          grid: o48

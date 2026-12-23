@@ -8,4 +8,4 @@
    :members:
    :no-undoc-members:
    :show-inheritance:
-   :exclude-members: PostProcessor,BaseMaskingProcessor
+   :exclude-members: PostProcessor,BaseNodeMaskingProcessor,BaseEdgeMaskingProcessor,BaseSortEdgeIndex,compute_mask

@@ -4,15 +4,27 @@
  Nodes - Coordinates
 #####################
 
-.. warning::
-
-   This is still a work in progress. More classes will be added in the
-   future.
-
 The `nodes` are defined in the ``nodes`` section of the recipe file. The
 keys are the names of the sets of `nodes` that will later be used to
 build the connections. Each `nodes` configuration must include a
 ``node_builder`` section describing how to define the `nodes`.
+
+.. important::
+
+   **Data nodes are always built with** ``AnemoiDatasetNodes``, for
+   gridded and tabular datasets alike, so that they match the dataset
+   the model is trained on, including any ``cutout``, ``thinning`` or
+   other anemoi-datasets operation. The other builders below are for the
+   hidden nodes.
+
+   To try a recipe without the data, a builder can stand in for a
+   dataset on the same grid, for example ``ReducedGaussianGridNodes``
+   with ``grid: o96`` for an o96 dataset. Switch back to
+   ``AnemoiDatasetNodes`` for training.
+
+   The one exception is ICON: the ICON topological edges require
+   ``ICONCellGridNodes`` as data nodes (see
+   :doc:`node_coordinates/icon_mesh`).
 
 The `nodes` can be defined based on the coordinates already available in
 a file using the following methods:
@@ -22,6 +34,7 @@ a file using the following methods:
 
    node_coordinates/anemoi_dataset
    node_coordinates/npz_file
+   node_coordinates/xarray_file
    node_coordinates/reduced_gaussian
    node_coordinates/icon_mesh
    node_coordinates/text_file
