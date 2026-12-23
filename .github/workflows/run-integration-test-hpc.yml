@@ -38,7 +38,7 @@ jobs:
           args: ${{ env.INTEGRATION_ENV_DIR }}
           run: |
             if [ ! -f "$1/venv/bin/activate" ]; then
-              echo "ERROR: test env $1 not found (envs of failed runs are swept after 3 days)." >&2
+              echo "ERROR: test env $1 not found (envs of failed runs are swept after 2 days)." >&2
               echo "Use 'Re-run all jobs' to rebuild it." >&2
               exit 1
             fi

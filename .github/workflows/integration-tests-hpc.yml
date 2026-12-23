@@ -23,6 +23,10 @@ on:
         description: "torch minor version to install, e.g. 2.10 (empty: latest allowed by pyproject)"
         type: string
         default: ""
+      sweep:
+        description: "Also remove envs of failed runs older than 2 days, as the nightly run does"
+        type: boolean
+        default: false
   pull_request:
     types: [synchronize, labeled]
   merge_group:
@@ -208,17 +212,18 @@ jobs:
           run: rm -rf "${1:?}"
           cleanup: true
 
-  # Remove envs left behind by failed or cancelled runs; whenever the tests run.
+  # Remove envs left behind by failed or cancelled runs: nightly, or by dispatch with sweep.
   sweep-stale-envs:
     name: sweep-stale-envs
     needs: validate-inputs
+    if: github.event_name == 'schedule' || inputs.sweep
     runs-on: hpc
     container:
       image: eccr.ecmwf.int/private-ci-images-atos-citester/ubuntu24.04-hpc-runner-legacy:latest
       credentials:
         username: ${{ secrets.ECCR_PULL_ATOS_CITESTER_NAME }}
         password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
-    # Generous: a sweep cut off mid-rm leaves dirs with a fresh mtime that -mtime +3 then skips.
+    # Generous: a sweep cut off mid-rm leaves dirs with a fresh mtime that -mtime +2 then skips.
     timeout-minutes: 120
     steps:
       - uses: ecmwf/ci-infrastructure/actions/execute-on-hpc-login@main
@@ -226,7 +231,7 @@ jobs:
           site: hpc-batch
           run: |
             mkdir -p "$PERM/TESTING/integration-venvs"
-            find "$PERM/TESTING/integration-venvs" -mindepth 1 -maxdepth 1 -type d -mtime +3 -print -exec rm -rf {} +
+            find "$PERM/TESTING/integration-venvs" -mindepth 1 -maxdepth 1 -type d -mtime +2 -print -exec rm -rf {} +
           cleanup: true
 
   notify-team:
