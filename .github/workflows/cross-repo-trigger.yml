@@ -162,6 +162,21 @@ jobs:
           repositories: anemoi-core,anemoi-datasets,anemoi-transform,anemoi-utils
           client-id: ${{ vars.CI_DISPATCHER_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CI_DISPATCHER_APP_PRIVATE_KEY }}
+      - if: inputs.rebuild-request
+        id: mint
+        uses: ecmwf/ci-infrastructure/actions/mint-token@main
+        with:
+          client-id: ${{ vars.CI_READER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_READER_APP_PRIVATE_KEY }}
+          repositories: anemoi-core,anemoi-datasets,anemoi-transform,anemoi-utils
+          permissions: contents:read actions:read
+      - name: Wait for the deps of test
+        if: inputs.rebuild-request
+        uses: ecmwf/ci-infrastructure/actions/wait-for-deps@main
+        with:
+          matrix: ${{ needs.resolve.outputs.json }}
+          kinds: test
+          token: ${{ steps.mint.outputs.token }}
 
   anemoi_core__test:
     needs: [resolve, rebuild-producers]
