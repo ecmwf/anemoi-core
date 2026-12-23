@@ -10,7 +10,7 @@
 import inspect
 from collections.abc import Iterable, Sequence
 from enum import Enum
-from typing import Any, Union
+from typing import Any, Literal, Union
 
 from pydantic import ConfigDict, Field, RootModel, TypeAdapter, ValidationError, field_validator, model_validator
 
@@ -20,8 +20,8 @@ from anemoi.utils.schemas import BaseModel
 
 
 class NormalizerSchema(BaseModel):
-    default: Union[str, None] = Field(examples=list(NORMALIZATION_STATISTICS))
-    """Normalizer default method to apply"""
+    default: Union[Literal["mean-std", "std", "min-max", "max", "none"], None]
+    """Normalizer default method to apply, one of NORMALIZATION_STATISTICS."""
     remap: Union[dict[str, str], None] = Field(default_factory=dict)
     """Dictionary for remapping variables"""
     std: Union[list[str], None] = Field(default_factory=list)
@@ -37,8 +37,8 @@ class NormalizerSchema(BaseModel):
 
 
 class ImputerSchema(BaseModel):
-    default: str = Field(examples=["none", "mean", "stdev"])
-    "Imputer default method to apply."
+    default: Literal["none", "mean", "stdev", "minimum", "maximum"]
+    "Imputer default method to apply: 'none' or the statistic to impute with."
     maximum: Union[list[str], None] = Field(default_factory=list)
     minimum: Union[list[str], None] = Field(default_factory=list)
     mean: Union[list[str], None] = Field(default_factory=list)
@@ -99,7 +99,7 @@ class ConstantImputerSchema(RootModel[dict[Any, Any]]):
 
 
 class PostprocessorSchema(BaseModel):
-    default: str = Field(examples=["none", "relu", "hardtanh", "hardtanh_0_1"])
+    default: Literal["none", "relu", "hardtanh", "hardtanh_0_1"]
     "Postprocessor default method to apply."
     relu: Union[list[str], None] = Field(default_factory=list)
     "Variables to postprocess with relu."
@@ -211,7 +211,7 @@ class ConditionalZeroPostprocessorSchema(RootModel[dict[Any, Any]]):
 
 
 class ConditionalNaNPostprocessorSchema(BaseModel):
-    default: str = Field(examples=["none", "nan"], default="none")
+    default: Literal["none", "nan"] = "none"
     "Postprocessor default method to apply."
     remap: str
     "Name of conditional variable."
