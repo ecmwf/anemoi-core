@@ -56,6 +56,7 @@ This package provides the *Anemoi* training functionality.
 
    checkpoint_integration
    checkpoint_pipeline_configuration
+   checkpoint_temporal_transfer
    checkpoint_troubleshooting
 
 .. toctree::

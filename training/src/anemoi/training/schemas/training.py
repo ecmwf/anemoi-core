@@ -884,6 +884,46 @@ StrategySchemas = BaseDDPStrategySchema | DDPEnsGroupStrategyStrategySchema | Si
 VariableGroupType = dict[str, str | list[str] | dict[str, str | bool | list[str | int]]] | None
 
 
+TEMPORAL_MODIFIER_TARGETS = (
+    "anemoi.training.checkpoint.modifiers.temporal.TemporalModifier",
+    "anemoi.training.checkpoint.modifiers.TemporalModifier",
+)
+
+
+class TemporalModifierSchema(GenericSchema):
+    """Hydra config of the ``TemporalModifier`` checkpoint stage (transfer across a change of time offsets)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    init: Literal["zero", "interpolate", "nearest", "random"] = "zero"
+    (
+        "How new lead times (added rows of the output layer) start: zero, linear in time between the old ones "
+        "around them, a copy of the nearest one, or fresh (a control). Added input columns always start at zero."
+    )
+    old_input_offsets: list[str] | None = Field(default=None, example=["-6H", "0H"])
+    "Input offsets of the checkpoint, when it does not carry them (read from the checkpoint when null)."
+    old_output_offsets: list[str] | None = Field(default=None, example=["6H"])
+    "Output offsets of the checkpoint, when it does not carry them (read from the checkpoint when null)."
+    datasets: list[str] | None = None
+    "Only transfer these datasets (an encoder or decoder is processed with all its datasets). Null for all."
+
+    @model_validator(mode="after")
+    def _check_offsets(self) -> Self:
+        """Check that the given offsets are durations without repeats."""
+        from anemoi.training.checkpoint.exceptions import CheckpointConfigError
+        from anemoi.training.checkpoint.modifiers.temporal import parse_offsets
+
+        for name in ("old_input_offsets", "old_output_offsets"):
+            offsets = getattr(self, name)
+            if offsets is None:
+                continue
+            try:
+                parse_offsets(offsets, name=name)
+            except CheckpointConfigError as error:
+                raise ValueError(error.message) from error
+        return self
+
+
 class CheckpointPipelineSchema(BaseModel):
     """Declarative checkpoint pipeline consumed by ``build_checkpoint_pipeline``.
 
@@ -898,6 +938,19 @@ class CheckpointPipelineSchema(BaseModel):
     "Loading strategy stage (WeightsOnlyLoader / TransferLearningLoader / WarmStartLoader / ColdStartLoader)."
     modifiers: list[GenericSchema] | None = Field(default=None)
     "Ordered model-modifier stages applied after loading (e.g. FreezingModifierStage)."
+
+    @field_validator("modifiers", mode="after")
+    @classmethod
+    def _validate_temporal_modifiers(cls, modifiers: list[GenericSchema] | None) -> list[GenericSchema] | None:
+        """Type-check the arguments of the ``TemporalModifier`` entries; the other modifiers stay generic."""
+        for index, modifier in enumerate(modifiers or []):
+            if modifier.target_ in TEMPORAL_MODIFIER_TARGETS:
+                try:
+                    TemporalModifierSchema.model_validate(modifier.model_dump(by_alias=True))
+                except ValueError as error:
+                    msg = f"training.checkpoint.modifiers[{index}] (TemporalModifier) is invalid: {error}"
+                    raise ValueError(msg) from error
+        return modifiers
 
 
 class LossGradientScalingSchema(BaseModel):
