@@ -16,6 +16,11 @@ on:
         required: true
         type: string
 
+env:
+  HPC_CI_REMOTE_WORK_DIR: ${{ vars.HPC_CI_REMOTE_WORK_DIR }}
+  # Keep in step with integration-tests-hpc.yml.
+  INTEGRATION_ENV_DIR: $PERM/TESTING/integration-venvs/${{ github.run_id }}
+
 jobs:
   run:
     runs-on: hpc
@@ -26,43 +31,48 @@ jobs:
         password: ${{ secrets.ECCR_PULL_ATOS_CITESTER_TOKEN }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     steps:
-      - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
+      # Fails before the job queues for a GPU.
+      - uses: ecmwf/ci-infrastructure/actions/execute-on-hpc-login@main
         with:
-          template: |
-            env | grep SLURM # helps with debugging
-            set -eux
-            module load python3/3.12.9-01
-            # Reuse the shared clone + virtualenv built by the build-env job.
-            WORKDIR="$PERM/TESTING/integration-venvs/${{ github.run_id }}"
-            if [ ! -f "$WORKDIR/venv/bin/activate" ] || [ ! -d "$WORKDIR/anemoi-core" ]; then
-              set +x
-              echo "ERROR: test env $WORKDIR not found (envs of failed runs are swept after 3 days)." >&2
+          site: hpc-batch
+          args: ${{ env.INTEGRATION_ENV_DIR }}
+          run: |
+            if [ ! -f "$1/venv/bin/activate" ]; then
+              echo "ERROR: test env $1 not found (envs of failed runs are swept after 2 days)." >&2
               echo "Use 'Re-run all jobs' to rebuild it." >&2
               exit 1
             fi
-            cd "$WORKDIR/anemoi-core"
-            source "$WORKDIR/venv/bin/activate"
-            # Inject the MLflow URL here (not via job-level env:, which does not
-            # propagate to the sbatch job); secrets and vars are valid inside this template.
-            export MLFLOW_TEST_URL=${{ vars.MLFLOW_TEST_URL }}
-            export DATASET_ROOT_PATH=${{ secrets.DATASET_ROOT_PATH }}
+
+      - uses: ecmwf/ci-infrastructure/actions/submit-to-hpc@main
+        with:
+          site: hpc-batch
+          modules: python3/3.12.9-01
+          args: ${{ env.INTEGRATION_ENV_DIR }}
+          env: |
+            MLFLOW_TEST_URL=${{ vars.MLFLOW_TEST_URL }}
+          secrets: |
+            REFRESH_TOKEN=${{ secrets.CI_MLFLOW_TEST_REFRESH_TOKEN }}
+            DATASET_ROOT_PATH=${{ secrets.DATASET_ROOT_PATH }}
+          run: |
+            env | grep SLURM # helps with debugging
+            ENV_DIR=$1
+            cd "$ENV_DIR/anemoi-core"
+            source "$ENV_DIR/venv/bin/activate"
 
             # authentication is disabled in the training config so citester doesn't read/write tokens to disk
             # instead we obtain and set the MLflow access token here, it only lives in the environment for the duration of this job
-            set +x
             MLFLOW_TRACKING_TOKEN=$(
-              set -o pipefail
-              printf '{"refresh_token": "%s"}' '${{ secrets.CI_MLFLOW_TEST_REFRESH_TOKEN }}' \
+              printf '{"refresh_token": "%s"}' "$REFRESH_TOKEN" \
                 | curl -sS --fail -X POST -H "Content-Type: application/json" \
                     --data @- "$MLFLOW_TEST_URL/refreshtoken" 2>/dev/null \
                 | jq -er '.response.access_token' 2>/dev/null
             ) || { echo "ERROR: failed to obtain MLflow access token." >&2; exit 1; }
-
+            unset REFRESH_TOKEN
             echo "Setting MLFLOW_TRACKING_TOKEN"
             export MLFLOW_TRACKING_TOKEN
-            set -x
 
+            set -x
             ${{ inputs.pytest_cmd }}
             deactivate
-          sbatch_options: ${{ inputs.sbatch_options }}
-          troika_user: citester
+          sbatch: ${{ inputs.sbatch_options }}
+          timeout: ${{ inputs.timeout_minutes }}
