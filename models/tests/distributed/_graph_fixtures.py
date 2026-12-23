@@ -56,6 +56,23 @@ def build_mapper_graph_inputs(
     return edge_attr, edge_index, src_splits, dst_splits
 
 
+def validate_mapper_graph_inputs(
+    edge_attr: torch.Tensor, edge_index: torch.Tensor, src_splits: list[int], dst_splits: list[int], rank: int
+) -> tuple[int, int, int, int]:
+    """Check parallel edges and remote reads, then return this rank's source and destination slice bounds."""
+    assert (edge_index[1].diff() >= 0).all(), "Mapper edges must be destination-sorted"
+    assert torch.equal(edge_index[:, 0], edge_index[:, 2]), "Missing parallel remote edge"
+    assert not torch.equal(edge_attr[0], edge_attr[2]), "Parallel edges need distinct features"
+
+    src_start, dst_start = sum(src_splits[:rank]), sum(dst_splits[:rank])
+    src_stop, dst_stop = src_start + src_splits[rank], dst_start + dst_splits[rank]
+    sources = edge_index[0, (edge_index[1] >= dst_start) & (edge_index[1] < dst_stop)]
+    owned = (sources >= src_start) & (sources < src_stop)
+    assert (~owned).any(), f"Missing remote source dependency for rank {rank}"
+    assert sources[owned].unique().numel() > 1, f"Insufficient owned source variation for rank {rank}"
+    return src_start, src_stop, dst_start, dst_stop
+
+
 def build_model_graph(world_size: int) -> tuple[HeteroData, dict[str, list[int]]]:
     """Build a full input/hidden graph for encoder-processor-decoder comparisons.
 

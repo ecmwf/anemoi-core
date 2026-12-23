@@ -413,6 +413,7 @@ def _test_composite_target_layout_rank(
     splits = [3] + [2] * (world_size - 1)
     num_nodes = sum(splits)
     start, stop = sum(splits[:rank]), sum(splits[: rank + 1])
+    # Distinct raw coordinate pairs let us check row order after encoding and sharding.
     coordinates = torch.arange(num_nodes * 2, dtype=torch.float32, device=device).reshape(num_nodes, 2) / num_nodes
     encoded = torch.arange(num_nodes * 8, dtype=torch.float32, device=device).reshape(num_nodes, 8) / 7
     inputs = torch.arange(num_nodes * 2, dtype=torch.float32, device=device).reshape(1, 1, 1, num_nodes, 2)
@@ -439,8 +440,14 @@ def _test_composite_target_layout_rank(
         model_comm_group=group,
         dataset_name="data",
     )
-    expected = torch.cat([encoded, coordinates.sin(), coordinates.cos(), inputs.reshape(num_nodes, 2)], dim=1)
-    torch.testing.assert_close(actual, expected[start:stop] if input_is_sharded else expected)
+    coordinate_features = torch.cat([coordinates.sin(), coordinates.cos()], dim=1)
+    expected = torch.cat([encoded, coordinate_features, inputs.reshape(num_nodes, 2)], dim=1)
+    # Callable messages retain numerical details while identifying the layout and rank.
+    torch.testing.assert_close(
+        actual,
+        expected[start:stop] if input_is_sharded else expected,
+        msg=lambda details: f"composite features on rank {rank}, input_is_sharded={input_is_sharded}\n{details}",
+    )
 
 
 @pytest.mark.distributed
