@@ -37,8 +37,8 @@ dependencies = [
   "anemoi-graphs>=0.5.2",
   "anemoi-models[migrations]>=0.9.5",
   "anemoi-transform>=0.4.1",
-  "anemoi-utils[mlflow]>=0.4.37",
-  "anemoi-utils[provenance]>=0.5.1",
+  "anemoi-utils[mlflow]>=0.5.16",
+  "anemoi-utils[provenance]>=0.5.16",
   "einops>=0.6.1",
   "hydra-core>=1.3",
   "numba",
@@ -84,11 +84,11 @@ optional-dependencies.profile = [
   "tabulate>=0.9",
 ]
 optional-dependencies.s3 = [
-  "anemoi-utils[s3]>=0.5.7",
+  "anemoi-utils[s3]>=0.5.16",
 ]
 optional-dependencies.tests = [
   "anemoi-graphs[tri]",                              # required to load the gnn checkpoint as part of the tests
-  "anemoi-models[spectral]",                         # required to test the DCT2D spectral loss
+  "anemoi-models[spectral,wavelet]",                 # required to test spectral and wavelet losses
   "anemoi-training[azure,mlflow,plotting,s3,wandb]", # AzureMlflowLogger / S3Source / plotting integration
   "hypothesis>=6.11",
   "pytest>=8",
@@ -99,6 +99,7 @@ optional-dependencies.tests = [
 optional-dependencies.wandb = [
   "wandb>=0.22.2",
 ]
+optional-dependencies.wavelet = [ "anemoi-models[wavelet]" ]
 urls.Changelog = "https://github.com/ecmwf/anemoi-training/CHANGELOG.md"
 urls.Documentation = "https://anemoi-training.readthedocs.io/"
 urls.Homepage = "https://github.com/ecmwf/anemoi-training/"

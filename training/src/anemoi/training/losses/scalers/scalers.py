@@ -13,20 +13,14 @@ import logging
 from hydra.utils import instantiate
 
 from anemoi.training.losses.scaler_tensor import TENSOR_SPEC
-from anemoi.training.losses.scalers.base_scaler import BaseScaler, BaseUpdatingScaler
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
 
 
-def create_scalers(scalers_config: DotDict, **kwargs) -> tuple[dict[str, TENSOR_SPEC], dict[str, BaseUpdatingScaler]]:
-    scalers, updating_scalars = {}, {}
+def create_scalers(scalers_config: DotDict, **kwargs) -> dict[str, TENSOR_SPEC]:
+    scalers = {}
     for name, config in scalers_config.items():
-        scaler_builder: BaseScaler = instantiate(config, **kwargs)
+        scalers[name] = instantiate(config, **kwargs).get_scaling()
 
-        if isinstance(scaler_builder, BaseUpdatingScaler):
-            updating_scalars[name] = scaler_builder
-
-        scalers[name] = scaler_builder.get_scaling()
-
-    return scalers, updating_scalars
+    return scalers

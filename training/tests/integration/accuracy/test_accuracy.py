@@ -79,7 +79,7 @@ def test_accuracy(tmp_path: Path, mlflow_server: str, pytestconfig: pytest.Confi
     client = AnemoiMlflowClient(mlflow_server, authentication=config.diagnostics.log.mlflow.authentication)
 
     # Record every change of reference_id in integration/CHANGELOG.md.
-    reference_id: Final = "a756197d53f04f069ef9346001634413"
+    reference_id: Final = "65ad8484783c49359bc2eea7f7226f1b"
     metric: Final = "train_multi_dataset_loss_step"
     # Optional override (e.g. from workflow_dispatch) to try out a candidate reference.
     compare_id: Final = pytestconfig.getoption("accuracy_reference_id") or reference_id

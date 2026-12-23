@@ -7,6 +7,7 @@
 # nor does it submit to any jurisdiction.
 
 
+import math
 from enum import StrEnum
 from functools import partial
 from typing import Annotated, Any, Literal, Self
@@ -84,47 +85,23 @@ class WeightAveragingSchema(GenericSchema):
 class OptimizationSchema(BaseModel):
     """Optimizer and LR scheduler configuration."""
 
-    lr: NonNegativeFloat = Field(example=0.625e-4)
-    "Base learning rate per GPU. Scaled by hardware config at runtime."
+    learning_rate: NonNegativeFloat | None = Field(default=None, example=1.0e-3)
+    "Peak learning rate for the whole run. Set this or learning_rate_per_replica."
+    learning_rate_per_replica: NonNegativeFloat | None = Field(default=None, example=6.25e-5)
+    """Peak learning rate per model replica, multiplied by the number of model replicas.
+    Set this or learning_rate."""
+    learning_rate_minimum: NonNegativeFloat | None = Field(default=None, example=3.0e-7)
+    """Minimum learning rate for the whole run, passed to the scheduler as lr_min.
+    Set this, learning_rate_per_replica_minimum or neither."""
+    learning_rate_per_replica_minimum: NonNegativeFloat | None = Field(default=None, example=3.0e-7)
+    """Minimum learning rate per model replica, multiplied by the number of model replicas and
+    passed to the scheduler as lr_min. Set this, learning_rate_minimum or neither."""
     optimizer: OptimizerSchema
     """Hydra instantiation config for the optimizer."""
     lr_scheduler: LRSchedulerSchema | None = None
     """Hydra instantiation config for the LR scheduler. If None, no scheduler is used."""
     pl_lr_scheduler: PLSchedulerSchema = Field(default_factory=PLSchedulerSchema)
     """PyTorch Lightning LRSchedulerConfig wrapper fields (interval, monitor, etc.)."""
-
-
-class ExplicitTimes(BaseModel):
-    """Time indices for input and output.
-
-    Starts at index 0. Input and output can overlap.
-    """
-
-    input: list[NonNegativeInt] = Field(examples=[0, 1])
-    "Input time indices."
-    target: list[NonNegativeInt] = Field(examples=[2])
-    "Target time indices."
-
-
-class TargetForcing(BaseModel):
-    """Forcing parameters for target output times.
-
-    Extra forcing parameters to use as input to distinguish between different target times.
-    """
-
-    data: list[str] = Field(examples=["insolation"])
-    "List of forcing parameters to use as input to the model at the interpolated step."
-    time_fraction: bool = Field(example=True)
-    "Use target time as a fraction between input boundary times as input."
-
-
-class LossScalingSchema(BaseModel):
-    default: int = 1
-    "Default scaling value applied to the variables loss. Default to 1."
-    pl: dict[str, NonNegativeFloat]
-    "Scaling value associated to each pressure level variable loss."
-    sfc: dict[str, NonNegativeFloat]
-    "Scaling value associated to each surface variable loss."
 
 
 class GeneralVariableLossScalerSchema(BaseModel):
@@ -269,6 +246,7 @@ class ImplementedLossesUsingBaseLossSchema(StrEnum):
     spectral_crps = "anemoi.training.losses.SpectralCRPSLoss"
     power_spectrum = "anemoi.training.losses.PowerSpectrumLoss"
     spectral_amse = "anemoi.training.losses.SpectralAMSELoss"
+    dtcwt_2d = "anemoi.training.losses.DTCWT2DLoss"
 
 
 class CheckVariablesCompatibilitySchema(BaseModel):
@@ -317,15 +295,6 @@ class CRPSSchema(BaseLossSchema):
     "Backend used for the point-wise CRPS calculation."
     no_autocast: bool = True
     "Deactivate autocast for the kernel CRPS calculation"
-
-
-class GraphLossMatrixSchema(BaseModel):
-    """One graph-backed smoothing matrix definition for multiscale loss."""
-
-    edges_name: tuple[str, str, str]
-    edge_weight_attribute: str | None = None
-    src_node_weight_attribute: str | None = None
-    row_normalize: bool = False
 
 
 class GraphScoreGraphSchema(BaseModel):
@@ -663,6 +632,86 @@ class SpectralLossSchema(BaseLossSchema):
         extra = "allow"
 
 
+class WaveletProjectionConfigSchema(SpectralProjectionConfigSchema):
+    """Reuse projection modes with constant-preserving wavelet defaults."""
+
+    row_normalize: bool = True
+    num_nearest_neighbours: Annotated[int, Field(gt=0, strict=True)] | None = None
+    sigma: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def check_wavelet_mode(self) -> Self:
+        """Reject conflicting or unused target-grid options."""
+        if self.node_builder is not None and self.grid is not None:
+            msg = "projection_config: 'grid' and 'node_builder' are mutually exclusive"
+            raise ValueError(msg)
+        if (self.matrix_path is not None or self.edges_name is not None) and any(
+            value is not None for value in (self.sigma, self.grid, self.node_builder)
+        ):
+            msg = "projection_config: file/edge and target-grid options are mutually exclusive"
+            raise ValueError(msg)
+        if self.matrix_path is not None and (
+            self.edge_weight_attribute is not None or self.src_node_weight_attribute is not None
+        ):
+            msg = "projection_config: weight attributes are not supported in matrix-file mode"
+            raise ValueError(msg)
+        return self
+
+
+class WaveletTransformSchema(BaseModel):
+    """Backend configuration for a two-dimensional DTCWT."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["pytorch_wavelets"] = "pytorch_wavelets"
+    biort: str = "near_sym_b"
+    qshift: str = "qshift_b"
+
+
+class DTCWT2DLossSchema(BaseLossSchema):
+    """2D DTCWT loss with optional projection and NaN handling."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    target_: Literal["anemoi.training.losses.DTCWT2DLoss"] = Field(..., alias="_target_")
+    scalers: list[str] = Field(default_factory=list)
+    grid_shape: tuple[Annotated[int, Field(ge=2)], Annotated[int, Field(ge=2)]]
+    J: PositiveInt | None = None
+    "Number of wavelet decomposition levels; at most ceil(log2(min(grid_shape)))."
+    transform: WaveletTransformSchema = Field(default_factory=WaveletTransformSchema)
+    scale_weights: list[Annotated[float, Field(ge=0, allow_inf_nan=False)]] | None = None
+    eps: float = Field(default=1e-8, gt=0, allow_inf_nan=False)
+    nan_handling: Literal["strict", "pooled"] | None = None
+    "NaN handling strategy; setting it enables NaN handling."
+    subgrid: tuple[NonNegativeInt, int | None] | Literal["output_mask"] | None = None
+    projection_config: WaveletProjectionConfigSchema | None = None
+    transform_prediction_and_target_separately: bool | None = None
+    separate_transform_gridpoint_threshold: PositiveInt = 1_000_000
+    transform_field_chunk_size: PositiveInt | None = None
+
+    @model_validator(mode="after")
+    def check_decomposition_depth(self) -> Self:
+        """Reject decompositions beyond the shorter grid dimension's natural depth."""
+        max_levels = (min(self.grid_shape) - 1).bit_length()
+        if self.J is not None and max_levels < self.J:
+            recommended_levels = max(1, int(math.log2(min(self.grid_shape))) - 3)
+            msg = (
+                f"J must not exceed {max_levels} for grid_shape={self.grid_shape}; got J={self.J}. "
+                f"The recommended default is J={recommended_levels} for grid_shape={self.grid_shape}, "
+                "which preserves more spatial resolution at the coarsest level."
+            )
+            raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def check_projection_options(self) -> Self:
+        """Validate subgrid and projection options."""
+        if isinstance(self.subgrid, tuple) and self.subgrid[1] is not None and self.subgrid[1] <= self.subgrid[0]:
+            msg = "subgrid end must be greater than its start"
+            raise ValueError(msg)
+        return self
+
+
 _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.combined.CombinedLoss": "combined",
     "anemoi.training.losses.MultiscaleLossWrapper": "multiscale",
@@ -679,6 +728,7 @@ _LOSS_DISCRIMINATOR_TAGS = {
     "anemoi.training.losses.SpectralCRPSLoss": "spectral",
     "anemoi.training.losses.PowerSpectrumLoss": "spectral",
     "anemoi.training.losses.SpectralAMSELoss": "spectral",
+    "anemoi.training.losses.DTCWT2DLoss": "wavelet",
     "anemoi.training.losses.HuberLoss": "huber",
     "anemoi.training.losses.BinaryCrossEntropyLoss": "bce",
     "anemoi.training.losses.CrossEntropyLoss": "cross_entropy",
@@ -718,6 +768,7 @@ class CombinedLossSchema(BaseLossSchema):
             | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
             | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_laplacian_smoothness")]
             | Annotated[SpectralLossSchema, Tag("spectral")]
+            | Annotated[DTCWT2DLossSchema, Tag("wavelet")]
             | Annotated[MultiScaleLossSchema, Tag("multiscale")]
             | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")],
             Discriminator(_loss_discriminator),
@@ -781,6 +832,7 @@ LossSchemas = Annotated[
     | Annotated[GraphEdgeEnergyScoreLossSchema, Tag("graph_edge_energy_score")]
     | Annotated[GraphLaplacianSmoothnessLossSchema, Tag("graph_laplacian_smoothness")]
     | Annotated[SpectralLossSchema, Tag("spectral")]
+    | Annotated[DTCWT2DLossSchema, Tag("wavelet")]
     | Annotated[TimeAggregateLossWrapperSchema, Tag("time_aggregate")]
     | Annotated[MultiScaleLossSchema, Tag("multiscale")],
     Discriminator(_loss_discriminator),

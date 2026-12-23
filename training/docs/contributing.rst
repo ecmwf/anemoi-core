@@ -320,10 +320,6 @@ It furthermore applies use-case-specific modifications as detailed in
 to provide the location of our testing dataset compatible with the
 global model.
 
-Note that we also parametrize the fixture `global_config` to override
-the default model configuration in order to test different model
-architectures.
-
 ************************
  Adding a use case test
 ************************
