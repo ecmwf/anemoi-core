@@ -49,8 +49,7 @@ def aicon_config_with_tmp_dir(
     config.system.input.dataset = str(tmp_dir_dataset)
     config.system.input.forcing_dataset = str(tmp_dir_forcing_dataset)
 
-    get_test_archive(url_dataset)
-    get_test_archive(url_forcing_dataset)
+    get_test_archive([url_dataset, url_forcing_dataset])
 
     return config
 
