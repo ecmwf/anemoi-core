@@ -26,6 +26,10 @@ def _model_with_timedelta_attributes(dtype: str = "float32") -> AnemoiModelEncPr
     model.dataset2encoder = {}  # no concat_channels encoder: every dataset carries its coordinates
     model.dynamic_node_attributes = {}
     model.dynamic_node_attribute_dims = {}
+    model.data_indices = {
+        name: SimpleNamespace(model=SimpleNamespace(input=SimpleNamespace(name_to_index={"value": 0, "b": 1})))
+        for name in ("obs", "era5")
+    }
     model._configure_dynamic_node_attributes(
         DotDict(
             {
@@ -50,6 +54,7 @@ def test_forecaster_encodes_configured_timedelta_node_features() -> None:
     flat_view = SimpleNamespace(
         timedeltas=torch.tensor([-3600.0, 0.0, 21600.0]),
         coordinates=torch.zeros(3, 2),
+        values=None,
     )
 
     actual = model._encode_dynamic_node_attributes("obs", flat_view)
@@ -62,7 +67,7 @@ def test_forecaster_encodes_configured_timedelta_node_features() -> None:
 
 def test_forecaster_requires_timedeltas_when_node_encoding_is_configured() -> None:
     model = _model_with_timedelta_attributes()
-    flat_view = SimpleNamespace(timedeltas=None, coordinates=torch.zeros(3, 2))
+    flat_view = SimpleNamespace(timedeltas=None, coordinates=torch.zeros(3, 2), values=None)
 
     with pytest.raises(ValueError, match="does not provide timedeltas"):
         model._encode_dynamic_node_attributes("obs", flat_view)
@@ -198,3 +203,98 @@ def test_split_graph_config_retains_dynamic_timedelta_attributes() -> None:
 
     assert "hidden" in static_config.nodes
     assert dynamic_config.nodes.obs.attributes.timedeltas.periods == [24.0]
+
+
+def _model_with_sample_variable(variable: str, variables: list[str], time_index: int = -1) -> AnemoiModelEncProcDec:
+    model = AnemoiModelEncProcDec.__new__(AnemoiModelEncProcDec)
+    torch.nn.Module.__init__(model)
+    model.dynamic_node_attributes = {}
+    model.dynamic_node_attribute_dims = {}
+    model.data_indices = {
+        "obs": SimpleNamespace(
+            model=SimpleNamespace(input=SimpleNamespace(name_to_index={name: i for i, name in enumerate(variables)})),
+        ),
+    }
+    model._configure_dynamic_node_attributes(
+        DotDict(
+            {
+                "obs": {
+                    "attributes": {
+                        "value": {
+                            "_target_": "anemoi.graphs.nodes.attributes.SampleVariable",
+                            "variable": variable,
+                            "time_index": time_index,
+                        },
+                    },
+                },
+            },
+        ),
+    )
+    return model
+
+
+def test_sample_variable_reads_a_tabular_input_variable() -> None:
+    source = TabularSource(
+        name="obs",
+        values=[torch.tensor([[1.0, 2.0], [3.0, 4.0]])],
+        variables=["a", "b"],
+        statistics={},
+        coordinates=[torch.zeros(2, 2)],
+        timedeltas=[torch.tensor([0.0, 3600.0])],
+        layout=TensorLayout(grid=0, variables=1),
+        boundaries=[(slice(0, 2),)],
+    )
+    model = _model_with_sample_variable("b", variables=["a", "b"])
+
+    actual = model._encode_dynamic_node_attributes("obs", source.flatten())
+
+    assert model.dynamic_node_attribute_dims["obs"] == 1
+    assert torch.equal(actual, torch.tensor([[2.0], [4.0]]))
+
+
+def test_sample_variable_rejects_a_variable_that_is_not_a_model_input() -> None:
+    with pytest.raises(KeyError, match="'z' is not a model input variable"):
+        _model_with_sample_variable("z", variables=["a", "b"])
+
+
+@pytest.mark.parametrize(
+    ("target", "dynamic", "message"),
+    [
+        ("anemoi.graphs.nodes.attributes.Timedeltas", False, "does not support static nodes"),
+        ("anemoi.graphs.nodes.attributes.SampleVariable", False, "does not support static nodes"),
+        ("anemoi.graphs.nodes.attributes.SphericalAreaWeights", True, "does not support dynamic nodes"),
+    ],
+)
+def test_split_graph_config_rejects_attributes_unsupported_by_the_nodes(
+    target: str, dynamic: bool, message: str
+) -> None:
+    graph_config = DotDict(
+        {
+            "nodes": {
+                "data": {"attributes": {"attr": {"_target_": target, "variable": "a"}}},
+                "hidden": {"node_builder": {}},
+            },
+            "edges": [],
+        },
+    )
+
+    with pytest.raises(ValueError, match=message):
+        split_graph_config(graph_config, is_dataset_static={"data": not dynamic}, hidden_nodes_name="hidden")
+
+
+def test_split_graph_config_accepts_static_attributes_on_static_nodes() -> None:
+    graph_config = DotDict(
+        {
+            "nodes": {
+                "data": {
+                    "attributes": {"area_weight": {"_target_": "anemoi.graphs.nodes.attributes.SphericalAreaWeights"}}
+                },
+                "hidden": {"node_builder": {}},
+            },
+            "edges": [],
+        },
+    )
+
+    static_config, _ = split_graph_config(graph_config, is_dataset_static={"data": True}, hidden_nodes_name="hidden")
+
+    assert "data" in static_config.nodes

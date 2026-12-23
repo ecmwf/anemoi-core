@@ -182,38 +182,40 @@ class AnemoiModelEncProcDec(BaseGraphModel):
     """Message passing graph neural network."""
 
     def _configure_dynamic_node_attributes(self, dynamic_node_config: DotDict) -> None:
-        """Instantiate runtime timedelta encoders for dynamic dataset nodes."""
-        timedelta_target = "anemoi.graphs.nodes.attributes.Timedeltas"
-        for dataset_name, node_config in dynamic_node_config.items():
-            runtime_attributes = {}
-            for attribute_name, attribute_config in (node_config.get("attributes") or {}).items():
-                if attribute_config.get("_target_") != timedelta_target:
-                    continue
-                runtime_attributes[attribute_name] = instantiate(attribute_config, name=attribute_name)
+        """Instantiate the node attributes of each dataset with dynamic nodes (e.g. timedeltas, input variables).
 
-            if runtime_attributes:
-                self.dynamic_node_attributes[dataset_name] = runtime_attributes
-                self.dynamic_node_attribute_dims[dataset_name] = sum(
-                    attribute.ndim for attribute in runtime_attributes.values()
-                )
+        ``split_graph_config`` has already checked that each of them supports dynamic nodes.
+        """
+        for dataset_name, node_config in dynamic_node_config.items():
+            node_attributes = {}
+            for attribute_name, attribute_config in (node_config.get("attributes") or {}).items():
+                node_attributes[attribute_name] = instantiate(attribute_config, name=attribute_name)
+
+            self.dynamic_node_attributes[dataset_name] = node_attributes
+            self.dynamic_node_attribute_dims[dataset_name] = sum(
+                attribute.ndim for attribute in node_attributes.values()
+            )
 
     def _encode_dynamic_node_attributes(self, dataset_name: str, x_flat: "FlatSource") -> torch.Tensor | None:
-        """Encode configured per-node runtime attributes."""
+        """Compute the node attributes of a dataset with dynamic nodes from its flattened input."""
         attribute_builders = self.dynamic_node_attributes.get(dataset_name)
         if not attribute_builders:
             return None
-        if x_flat.timedeltas is None:
-            raise ValueError(
-                f"Dataset {dataset_name!r} configures timedelta node attributes, "
-                "but the batch does not provide timedeltas."
-            )
-        if x_flat.timedeltas.shape[0] != x_flat.coordinates.shape[0]:
-            raise ValueError(
-                f"Dataset {dataset_name!r} has {x_flat.timedeltas.shape[0]} timedeltas "
-                f"for {x_flat.coordinates.shape[0]} coordinates."
-            )
 
-        features = [attribute.compute(x_flat.timedeltas) for attribute in attribute_builders.values()]
+        features = []
+        for attribute in attribute_builders.values():
+            attribute_values = attribute.compute_from_data(
+                x_flat.coordinates,
+                timedeltas=x_flat.timedeltas,
+                values=x_flat.values,
+            )
+            if attribute_values.shape[0] != x_flat.coordinates.shape[0]:
+                raise ValueError(
+                    f"Dataset {dataset_name!r} has {attribute_values.shape[0]} attribute values "
+                    f"for {x_flat.coordinates.shape[0]} coordinates."
+                )
+            features.append(attribute_values)
+
         return torch.cat(features, dim=-1)
 
     def _projecting_node_embedder(self, encoder_name: str) -> torch.nn.Module | None:
@@ -565,6 +567,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         inputs = [x_flat.values]
         if self._with_coordinates(dataset_name):
             inputs.append(latlons_to_sincos(x_flat.coordinates))
+
         dynamic_node_attributes = self._encode_dynamic_node_attributes(dataset_name, x_flat)
         if dynamic_node_attributes is not None:
             inputs.append(dynamic_node_attributes.to(device=x_flat.values.device, dtype=x_flat.values.dtype))
@@ -1033,6 +1036,7 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         """
         if self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.NONE and len(sources) > 1:
             raise ValueError(_several_sources_message(encoder_name, [source.dataset_name for source in sources]))
+
         if self.encoder_fusing_strategy[encoder_name] == DatasetFusingStrategy.CONCAT_CHANNELS:
             return self._encode_concat_channels(
                 encoder_name,
