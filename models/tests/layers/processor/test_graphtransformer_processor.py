@@ -196,6 +196,42 @@ class TestGraphTransformerProcessor:
 
         assert received_halo_info == [halo_info] * graphtransformer_init.num_layers
 
+    def test_halo_cache_excluded_from_serialization(self, graphtransformer_processor):
+        processor = graphtransformer_processor
+        halo_info = object()
+        cache_specs = (2, 0, (50, 50), (100, 100))
+        processor._cached_halo_info = halo_info
+        processor._cached_halo_cache_specs = cache_specs
+
+        state = processor.__getstate__()
+
+        assert state["_cached_halo_info"] is None
+        assert state["_cached_halo_cache_specs"] is None
+        assert processor._cached_halo_info is halo_info
+        assert processor._cached_halo_cache_specs == cache_specs
+
+    @pytest.mark.parametrize("has_cache", [False, True])
+    def test_halo_cache_invalidated_on_deserialization(self, graphtransformer_processor, has_cache):
+        processor = graphtransformer_processor
+        state = processor.__getstate__()
+
+        if has_cache:
+            state["_cached_halo_info"] = object()
+            state["_cached_halo_cache_specs"] = (2, 0, (50, 50), (100, 100))
+        else:
+            state.pop("_cached_halo_info")
+            state.pop("_cached_halo_cache_specs")
+
+        restored = GraphTransformerProcessor.__new__(GraphTransformerProcessor)
+        restored.__setstate__(state)
+
+        assert restored._cached_halo_info is None
+        assert restored._cached_halo_cache_specs is None
+        assert restored.num_channels == processor.num_channels
+
+        for name, param in processor.state_dict().items():
+            torch.testing.assert_close(restored.state_dict()[name], param)
+
     def test_distributed_block_requires_halo_info(self, graphtransformer_processor):
         block = graphtransformer_processor.proc[0]
         group = Mock()

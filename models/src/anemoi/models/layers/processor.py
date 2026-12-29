@@ -612,6 +612,19 @@ class GraphTransformerProcessor(BaseProcessor):
 
         self.offload_layers(cpu_offload)
 
+    def __getstate__(self) -> dict:
+        """Exclude rank-specific halo information from serialized models."""
+        state = super().__getstate__()
+        state["_cached_halo_info"] = None
+        state["_cached_halo_cache_specs"] = None
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        """Invalidate halo information when loading a serialized model."""
+        super().__setstate__(state)
+        self._cached_halo_info = None
+        self._cached_halo_cache_specs = None
+
     def _get_or_build_cached_halo_info(
         self,
         x: Tensor,
