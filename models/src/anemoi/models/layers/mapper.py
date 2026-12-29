@@ -61,6 +61,9 @@ class BaseMapper(nn.Module, ABC):
     # Whether ``forward`` returns the updated source-node latent (width ``num_channels``) rather
     # than passing the source input through. It sets the width of the ``encoded_data`` decoder
     # target feature.
+    #
+    # Mappers returning an updated source latent must preserve the source input layout
+    # (replicated or sharded), independently of the requested destination layout.
     returns_src_latent: bool = False
 
     def __init__(
@@ -818,6 +821,10 @@ class GNNBaseMapper(BaseMapper, ABC):
         **kwargs,
     ) -> PairTensor:
         x_src, x_dst = x
+
+        # Remember the input layout before ensure_sharded and the rebuilt shard_info
+        # make replicated and pre-sharded sources indistinguishable.
+        src_was_sharded = shard_info.src_is_sharded()
         shard_sizes_src, shard_sizes_dst, shard_sizes_edges = (
             shard_info.src_nodes,
             shard_info.dst_nodes,
@@ -864,6 +871,11 @@ class GNNBaseMapper(BaseMapper, ABC):
 
         if not keep_x_dst_sharded:
             x_dst = gather_tensor(x_dst, 0, shard_info.dst_nodes, model_comm_group)
+
+        # Restore the original source layout independently of the destination layout.
+        # Mappers that discard the source latent need no additional gather.
+        if self.returns_src_latent and not src_was_sharded:
+            x_src = gather_tensor(x_src, 0, shard_sizes_src, model_comm_group)
 
         return x_src, x_dst
 
