@@ -11,7 +11,7 @@ Is your model running too slowly? Or does your model not fit in your
 devices memory? Anemoi contains numerous settings to tweak the
 throughput and memory behaviour of your model.
 
-This guide will introduce you to what you can change your models
+This guide will introduce you to the settings that affect your model's
 performance. It is structured as a flowchart you can follow when
 debugging performance issues with your models.
 
@@ -19,8 +19,8 @@ debugging performance issues with your models.
 
 .. note::
 
-   This guide assumes a batch size of 1 e.g. 1 single PyTorch
-   DistributedDataParallel (DDP) model instance. It is recommended to
+   This guide assumes a single model instance, i.e. one PyTorch
+   DistributedDataParallel (DDP) replica, with a batch size of 1. It is recommended to
    follow this guide to work out the optimal performance settings for a
    single model instance. Then the total number of model instances can
    be scaled up via DDP. The optimal settings and runtime should not
@@ -33,12 +33,12 @@ debugging performance issues with your models.
 Memory issues typically appear as a "CUDA Out Of Memory" error. These
 typically occur in the first few iterations of your model.
 
-.. code::
+.. code:: text
 
    torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 8.60 GiB. GPU 0 has a total capacity of 39.56 GiB of which 4.79 GiB is free.
 
 If Out Of Memory errors occur much later on in your run, this could
-indicate a memory leak. The `memory profiler`_ can be used to identify a
+indicate a memory leak. The :ref:`memory snapshot recorder <user-guide/benchmarking:MemorySnapshotRecorder>` can be used to identify a
 memory leak.
 
 Reduce Memory Fragmentation
@@ -55,7 +55,7 @@ is raised.
 The easiest way to tell if your memory is fragmented is to read the CUDA
 out-of-memory error.
 
-.. code::
+.. code:: text
 
    torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 3.15 GiB. GPU 0 has a total capacity of 39.56 GiB of which 6.80 GiB is free. Including non-PyTorch memory, this process has 36.61 GiB memory in use. Of the allocated memory 31.66 GiB is allocated by PyTorch, and 4.11 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.
 
@@ -101,16 +101,17 @@ mappers sequentially in smaller chunks.
 .. image:: ../images/performance-guide/mem-snapshot-4-mapper-chunks.png
 
 In the example above the number of mapper chunks has been increased from
-1 to 4. Subsequentially the peak memory usage has decreased from ~22GB
+1 to 4. Subsequently the peak memory usage has decreased from ~22GB
 to ~9GB.
 
-Chunking defaults to 4 for the encoder and decoder and 2 for the
-processor (lower resolution). Chunking can be controlled using the
-following config parameter
+Chunking defaults to 4 for the encoder, the processor and the decoder
+(``config/model/graphtransformer.yaml``). Chunking can be controlled using
+the following config parameters, where ``<key>`` is the user-defined key of
+the encoder or decoder (``"0"`` in the default configs):
 
 .. code:: bash
 
-   model.encoder.num_chunks=... model.processor.num_chunks=... model.decoder.num_chunks=...
+   model.encoders.<key>.mapper.num_chunks=... model.processor.num_chunks=... model.decoders.<key>.mapper.num_chunks=...
 
 The number of chunks should always be a power of two.
 
@@ -130,8 +131,9 @@ inform you about which num_chunks parameter to change.
 
 .. note::
 
-   Chunking the mappers requires ``model.encoder/decoder.shard_strategy:
-   'edges'``. This is the default since anemoi-models v0.6.0.
+   Chunking the mappers requires ``shard_strategy: 'edges'`` in
+   ``model.encoders.<key>.mapper`` and ``model.decoders.<key>.mapper``.
+   This is the default since anemoi-models v0.6.0.
 
 .. note::
 
@@ -160,12 +162,16 @@ memory is not a constraint:
 .. code:: yaml
 
    model:
-     encoder:
-       gradient_checkpointing: False
+     encoders:
+       "0":
+         mapper:
+           gradient_checkpointing: False
      processor:
        gradient_checkpointing: False
-     decoder:
-       gradient_checkpointing: False
+     decoders:
+       "0":
+         mapper:
+           gradient_checkpointing: False
 
 You can also enable/disable checkpointing independently for each component.
 For example, to only checkpoint the mappers (encoder and decoder), which
@@ -174,12 +180,16 @@ typically have the highest peak memory usage:
 .. code:: yaml
 
    model:
-     encoder:
-       gradient_checkpointing: True
+     encoders:
+       "0":
+         mapper:
+           gradient_checkpointing: True
      processor:
        gradient_checkpointing: False
-     decoder:
-       gradient_checkpointing: True
+     decoders:
+       "0":
+         mapper:
+           gradient_checkpointing: True
 
 .. note::
 
@@ -220,7 +230,7 @@ control this:
 
 Which combination keeps the least in memory depends on the losses, their
 sizes and the rollout, and is hard to predict. Try a few combinations
-and measure the peak memory, for example with the `memory profiler`_.
+and measure the peak memory, for example with the :ref:`memory snapshot recorder <user-guide/benchmarking:MemorySnapshotRecorder>`.
 Good starting points:
 
 -  The top-level setting alone does not lower the peak of a single
@@ -238,7 +248,7 @@ Shard model over more GPUs
 If your model instance still does not fit in memory, you can shard the
 model over multiple GPUs.
 
-.. code::
+.. code:: yaml
 
    system:
       hardware:
@@ -266,9 +276,7 @@ Memory Profiling
 ================
 
 For further insights on the memory usage of your model, you can use the
-`memory profiler`_.
-
-.. _memory profiler: https://anemoi.readthedocs.io/projects/training/en/latest/user-guide/benchmarking.html#memorysnapshotrecorder
+:ref:`memory snapshot recorder <user-guide/benchmarking:MemorySnapshotRecorder>`.
 
 *************
  Performance
@@ -297,18 +305,19 @@ By default, each GPU will spawn 8 workers. Each worker will load data in
 parallel. You should try to increase this number until you run out of
 CPU memory. A CPU out of memory error looks like:
 
-.. code::
+.. code:: text
 
    slurmstepd: error: Detected 4 oom_kill events in StepId=39701120.0. Some of the step tasks have been OOM Killed.
 
 Below are some other settings which impact dataloader performance, and
 their recommended settings
 
-.. code::
+.. code:: yaml
 
-   #training/config/dataloader/native_grid.yaml
+   # config/dataloader/native_grid.yaml
 
-   # prefetch_factor > 1 only seems to increase memory required by dataloader processes without giving a speedup.
+   # The default is 2. A prefetch_factor > 1 can increase the memory required
+   # by the dataloader processes without giving a speedup.
    prefetch_factor: 1
    # Reduce the time needed to transfer data from CPU to GPU by copying the input batch into a pinned memory buffer on the CPU.
    pin_memory: True
@@ -321,15 +330,11 @@ their recommended settings
 
    Dataloader workers run on the CPU and require CPU cores and memory.
    If you are running on slurm you should ensure you have allocated the
-   maximum number of CPU cores and memory required. For example on a
-   node with 4 GPUs and 128 CPU cores
-
-   .. code:: bash
-
-      #SBATCH --ntasks-per-node=4
-      #SBATCH --gpus-per-node=4
-      #SBATCH --cpus-per-task=32 # 128 cores / 4 tasks = 32 cores per task
-      #SBATCH --mem=0 # '0' is shorthand to request a CPU nodes entire memory
+   maximum number of CPU cores and memory required: one task per GPU,
+   all the node's CPU cores split between the tasks (e.g. 32 cores per
+   task on a node with 4 GPUs and 128 cores) and ``--mem=0`` for the
+   node's entire memory. See the example batch script in
+   :ref:`user-guide/distributed:How to run on multiple GPUs`.
 
 .. note::
 
@@ -346,7 +351,7 @@ which have different performance characteristics.
 For the GraphTransformer processor, the 'triton' backend is the fastest.
 To use the 'triton' backend set the following config option:
 
-.. code::
+.. code:: yaml
 
    model.processor.graph_attention_backend: "triton"
 
@@ -362,7 +367,7 @@ Each query attends only to the points around it.
 Select the implementation in the processor configuration and add
 the ``neighbourhood`` section described in :ref:`neighbourhood-attention`.
 
-.. code::
+.. code:: yaml
 
    model.processor.attention_implementation: 'neighbourhood'
 
@@ -371,7 +376,7 @@ processor uses the Triton backend by default. It implements the flash
 attention algorithm in Triton, supports sliding windows, and runs on
 Nvidia and AMD GPUs:
 
-.. code::
+.. code:: yaml
 
    model.processor.attention_implementation: 'triton_attention'
 
@@ -381,7 +386,7 @@ mappers, between the data and the hidden grid, and is their default.
 PyTorch's scaled dot product attention runs on CPUs and GPUs. It can be
 selected for the processor and the mappers:
 
-.. code::
+.. code:: yaml
 
    model.processor.attention_implementation: 'scaled_dot_product_attention'
 
@@ -394,7 +399,7 @@ If the `flash-attn <https://github.com/Dao-AILab/flash-attention>`__
 package is installed, it can be selected instead. The newest installed
 of versions 4, 3 and 2 is used. We don’t support dropout:
 
-.. code::
+.. code:: yaml
 
    model.processor.attention_implementation: 'flash_attention'
 
@@ -427,20 +432,20 @@ Compiling
 PyTorch can improve performance by compiling PyTorch code into Triton
 code at runtime.
 
-Anemoi supports compilation via the 'models.compile' keyword, which
+Anemoi supports compilation via the ``model.compile`` keyword, which
 takes a list of modules to be compiled.
 
-.. code::
+.. code:: yaml
 
-   #training/config/models/graphtransformer.yaml
+   # config/model/graphtransformer.yaml
    compile:
       - module: anemoi.models.layers.conv.GraphTransformerConv
       - module: anemoi.models.layers.normalization.ConditionalLayerNorm
         options:
           dynamic: False
 
-For information on how to compile see the `compilation documentation`_
-for anemoi.
+For information on how to compile see
+:ref:`user-guide/models:Compilation`.
 
 The following modules have been found to give a speedup from
 compilation:
@@ -473,19 +478,15 @@ be difficult to debug.
    to switch to the compiled pyg attention backend, once other fixes
    such as chunking are exhausted.
 
-.. _compilation documentation: https://anemoi.readthedocs.io/projects/training/en/latest/user-guide/models.html#compilation
-
 Disable reproducible gradient synchronisation
 =============================================
 
 By default, ``training.strategy.static_graph`` is ``false`` and
-``training.strategy.find_unused_parameters`` is ``true``. With these
-settings, the gradients of all GPUs are summed in the same order in
-every step, so a resumed run continues bitwise identically. For large
-models, telling DDP that the same parameters are trained in every step
-can make training faster, at the cost of this exact reproducibility. In a
-benchmark of a 1B parameter model, this gave a 6% speedup, while smaller
-models showed no difference.
+``training.strategy.find_unused_parameters`` is ``true``, which keeps
+resumed runs bitwise reproducible. For large models (a 6% speedup for a
+1B parameter model in our benchmark) you can trade that reproducibility
+for speed; see :ref:`the distributed training guide <ddp-static-graph>` for the details and the cases
+where the defaults must be kept.
 
 .. code:: yaml
 
@@ -501,8 +502,7 @@ Performance Profiling
 =====================
 
 For further insights into your runtime performance, you can take the
-traces produced by the `pytorch profiler`_ and upload them to perfetto_.
+traces produced by the :ref:`PyTorch profiler <user-guide/benchmarking:Memory Profiler>`
+and upload them to perfetto_.
 
 .. _perfetto: https://ui.perfetto.dev/
-
-.. _pytorch profiler: https://anemoi.readthedocs.io/projects/training/en/latest/user-guide/benchmarking.html#memory-profiler

@@ -46,16 +46,18 @@ and Anemoi does the rest.
 Think of loading a checkpoint as a short **assembly line with three stations**.
 A checkpoint travels left to right; each station is optional.
 
-.. code:: text
+.. graphviz::
+   :align: center
+   :caption: The three stations. Every station is optional; they always run in this order.
 
-   ┌─────────────┐     ┌──────────────┐     ┌───────────────┐
-   │  1. SOURCE  │ ──▶ │  2. LOADING  │ ──▶ │  3. MODIFIERS  │
-   │  get the    │     │  apply it    │     │  adjust the    │
-   │  checkpoint │     │  to the model│     │  model         │
-   └─────────────┘     └──────────────┘     └───────────────┘
-     where from?         which parts?          freeze? adapt?
-     (file, run,         (weights only,        (one or more,
-      S3, URL)            warm start, …)        in order)
+   digraph stations {
+     rankdir=LR;
+     node [width=2.1];
+     src  [label="1. Source\nwhere from?\nlocal file | run id | S3 | URL"];
+     load [label="2. Loading strategy\nwhich parts?\nweights only | warm start |\ntransfer learning | cold start"];
+     mod  [label="3. Modifiers\nadjust the model\nfreeze, ... (a list, in order)"];
+     src -> load -> mod;
+   }
 
 -  **Station 1 — Source**: *where* the checkpoint comes from (a local file, a
    previous run, an S3 bucket, an HTTP URL).
@@ -68,6 +70,48 @@ A checkpoint travels left to right; each station is optional.
 You configure these three stations under one place in your config:
 ``training.checkpoint``. You only declare the stations you want; Anemoi always
 runs them in the fixed order **source → loading → modifiers**.
+
+**Who loads the weights?** When the run resumes (no ``loading`` block, or
+``loading: warm_start``), the pipeline only resolves the checkpoint file and
+Lightning restores the weights, optimizer, scheduler and step counter in one
+go. In every other case the loading strategy loads the weights inside the
+pipeline and training starts with a fresh optimizer and step counter:
+
+.. graphviz::
+   :align: center
+   :caption: How a run with ``training.checkpoint`` decides who loads the checkpoint.
+
+   digraph ckpt {
+     rankdir=TB;
+     node [width=2.2];
+
+     start  [label="training.checkpoint\nset?", shape=diamond, style=filled, fillcolor="#fff8e1", color="#c9a227", width=1.8];
+     fresh  [label="Fresh run\n(random initial weights)", fillcolor="#f4f4f4", color="#999999"];
+     resume [label="resumes_via_lightning?\nno loading block,\nor loading=warm_start", shape=diamond, style=filled, fillcolor="#fff8e1", color="#c9a227", width=2.4];
+
+     subgraph cluster_lightning {
+       label="Resume / fork: Lightning owns the load"; fontsize=10; color="#4f8a4f"; style=rounded;
+       rsrc  [label="Resolve source to a local file\nlocal | run_id\n(S3 / HTTP rejected)"];
+       rmod  [label="Modifiers\n(e.g. freezing)"];
+       rfit  [label="Trainer.fit(ckpt_path=...)\nweights + optimizer + scheduler\n+ loop progress", fillcolor="#e8f3e8", color="#4f8a4f"];
+       rsrc -> rmod -> rfit;
+     }
+
+     subgraph cluster_pipeline {
+       label="Load: the pipeline owns the load"; fontsize=10; color="#4a78a8"; style=rounded;
+       psrc  [label="Station 1: Source\nlocal | run_id | s3 | http"];
+       pload [label="Station 2: Loading strategy\nweights_only | transfer_learning\n| cold_start"];
+       pmod  [label="Station 3: Modifiers\n(e.g. freezing)"];
+       pchk  [label="Check weights were loaded"];
+       pfit  [label="Trainer.fit(ckpt_path=None)\nnew optimizer, scheduler,\nstep counter", fillcolor="#e8f3e8", color="#4f8a4f"];
+       psrc -> pload -> pmod -> pchk -> pfit;
+     }
+
+     start -> fresh  [label="no"];
+     start -> resume [label="yes"];
+     resume -> rsrc  [label="yes"];
+     resume -> psrc  [label="no"];
+   }
 
 .. code:: yaml
 
@@ -83,9 +127,9 @@ scratch" behaviour.
 
 .. _cp_recipes:
 
-************************
+***************************
  "I just want to…" recipes
-************************
+***************************
 
 Copy a block, change the path/run id, and go. Each recipe shows the YAML; below
 each one is the equivalent command line using Hydra "group selection" (see
@@ -201,9 +245,9 @@ Start a fresh run (no checkpoint)
 
 Just leave ``training.checkpoint`` unset (the default). Nothing to configure.
 
-*****************************
+******************************
  The vocabulary (plain words)
-*****************************
+******************************
 
 .. list-table::
    :header-rows: 1
@@ -252,9 +296,9 @@ Just leave ``training.checkpoint`` unset (the default). Nothing to configure.
 
 .. _cp_turning_on:
 
-**********************
+************************
  Two ways to turn it on
-**********************
+************************
 
 There are two equivalent ways to fill the three stations. They produce the same
 result — pick whichever you find clearer.
@@ -305,9 +349,9 @@ This is clearer when you want to set several parameters at once or keep the
 whole pipeline in one file. Each block is a Hydra ``_target_`` plus its
 parameters.
 
-************************************************
+*******************************************************
  Station 1 — Sources (where the checkpoint comes from)
-************************************************
+*******************************************************
 
 A source fetches the checkpoint and hands it to the next station. Configure
 **exactly one** under ``training.checkpoint.source``.
@@ -453,9 +497,9 @@ As with S3, a ``loading`` block is required: ``HTTPSource`` cannot resume a run.
       -  Optional SHA-256 checksum. If set, the downloaded file is verified and
          a mismatch raises an error. If left unset, integrity is not checked.
 
-*********************************************
+****************************************************
  Station 2 — Loading strategies (how it is applied)
-*********************************************
+****************************************************
 
 A loading strategy decides *how much* of the checkpoint to apply. Configure
 **exactly one** under ``training.checkpoint.loading``.
@@ -591,9 +635,10 @@ A checkpoint has exactly one loader.
    together. The pipeline's part is to make the checkpoint reachable as a local
    file (the source's *resolve* step, so only ``LocalSource`` and
    ``RunIdSource`` can resume) and to run any modifiers. The
-   compatibility steps — format migrations, the trainable-edge-permutation
-   migration, the processor-statistics refresh — run inside the Lightning load
-   hook, on the dict Lightning is about to load.
+   compatibility corrections (``apply_checkpoint_corrections``: the
+   processor chunking fix and the trainable-edge-permutation migration) and
+   the Anemoi metadata preservation run inside the Lightning load hook
+   (``on_load_checkpoint``), on the dict Lightning is about to load.
 -  With **any other strategy** the loader is the **pipeline**, at the moment the
    model is built: the strategy applies the weights (and the same compatibility
    steps) and training starts with a fresh optimizer at epoch 0. ``ckpt_path``
@@ -604,9 +649,9 @@ Internally each loader declares which case it is via a
 runner both read. A resume with no source at all is rejected when the pipeline
 is built: there is nothing for Lightning to read.
 
-*********************************************
+********************************************************
  Station 3 — Modifiers (adjust the model after loading)
-*********************************************
+********************************************************
 
 Modifiers change the model *after* the weights are loaded. Unlike the other two
 stations, ``training.checkpoint.modifiers`` is a **list** — you can apply
@@ -667,9 +712,9 @@ quantisation) is exactly the extensibility story in the next section.
 
 .. _cp_resume_fork:
 
-***************************************
+****************************************
  Resume, fork, and warm start in detail
-***************************************
+****************************************
 
 "Resume / fork / warm start" used to be a handful of separate, easy-to-confuse
 settings. They are now all expressed through **the source + loading stations**,
@@ -702,9 +747,9 @@ it in one place now.
 
 .. _cp_extensibility:
 
-***************************************
+******************************************
  Write your own stage (the powerful part)
-***************************************
+******************************************
 
 Here is what makes the pipeline genuinely flexible: **every station is open**.
 The four sources, four loading strategies, and the freezing modifier that ship
@@ -813,8 +858,9 @@ and the ordering checks below protect it just like a built-in.
 .. tip::
 
    When writing a custom loader, reuse the shared "parity" helpers in
-   ``anemoi.training.checkpoint.loading.base`` (format migrations, processor
-   refresh, metadata preservation). The built-in strategies call them so that a
+   ``anemoi.training.checkpoint.loading.base`` (``apply_checkpoint_corrections``
+   for the load-time corrections, ``preserve_anemoi_metadata`` for metadata
+   preservation). The built-in strategies call them so that a
    checkpoint loads identically whether through the pipeline or through
    Lightning. See :ref:`checkpoint_integration` for the developer-level details.
 

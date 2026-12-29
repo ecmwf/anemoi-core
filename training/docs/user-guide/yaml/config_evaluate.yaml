@@ -39,9 +39,11 @@ diagnostics:
   enable_progress_bar: True
   print_memory_summary: False
 
+  # Plots are produced by the callbacks of the selected diagnostics/plot
+  # config (detailed or simple); set `callbacks: []` to switch them off.
   plot:
-    enabled: True            # generate diagnostic plots during validation
-    asynchronous: True       # plot in a background thread
+    settings:
+      asynchronous: True     # plot in a background thread
 
   log:
     mlflow:
