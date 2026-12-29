@@ -571,7 +571,7 @@ class GraphTransformerProcessor(BaseProcessor):
         shard_strategy: str, by default "edges"
             Strategy to shard tensors, options are "edges" and "heads"
         graph_attention_backend: str, by default "triton"
-            Backend to use for graph transformer conv, options are "triton" and "pyg"
+            Backend to use for graph transformer conv, options are "triton", "triton_fused" (inference only; edge projection fused into the attention kernel) and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         """
