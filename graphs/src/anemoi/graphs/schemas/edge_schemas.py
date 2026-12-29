@@ -20,7 +20,7 @@ class KNNEdgeSchema(BaseModel):
         ..., alias="_target_"
     )
     "KNN based edges implementation from anemoi.graphs.edges."
-    num_nearest_neighbours: PositiveInt = Field(example=3)
+    num_nearest_neighbours: PositiveInt = Field(examples=[3])
     "Number of nearest neighbours. Default to 3."
     source_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to source nodes of the edges. Default to None."
@@ -33,9 +33,9 @@ class KNNEdgeSchema(BaseModel):
 class MutualKNNEdgeSchema(BaseModel):
     target_: Literal["anemoi.graphs.edges.MutualKNNEdges"] = Field(..., alias="_target_")
     "Mutual KNN based edges implementation from anemoi.graphs.edges."
-    num_nearest_neighbours: PositiveInt = Field(example=3)
+    num_nearest_neighbours: PositiveInt = Field(examples=[3])
     "Number of nearest source nodes considered for each target node."
-    reversed_num_nearest_neighbours: PositiveInt | None = Field(default=None, example=3)
+    reversed_num_nearest_neighbours: PositiveInt | None = Field(default=None, examples=[3])
     "Number of nearest target nodes considered for each source node. Defaults to num_nearest_neighbours."
     source_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to source nodes of the edges. Default to None."
@@ -50,15 +50,15 @@ class CutoffEdgeSchema(BaseModel):
         ..., alias="_target_"
     )
     "Cut-off based edges implementation from anemoi.graphs.edges."
-    cutoff_factor: PositiveFloat | None = Field(default=None, example=0.6)
+    cutoff_factor: PositiveFloat | None = Field(default=None, examples=[0.6])
     "Factor to multiply the grid reference distance to get the cut-off radius. Mutually exclusive with cutoff_distance_km."
-    cutoff_distance_km: PositiveFloat | None = Field(default=None, example=500.0)
+    cutoff_distance_km: PositiveFloat | None = Field(default=None, examples=[500.0])
     "Cutoff radius in kilometers. Mutually exclusive with cutoff_factor."
     source_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to source nodes of the edges. Default to None."
     target_mask_attr_name: str | None = Field(default=None, examples=["boundary_mask"])
     "Mask to apply to target nodes of the edges. Default to None."
-    max_num_neighbours: PositiveInt = Field(default=64, example=64)
+    max_num_neighbours: PositiveInt = Field(default=64, examples=[64])
     "Maximum number of nearest neighbours to consider when building edges. Default to 64."
     backend: Literal["auto", "sklearn"] = Field(default="auto")
     (
@@ -86,7 +86,7 @@ class MultiScaleEdgeSchema(BaseModel):
         alias="_target_",
     )
     "Multi-scale edges implementation from anemoi.graphs.edges."
-    x_hops: PositiveInt = Field(example=1)
+    x_hops: PositiveInt = Field(examples=[1])
     "Number of hops (in the refined icosahedron) between two nodes to connect them with an edge. Default to 1."
     scale_resolutions: PositiveInt | list[PositiveInt] | None = Field(examples=[1, 2, 3, 4, 5])
     "Specifies the resolution scales for computing the hop neighbourhood."
@@ -133,7 +133,7 @@ class EdgeAttributeSchema(BaseModel):
         Field("anemoi.graphs.edges.attributes.EdgeLength", alias="_target_")
     )
     "Edge attributes object from anemoi.graphs.edges."
-    norm: Literal["unit-max", "l1", "l2", "unit-sum", "unit-std"] = Field(example="unit-std")
+    norm: Literal["unit-max", "l1", "l2", "unit-sum", "unit-std"] = Field(examples=["unit-std"])
     "Normalisation method applied to the edge attribute."
 
 

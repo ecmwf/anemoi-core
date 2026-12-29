@@ -94,7 +94,7 @@ class LimitedAreaNPZFileNodesSchema(BaseModel):
     "Name of the reference nodes in the graph to consider for the Area Mask."
     mask_attr_name: Optional[str]  # TODO(Helen): Check that mask_attr_name exists in the dataset config
     "Name of a node to attribute to mask the reference nodes, if desired. Defaults to consider all reference nodes."
-    margin_radius_km: PositiveFloat = Field(example=100.0)
+    margin_radius_km: PositiveFloat = Field(examples=[100.0])
     "Maximum distance to the reference nodes to consider a node as valid, in kilometers. Defaults to 100 km."
 
 
@@ -134,7 +134,7 @@ class LimitedAreaIcosahedralandHealPixNodeSchema(BaseModel):
     "Name of the reference nodes in the graph to consider for the Area Mask."
     mask_attr_name: Optional[str]  # TODO(Helen): Discuss check that mask_attr_name exists in the dataset config
     "Name of a node to attribute to mask the reference nodes, if desired. Defaults to consider all reference nodes."
-    margin_radius_km: PositiveFloat = Field(example=100.0)
+    margin_radius_km: PositiveFloat = Field(examples=[100.0])
     "Maximum distance to the reference nodes to consider a node as valid, in kilometers. Defaults to 100 km."
 
 
@@ -149,7 +149,7 @@ class StretchedIcosahdralNodeSchema(BaseModel):
     "Name of the reference nodes in the graph to consider for the Area Mask."
     mask_attr_name: Optional[str]
     "Name of a node to attribute to mask the reference nodes, if desired. Defaults to consider all reference nodes."
-    margin_radius_km: PositiveFloat = Field(example=100.0)
+    margin_radius_km: PositiveFloat = Field(examples=[100.0])
     "Maximum distance to the reference nodes to consider a node as valid, in kilometers. Defaults to 100 km."
 
 
@@ -158,11 +158,11 @@ class KMeansClusteredNodeSchema(BaseModel):
     "Class implementation for nodes at the centroids of a K-means clustering from anemoi.graphs.nodes."
     reference_node_name: str
     "Name of the nodes in the graph to cluster."
-    ratio: float = Field(gt=1, example=20.0)
+    ratio: float = Field(gt=1, examples=[20.0])
     "Number of reference nodes per cluster, num_nodes = round(num_reference_nodes / ratio). Must be > 1."
-    mask_attr_name: Optional[str] = Field(default=None, example=None)
+    mask_attr_name: Optional[str] = Field(default=None, examples=[None])
     "Boolean attribute of the reference nodes defining the area of interest. Defaults to consider all reference nodes."
-    node_weight_attribute_name: Optional[str] = Field(default=None, example=None)
+    node_weight_attribute_name: Optional[str] = Field(default=None, examples=[None])
     "Attribute of the reference nodes to use as clustering weights. Defaults to uniform weighting."
     kmeans_kwargs: Optional[dict] = Field(default=None, examples=[{"max_iter": 200}])
     "Additional arguments passed to sklearn.cluster.MiniBatchKMeans. Defaults to None."

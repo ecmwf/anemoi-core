@@ -17,11 +17,11 @@ from anemoi.utils.schemas import BaseModel
 class RolloutSchema(BaseModel):
     """Rollout configuration for task."""
 
-    start: NonNegativeInt = Field(example=1)
+    start: NonNegativeInt = Field(examples=[1])
     "Number of rollouts to start with."
-    epoch_increment: NonNegativeInt = Field(example=0)
+    epoch_increment: NonNegativeInt = Field(examples=[0])
     "Number of epochs to increment the rollout."
-    maximum: NonNegativeInt = Field(example=1)
+    maximum: NonNegativeInt = Field(examples=[1])
     "Maximum number of rollouts."
 
 
@@ -30,15 +30,15 @@ class ForecasterSchema(BaseModel):
 
     target_: Literal["anemoi.training.tasks.Forecaster"] = Field(..., alias="_target_")
     "Task class path for the multistep forecasting task."
-    multistep_input: PositiveInt = Field(example=2)
+    multistep_input: PositiveInt = Field(examples=[2])
     "Number of input timesteps provided to the model."
-    multistep_output: PositiveInt = Field(example=1)
+    multistep_output: PositiveInt = Field(examples=[1])
     "Number of output timesteps the model should predict."
-    timestep: str = Field(example="6H")
+    timestep: str = Field(examples=["6H"])
     "Timestep string (e.g. '6H') defining the frequency of the input and output steps."
     rollout: RolloutSchema = Field(...)
     "Rollout configuration for autoregressive training."
-    validation_rollout: PositiveInt | None = Field(default=None, example=[None, 6, 12])
+    validation_rollout: PositiveInt | None = Field(default=None, examples=[[None, 6, 12]])
     "Minimum number of rollout steps unrolled in validation; the training rollout is always unrolled. "
     "The val loss is averaged over the training rollout only."
 
@@ -48,15 +48,15 @@ class OffsetForecasterSchema(BaseModel):
 
     target_: Literal["anemoi.training.tasks.OffsetForecaster"] = Field(..., alias="_target_")
     "Task class path for the offset-based forecasting task."
-    input_offsets: list[str] = Field(example=["-6H", "0H"], min_length=1)
+    input_offsets: list[str] = Field(examples=[["-6H", "0H"]], min_length=1)
     "Input time offsets as duration strings."
-    output_offsets: list[str] = Field(example=["6H"], min_length=1)
+    output_offsets: list[str] = Field(examples=[["6H"]], min_length=1)
     "Output time offsets as duration strings."
-    rollout_shift: str = Field(default="default", example="6H")
+    rollout_shift: str = Field(default="default", examples=["6H"])
     "Time shift applied to the offsets between rollout steps. 'default' infers the largest valid shift."
     rollout: RolloutSchema = Field(...)
     "Rollout configuration for autoregressive training."
-    validation_rollout: PositiveInt | None = Field(default=None, example=[None, 6, 12])
+    validation_rollout: PositiveInt | None = Field(default=None, examples=[[None, 6, 12]])
     "Minimum number of rollout steps unrolled in validation; the training rollout is always unrolled. "
     "The val loss is averaged over the training rollout only."
 
@@ -73,13 +73,13 @@ class TemporalDownscalerSchema(BaseModel):
 
     target_: Literal["anemoi.training.tasks.TemporalDownscaler"] = Field(..., alias="_target_")
     "Task class path for the temporal downscaling task."
-    input_timestep: str = Field(example="6H")
+    input_timestep: str = Field(examples=["6H"])
     "Input data timestep as a duration string (e.g. '6H')."
-    output_timestep: str = Field(example="1H")
+    output_timestep: str = Field(examples=["1H"])
     "Desired output timestep as a duration string (e.g. '1H')."
-    output_left_boundary: bool = Field(example=False)
+    output_left_boundary: bool = Field(examples=[False])
     "Whether to include the left boundary in the output."
-    output_right_boundary: bool = Field(example=False)
+    output_right_boundary: bool = Field(examples=[False])
     "Whether to include the right boundary in the output."
 
 
@@ -88,7 +88,7 @@ class SpatialDownscalerSchema(BaseModel):
 
     target_: Literal["anemoi.training.tasks.SpatialDownscaler"] = Field(..., alias="_target_")
     "Task class path for the spatial downscaling task."
-    offsets: list[str] = Field(default=["0H"], example=["0H", "6H"], min_length=1)
+    offsets: list[str] = Field(default=["0H"], examples=[["0H", "6H"]], min_length=1)
     "Times of the snapshots as duration strings, the same for inputs and outputs; they must be evenly spaced."
 
 

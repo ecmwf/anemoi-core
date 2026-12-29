@@ -162,6 +162,29 @@ def test_mlflow_schema() -> None:
     assert schema.save_dir is None
 
 
+@pytest.mark.parametrize(
+    ("enabled", "expected_tracking_uri"),
+    [(True, "http://localhost:5000"), (False, None)],
+)
+def test_mlflow_schema_clears_tracking_uri_when_disabled(enabled: bool, expected_tracking_uri: str | None) -> None:
+    config = {
+        "enabled": enabled,
+        "offline": False,
+        "authentication": False,
+        "tracking_uri": "http://localhost:5000",
+        "experiment_name": "anemoi-debug",
+        "project_name": "Anemoi",
+        "system": False,
+        "terminal": False,
+        "run_name": None,
+        "on_resume_create_child": True,
+        "http_max_retries": 35,
+    }
+    schema = MlflowSchema(**config)
+
+    assert schema.tracking_uri == expected_tracking_uri
+
+
 def test_mlflow_schema_backward_compatibility() -> None:
     config = {
         "enabled": False,

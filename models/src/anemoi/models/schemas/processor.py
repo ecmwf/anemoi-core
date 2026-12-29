@@ -30,28 +30,28 @@ class NoOpProcessorSchema(PydanticBaseModel):
 class GNNProcessorSchema(GNNModelComponent):
     target_: Literal["anemoi.models.layers.processor.GNNProcessor"] = Field(..., alias="_target_")
     "GNN Processor object from anemoi.models.layers.processor."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Number of channels in the GNN processor. Default to 512."
-    num_layers: NonNegativeInt = Field(example=16)
+    num_layers: NonNegativeInt = Field(examples=[16])
     "Number of layers of GNN processor. Default to 16."
-    num_chunks: NonNegativeInt = Field(example=2)
+    num_chunks: NonNegativeInt = Field(examples=[2])
     "Number of chunks to divide the layer into. Default to 2."
 
 
 class GraphTransformerProcessorSchema(TransformerModelComponent):
     target_: Literal["anemoi.models.layers.processor.GraphTransformerProcessor"] = Field(..., alias="_target_")
     "Graph transformer processor object from anemoi.models.layers.processor."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Number of channels in the Graph Transformer processor. Default to 512."
-    trainable_size: NonNegativeInt = Field(example=8)
+    trainable_size: NonNegativeInt = Field(examples=[8])
     "Size of trainable parameters vector. Default to 8."
-    sub_graph_edge_attributes: list[str] = Field(example=["edge_length", "edge_dir"])
+    sub_graph_edge_attributes: list[str] = Field(examples=[["edge_length", "edge_dir"]])
     "Edge attributes to consider in the processor features. Default [edge_length, endge_dirs]."
-    num_layers: NonNegativeInt = Field(example=16)
+    num_layers: NonNegativeInt = Field(examples=[16])
     "Number of layers of Graph Transformer processor. Default to 16."
-    num_chunks: NonNegativeInt = Field(example=2)
+    num_chunks: NonNegativeInt = Field(examples=[2])
     "Number of chunks to divide the layer into. Default to 2."
-    qk_norm: bool = Field(example=False)
+    qk_norm: bool = Field(examples=[False])
     "Normalize the query and key vectors. Default to False."
 
     @model_validator(mode="after")
@@ -78,19 +78,19 @@ class GraphTransformerProcessorSchema(TransformerModelComponent):
 class TransformerProcessorSchema(TransformerModelComponent):
     target_: Literal["anemoi.models.layers.processor.TransformerProcessor"] = Field(..., alias="_target_")
     "Transformer processor object from anemoi.models.layers.processor."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Number of channels in the Transformer processor. Default to 512."
-    num_layers: NonNegativeInt = Field(example=16)
+    num_layers: NonNegativeInt = Field(examples=[16])
     "Number of layers of Transformer processor. Default to 16."
-    num_chunks: NonNegativeInt = Field(example=2)
+    num_chunks: NonNegativeInt = Field(examples=[2])
     "Number of chunks to divide the layer into. Default to 2."
-    window_size: Union[NonNegativeInt, None] = Field(example=512)
+    window_size: Union[NonNegativeInt, None] = Field(examples=[512])
     "Attention window size along the longitude axis. Default to 512."
-    dropout_p: NonNegativeFloat = Field(example=0.0)
+    dropout_p: NonNegativeFloat = Field(examples=[0.0])
     "Dropout probability used for multi-head self attention, default 0.0"
-    attention_implementation: str = Field(example="triton_attention")
+    attention_implementation: str = Field(examples=["triton_attention"])
     "Attention implementation to use. Default to 'triton_attention'."
-    qk_norm: bool = Field(example=False)
+    qk_norm: bool = Field(examples=[False])
     "Normalize the query and key vectors. Default to False."
     neighbourhood: Optional[ProcessorNeighbourhoodSchema] = Field(default=None)
     "Grid and neighbourhood size for attention_implementation 'neighbourhood'. Default to None."
@@ -121,11 +121,11 @@ class TransformerProcessorSchema(TransformerModelComponent):
 class PointWiseMLPProcessorSchema(PointWiseModelComponent):
     target_: Literal["anemoi.models.layers.processor.PointWiseMLPProcessor"] = Field(..., alias="_target_")
     "PointWise MLP processor object from anemoi.models.layers.processor."
-    num_channels: NonNegativeInt = Field(example=512)
+    num_channels: NonNegativeInt = Field(examples=[512])
     "Number of channels in the PointWise MLP processor. Default to 512."
-    num_layers: NonNegativeInt = Field(example=16)
+    num_layers: NonNegativeInt = Field(examples=[16])
     "Number of layers of the PointWise MLP processor."
-    mlp_hidden_ratio: NonNegativeInt = Field(example=4)
+    mlp_hidden_ratio: NonNegativeInt = Field(examples=[4])
     "Ratio of the hidden dimension to the processor channel dimension."
-    dropout_p: NonNegativeFloat = Field(default=0.0, example=0.0)
+    dropout_p: NonNegativeFloat = Field(default=0.0, examples=[0.0])
     "Dropout probability, default 0.0"
