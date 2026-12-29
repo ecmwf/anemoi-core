@@ -7,6 +7,8 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+# ruff: noqa: N999 (configs import this module by name: anemoi.training.optimizers.AdEMAMix.AdEMAMix)
+
 """AdEMAMix optimizer implementation.
 
 ::
