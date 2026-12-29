@@ -36,6 +36,12 @@ jobs:
           - platform: "ubuntu-latest"
             python-version: "3.13"
             torch-version: "2.*"
+          - platform: "ubuntu-latest"
+            python-version: "3.14"
+            torch-version: "2.*"
+          - platform: "ubuntu-latest"
+            python-version: "3.15"
+            torch-version: "2.*"
 
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 60
