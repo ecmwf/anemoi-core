@@ -11,8 +11,10 @@
 
 from .base import ModelModifier
 from .freezing import FreezingModifierStage
+from .temporal import TemporalModifier
 
 __all__ = [
     "FreezingModifierStage",
     "ModelModifier",
+    "TemporalModifier",
 ]

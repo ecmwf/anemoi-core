@@ -7,6 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+
 import pytest
 from pydantic import ValidationError
 
@@ -20,6 +21,7 @@ from anemoi.training.schemas.training import (
     MultiscaleConfigOnTheFlySchema,
     MultiScaleLossSchema,
     OptimizerSchema,
+    TemporalModifierSchema,
     TimeAggregateLossWrapperSchema,
 )
 
@@ -362,3 +364,59 @@ def test_loss_gradient_scaling_defaults_to_disabled() -> None:
 def test_loss_gradient_scaling_rejects_invalid_options(bad: dict) -> None:
     with pytest.raises(ValidationError):
         LossGradientScalingSchema(enabled=True, **bad)
+
+
+_TEMPORAL = "anemoi.training.checkpoint.modifiers.temporal.TemporalModifier"
+
+
+def _temporal_pipeline(**kwargs: object) -> CheckpointPipelineSchema:
+    return CheckpointPipelineSchema(modifiers=[{"_target_": _TEMPORAL, **kwargs}])
+
+
+def test_temporal_modifier_schema_valid_and_needs_no_options() -> None:
+    schema = TemporalModifierSchema(_target_=_TEMPORAL, init="interpolate", old_input_offsets=["-6H", "0H"])
+    assert schema.init == "interpolate"
+    assert schema.old_input_offsets == ["-6H", "0H"]
+    assert schema.old_output_offsets is None
+    assert schema.datasets is None
+
+    bare = TemporalModifierSchema(_target_=_TEMPORAL)
+    assert bare.init == "zero"
+
+
+@pytest.mark.parametrize("init", ["zero", "interpolate", "nearest", "random"])
+def test_temporal_modifier_schema_accepts_every_init_mode(init: str) -> None:
+    assert TemporalModifierSchema(_target_=_TEMPORAL, init=init).init == init
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"old_input_offsets": ["x"]}, "not a duration"),
+        ({"old_input_offsets": ["-6H", "-6H"]}, "repeated"),
+        ({"old_output_offsets": []}, "must not be empty"),
+        ({"init": "ones"}, "init"),
+        ({"input_times": ["k"]}, "input_times"),
+        ({"step": 2}, "step"),
+        ({"strict": True}, "strict"),
+    ],
+)
+def test_temporal_modifier_in_the_pipeline_schema_is_type_checked(kwargs: dict, match: str) -> None:
+    with pytest.raises(ValidationError, match=match):
+        _temporal_pipeline(**kwargs)
+
+
+def test_pipeline_schema_leaves_other_modifiers_and_short_target_alone() -> None:
+    schema = CheckpointPipelineSchema(
+        modifiers=[
+            {"_target_": "anemoi.training.checkpoint.modifiers.freezing.FreezingModifierStage", "anything": 1},
+            {"_target_": "anemoi.training.checkpoint.modifiers.TemporalModifier", "init": "nearest"},
+        ],
+    )
+    assert len(schema.modifiers) == 2
+    with pytest.raises(ValidationError, match="not a duration"):
+        CheckpointPipelineSchema(
+            modifiers=[
+                {"_target_": "anemoi.training.checkpoint.modifiers.TemporalModifier", "old_output_offsets": ["z"]},
+            ],
+        )

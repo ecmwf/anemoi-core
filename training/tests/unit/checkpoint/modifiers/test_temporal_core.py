@@ -1,0 +1,469 @@
+# (C) Copyright 2026 Anemoi contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation
+# nor does it submit to any jurisdiction.
+
+"""Tests of the tensor core of the temporal modifier (no model, no pipeline)."""
+
+import datetime
+
+import pytest
+import torch
+
+from anemoi.training.checkpoint.exceptions import CheckpointConfigError, CheckpointValidationError
+from anemoi.training.checkpoint.modifiers.temporal import (
+    ColumnBlock,
+    TemporalPlan,
+    plan_from_offsets,
+    transplant_columns,
+    transplant_rows,
+)
+
+ROWS = 4
+V = 3
+
+
+@pytest.fixture(autouse=True)
+def _seed() -> None:
+    torch.manual_seed(0)
+
+
+def _slots(w: torch.Tensor, n: int, width: int) -> torch.Tensor:
+    """Columns ``(rows, n * width)`` as slots ``(n, rows, width)``."""
+    return w.reshape(w.shape[0], n, width).transpose(0, 1)
+
+
+# --------------------------------------------------------------------------- plan_from_offsets
+
+
+def hours(*values: int) -> list[datetime.timedelta]:
+    return [datetime.timedelta(hours=v) for v in values]
+
+
+def slots_plan(slots: list[str]) -> TemporalPlan:
+    """Plan of a compact notation: one letter per slot of an hourly timeline.
+
+    ``k`` is a slot of both models, ``a`` one only of the new model and ``d`` one only of the old model.
+    """
+    old = [datetime.timedelta(hours=i) for i, mark in enumerate(slots) if mark in "kd"]
+    new = [datetime.timedelta(hours=i) for i, mark in enumerate(slots) if mark in "ka"]
+    return plan_from_offsets(old, new)
+
+
+def test_plan_from_offsets_compares_the_offsets_in_time() -> None:
+    plan = plan_from_offsets(["-6H", "0H"], ["-12H", "-6H", "0H"])
+    assert plan.new_to_old == (None, 0, 1)
+    assert (plan.n_old, plan.n_new, plan.kept) == (2, 3, 2)
+
+
+def test_plan_from_offsets_accepts_strings_timedeltas_and_any_order() -> None:
+    assert plan_from_offsets(["0H", "-6H"], hours(-6, 0)).new_to_old == (0, 1)
+    assert plan_from_offsets(["60M", "2H"], ["1H", "3H"]).new_to_old == (0, None)
+
+
+def test_plan_from_offsets_matches_by_time_not_by_position() -> None:
+    # the model that predicted +3h and +6h, and the hourly one: the common steps are not in the same position
+    plan = plan_from_offsets(["3H", "6H"], ["1H", "2H", "3H", "4H", "5H", "6H"])
+    assert plan.new_to_old == (None, None, 0, None, None, 1)
+    assert plan_from_offsets(["6H", "12H", "18H"], ["6H", "12H"]).new_to_old == (0, 1)
+    assert plan_from_offsets(["-6H", "0H"], ["0H"]).new_to_old == (1,)
+
+
+def test_plan_from_offsets_with_nothing_in_common() -> None:
+    plan = plan_from_offsets(["6H"], ["1H"])
+    assert plan.new_to_old == (None,)
+    assert (plan.n_old, plan.n_new, plan.kept) == (1, 1, 0)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("-6H", ["0H"]),
+        ([], ["0H"]),
+        (["0H"], []),
+        (["6H", "6H"], ["6H"]),
+        (["6H"], ["x"]),
+        (["6H"], [None]),
+        (None, ["0H"]),
+    ],
+)
+def test_plan_from_offsets_rejects_bad_input(old: object, new: object) -> None:
+    with pytest.raises(CheckpointConfigError):
+        plan_from_offsets(old, new)
+
+
+@pytest.mark.parametrize(
+    ("slots", "new_to_old", "n_old", "added", "dropped"),
+    [
+        ("k", (0,), 1, 0, 0),
+        ("akk", (None, 0, 1), 2, 1, 0),
+        ("kka", (0, 1, None), 2, 1, 0),
+        ("kak", (0, None, 1), 2, 1, 0),
+        ("dk", (1,), 2, 0, 1),
+        ("kd", (0,), 2, 0, 1),
+        ("dkak", (1, None, 2), 3, 1, 1),
+    ],
+)
+def test_the_slot_notation_of_these_tests(
+    slots: str,
+    new_to_old: tuple[int | None, ...],
+    n_old: int,
+    added: int,
+    dropped: int,
+) -> None:
+    plan = slots_plan(list(slots))
+    assert plan.new_to_old == new_to_old
+    assert plan.n_old == n_old
+    assert plan.n_new == len(new_to_old)
+    assert plan.n_new - plan.kept == added
+    assert plan.n_old - plan.kept == dropped
+
+
+# --------------------------------------------------------------------------- transplant_columns
+
+
+def _remap_inputs(x_old: torch.Tensor, blocks: list[ColumnBlock]) -> torch.Tensor:
+    """Build the new input from the old one: kept slots moved, added slots random, dropped slots gone."""
+    parts = []
+    at = 0
+    for block in blocks:
+        if block.plan is None:
+            parts.append(x_old[:, at : at + block.width])
+            at += block.width
+            continue
+        plan = block.plan
+        old = x_old[:, at : at + block.width * plan.n_old].reshape(x_old.shape[0], plan.n_old, block.width)
+        at += block.width * plan.n_old
+        new = torch.randn(x_old.shape[0], plan.n_new, block.width)
+        for i, o in enumerate(plan.new_to_old):
+            if o is not None:
+                new[:, i] = old[:, o]
+        parts.append(new.reshape(x_old.shape[0], -1))
+    return torch.cat(parts, dim=1)
+
+
+def _zero_dropped(x_old: torch.Tensor, blocks: list[ColumnBlock]) -> torch.Tensor:
+    """Copy of the old input with the dropped slots set to zero."""
+    x = x_old.clone()
+    at = 0
+    for block in blocks:
+        if block.plan is None:
+            at += block.width
+            continue
+        plan = block.plan
+        kept = {o for o in plan.new_to_old if o is not None}
+        for o in range(plan.n_old):
+            if o not in kept:
+                x[:, at + o * block.width : at + (o + 1) * block.width] = 0.0
+        at += block.width * plan.n_old
+    return x
+
+
+def _widths(blocks: list[ColumnBlock]) -> tuple[int, int]:
+    old = sum(b.width if b.plan is None else b.width * b.plan.n_old for b in blocks)
+    new = sum(b.width if b.plan is None else b.width * b.plan.n_new for b in blocks)
+    return old, new
+
+
+def test_transplant_columns_noop_is_exact_copy() -> None:
+    plan = slots_plan(["k", "k"])
+    blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
+    old_w = torch.randn(ROWS, 2 * V + 2)
+    new_w = torch.randn(ROWS, 2 * V + 2)
+    out = transplant_columns(new_w, old_w, blocks)
+    assert torch.equal(out, old_w)
+
+
+@pytest.mark.parametrize(
+    "slots",
+    [["a", "k", "k"], ["k", "k", "a"], ["k", "a", "k"], ["a", "k", "a", "k", "a"]],
+)
+def test_transplant_columns_zero_added_slots_keep_the_output(slots: list[str]) -> None:
+    plan = slots_plan(slots)
+    blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
+    old_w = torch.randn(ROWS, 2 * V + 2)
+    old_width, new_width = _widths(blocks)
+    new_w = torch.randn(ROWS, new_width)
+    out = transplant_columns(new_w, old_w, blocks)
+
+    x_old = torch.randn(5, old_width)
+    assert torch.allclose(_remap_inputs(x_old, blocks) @ out.T, x_old @ old_w.T, atol=1e-6)
+
+
+@pytest.mark.parametrize("slots", [["d", "k", "k"], ["k", "d", "k"], ["k", "k", "d"], ["d", "k", "a", "k"]])
+def test_transplant_columns_drop_matches_old_with_zeroed_dropped_inputs(slots: list[str]) -> None:
+    plan = slots_plan(slots)
+    blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
+    old_width, new_width = _widths(blocks)
+    old_w = torch.randn(ROWS, old_width)
+    out = transplant_columns(torch.randn(ROWS, new_width), old_w, blocks)
+
+    x_old = torch.randn(5, old_width)
+    expected = _zero_dropped(x_old, blocks) @ old_w.T
+    assert torch.allclose(_remap_inputs(x_old, blocks) @ out.T, expected, atol=1e-6)
+
+
+def test_transplant_columns_two_time_axes_and_fixed_blocks() -> None:
+    in_plan, out_plan = slots_plan(["a", "k"]), slots_plan(["k", "a", "a"])
+    blocks = [ColumnBlock(2, in_plan), ColumnBlock(1), ColumnBlock(2, out_plan), ColumnBlock(3)]
+    old_width, new_width = _widths(blocks)
+    assert (old_width, new_width) == (2 + 1 + 2 + 3, 4 + 1 + 6 + 3)
+    old_w = torch.randn(ROWS, old_width)
+    out = transplant_columns(torch.randn(ROWS, new_width), old_w, blocks)
+
+    x_old = torch.randn(5, old_width)
+    assert torch.allclose(_remap_inputs(x_old, blocks) @ out.T, x_old @ old_w.T, atol=1e-6)
+    # the fixed blocks are copied untouched
+    assert torch.equal(out[:, 4:5], old_w[:, 2:3])
+    assert torch.equal(out[:, 11:], old_w[:, 5:])
+
+
+def test_transplant_columns_does_not_modify_its_inputs() -> None:
+    plan = slots_plan(["a", "k"])
+    blocks = [ColumnBlock(V, plan)]
+    old_w = torch.randn(ROWS, V)
+    new_w = torch.randn(ROWS, 2 * V)
+    old_copy, new_copy = old_w.clone(), new_w.clone()
+    transplant_columns(new_w, old_w, blocks)
+    assert torch.equal(old_w, old_copy)
+    assert torch.equal(new_w, new_copy)
+
+
+def test_transplant_columns_rejects_shapes_that_do_not_match_the_plan() -> None:
+    plan = slots_plan(["a", "k"])
+    blocks = [ColumnBlock(V, plan)]
+    new_w = torch.randn(ROWS, 2 * V)
+    # an old weight of two slots, where the plan says the old model had one
+    with pytest.raises(CheckpointValidationError, match="plan implies"):
+        transplant_columns(new_w, torch.randn(ROWS, 2 * V), blocks)
+    # a new weight of the wrong width
+    with pytest.raises(CheckpointValidationError, match="plan implies"):
+        transplant_columns(torch.randn(ROWS, V), torch.randn(ROWS, V), blocks)
+    # different output features
+    with pytest.raises(CheckpointValidationError, match="output features"):
+        transplant_columns(new_w, torch.randn(ROWS + 1, V), blocks)
+
+
+def test_transplant_columns_added_slots_are_always_zero() -> None:
+    plan = slots_plan(["a", "k", "a", "k"])
+    blocks = [ColumnBlock(V, plan), ColumnBlock(2)]
+    old_w = torch.randn(ROWS, 2 * V + 2)
+    new_w = torch.randn(ROWS, 4 * V + 2)
+    out = transplant_columns(new_w, old_w, blocks)
+
+    old, new = _slots(old_w[:, : 2 * V], 2, V), _slots(out[:, : 4 * V], 4, V)
+    assert torch.count_nonzero(new[0]) == 0
+    assert torch.count_nonzero(new[2]) == 0
+    assert torch.equal(new[1], old[0])
+    assert torch.equal(new[3], old[1])
+    assert torch.equal(out[:, 4 * V :], old_w[:, 2 * V :])
+
+
+# --------------------------------------------------------------------------- transplant_rows
+
+C = 2
+IN = 5
+
+
+def test_transplant_rows_noop_is_exact_copy() -> None:
+    plan = slots_plan(["k", "k"])
+    old_w, old_b = torch.randn(2 * C, IN), torch.randn(2 * C)
+    w, b = transplant_rows(torch.randn(2 * C, IN), torch.randn(2 * C), old_w, old_b, plan, C)
+    assert torch.equal(w, old_w)
+    assert torch.equal(b, old_b)
+
+
+def test_transplant_rows_zero_added_steps_start_at_zero_and_kept_steps_are_unchanged() -> None:
+    plan = slots_plan(["a", "k", "a"])
+    old_w, old_b = torch.randn(C, IN), torch.randn(C)
+    w, b = transplant_rows(torch.randn(3 * C, IN), torch.randn(3 * C), old_w, old_b, plan, C, init="zero")
+
+    x = torch.randn(7, IN)
+    y_old = x @ old_w.T + old_b
+    y_new = (x @ w.T + b).reshape(7, 3, C)
+    assert torch.allclose(y_new[:, 1], y_old, atol=1e-6)
+    assert torch.count_nonzero(y_new[:, 0]) == 0
+    assert torch.count_nonzero(y_new[:, 2]) == 0
+
+
+def test_transplant_rows_drop_keeps_the_kept_steps() -> None:
+    plan = slots_plan(["d", "k"])
+    old_w, old_b = torch.randn(2 * C, IN), torch.randn(2 * C)
+    w, b = transplant_rows(torch.randn(C, IN), torch.randn(C), old_w, old_b, plan, C)
+    assert torch.equal(w, old_w[C:])
+    assert torch.equal(b, old_b[C:])
+
+
+def test_transplant_rows_interpolate_inner_and_boundary() -> None:
+    old_w, old_b = torch.randn(2 * C, IN), torch.randn(2 * C)
+
+    w, b = transplant_rows(
+        torch.randn(3 * C, IN),
+        torch.randn(3 * C),
+        old_w,
+        old_b,
+        slots_plan(["k", "a", "k"]),
+        C,
+        init="interpolate",
+    )
+    assert torch.allclose(w[C : 2 * C], 0.5 * (old_w[:C] + old_w[C:]))
+    assert torch.allclose(b[C : 2 * C], 0.5 * (old_b[:C] + old_b[C:]))
+    assert torch.equal(w[:C], old_w[:C])
+    assert torch.equal(w[2 * C :], old_w[C:])
+
+    w, b = transplant_rows(
+        torch.randn(3 * C, IN),
+        torch.randn(3 * C),
+        old_w,
+        old_b,
+        slots_plan(["k", "k", "a"]),
+        C,
+        init="interpolate",
+    )
+    assert torch.equal(w[2 * C :], old_w[C:])
+    assert torch.equal(b[2 * C :], old_b[C:])
+
+
+def test_transplant_rows_nearest_copies_the_closest_kept_step_without_rescaling() -> None:
+    old_w, old_b = torch.randn(2 * C, IN), torch.randn(2 * C)
+
+    w, b = transplant_rows(
+        torch.randn(4 * C, IN),
+        torch.randn(4 * C),
+        old_w,
+        old_b,
+        slots_plan(["a", "k", "a", "k"]),
+        C,
+        init="nearest",
+    )
+    old_steps = [0, 0, 0, 1]  # the added step in between is equally close to both: the older one
+    for step, old_step in enumerate(old_steps):
+        assert torch.equal(w[step * C : (step + 1) * C], old_w[old_step * C : (old_step + 1) * C])
+        assert torch.equal(b[step * C : (step + 1) * C], old_b[old_step * C : (old_step + 1) * C])
+
+
+def test_transplant_rows_random_keeps_the_fresh_values_in_added_steps() -> None:
+    plan = slots_plan(["a", "k"])
+    old_w, old_b = torch.randn(C, IN), torch.randn(C)
+    new_w, new_b = torch.randn(2 * C, IN), torch.randn(2 * C)
+    w, b = transplant_rows(new_w, new_b, old_w, old_b, plan, C, init="random")
+    assert torch.equal(w[:C], new_w[:C])
+    assert torch.equal(b[:C], new_b[:C])
+    assert torch.equal(w[C:], old_w)
+    assert torch.equal(b[C:], old_b)
+
+
+def test_transplant_rows_without_bias() -> None:
+    plan = slots_plan(["a", "k"])
+    old_w = torch.randn(C, IN)
+    w, b = transplant_rows(torch.randn(2 * C, IN), None, old_w, None, plan, C)
+    assert b is None
+    assert torch.equal(w[C:], old_w)
+
+
+def test_transplant_rows_rejects_bad_shapes_and_bias_mismatch() -> None:
+    plan = slots_plan(["a", "k"])
+    old_w, old_b = torch.randn(C, IN), torch.randn(C)
+    with pytest.raises(CheckpointValidationError, match="plan implies"):
+        transplant_rows(torch.randn(2 * C, IN), torch.randn(2 * C), torch.randn(2 * C, IN), old_b, plan, C)
+    with pytest.raises(CheckpointValidationError, match="plan implies"):
+        transplant_rows(torch.randn(C, IN), torch.randn(C), old_w, old_b, plan, C)
+    with pytest.raises(CheckpointValidationError, match="input features"):
+        transplant_rows(torch.randn(2 * C, IN + 1), torch.randn(2 * C), old_w, old_b, plan, C)
+    with pytest.raises(CheckpointValidationError, match="bias"):
+        transplant_rows(torch.randn(2 * C, IN), torch.randn(2 * C), old_w, None, plan, C)
+    with pytest.raises(CheckpointConfigError, match="init"):
+        transplant_rows(torch.randn(2 * C, IN), None, old_w, None, plan, C, init="ones")
+
+
+def _row_steps(w: torch.Tensor, n: int) -> torch.Tensor:
+    """Rows ``(n * C, ...)`` as steps ``(n, C, ...)``."""
+    return w.reshape(n, C, *w.shape[1:])
+
+
+def test_interpolation_follows_the_time_not_the_index() -> None:
+    # +3h and +6h to +1h .. +6h: the added +4h is a third of the way from +3h to +6h
+    old_w, old_b = torch.randn(2 * C, IN), torch.randn(2 * C)
+    plan = plan_from_offsets(["3H", "6H"], ["1H", "2H", "3H", "4H", "5H", "6H"])
+    w, b = transplant_rows(torch.randn(6 * C, IN), torch.randn(6 * C), old_w, old_b, plan, C, init="interpolate")
+
+    old, new = _row_steps(old_w, 2), _row_steps(w, 6)
+    assert torch.allclose(new[3], 2 / 3 * old[0] + 1 / 3 * old[1])
+    assert torch.allclose(new[4], 1 / 3 * old[0] + 2 / 3 * old[1])
+    assert torch.allclose(new[0], old[0])  # before the first old step: the nearest one
+    assert torch.equal(new[2], old[0])
+    assert torch.equal(new[5], old[1])
+    assert torch.allclose(_row_steps(b, 6)[3], 2 / 3 * _row_steps(old_b, 2)[0] + 1 / 3 * _row_steps(old_b, 2)[1])
+
+
+def test_added_steps_start_from_dropped_old_steps_too() -> None:
+    # nothing in common: the new +1h step is the nearest in time to the old +6h one
+    old_w = torch.randn(C, IN)
+    w, _ = transplant_rows(torch.randn(C, IN), None, old_w, None, plan_from_offsets(["6H"], ["1H"]), C, init="nearest")
+    assert torch.equal(w, old_w)
+    # a dropped old step is a source as well: +9h lies midway between +6h (kept) and +12h (dropped)
+    plan = plan_from_offsets(["0H", "6H", "12H"], ["6H", "9H"])
+    old_w = torch.randn(3 * C, IN)
+    w, _ = transplant_rows(torch.randn(2 * C, IN), None, old_w, None, plan, C, init="interpolate")
+    old, new = _row_steps(old_w, 3), _row_steps(w, 2)
+    assert torch.equal(new[0], old[1])
+    assert torch.allclose(new[1], 0.5 * (old[1] + old[2]))
+
+
+def test_transplant_rows_interpolate_starts_from_t0_for_t0_channels() -> None:
+    old_w, old_b = torch.randn(2 * C, IN), torch.randn(2 * C)
+    plan = plan_from_offsets(["3H", "6H"], ["1H", "2H", "3H", "4H", "5H", "6H"])
+    w, b = transplant_rows(
+        torch.randn(6 * C, IN),
+        torch.randn(6 * C),
+        old_w,
+        old_b,
+        plan,
+        C,
+        init="interpolate",
+        t0_channels=(0,),
+    )
+
+    for new, old in ((_row_steps(w, 6), _row_steps(old_w, 2)), (_row_steps(b, 6), _row_steps(old_b, 2))):
+        assert torch.allclose(new[0, 0], 1 / 3 * old[0, 0])
+        assert torch.allclose(new[1, 0], 2 / 3 * old[0, 0])
+        assert torch.allclose(new[3, 0], 2 / 3 * old[0, 0] + 1 / 3 * old[1, 0])
+        assert torch.equal(new[2, 0], old[0, 0])
+        # the other channel has no t0 point
+        assert torch.equal(new[0, 1], old[0, 1])
+        assert torch.equal(new[1, 1], old[0, 1])
+
+
+def test_transplant_rows_nearest_takes_t0_when_it_is_nearest() -> None:
+    old_w = torch.randn(C, IN)
+    plan = plan_from_offsets(["6H"], ["1H", "2H", "3H", "4H", "6H"])
+    w, _ = transplant_rows(torch.randn(5 * C, IN), None, old_w, None, plan, C, init="nearest", t0_channels=(0,))
+
+    new = _row_steps(w, 5)
+    for step in (0, 1, 2):  # +3h is a tie between t0 and +6h: the older point, t0
+        assert torch.count_nonzero(new[step, 0]) == 0
+    assert torch.equal(new[3, 0], old_w[0])
+    assert torch.equal(new[:, 1], old_w[1].expand(5, IN))
+
+
+def test_transplant_rows_zero_with_nothing_in_common_is_all_zero() -> None:
+    w, b = transplant_rows(
+        torch.randn(C, IN),
+        torch.randn(C),
+        torch.randn(C, IN),
+        torch.randn(C),
+        plan_from_offsets(["6H"], ["1H"]),
+        C,
+    )
+    assert torch.count_nonzero(w) == 0
+    assert torch.count_nonzero(b) == 0
+
+
+def test_transplant_rows_rejects_t0_channels_out_of_range() -> None:
+    plan = slots_plan(["a", "k"])
+    with pytest.raises(CheckpointValidationError, match="t0_channels"):
+        transplant_rows(torch.randn(2 * C, IN), None, torch.randn(C, IN), None, plan, C, t0_channels=(C,))

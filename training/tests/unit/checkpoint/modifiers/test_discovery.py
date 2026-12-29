@@ -13,7 +13,7 @@ import pytest
 
 from anemoi.training.checkpoint.base import PipelineStage
 from anemoi.training.checkpoint.catalog import ComponentCatalog
-from anemoi.training.checkpoint.modifiers import FreezingModifierStage, ModelModifier
+from anemoi.training.checkpoint.modifiers import FreezingModifierStage, ModelModifier, TemporalModifier
 
 
 @pytest.fixture(autouse=True)
@@ -47,3 +47,13 @@ def test_catalog_resolves_modifier_target() -> None:
     catalog = ComponentCatalog()
     target = catalog.get_modifier_target("freezing_modifier_stage")
     assert target == "anemoi.training.checkpoint.modifiers.FreezingModifierStage"
+
+
+def test_temporal_modifier_subclasses_base() -> None:
+    assert issubclass(TemporalModifier, ModelModifier)
+
+
+def test_catalog_discovers_temporal_modifier() -> None:
+    catalog = ComponentCatalog()
+    assert "temporal" in catalog.list_modifiers()
+    assert catalog.get_modifier_target("temporal") == "anemoi.training.checkpoint.modifiers.TemporalModifier"

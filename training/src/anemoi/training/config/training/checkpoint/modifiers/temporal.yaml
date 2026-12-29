@@ -1,0 +1,18 @@
+# Modifier stages — a list applied in order after a loading strategy, composed
+# under training.checkpoint.modifiers. The temporal modifier rebuilds, from the
+# same checkpoint, the layers whose size depends on the number of time steps
+# (encoder and decoder embeddings, output layer), which a plain loader leaves at
+# random initialisation. Chain it after `loading=transfer_learning`.
+#
+# Nothing has to be listed: the new offsets are those of the task, the old ones
+# are read from the checkpoint. Steps are matched by time: kept steps keep their
+# weights, new input steps start at zero, new lead times start as set by `init`.
+# The variables per step must not change (see training.allow_variable_subset).
+#
+# To combine it with the freezing modifier, write both stages in the list.
+# Set e.g. the init mode with  training.checkpoint.modifiers.0.init=interpolate
+- _target_: anemoi.training.checkpoint.modifiers.temporal.TemporalModifier
+  init: zero                    # new lead times: zero | interpolate | nearest | random
+  old_input_offsets: null       # e.g. ["-6H", "0H"], only for a checkpoint that does not carry its offsets
+  old_output_offsets: null      # e.g. ["6H"]
+  datasets: null                # only these datasets (an encoder/decoder is processed with all its datasets)
