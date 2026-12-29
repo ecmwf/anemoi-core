@@ -29,7 +29,7 @@ from anemoi.models.layers.conv import GraphConv, GraphTransformerConv
 from anemoi.models.layers.mlp import MLP, MLPImplementation, build_feedforward_layer
 from anemoi.models.layers.neighbourhood_attention import Neighbourhood, NeighbourhoodBand
 from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
-from anemoi.models.layers.utils import compute_mlp_hidden_dim
+from anemoi.models.layers.utils import compute_mlp_hidden_dim, inference_num_chunks_from_env
 from anemoi.models.triton.utils import edge_index_to_csc, is_triton_available
 from anemoi.utils.config import DotDict
 
@@ -39,8 +39,10 @@ if is_triton_available():
 LOGGER = logging.getLogger(__name__)
 
 # Number of chunks used in inference (https://github.com/ecmwf/anemoi-core/pull/66)
-NUM_CHUNKS_INFERENCE = int(os.environ.get("ANEMOI_INFERENCE_NUM_CHUNKS", "1"))
-NUM_CHUNKS_INFERENCE_PROCESSOR = int(os.environ.get("ANEMOI_INFERENCE_NUM_CHUNKS_PROCESSOR", NUM_CHUNKS_INFERENCE))
+NUM_CHUNKS_INFERENCE = inference_num_chunks_from_env("ANEMOI_INFERENCE_NUM_CHUNKS", 1)
+NUM_CHUNKS_INFERENCE_PROCESSOR = inference_num_chunks_from_env(
+    "ANEMOI_INFERENCE_NUM_CHUNKS_PROCESSOR", NUM_CHUNKS_INFERENCE
+)
 # Change attention implementation during inference runtime
 ATTENTION_BACKEND = os.environ.get("ANEMOI_INFERENCE_GRAPHTRANSFORMER_ATTENTION_BACKEND", "")
 

@@ -13,9 +13,11 @@ This environment variable controls the number of chunks used in the
 `Mapper` and `Processor` during inference. Setting this variable allows
 the model to split large computations into a specified number of smaller
 chunks, reducing memory overhead. If not set, it falls back to the
-default value of, 1 i.e. no chunking. See pull request `#46
+default value of, 1 i.e. no chunking. The value must be an integer of at
+least 1; anything else raises a ``ValueError`` that names the variable
+when the model code is imported. See pull request `#46
 <https://github.com/ecmwf/anemoi-models/pull/46>`_. For finer control,
-set the following environment variables:
+set the following environment variables (same rule for the value):
 
 ``ANEMOI_INFERENCE_NUM_CHUNKS_MAPPER``
 ======================================
