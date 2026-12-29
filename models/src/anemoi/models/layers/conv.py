@@ -21,6 +21,34 @@ from anemoi.models.layers.mlp import MLP, MLPImplementation
 from anemoi.utils.config import DotDict
 
 
+def sum_messages(messages: Tensor, index: Tensor, dim_size: Optional[int] = None) -> Tensor:
+    """Sum the messages that arrive at each node.
+
+    Same result as PyG's ``scatter`` with ``reduce="sum"``.
+    That repeats ``index`` for every channel and calls ``scatter_add_``,
+    which is many times slower than ``index_add_`` on MPS, and also slower on CPU.
+    Other devices keep using PyG.
+
+    Parameters
+    ----------
+    messages : Tensor
+        One message per edge, ``(edges, ...)``.
+    index : Tensor
+        Receiving node of each edge, ``(edges,)``.
+    dim_size : int, optional
+        Number of receiving nodes. By default the highest index plus one.
+
+    Returns
+    -------
+    Tensor
+        ``(dim_size, ...)``, zero for nodes without messages.
+    """
+    # CPU/MPS: index_add_ is much faster than PyG scatter_add_. Other devices keep PyG.
+    if dim_size is None or messages.device.type not in ("cpu", "mps"):
+        return scatter(messages, index, dim=0, dim_size=dim_size, reduce="sum")
+    return messages.new_zeros(dim_size, *messages.shape[1:]).index_add_(0, index, messages)
+
+
 class GraphConv(MessagePassing):
     """Message passing module for convolutional node and edge interactions."""
 
@@ -71,7 +99,7 @@ class GraphConv(MessagePassing):
         return edges_new
 
     def aggregate(self, edges_new: Tensor, edge_index: Adj, dim_size: Optional[int] = None) -> tuple[Tensor, Tensor]:
-        out = scatter(edges_new, edge_index[1], dim=0, dim_size=dim_size, reduce="sum")
+        out = sum_messages(edges_new, edge_index[1], dim_size)
 
         return out, edges_new
 
@@ -140,3 +168,8 @@ class GraphTransformerConv(MessagePassing):
         alpha = dropout(alpha, p=self.dropout, training=self.training)
 
         return (value_j + edge_attr) * alpha.view(-1, heads, 1)
+
+    def aggregate(self, inputs: Tensor, index: Tensor, ptr: OptTensor = None, dim_size: Optional[int] = None) -> Tensor:
+        if self.aggr not in ("add", "sum"):
+            return super().aggregate(inputs, index, ptr=ptr, dim_size=dim_size)
+        return sum_messages(inputs, index, dim_size)
