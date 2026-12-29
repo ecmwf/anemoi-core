@@ -441,3 +441,55 @@ def test_ademamix_single_step_numerical() -> None:
 
     # --- Compare ---
     assert torch.allclose(param, torch.tensor([expected_param]), atol=1e-8)
+
+
+@pytest.mark.skipif(not hasattr(torch.optim, "Muon"), reason="Muon needs PyTorch 2.9 or later")
+@pytest.mark.parametrize(("nesterov", "adjust_lr_fn"), [(True, None), (False, "match_rms_adamw")])
+def test_muon_matches_torch(nesterov: bool, adjust_lr_fn: str | None) -> None:
+    """Same updates as torch.optim.Muon up to bf16 rounding, and the state can move between the two classes."""
+    from anemoi.training.optimizers import Muon
+
+    torch.manual_seed(0)
+    shapes = [(8, 8), (8, 8), (4, 12), (12, 4), (12, 4), (3, 8)]
+    start = [torch.randn(shape) for shape in shapes]
+    grads = [[torch.randn(shape) for shape in shapes] for _ in range(4)]
+
+    def run(classes: tuple[type, type]) -> list[torch.Tensor]:
+        params, state = [torch.nn.Parameter(x.clone()) for x in start], None
+        for cls, steps in zip(classes, (grads[:2], grads[2:]), strict=True):
+            optimizer = cls(params, lr=0.1, weight_decay=0.1, nesterov=nesterov, adjust_lr_fn=adjust_lr_fn)
+            if state is not None:
+                optimizer.load_state_dict(state)
+            for step in steps:
+
+                def closure(step: list[torch.Tensor] = step) -> float:
+                    for param, grad in zip(params, step, strict=True):
+                        param.grad = grad.clone()
+                    return 1.0
+
+                assert optimizer.step(closure) == 1.0
+            state = optimizer.state_dict()
+        return params
+
+    expected = run((torch.optim.Muon, torch.optim.Muon))
+    for classes in ((Muon, Muon), (Muon, torch.optim.Muon), (torch.optim.Muon, Muon)):
+        for param, want in zip(run(classes), expected, strict=True):
+            torch.testing.assert_close(param, want, rtol=0, atol=5e-3)
+
+
+@pytest.mark.skipif(not hasattr(torch.optim, "Muon"), reason="Muon needs PyTorch 2.9 or later")
+def test_muon_ns_dtype() -> None:
+    """The Newton-Schulz iteration runs in ns_dtype, given as a dtype or its name."""
+    from anemoi.training.optimizers import Muon
+
+    torch.manual_seed(0)
+    start, grad = torch.randn(8, 12, dtype=torch.float64), torch.randn(8, 12, dtype=torch.float64)
+
+    def step(ns_dtype: torch.dtype | str) -> torch.Tensor:
+        param = torch.nn.Parameter(start.clone())
+        param.grad = grad.clone()
+        Muon([param], lr=0.1, ns_dtype=ns_dtype).step()
+        return param.detach()
+
+    exact = step(torch.float64)
+    assert (step("float32") - exact).abs().max() < 1e-6 < (step(torch.bfloat16) - exact).abs().max()
