@@ -16,7 +16,6 @@ import torch
 from scipy.spatial import ConvexHull, QhullError, SphericalVoronoi, Voronoi, cKDTree
 from torch_geometric.data.storage import NodeStorage
 
-from anemoi.datasets import open_dataset
 from anemoi.graphs import EARTH_RADIUS
 from anemoi.graphs.generate.transforms import latlon_rad_to_cartesian_np
 from anemoi.graphs.nodes.attributes.base_attributes import BaseNodeAttribute
@@ -581,6 +580,8 @@ class AnemoiDatasetVariableWeights(BaseNodeAttribute):
 
     def _read_data(self, nodes: NodeStorage, **kwargs) -> np.ndarray:
         """Read the weighting variable from the dataset."""
+        from anemoi.datasets import open_dataset
+
         return open_dataset(nodes["_dataset"], select=self.variable)[0].squeeze()
 
     def _get_raw_values(self, nodes: NodeStorage, **kwargs) -> torch.Tensor:

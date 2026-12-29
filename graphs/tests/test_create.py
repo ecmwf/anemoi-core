@@ -8,6 +8,8 @@
 # nor does it submit to any jurisdiction.
 
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -33,6 +35,16 @@ def assert_graph_tensors(graph: HeteroData) -> None:
         for edge_attr in edges.edge_attrs():
             assert isinstance(edges[edge_attr], torch.Tensor)
             assert edges[edge_attr].dtype in [torch.int32, torch.float32], f"{edge_attr} is not int32/float32."
+
+
+@pytest.mark.parametrize("module", ["netCDF4", "anemoi.datasets"])
+def test_import_without_optional_dependency(module: str):
+    """Importing the graph builders does not require the optional dependencies."""
+    code = f"import sys; sys.modules[{module!r}] = None; import anemoi.graphs.create"
+
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+
+    assert result.returncode == 0, result.stderr
 
 
 class AddProcessedFlag:
