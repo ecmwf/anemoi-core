@@ -162,6 +162,8 @@ class BaseAnemoiReader(ABC):
         """Return dataset tendency statistics at ``timestep``, or ``None`` if the dataset has none.
 
         With a ``tendency_statistics_file`` they come from that file, the same for every ``timestep``.
+        Otherwise they come from the dataset. In a join of datasets of which only some have tendency
+        statistics, such as a forecast dataset joined with static fields, the variables of the others are NaN.
         """
         if self.tendency_statistics_file is not None:
             return self._file_tendency_statistics
