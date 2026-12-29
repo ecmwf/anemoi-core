@@ -840,7 +840,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
                 edges_are_dst_sorted=edges_are_dst_sorted,
             )
             # shape: (num_nodes, num_heads, out_channels_conv)
-            out = torch.zeros((*query.shape[:-1], self.out_channels_conv), device=query.device)
+            out = torch.zeros((*query.shape[:-1], self.out_channels_conv), device=query.device, dtype=query.dtype)
             for i in range(num_chunks):
                 out += self.apply_gt(
                     query=query,
