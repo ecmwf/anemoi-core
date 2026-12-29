@@ -11,7 +11,7 @@
 import logging
 import os
 from abc import ABC, abstractmethod
-from typing import Optional, Union
+from typing import Literal, Optional, Union
 
 import einops
 import torch
@@ -43,6 +43,32 @@ NUM_CHUNKS_INFERENCE = int(os.environ.get("ANEMOI_INFERENCE_NUM_CHUNKS", "1"))
 NUM_CHUNKS_INFERENCE_PROCESSOR = int(os.environ.get("ANEMOI_INFERENCE_NUM_CHUNKS_PROCESSOR", NUM_CHUNKS_INFERENCE))
 # Change attention implementation during inference runtime
 ATTENTION_BACKEND = os.environ.get("ANEMOI_INFERENCE_GRAPHTRANSFORMER_ATTENTION_BACKEND", "")
+# Set to "0" to run qk_norm="unfused" eagerly instead of through torch.compile
+QK_NORM_COMPILE = os.environ.get("ANEMOI_QK_NORM_COMPILE", "1") != "0"
+
+QKNormMode = Literal["off", "unfused", "fused"]
+
+
+def resolve_qk_norm(qk_norm: Union[bool, QKNormMode, None]) -> QKNormMode:
+    """Map a ``qk_norm`` config value to its mode; ``True``/``False`` are kept for backwards compatibility.
+
+    "off": no query/key normalisation. "unfused": ``QueryNorm``/``KeyNorm`` run as separate
+    (torch.compile'd on GPU) layers before the attention. "fused": the LayerNorm runs inside
+    the Triton GraphTransformer kernels.
+    """
+    if qk_norm is None or qk_norm is False:
+        return "off"
+    if qk_norm is True:
+        return "unfused"
+    if qk_norm in ("off", "unfused", "fused"):
+        return qk_norm
+    raise ValueError(f"qk_norm must be one of 'off', 'unfused', 'fused' (or a bool), got {qk_norm!r}")
+
+
+# static shapes: Inductor's LayerNorm is several times slower with a dynamic row count
+@torch.compile(dynamic=False)
+def _compiled_norm(norm: nn.Module, x: Tensor) -> Tensor:
+    return norm(x)
 
 
 class BaseBlock(nn.Module, ABC):
@@ -518,7 +544,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         num_heads: int,
         edge_dim: int,
         bias: bool = True,
-        qk_norm: bool = False,
+        qk_norm: Union[bool, QKNormMode] = False,
         mlp_implementation: MLPImplementation = "mlp",
         update_src_nodes: bool = False,
         layer_kernels: DotDict,
@@ -544,8 +570,12 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             Edge dimension
         bias : bool, by default True,
             Add bias or not
-        qk_norm : bool, by default False
-            Normalize query and key
+        qk_norm : bool or {"off", "unfused", "fused"}, by default False
+            Normalize query and key. "unfused" (or True) applies the QueryNorm/KeyNorm layers
+            before the attention, compiled with torch.compile on GPU. "fused" computes the
+            LayerNorm inside the Triton attention kernels, which requires the triton backend
+            and bias-free LayerNorm QueryNorm/KeyNorm layers (the default kernels); with the
+            pyg backend it falls back to "unfused".
         update_src_nodes: bool, by default False
             Update src if src and dst nodes are given
         layer_kernels : DotDict
@@ -570,7 +600,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
 
         self.out_channels_conv = self.attn_channels // num_heads
         self.num_heads = num_heads
-        self.qk_norm = qk_norm
+        self.qk_norm = resolve_qk_norm(qk_norm)
 
         Linear = layer_kernels.Linear
         LayerNorm = layer_kernels.LayerNorm
@@ -582,9 +612,11 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
 
         self.projection = Linear(self.attn_channels, out_channels)
 
-        if self.qk_norm:
+        if self.qk_norm != "off":
             self.q_norm = layer_kernels.QueryNorm(self.out_channels_conv)
             self.k_norm = layer_kernels.KeyNorm(self.out_channels_conv)
+        if self.qk_norm == "fused":
+            self._check_fusable_qk_norm()
 
         self.layer_norm_attention = LayerNorm(normalized_shape=in_channels)
         self.layer_norm_mlp_dst = LayerNorm(normalized_shape=out_channels)
@@ -646,6 +678,33 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         else:
             self.conv = GraphTransformerConv(out_channels=self.out_channels_conv)
 
+        # the q/k LayerNorm can only be fused into the triton kernels
+        self.fuse_qk_norm = self.qk_norm == "fused" and self.graph_attention_backend == "triton"
+        if self.qk_norm == "fused" and not self.fuse_qk_norm:
+            LOGGER.warning(
+                f"{self.__class__.__name__}: qk_norm='fused' needs the triton graph attention backend, "
+                f"using the unfused qk_norm with the '{self.graph_attention_backend}' backend."
+            )
+
+    def _check_fusable_qk_norm(self) -> None:
+        for name in ("q_norm", "k_norm"):
+            norm = getattr(self, name)
+            if not (
+                isinstance(norm, nn.LayerNorm)
+                and norm.weight is not None
+                and norm.bias is None
+                and tuple(norm.normalized_shape) == (self.out_channels_conv,)
+            ):
+                raise ValueError(
+                    f"qk_norm='fused' requires QueryNorm/KeyNorm to be a LayerNorm over the head channels "
+                    f"with a weight and without bias (as the default AutocastLayerNorm(bias=False)), got {norm!r} "
+                    f"for {name}. Use qk_norm='unfused' for other normalisation layers."
+                )
+        if self.q_norm.eps != self.k_norm.eps:
+            raise ValueError(
+                f"qk_norm='fused' requires QueryNorm and KeyNorm to share eps, got {self.q_norm.eps} and {self.k_norm.eps}."
+            )
+
     def run_node_dst_mlp(self, x, **layer_kwargs):
         return self.node_dst_mlp(self.layer_norm_mlp_dst(x, **layer_kwargs))
 
@@ -682,11 +741,14 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         return query, key, value, edges
 
     def _apply_qk_norm(self, query: Tensor, key: Tensor) -> tuple[Tensor, Tensor]:
-        if self.qk_norm:
-            query = self.q_norm(query)
-            key = self.k_norm(key)
+        if self.qk_norm == "off" or self.fuse_qk_norm:  # fused: done in the attention kernels
+            return query, key
 
-        return query, key
+        if query.is_cuda and QK_NORM_COMPILE:
+            # Eager LayerNorm (and the cast back to the input dtype) is very slow at the
+            # small channel counts and millions of rows of the q/k heads.
+            return _compiled_norm(self.q_norm, query), _compiled_norm(self.k_norm, key)
+        return self.q_norm(query), self.k_norm(key)
 
     def _forward_edges_sharded_attention(
         self,
@@ -817,6 +879,16 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         else:
             args_conv = (edges, edge_index, conv_size)
 
+        if self.fuse_qk_norm:
+            return self.conv(
+                query,
+                key,
+                value,
+                *args_conv,
+                gamma_q=self.q_norm.weight,
+                gamma_k=self.k_norm.weight,
+                eps=self.q_norm.eps,
+            )
         return self.conv(query, key, value, *args_conv)
 
     def attention_block(
@@ -908,7 +980,7 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
         num_heads: int,
         edge_dim: int,
         bias: bool = True,
-        qk_norm: bool = False,
+        qk_norm: Union[bool, QKNormMode] = False,
         mlp_implementation: MLPImplementation = "mlp",
         update_src_nodes: bool = False,
         layer_kernels: DotDict,
@@ -933,8 +1005,8 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
             Edge dimension
         bias : bool
             Apply bias in layers, by default Tru
-        qk_norm: bool
-            Normalize query and key, by default False
+        qk_norm: bool or {"off", "unfused", "fused"}
+            Normalize query and key, by default False (see GraphTransformerBaseBlock)
         update_src_nodes: bool
             Update src if src and dst nodes are given, by default False
         layer_kernels : DotDict
@@ -1070,7 +1142,7 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
         num_heads: int,
         edge_dim: int,
         bias: bool = True,
-        qk_norm: bool = False,
+        qk_norm: Union[bool, QKNormMode] = False,
         mlp_implementation: MLPImplementation = "mlp",
         update_src_nodes: bool = False,
         layer_kernels: DotDict,
@@ -1093,8 +1165,8 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
             Edge dimension
         bias : bool
             Add bias or not, by default True
-        qk_norm: bool
-            Normalize query and key, by default False
+        qk_norm: bool or {"off", "unfused", "fused"}
+            Normalize query and key, by default False (see GraphTransformerBaseBlock)
         update_src_nodes: bool
             Update src if src and dst nodes are given, by default False
         layer_kernels : DotDict

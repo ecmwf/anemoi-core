@@ -70,8 +70,9 @@ class GraphTransformerDecoderSchema(TransformerModelComponent):
     "Size of trainable parameters vector. Default to 0."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
-    qk_norm: bool = Field(example=False)
-    "Normalize the query and key vectors. Default to False."
+    qk_norm: Union[bool, Literal["off", "unfused", "fused"]] = Field(example=False)
+    """Normalize the query and key vectors: "off" (or False), "unfused" (or True; QueryNorm/KeyNorm layers before
+    the attention, torch.compile'd on GPU) or "fused" (LayerNorm inside the triton attention kernels). Default to False."""
     initialise_data_extractor_zero: bool = Field(example=False)
     "Initialise the data extractor with zeros. Default to False."
     data_extractor: DataExtractorSchemas = Field(default_factory=_default_data_extractor)

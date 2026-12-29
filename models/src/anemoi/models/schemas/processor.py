@@ -51,8 +51,9 @@ class GraphTransformerProcessorSchema(TransformerModelComponent):
     "Number of layers of Graph Transformer processor. Default to 16."
     num_chunks: NonNegativeInt = Field(example=2)
     "Number of chunks to divide the layer into. Default to 2."
-    qk_norm: bool = Field(example=False)
-    "Normalize the query and key vectors. Default to False."
+    qk_norm: Union[bool, Literal["off", "unfused", "fused"]] = Field(example=False)
+    """Normalize the query and key vectors: "off" (or False), "unfused" (or True; QueryNorm/KeyNorm layers before
+    the attention, torch.compile'd on GPU) or "fused" (LayerNorm inside the triton attention kernels). Default to False."""
 
     @model_validator(mode="after")
     def check_valid_extras(self) -> Any:

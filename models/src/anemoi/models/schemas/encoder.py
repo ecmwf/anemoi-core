@@ -41,8 +41,9 @@ class GraphTransformerEncoderSchema(TransformerModelComponent):
     "Size of trainable parameters vector. Default to 0."
     sub_graph_edge_attributes: list[str] = Field(default_factory=list)
     "Edge attributes to consider in the model component features."
-    qk_norm: bool = Field(example=False)
-    "Normalize the query and key vectors. Default to False."
+    qk_norm: Union[bool, Literal["off", "unfused", "fused"]] = Field(example=False)
+    """Normalize the query and key vectors: "off" (or False), "unfused" (or True; QueryNorm/KeyNorm layers before
+    the attention, torch.compile'd on GPU) or "fused" (LayerNorm inside the triton attention kernels). Default to False."""
 
     @model_validator(mode="after")
     def check_valid_extras(self) -> Any:
