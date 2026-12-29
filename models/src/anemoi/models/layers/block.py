@@ -616,7 +616,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
     def set_attention_function(self):
         # Check if 'ANEMOI_INFERENCE_GRAPHTRANSFORMER_ATTENTION_BACKEND' env var has been set
         if ATTENTION_BACKEND != "":
-            if ATTENTION_BACKEND == self.graph_attention_backend:
+            if ATTENTION_BACKEND == self.graph_attention_backend and hasattr(self, "conv"):
                 # Attention backend has already been updated, return early
                 return
 
@@ -642,6 +642,8 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
 
         if self.graph_attention_backend == "triton":
             LOGGER.info(f"{self.__class__.__name__} using triton graph attention backend.")
+            if isinstance(getattr(self, "conv", None), nn.Module):
+                del self.conv
             self.conv = graph_transformer_attention_conv
         else:
             self.conv = GraphTransformerConv(out_channels=self.out_channels_conv)

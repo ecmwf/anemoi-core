@@ -497,3 +497,20 @@ def test_sdpa_wrapper_runs_one_head_with_any_head_stride() -> None:
     )
     torch.testing.assert_close(out.detach(), expected)
     assert query.grad is not None
+
+
+@pytest.mark.parametrize("attention_module", [MultiHeadSelfAttention, MultiHeadCrossAttention])
+def test_matching_backend_override_initializes_attention(monkeypatch, attention_module, layer_kernels):
+    monkeypatch.setattr(
+        "anemoi.models.layers.attention.ATTENTION_BACKEND",
+        "scaled_dot_product_attention",
+    )
+
+    attention = attention_module(
+        num_heads=2,
+        embed_dim=32,
+        layer_kernels=layer_kernels,
+        attention_implementation="scaled_dot_product_attention",
+    )
+
+    assert isinstance(attention.attention, SDPAAttentionWrapper)
