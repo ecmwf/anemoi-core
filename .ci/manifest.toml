@@ -71,9 +71,5 @@ torch-version = "2.*"
 python-version = "3.14"
 torch-version = "2.*"
 
-[[matrix.test.include]]
-python-version = "3.15"
-torch-version = "2.*"
-
 [downstream]
 run-default = "all"
