@@ -615,11 +615,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
 
     def set_attention_function(self):
         # Check if 'ANEMOI_INFERENCE_GRAPHTRANSFORMER_ATTENTION_BACKEND' env var has been set
-        if ATTENTION_BACKEND != "":
-            if ATTENTION_BACKEND == self.graph_attention_backend:
-                # Attention backend has already been updated, return early
-                return
-
+        if ATTENTION_BACKEND != "" and ATTENTION_BACKEND != self.graph_attention_backend:
             LOGGER.info(
                 "'ANEMOI_INFERENCE_GRAPHTRANSFORMER_ATTENTION_BACKEND' environment variable has been set. Overwriting attention backend from '%s' to '%s'",
                 self.graph_attention_backend,
