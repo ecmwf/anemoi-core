@@ -400,3 +400,31 @@ def build_boundings(
         )
 
     return bounding_modules
+
+
+class SoftplusBounding(BaseBounding):
+    def __init__(self, *, variables, name_to_index, beta=2.0, **kwargs):
+        super().__init__(variables=variables, name_to_index=name_to_index, **kwargs)
+        if beta <= 0:
+            raise ValueError("beta must be positive")
+        self.beta = beta
+
+    def forward(self, x):
+        indices = self.data_index.to(device=x.device, dtype=torch.long)
+        values = torch.nn.functional.softplus(x.index_select(-1, indices), beta=self.beta)
+        return x.index_copy(-1, indices, values)
+
+
+class SmoothUnitBounding(BaseBounding):
+    def __init__(self, *, variables, name_to_index, beta=2.0, **kwargs):
+        super().__init__(variables=variables, name_to_index=name_to_index, **kwargs)
+        if beta <= 0:
+            raise ValueError("beta must be positive")
+        self.beta = beta
+
+    def forward(self, x):
+        indices = self.data_index.to(device=x.device, dtype=torch.long)
+        value = x.index_select(-1, indices)
+        low = torch.nn.functional.softplus(value, beta=self.beta) - torch.nn.functional.softplus(value - 1, beta=self.beta)
+        high = 1 + torch.nn.functional.softplus(-value, beta=self.beta) - torch.nn.functional.softplus(1 - value, beta=self.beta)
+        return x.index_copy(-1, indices, torch.where(value > 0.5, high, low))

@@ -19,6 +19,18 @@ from pydantic import model_validator
 from anemoi.utils.schemas import BaseModel
 
 
+class SoftplusBoundingSchema(BaseModel):
+    target_: Literal["anemoi.models.layers.bounding.SoftplusBounding"] = Field(..., alias="_target_")
+    variables: list[str]
+    beta: float = Field(default=2.0, gt=0)
+
+
+class SmoothUnitBoundingSchema(BaseModel):
+    target_: Literal["anemoi.models.layers.bounding.SmoothUnitBounding"] = Field(..., alias="_target_")
+    variables: list[str]
+    beta: float = Field(default=2.0, gt=0)
+
+
 class ReluBoundingSchema(BaseModel):
     target_: Literal["anemoi.models.layers.bounding.ReluBounding"] = Field(..., alias="_target_")
     "Relu bounding object defined in anemoi.models.layers.bounding."
@@ -92,6 +104,8 @@ class NormalizedLeakyReluBoundingSchema(NormalizedReluBoundingSchema):
 
 BoundingSchema = Annotated[
     Union[
+        SoftplusBoundingSchema,
+        SmoothUnitBoundingSchema,
         ReluBoundingSchema,
         LeakyReluBoundingSchema,
         FractionBoundingSchema,
