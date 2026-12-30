@@ -243,3 +243,49 @@ def refuse_dropout_when_sharded(module: nn.Module, model_comm_group: ProcessGrou
         return
     if model_comm_group.size() > 1:
         raise ValueError(f"Dropout is not supported when the model is sharded across {model_comm_group.size()} GPUs")
+
+
+def cast_to_weight_dtype(x: Tensor, module: nn.Module, own_weight_only: bool = False) -> Tensor:
+    """Cast a wider floating-point tensor to the dtype of a module's parameters.
+
+    Used where an activation stream that is deliberately kept in float32 (for example the output of a
+    normalisation layer) enters a layer whose weights were converted to a lower precision, for instance
+    after ``network.to(torch.bfloat16)`` for inference without autocast.
+
+    Nothing is changed (``x`` is returned as it is) when:
+
+    * autocast is active, because autocast already casts the inputs of each operation;
+    * ``x`` is not floating point, or the module has no floating-point parameter;
+    * the dtypes are equal, or the parameters are not of a lower precision than ``x``. A narrower
+      activation is never promoted to the dtype of wider weights, so the behaviour of float32 weights,
+      with or without autocast, is exactly what it was.
+
+    The parameter dtype is read at call time and not cached, because it can change after construction.
+
+    Parameters
+    ----------
+    x : Tensor
+        The input of ``module``.
+    module : nn.Module
+        The layer that will consume ``x``.
+    own_weight_only : bool, optional
+        Use only a ``weight`` parameter that ``module`` itself owns, and leave ``x`` alone for a module that
+        wraps other layers. For normalisation layers: a wrapper (for example a conditional layer norm) manages the
+        dtype of its own inputs, and casting a float32 stream down before it would lose precision. By default
+        the first floating-point parameter of ``module`` or of its children is used.
+
+    Returns
+    -------
+    Tensor
+        ``x``, cast to the parameter dtype of ``module`` if that is a lower-precision floating-point dtype.
+    """
+    if not x.is_floating_point() or torch.is_autocast_enabled(x.device.type):
+        return x
+    if own_weight_only:
+        weight = module._parameters.get("weight")
+        dtype = weight.dtype if weight is not None and weight.is_floating_point() else None
+    else:
+        dtype = next((p.dtype for p in module.parameters() if p.is_floating_point()), None)
+    if dtype is None or dtype == x.dtype or dtype.itemsize >= x.dtype.itemsize:
+        return x
+    return x.to(dtype)

@@ -15,6 +15,7 @@ from typing import Literal
 import torch
 from torch import nn
 
+from anemoi.models.layers.utils import cast_to_weight_dtype
 from anemoi.utils.config import DotDict
 
 LOGGER = logging.getLogger(__name__)
@@ -173,7 +174,7 @@ class MLP(nn.Module):
             self.layer_norm = LayerNorm(normalized_shape=out_features)
 
     def forward(self, x: torch.Tensor, **layer_kwargs) -> torch.Tensor:
-        x = self.mlp(x)
+        x = self.mlp(cast_to_weight_dtype(x, self.mlp))
         if self.layer_norm:
             x = self.layer_norm(x, **layer_kwargs)
         return x

@@ -15,6 +15,8 @@ from typing import Union
 import torch
 from torch import Size, Tensor, nn
 
+from anemoi.models.layers.utils import cast_to_weight_dtype
+
 LOGGER = logging.getLogger(__name__)
 
 # Set to True after the first warning about the PyTorch fallback, so that the log shows it only once.
@@ -92,8 +94,8 @@ class ConditionalLayerNorm(nn.Module):
         Tensor
             Output tensor.
         """
-        scale = self.scale(cond)
-        bias = self.bias(cond)
+        scale = self.scale(cast_to_weight_dtype(cond, self.scale))
+        bias = self.bias(cast_to_weight_dtype(cond, self.bias))
         out = self.norm(x)
         out = out * (scale + 1.0) + bias
         return out.type_as(x) if self.autocast else out

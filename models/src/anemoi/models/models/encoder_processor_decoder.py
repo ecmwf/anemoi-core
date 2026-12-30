@@ -34,6 +34,7 @@ from anemoi.models.layers.bounding import apply_boundings
 from anemoi.models.layers.graph_provider import BaseGraphProvider, create_graph_provider
 from anemoi.models.layers.node_embedder import NOOP_NODE_EMBEDDER_TARGET, NoOpNodeEmbedder, is_noop_node_embedder_config
 from anemoi.models.layers.processor import NoOpProcessor
+from anemoi.models.layers.utils import cast_to_weight_dtype
 from anemoi.models.models import BaseGraphModel
 from anemoi.models.models.base import DatasetFusingStrategy
 from anemoi.utils.config import DotDict
@@ -261,9 +262,9 @@ class AnemoiModelEncProcDec(BaseGraphModel):
         # Indexed by dataset name rather than called: models pickled before LinearNodeEmbedder hold a plain ModuleDict.
         projection = node_embedder[dataset_name]
         if src_shard_sizes is not None or not model_is_distributed(model_comm_group):
-            return projection(x_data_latent)
+            return projection(cast_to_weight_dtype(x_data_latent, projection))
         x_shard, shard_sizes = ensure_sharded(x_data_latent, 0, None, model_comm_group)
-        return gather_tensor(projection(x_shard), 0, shard_sizes, model_comm_group)
+        return gather_tensor(projection(cast_to_weight_dtype(x_shard, projection)), 0, shard_sizes, model_comm_group)
 
     def _build_encoding_networks(self, encoders_config: DotDict) -> None:
         """Instantiate one node embedder and one mapper per encoder.

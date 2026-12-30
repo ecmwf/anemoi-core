@@ -35,6 +35,7 @@ from anemoi.models.layers.mlp import MLP, MLPImplementation
 from anemoi.models.layers.neighbourhood_attention import LayerSplit, NeighbourhoodBand, build_grid_neighbourhood
 from anemoi.models.layers.spherical_rotary import build_spherical_rotary
 from anemoi.models.layers.utils import (
+    cast_to_weight_dtype,
     compute_mlp_hidden_dim,
     load_layer_kernels,
     maybe_checkpoint,
@@ -584,8 +585,8 @@ class GraphTransformerForwardMapper(GraphTransformerBaseMapper):
 
     def pre_process(self, x):
         x_src, x_dst = x
-        x_src = self.emb_nodes_src(x_src)
-        x_dst = self.emb_nodes_dst(x_dst)
+        x_src = self.emb_nodes_src(cast_to_weight_dtype(x_src, self.emb_nodes_src))
+        x_dst = self.emb_nodes_dst(cast_to_weight_dtype(x_dst, self.emb_nodes_dst))
         return x_src, x_dst
 
     def post_process(self, x_dst, **kwargs):
@@ -730,8 +731,8 @@ class GraphTransformerBackwardMapper(GraphTransformerBaseMapper):
 
     def pre_process(self, x):
         x_src, x_dst = x
-        x_src = self.emb_nodes_src(x_src)
-        x_dst = self.emb_nodes_dst(x_dst)
+        x_src = self.emb_nodes_src(cast_to_weight_dtype(x_src, self.emb_nodes_src))
+        x_dst = self.emb_nodes_dst(cast_to_weight_dtype(x_dst, self.emb_nodes_dst))
         return x_src, x_dst
 
     def post_process(self, x_dst):
@@ -994,8 +995,8 @@ class GNNForwardMapper(GNNBaseMapper):
 
     def pre_process(self, x):
         x_src, x_dst = x
-        x_src = self.emb_nodes_src(x_src)
-        x_dst = self.emb_nodes_dst(x_dst)
+        x_src = self.emb_nodes_src(cast_to_weight_dtype(x_src, self.emb_nodes_src))
+        x_dst = self.emb_nodes_dst(cast_to_weight_dtype(x_dst, self.emb_nodes_dst))
         return x_src, x_dst
 
     def post_process(self, x_dst, **kwargs):
@@ -1111,7 +1112,7 @@ class GNNBackwardMapper(GNNBaseMapper):
     def pre_process(self, x):
         x_src, x_dst = x
         if self.emb_nodes_dst is not None:
-            x_dst = self.emb_nodes_dst(x_dst)
+            x_dst = self.emb_nodes_dst(cast_to_weight_dtype(x_dst, self.emb_nodes_dst))
         return x_src, x_dst
 
     def post_process(self, x_dst):
@@ -1238,7 +1239,7 @@ class PointWiseForwardMapper(PointWiseMapper):
 
     def pre_process(self, x):
         x_src, x_dst = x
-        return self.emb_nodes_src(x_src)
+        return self.emb_nodes_src(cast_to_weight_dtype(x_src, self.emb_nodes_src))
 
     def post_process(self, x_dst):
         return x_dst
@@ -1652,8 +1653,8 @@ class TransformerForwardMapper(TransformerBaseMapper):
 
     def pre_process(self, x):
         x_src, x_dst = x
-        x_src = self.emb_nodes_src(x_src)
-        x_dst = self.emb_nodes_dst(x_dst)
+        x_src = self.emb_nodes_src(cast_to_weight_dtype(x_src, self.emb_nodes_src))
+        x_dst = self.emb_nodes_dst(cast_to_weight_dtype(x_dst, self.emb_nodes_dst))
         return x_src, x_dst
 
     def post_process(self, x_dst, **kwargs):
@@ -1777,7 +1778,7 @@ class TransformerBackwardMapper(TransformerBaseMapper):
 
     def pre_process(self, x):
         x_src, x_dst = x
-        x_dst = self.emb_nodes_dst(x_dst)
+        x_dst = self.emb_nodes_dst(cast_to_weight_dtype(x_dst, self.emb_nodes_dst))
         return x_src, x_dst
 
     def post_process(self, x_dst):

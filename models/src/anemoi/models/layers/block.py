@@ -29,7 +29,7 @@ from anemoi.models.layers.conv import GraphConv, GraphTransformerConv
 from anemoi.models.layers.mlp import MLP, MLPImplementation, build_feedforward_layer
 from anemoi.models.layers.neighbourhood_attention import Neighbourhood, NeighbourhoodBand
 from anemoi.models.layers.spherical_rotary import SphericalRotaryEmbedding
-from anemoi.models.layers.utils import compute_mlp_hidden_dim
+from anemoi.models.layers.utils import cast_to_weight_dtype, compute_mlp_hidden_dim
 from anemoi.models.triton.utils import edge_index_to_csc, is_triton_available
 from anemoi.utils.config import DotDict
 
@@ -647,7 +647,11 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             self.conv = GraphTransformerConv(out_channels=self.out_channels_conv)
 
     def run_node_dst_mlp(self, x, **layer_kwargs):
-        return self.node_dst_mlp(self.layer_norm_mlp_dst(x, **layer_kwargs))
+        return self.node_dst_mlp(
+            self.layer_norm_mlp_dst(
+                cast_to_weight_dtype(x, self.layer_norm_mlp_dst, own_weight_only=True), **layer_kwargs
+            )
+        )
 
     def get_qkve(
         self,
@@ -656,10 +660,10 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
     ):
         x_src, x_dst = x if isinstance(x, tuple) else (x, x)
 
-        query = self.lin_query(x_dst)
-        key = self.lin_key(x_src)
-        value = self.lin_value(x_src)
-        edges = self.lin_edge(self.edge_pre_mlp(edge_attr))
+        query = self.lin_query(cast_to_weight_dtype(x_dst, self.lin_query))
+        key = self.lin_key(cast_to_weight_dtype(x_src, self.lin_key))
+        value = self.lin_value(cast_to_weight_dtype(x_src, self.lin_value))
+        edges = self.lin_edge(cast_to_weight_dtype(self.edge_pre_mlp(edge_attr), self.lin_edge))
 
         return query, key, value, edges
 
@@ -987,7 +991,11 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
         self.shard_strategy = shard_strategy
 
     def run_node_src_mlp(self, x, **layer_kwargs):
-        return self.node_src_mlp(self.layer_norm_mlp_src(x, **layer_kwargs))
+        return self.node_src_mlp(
+            self.layer_norm_mlp_src(
+                cast_to_weight_dtype(x, self.layer_norm_mlp_src, own_weight_only=True), **layer_kwargs
+            )
+        )
 
     def forward(
         self,
@@ -1009,11 +1017,15 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
         cond_dst_kwargs = {"cond": cond[1]} if cond is not None else {}
 
         x = (
-            self.layer_norm_attention_src(x[0], **cond_src_kwargs),
-            self.layer_norm_attention_dest(x[1], **cond_dst_kwargs),
+            self.layer_norm_attention_src(
+                cast_to_weight_dtype(x[0], self.layer_norm_attention_src, own_weight_only=True), **cond_src_kwargs
+            ),
+            self.layer_norm_attention_dest(
+                cast_to_weight_dtype(x[1], self.layer_norm_attention_dest, own_weight_only=True), **cond_dst_kwargs
+            ),
         )
 
-        x_r = self.lin_self(x[1])
+        x_r = self.lin_self(cast_to_weight_dtype(x[1], self.lin_self))
 
         query, key, value, edges = self.get_qkve(x, edge_attr)
 
@@ -1220,8 +1232,10 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
         # In case we have conditionings we pass these to the layer norm
         cond_kwargs = {"cond": cond} if cond is not None else {}
 
-        x = self.layer_norm_attention(x, **cond_kwargs)
-        x_r = self.lin_self(x)
+        x = self.layer_norm_attention(
+            cast_to_weight_dtype(x, self.layer_norm_attention, own_weight_only=True), **cond_kwargs
+        )
+        x_r = self.lin_self(cast_to_weight_dtype(x, self.lin_self))
 
         # "inner" chunking for memory reductions in inference, controlled via env variable:
         num_chunks = 1 if self.training else NUM_CHUNKS_INFERENCE_PROCESSOR
