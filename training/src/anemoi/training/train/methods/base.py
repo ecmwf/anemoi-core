@@ -44,6 +44,7 @@ from anemoi.training.losses.scalers.base_scaler import BaseScaler
 from anemoi.training.losses.scalers.base_scaler import BaseUpdatingScaler
 from anemoi.training.losses.utils import check_loss_tree_variable_units
 from anemoi.training.losses.utils import print_variable_scaling
+from anemoi.training.tasks.rollout_horizons import RolloutHorizons
 from anemoi.training.utils.enums import TensorDim
 from anemoi.training.utils.masks import build_output_masks
 from anemoi.training.utils.variables_metadata import ExtractVariableGroupAndLevel
@@ -239,6 +240,8 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         scalers_configs = get_multiple_datasets_config(config.training.scalers)
         val_metrics_configs = get_multiple_datasets_config(config.training.validation_metrics)
         metrics_to_log = get_multiple_datasets_config(config.training.metrics)
+        rollout_config = getattr(task, "rollout_horizons", None)
+        self._rollout_horizons: RolloutHorizons | None = None
         for dataset_name in self.dataset_names:
             if dataset_name not in loss_configs or loss_configs[dataset_name] is None:
                 LOGGER.warning("Dataset %s is skipped for loss & metric computation.", dataset_name)
@@ -285,6 +288,18 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 data_node_name=data_node_name,
             )
 
+            if rollout_config is not None and dataset_name == rollout_config.get("dataset", "data"):
+                if not getattr(self.loss[dataset_name], "supports_rollout_loss_mask", False):
+                    msg = "Fixed rollout horizons currently require the pointwise MSE training loss."
+                    raise ValueError(msg)
+                self._rollout_horizons = RolloutHorizons.from_netcdf(
+                    dataset_name,
+                    rollout_config["table_path"],
+                    rollout_config["grid_path"],
+                    graph_data[data_node_name].x,
+                    data_indices[dataset_name].model.output.ordered_names,
+                )
+
             # Check unit compatibility between predicted and target variables
             ds_variables_metadata = metadata["dataset"][dataset_name].get("variables_metadata")
             check_loss_tree_variable_units(self.loss[dataset_name], ds_variables_metadata)
@@ -306,6 +321,10 @@ class BaseTrainingModule(pl.LightningModule, ABC):
                 self.loss[dataset_name],
                 data_indices[dataset_name],
             )
+
+        if rollout_config is not None and self._rollout_horizons is None:
+            msg = "Rollout horizons were configured for a dataset without a training loss."
+            raise ValueError(msg)
 
         if config.training.loss_gradient_scaling:
             # Multi-dataset: register hook for each loss
@@ -666,6 +685,7 @@ class BaseTrainingModule(pl.LightningModule, ABC):
         dataset_name: str | None = None,
         pred_layout: IndexSpace | str | None = None,
         target_layout: IndexSpace | str | None = None,
+        rollout_step: int | None = None,
         **_kwargs,
     ) -> torch.Tensor:
         """Compute the loss function.
@@ -701,6 +721,18 @@ class BaseTrainingModule(pl.LightningModule, ABC):
             loss_kwargs["pred_layout"] = pred_layout
         if target_layout is not None:
             loss_kwargs["target_layout"] = target_layout
+        horizons = self._rollout_horizons
+        if horizons is not None and dataset_name == horizons.dataset:
+            if rollout_step is None or pred_layout != "model_output":
+                msg = "Fixed rollout horizons require rollout_step and the model-output prediction layout."
+                raise ValueError(msg)
+            lead_seconds = [offset.total_seconds() for offset in self.task.get_output_offsets(rollout_step)]
+            first_lead = self.task.get_output_offsets(0)[0].total_seconds()
+            if any(lead > first_lead for lead in lead_seconds):
+                loss_kwargs["rollout_loss_mask"] = horizons.mask(
+                    y_pred, lead_seconds, first_lead, grid_shard_slice
+                )
+
         if getattr(loss, "needs_shard_layout_info", False):
             # grid_shard_sizes must stay consistent with grid_shard_slice: if the tensors were
             # gathered to the full grid (grid_shard_slice is None), the loss must be told it is

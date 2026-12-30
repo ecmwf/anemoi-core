@@ -78,6 +78,7 @@ class BaseForecaster(BaseTask):
         rollout_shift: datetime.timedelta,
         rollout: dict | None = None,
         validation_rollout: int | None = None,
+        rollout_horizons: dict | None = None,
         **kwargs,
     ) -> None:
 
@@ -92,6 +93,7 @@ class BaseForecaster(BaseTask):
 
         self._rollout_shift = rollout_shift
         self.rollout = RolloutConfig(**(rollout or {}))
+        self.rollout_horizons = rollout_horizons
         self.validation_rollout = validation_rollout
         self._plot_adapter = ForecasterPlotAdapter(self)
 

@@ -21,6 +21,7 @@ class MSELoss(FunctionalLoss):
     """MSE loss."""
 
     name: str = "mse"
+    supports_rollout_loss_mask = True
 
     def calculate_difference(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Calculate the MSE loss.

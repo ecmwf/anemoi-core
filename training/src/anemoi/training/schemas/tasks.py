@@ -29,6 +29,14 @@ class RolloutSchema(BaseModel):
     "Maximum number of rollouts."
 
 
+class RolloutHorizonSchema(BaseModel):
+    """Fixed NetCDF decorrelation horizons for one dataset."""
+
+    table_path: str
+    grid_path: str
+    dataset: str = "data"
+
+
 class ForecasterSchema(BaseModel):
     """Configuration for multistep forecasting tasks."""
 
@@ -44,6 +52,7 @@ class ForecasterSchema(BaseModel):
     "Rollout configuration for autoregressive training."
     validation_rollout: NonNegativeInt | None = Field(default=None, example=[None, 6, 12])
     "Number of rollouts to use for validation. If unset, validation uses the training rollout."
+    rollout_horizons: RolloutHorizonSchema | None = None
 
 
 class OffsetForecasterSchema(BaseModel):
@@ -61,6 +70,7 @@ class OffsetForecasterSchema(BaseModel):
     "Rollout configuration for autoregressive training."
     validation_rollout: NonNegativeInt | None = Field(default=None, example=[None, 6, 12])
     "Number of rollouts to use for validation. If unset, validation uses the training rollout."
+    rollout_horizons: RolloutHorizonSchema | None = None
 
 
 class AutoencoderTaskSchema(BaseModel):

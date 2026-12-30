@@ -13,3 +13,4 @@ rollout:
 
 # number of rollout steps to use for validation, or null to use the training rollout
 validation_rollout: null
+rollout_horizons: null
