@@ -394,6 +394,7 @@ class FunctionalLoss(BaseLoss):
         grid_shard_slice: slice | None = None,
         group: ProcessGroup | None = None,
         squash_mode: Squash_mode = "avg",
+        rollout_loss_mask: torch.Tensor | None = None,
         **_kwargs,
     ) -> torch.Tensor:
         """Calculates the area-weighted scaled loss.
@@ -426,6 +427,15 @@ class FunctionalLoss(BaseLoss):
             Weighted loss.
         """
         is_sharded = grid_shard_slice is not None
+        if rollout_loss_mask is not None:
+            expected = (pred.shape[1], pred.shape[-2], pred.shape[-1])
+            if rollout_loss_mask.dtype != torch.bool or rollout_loss_mask.shape != expected:
+                msg = f"Expected a boolean rollout mask of shape {expected}."
+                raise ValueError(msg)
+            active = rollout_loss_mask[None, :, None, :, :]
+            # Mask inputs before squaring so excluded NaNs cannot leak through backward.
+            pred = pred.masked_fill(~active, 0)
+            target = target.masked_fill(~active, 0)
         pred, target = self.mask_nans(pred, target)
 
         out = self.calculate_difference(pred, target)

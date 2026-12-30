@@ -148,6 +148,10 @@ class LossVariableMapper(BaseLossWrapper):
             scaler = self._filter_variable_axis_scaler(dimension, scaler)
         self.loss.update_scaler(name=name, scaler=scaler, override=override)
 
+    @property
+    def supports_rollout_loss_mask(self) -> bool:
+        return getattr(self.loss, "supports_rollout_loss_mask", False)
+
     @staticmethod
     def _to_layout(layout: IndexSpace | str, *, layout_name: str) -> IndexSpace:
         if isinstance(layout, IndexSpace):
@@ -347,6 +351,8 @@ class LossVariableMapper(BaseLossWrapper):
         target_filtered = target_filtered.contiguous()
 
         loss_kwargs = dict(kwargs)
+        if (rollout_mask := loss_kwargs.get("rollout_loss_mask")) is not None:
+            loss_kwargs["rollout_loss_mask"] = rollout_mask[..., pred_indices]
         loss_kwargs.update(
             {
                 "scaler_indices": scaler_indices,
