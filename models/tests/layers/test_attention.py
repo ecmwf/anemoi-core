@@ -314,6 +314,25 @@ def test_sdpa_sliding_window_mask_marks_the_keys_within_the_window():
     assert torch.equal(mask, expected)
 
 
+@pytest.mark.parametrize("window_size", [0, 4])
+def test_sdpa_sliding_window_matches_a_mask_over_all_pairs_when_the_length_changes(window_size):
+    torch.manual_seed(0)
+    wrapper = SDPAAttentionWrapper()
+    # A window of 0 stays on the short path. A window of 4 splits sequences longer than 16 into blocks;
+    # 17 and 18 have the same number of them.
+    for length in (10, 16, 17, 18, 20, 5):
+        query, key, value = torch.randn(3, 2, 3, length, 8, dtype=torch.float64, requires_grad=True)
+        mask = SDPAAttentionWrapper.create_sliding_window_mask(length, length, window_size)
+        expected = torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask=mask)
+        got = wrapper(query, key, value, batch_size=2, window_size=window_size)
+        torch.testing.assert_close(got, expected)
+        weights = torch.randn_like(expected)
+        got_grads = torch.autograd.grad((got * weights).sum(), (query, key, value))
+        expected_grads = torch.autograd.grad((expected * weights).sum(), (query, key, value))
+        for got_grad, expected_grad in zip(got_grads, expected_grads):
+            torch.testing.assert_close(got_grad, expected_grad)
+
+
 def _fake_flash_attn(version: int) -> types.ModuleType:
     """A stand-in flash-attn module whose function remembers the options it was called with."""
     module = types.ModuleType(f"fake_flash_attn_{version}")
