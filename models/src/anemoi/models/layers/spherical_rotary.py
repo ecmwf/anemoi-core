@@ -61,7 +61,7 @@ def rotary_angles(coords: Tensor, head_dim: int, max_frequency: float) -> Tensor
         raise ValueError(f"The highest rotary frequency must be at least 1, got {max_frequency}.")
     lat, lon = coords[:, 0].double(), coords[:, 1].double()
     xyz = torch.stack([torch.cos(lat) * torch.cos(lon), torch.cos(lat) * torch.sin(lon), torch.sin(lat)], dim=1)
-    frequencies = torch.logspace(0.0, math.log10(max_frequency), per_axis, dtype=torch.float64)
+    frequencies = torch.logspace(0.0, math.log10(max_frequency), per_axis, dtype=torch.float64, device=coords.device)
     return (xyz[:, :, None] * frequencies[None, None, :]).flatten(1)
 
 
