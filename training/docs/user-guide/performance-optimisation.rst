@@ -355,6 +355,19 @@ However it requires the 'triton' library to be installed. On AMD systems
 the library is called 'pytorch-triton-rocm'. Triton is not officially
 supported on CPUs.
 
+For inference there is also a 'triton_fused' backend. It computes the
+edge projection inside the attention kernel, so the
+``[num_edges, heads * channels]`` edge tensor is never materialized,
+which lowers peak memory and time per step. It is used only when
+gradients are not required, the processor uses ``shard_strategy:
+"edges"``, the edge dimension is at most 16, the edges are
+destination-sorted and the query dtype is float32 or bfloat16.
+Otherwise it falls back to the 'triton' path (a warning is logged once):
+
+.. code::
+
+   model.processor.graph_attention_backend: "triton_fused"
+
 The Transformer processor can use neighbourhood attention, with
 dedicated Triton kernels on octahedral, HEALPix and icosahedral grids.
 Each query attends only to the points around it.

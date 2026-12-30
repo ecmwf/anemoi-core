@@ -11,7 +11,7 @@
 import logging
 import os
 from abc import ABC, abstractmethod
-from typing import Optional, Union
+from typing import NamedTuple, Optional, Union
 
 import einops
 import torch
@@ -19,6 +19,7 @@ from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch_geometric.typing import Adj, OptPairTensor, Size
 
+from anemoi.models.distributed.balanced_partition import get_balanced_partition_sizes
 from anemoi.models.distributed.graph import all_to_all_transpose, halo_exchange, shard_tensor, sync_tensor
 from anemoi.models.distributed.halo import HaloInfo
 from anemoi.models.distributed.khop_edges import sort_edges_1hop_chunks
@@ -35,8 +36,22 @@ from anemoi.utils.config import DotDict
 
 if is_triton_available():
     from anemoi.models.triton.gt import graph_transformer_attention_conv
+    from anemoi.models.triton.gt_fused import graph_transformer_attention_fused_edges, supports_fused_edges
 
 LOGGER = logging.getLogger(__name__)
+
+
+class FusedEdges(NamedTuple):
+    """Unprojected edge features handed to the fused attention kernel.
+
+    The ``lin_edge`` projection is computed inside the kernel, so the [num_edges, heads*channels]
+    tensor is never materialised. Only used with ``graph_attention_backend="triton_fused"``.
+    """
+
+    attr: Tensor  # [num_edges, edge_dim]
+    weight: Tensor  # [heads*channels, edge_dim]
+    bias: Tensor  # [heads*channels]
+
 
 # Number of chunks used in inference (https://github.com/ecmwf/anemoi-core/pull/66)
 NUM_CHUNKS_INFERENCE = int(os.environ.get("ANEMOI_INFERENCE_NUM_CHUNKS", "1"))
@@ -552,7 +567,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             A dict of layer implementations e.g. layer_kernels.Linear = "torch.nn.Linear"
             Defined in config/models/<model>.yaml
         graph_attention_backend: str, by default "triton"
-            Backend to use for graph transformer conv, options are "triton" and "pyg"
+            Backend to use for graph transformer conv, options are "triton", "triton_fused" (inference only; edge projection fused into the attention kernel) and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         """
@@ -629,9 +644,10 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
 
         assert self.graph_attention_backend in [
             "triton",
+            "triton_fused",
             "pyg",
         ], (
-            f"Backend '{self.graph_attention_backend}' not supported for GraphTransformerBlock, valid options are 'triton' and 'pyg'"
+            f"Backend '{self.graph_attention_backend}' not supported for GraphTransformerBlock, valid options are 'triton', 'triton_fused' and 'pyg'"
         )
 
         if not is_triton_available():
@@ -640,8 +656,8 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             )
             self.graph_attention_backend = "pyg"
 
-        if self.graph_attention_backend == "triton":
-            LOGGER.info(f"{self.__class__.__name__} using triton graph attention backend.")
+        if self.graph_attention_backend in ("triton", "triton_fused"):
+            LOGGER.info(f"{self.__class__.__name__} using {self.graph_attention_backend} graph attention backend.")
             self.conv = graph_transformer_attention_conv
         else:
             self.conv = GraphTransformerConv(out_channels=self.out_channels_conv)
@@ -659,9 +675,42 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         query = self.lin_query(x_dst)
         key = self.lin_key(x_src)
         value = self.lin_value(x_src)
+
+        if self._can_fuse_edge_projection(x_src, x_dst, edge_attr):
+            lin_edge = self.lin_edge
+            bias = lin_edge.bias if lin_edge.bias is not None else torch.zeros_like(lin_edge.weight[:, 0])
+            return query, key, value, FusedEdges(edge_attr, lin_edge.weight, bias)
+
         edges = self.lin_edge(self.edge_pre_mlp(edge_attr))
 
         return query, key, value, edges
+
+    def _can_fuse_edge_projection(self, x_src: Tensor, x_dst: Tensor, edge_attr: Tensor) -> bool:
+        """Whether ``lin_edge`` can be computed inside the attention kernel (inference only)."""
+        if self.graph_attention_backend != "triton_fused":
+            return False
+        lin_edge = self.lin_edge
+        return (
+            type(lin_edge) is nn.Linear
+            and isinstance(self.edge_pre_mlp, nn.Identity)
+            and getattr(self, "shard_strategy", "edges") == "edges"
+            and edge_attr.is_cuda
+            and edge_attr.ndim == 2
+            and edge_attr.shape[-1] == lin_edge.in_features
+            and supports_fused_edges(lin_edge.in_features)
+            and not (
+                torch.is_grad_enabled() and any(t.requires_grad for t in (x_src, x_dst, edge_attr, lin_edge.weight))
+            )
+        )
+
+    def _materialize_edges(self, edges: FusedEdges) -> Tensor:
+        """Project fused edge features the unfused way (fallback path)."""
+        return einops.rearrange(
+            self.lin_edge(self.edge_pre_mlp(edges.attr)),
+            "nodes (heads vars) -> nodes heads vars",
+            heads=self.num_heads,
+            vars=self.out_channels_conv,
+        )
 
     def prepare_qkve_edge_sharding(
         self,
@@ -670,15 +719,22 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         value: Tensor,
         edges: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        query, key, value, edges = (
+        query, key, value = (
             einops.rearrange(
                 t,
                 "nodes (heads vars) -> nodes heads vars",
                 heads=self.num_heads,
                 vars=self.out_channels_conv,
             )
-            for t in (query, key, value, edges)
+            for t in (query, key, value)
         )
+        if not isinstance(edges, FusedEdges):
+            edges = einops.rearrange(
+                edges,
+                "nodes (heads vars) -> nodes heads vars",
+                heads=self.num_heads,
+                vars=self.out_channels_conv,
+            )
         return query, key, value, edges
 
     def _apply_qk_norm(self, query: Tensor, key: Tensor) -> tuple[Tensor, Tensor]:
@@ -805,7 +861,7 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             self.set_attention_function()
             self._attention_backend_applied = True
 
-        if self.graph_attention_backend == "triton":
+        if self.graph_attention_backend in ("triton", "triton_fused"):
             csc, perm, reverse = edge_index_to_csc(
                 edge_index, num_nodes=conv_size, reverse=True, edges_are_dst_sorted=edges_are_dst_sorted
             )
@@ -830,6 +886,14 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
         num_chunks: int,
         edges_are_dst_sorted: bool = True,
     ) -> Tensor:
+        if isinstance(edges, FusedEdges):
+            out = self._fused_attention_block(
+                query, key, value, edges, edge_index, size, num_chunks, edges_are_dst_sorted
+            )
+            if out is not None:
+                return out
+            edges = self._materialize_edges(edges)
+
         # split 1-hop edges into chunks, compute self.conv chunk-wise
         if num_chunks > 1:
             edge_attr_list, edge_index_list = sort_edges_1hop_chunks(
@@ -863,6 +927,69 @@ class GraphTransformerBaseBlock(BaseBlock, ABC):
             )
 
         return out
+
+    def _fused_fallback(self, reason: str) -> None:
+        """Log (once per block) that the fused kernel is not used, and let the caller use the unfused path."""
+        if not getattr(self, "_fused_fallback_logged", False):
+            LOGGER.warning(f"{self.__class__.__name__}: triton_fused falls back to the unfused path: {reason}.")
+            self._fused_fallback_logged = True
+
+    def _fused_attention_block(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        edges: FusedEdges,
+        edge_index: Adj,
+        size: Union[int, tuple[int, int]],
+        num_chunks: int,
+        edges_are_dst_sorted: bool,
+    ) -> Optional[Tensor]:
+        """Attention with the edge projection fused into the kernel.
+
+        Chunking is done over destination ranges: the kernel runs one program per destination node over
+        a CSC layout, so a chunk is ``query[d0:d1]`` with ``colptr[d0:d1 + 1]`` (absolute edge offsets);
+        no per-chunk edge tensors are built. Returns ``None`` if the edges are not destination-sorted
+        (caller falls back to the unfused path).
+        """
+        if self.graph_attention_backend != "triton_fused":
+            return None
+        if not edges_are_dst_sorted:
+            return self._fused_fallback("edges are not destination-sorted")
+
+        conv_size = (size, size) if isinstance(size, int) else size
+        (row, colptr), perm = edge_index_to_csc(
+            edge_index, num_nodes=conv_size, reverse=False, edges_are_dst_sorted=True
+        )[:2]
+        if perm is not None:
+            return self._fused_fallback("edges need a permutation to CSC order")
+
+        if query.dtype not in (torch.float32, torch.bfloat16):
+            return self._fused_fallback(f"query dtype {query.dtype} is not supported")
+        emulate_bf16 = query.dtype == torch.bfloat16
+        n_dst = query.shape[0]
+        if num_chunks <= 1 or n_dst <= 1:
+            return graph_transformer_attention_fused_edges(
+                query, key, value, edges.attr, edges.weight, edges.bias, row, colptr, emulate_bf16
+            )
+
+        outs, start = [], 0
+        for size_i in get_balanced_partition_sizes(n_dst, min(num_chunks, n_dst)):
+            outs.append(
+                graph_transformer_attention_fused_edges(
+                    query[start : start + size_i],
+                    key,
+                    value,
+                    edges.attr,
+                    edges.weight,
+                    edges.bias,
+                    row,
+                    colptr[start : start + size_i + 1],
+                    emulate_bf16,
+                )
+            )
+            start += size_i
+        return torch.cat(outs, dim=0)
 
     def shard_output_seq(
         self,
@@ -943,7 +1070,7 @@ class GraphTransformerMapperBlock(GraphTransformerBaseBlock):
         shard_strategy: str, by default "edges"
             Strategy to shard tensors
         graph_attention_backend: str, by default "triton"
-            Backend to use for graph transformer conv, options are "triton" and "pyg"
+            Backend to use for graph transformer conv, options are "triton", "triton_fused" (inference only; edge projection fused into the attention kernel) and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         """
@@ -1103,7 +1230,7 @@ class GraphTransformerProcessorBlock(GraphTransformerBaseBlock):
         shard_strategy: str, by default "edges"
             Strategy to shard tensors, options are "edges" and "heads"
         graph_attention_backend: str, by default "triton"
-            Backend to use for graph transformer conv, options are "triton" and "pyg"
+            Backend to use for graph transformer conv, options are "triton", "triton_fused" (inference only; edge projection fused into the attention kernel) and "pyg"
         edge_pre_mlp: bool, by default False
             Allow for edge feature mixing
         """
