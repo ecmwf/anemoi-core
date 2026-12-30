@@ -149,10 +149,11 @@ class MultiHeadSelfAttention(nn.Module):
         }
 
         # Check if 'ANEMOI_INFERENCE_TRANSFORMER_ATTENTION_BACKEND' env var has been set
-        if ATTENTION_BACKEND and self.attention_implementation != "neighbourhood":
-            if ATTENTION_BACKEND == self.attention_implementation:
-                # Attention backend has already been updated, return early
-                return
+        if (
+            ATTENTION_BACKEND
+            and self.attention_implementation != "neighbourhood"
+            and ATTENTION_BACKEND != self.attention_implementation
+        ):
             LOGGER.info(
                 "'ANEMOI_INFERENCE_TRANSFORMER_ATTENTION_BACKEND' environment variable has been set. Overwriting attention backend from '%s' to '%s'",
                 self.attention_implementation,
