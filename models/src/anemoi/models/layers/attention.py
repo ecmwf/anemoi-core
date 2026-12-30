@@ -17,6 +17,7 @@ import os
 from typing import Optional, Union
 
 import einops
+import torch
 from torch import Tensor, nn
 from torch.distributed.distributed_c10d import ProcessGroup
 from torch.nn.attention.flex_attention import create_mask
@@ -47,7 +48,7 @@ class MultiHeadSelfAttention(nn.Module):
     The config parameter "model.processor.attention_implementation" is used to control which attention implementation is used.
 
     "scaled_dot_product_attention" (SDPA)
-        PyTorch attention, on CPUs and GPUs. A sliding window becomes a dense mask.
+        PyTorch attention, on CPUs and GPUs. A sliding window is computed in blocks.
 
     "triton_attention"
         Flash attention in Triton, for GPUs. Self and cross attention, sliding windows, no dropout.
@@ -374,6 +375,39 @@ class SDPAAttentionWrapper(AttentionWrapper):
 
         return create_mask(within_window, 1, 1, num_queries, num_keys, device=device)[0, 0]
 
+    def windowed_attention(self, query: Tensor, key: Tensor, value: Tensor, window_size: int, dropout_p: float):
+        """Sliding window in blocks of ``window_size`` queries, each with only the ``3 * window_size`` keys around it."""
+        batch_size, _, length, _ = query.shape
+        padding = -length % window_size
+
+        query = nn.functional.pad(query, (0, 0, 0, padding))
+        # Split the queries into blocks. Each block is handled as its own attention problem.
+        query = einops.rearrange(query, "batch heads (block q) vars -> block (batch heads) q vars", q=window_size)
+
+        def windows(t: Tensor) -> Tensor:
+            # Each block sees its own keys, plus the same number of keys on either side.
+            t = nn.functional.pad(t, (0, 0, window_size, window_size + padding))
+            t = t.unfold(2, 3 * window_size, window_size)  # the new window is the last axis
+            return einops.rearrange(t, "batch heads block vars window -> block (batch heads) window vars")
+
+        key, value = windows(key), windows(value)
+
+        mask = torch.ones(window_size, 3 * window_size, dtype=torch.bool, device=query.device)
+        # Each query may only look a short way left and right.
+        # The first cut hides keys that are too far left. The second hides keys that are too far right.
+        # Every block uses this same pattern.
+        mask = mask.triu().tril(2 * window_size).repeat(len(query), 1, 1, 1)
+        # The first block was given empty keys before the start. Hide them.
+        mask[0, ..., :window_size] = False
+        # The last two blocks can see empty keys after the end. Hide those too.
+        mask[-2, ..., 3 * window_size - padding :] = False
+        mask[-1, ..., 2 * window_size - padding :] = False
+
+        out = self.attention(query, key, value, attn_mask=mask, dropout_p=dropout_p)
+        # Join the blocks back into one sequence.
+        out = einops.rearrange(out, "block (batch heads) q vars -> batch heads (block q) vars", batch=batch_size)
+        return out[:, :, :length]
+
     def forward(
         self,
         query,
@@ -385,8 +419,15 @@ class SDPAAttentionWrapper(AttentionWrapper):
         dropout_p=0.0,
     ):
         check_window_lengths(query, key, window_size)
-        if window_size is not None and self.attn_mask is None:
-            # Built once; assumes the sequence lengths do not change.
+        # Use blocks only above 4 windows. Up to that length, a full mask is as fast or faster.
+        if window_size and query.shape[2] > 4 * window_size:
+            return self.windowed_attention(query, key, value, window_size, dropout_p)
+
+        if window_size is not None and (
+            self.attn_mask is None
+            or self.attn_mask.shape != (query.shape[2], key.shape[2])
+            or self.attn_mask.device != query.device
+        ):
             self.attn_mask = self.create_sliding_window_mask(
                 query.shape[2], key.shape[2], window_size, device=query.device
             )

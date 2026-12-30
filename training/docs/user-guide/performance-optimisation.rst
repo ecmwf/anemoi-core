@@ -385,10 +385,10 @@ selected for the processor and the mappers:
 
    model.processor.attention_implementation: 'scaled_dot_product_attention'
 
-With a sliding window, scaled dot product attention builds a mask of one
-byte per query-key pair, so it suits CPUs and small grids. A sliding
-window needs queries and keys of the same length, so the mappers attend
-to every key.
+With a sliding window, scaled dot product attention is computed in
+blocks, so its cost grows with the grid size times the window size,
+not with the square of the grid size. A sliding window needs queries
+and keys of the same length, so the mappers attend to every key.
 
 If the `flash-attn <https://github.com/Dao-AILab/flash-attention>`__
 package is installed, it can be selected instead. The newest installed
