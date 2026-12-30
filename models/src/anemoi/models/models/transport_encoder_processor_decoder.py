@@ -98,6 +98,10 @@ class AnemoiTransportModelEncProcDec(AnemoiModelEncProcDec):
     # What the model learns, which sets how training prepares its targets: the future state itself.
     prediction_mode: ClassVar[str] = "state"
 
+    # Children whose weights must stay float32 when the parameters are converted for inference (see
+    # ``anemoi.models.utils.bf16_weights``): the noise level or time embedding runs in float32 on purpose.
+    keep_fp32_submodules: ClassVar[tuple[str, ...]] = ("noise_embedder", "noise_cond_mlp")
+
     def __init__(
         self,
         *,
