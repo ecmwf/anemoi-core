@@ -506,9 +506,9 @@ def _shard_batch(batch: Batch, rank: int, world_size: int, group) -> Batch:
     )
 
 
-def _forward(model, batches: dict[str, Batch], transport: bool, group) -> Batch:
+def _forward(model, batches: dict[str, Batch], transport: bool, group, device=None) -> Batch:
     if transport:
-        sigma = torch.full((1, 1, 1, 1, 1), 0.7, dtype=DTYPE)
+        sigma = torch.full((1, 1, 1, 1, 1), 0.7, dtype=DTYPE, device=device)
         return model(
             batches["x"],
             batches["noisy_target"],
