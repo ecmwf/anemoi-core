@@ -1127,6 +1127,88 @@ def test_energy_scores_have_finite_zero_norm_gradients(
     torch.testing.assert_close(target.grad, torch.zeros_like(target))
 
 
+@pytest.mark.parametrize("p", [0.25, 0.5])
+@pytest.mark.parametrize("fair", [True, False])
+def test_graph_variogram_sublinear_p_has_finite_zero_edge_gradients(
+    graph_data: HeteroData,
+    loss_graph: dict[str, object],
+    p: float,
+    fair: bool,
+) -> None:
+    prediction = torch.tensor(
+        [
+            [
+                [
+                    [[0.0, 1.0], [0.0, 2.0], [2.0, 2.0]],
+                    [[0.0, 1.0], [1.0, 1.0], [3.0, 2.0]],
+                ],
+            ],
+        ],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    target = torch.tensor(
+        [[[[[0.0, 1.0], [0.0, 2.0], [1.0, 2.0]]]]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    loss = GraphVariogramScoreLoss(graph_data=graph_data, loss_graph=loss_graph, p=p, fair=fair)
+
+    result = loss(_view(prediction), _view(target))
+    result.backward()
+
+    assert torch.isfinite(result)
+    assert prediction.grad is not None
+    assert target.grad is not None
+    assert torch.isfinite(prediction.grad).all()
+    assert torch.isfinite(target.grad).all()
+
+    zero_pred = torch.zeros(1, 1, 2, 3, 2, dtype=torch.float64, requires_grad=True)
+    zero_target = torch.zeros(1, 1, 1, 3, 2, dtype=torch.float64, requires_grad=True)
+    zero_result = loss(_view(zero_pred), _view(zero_target))
+    zero_result.backward()
+
+    torch.testing.assert_close(zero_result, torch.tensor(0.0, dtype=torch.float64))
+    assert zero_pred.grad is not None
+    assert zero_target.grad is not None
+    torch.testing.assert_close(zero_pred.grad, torch.zeros_like(zero_pred))
+    torch.testing.assert_close(zero_target.grad, torch.zeros_like(zero_target))
+
+
+def test_graph_variogram_sublinear_p_ignore_nans_and_nan_propagation(
+    graph_data: HeteroData,
+    loss_graph: dict[str, object],
+    score_inputs: tuple[torch.Tensor, torch.Tensor],
+) -> None:
+    pred, target = score_inputs
+    pred_ignore = pred.clone()
+    pred_ignore[:, :, 0, 0, 0] = torch.nan
+    pred_ignore.requires_grad_()
+
+    loss_ignore = GraphVariogramScoreLoss(
+        graph_data=graph_data,
+        loss_graph=loss_graph,
+        p=0.5,
+        ignore_nans=True,
+    )
+    result_ignore = loss_ignore(_view(pred_ignore), _view(target))
+    result_ignore.backward()
+
+    assert torch.isfinite(result_ignore)
+    assert pred_ignore.grad is not None
+    assert torch.isfinite(pred_ignore.grad).all()
+
+    pred_propagate = pred.clone()
+    pred_propagate[:, :, 0, 0, 0] = torch.nan
+    loss_propagate = GraphVariogramScoreLoss(
+        graph_data=graph_data,
+        loss_graph=loss_graph,
+        p=0.5,
+        ignore_nans=False,
+    )
+    assert torch.isnan(loss_propagate(_view(pred_propagate), _view(target)))
+
+
 def test_graph_scores_require_graph_to_match_forecast_grid() -> None:
     graph = HeteroData()
     graph["data"].num_nodes = 2

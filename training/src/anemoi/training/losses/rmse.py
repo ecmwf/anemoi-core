@@ -72,4 +72,8 @@ class RMSELoss(MSELoss):
             group=group,
             squash_mode=squash_mode,
         )
-        return torch.sqrt(mse)
+        # Guard zero MSE so backward produces a finite zero gradient at zero
+        # while still propagating NaNs when ignore_nans=False.
+        non_positive = mse <= 0
+        safe_mse = torch.where(non_positive, torch.ones_like(mse), mse)
+        return torch.where(non_positive, torch.zeros_like(mse), torch.sqrt(safe_mse))

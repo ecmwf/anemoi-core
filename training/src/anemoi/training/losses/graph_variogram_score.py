@@ -66,7 +66,14 @@ class GraphVariogramScoreLoss(BaseGraphScoreLoss):
                 edge_values,
                 torch.zeros_like(edge_values),
             )
-        return torch.abs(edge_values).pow(self.p)
+        abs_values = torch.abs(edge_values)
+        if self.p >= 1.0:
+            return abs_values.pow(self.p)
+        # Guard zero edge differences so 0 < p < 1 has a finite zero derivative
+        # at zero while still propagating NaNs when ignore_nans=False.
+        is_zero = abs_values == 0
+        safe_values = torch.where(is_zero, torch.ones_like(abs_values), abs_values)
+        return torch.where(is_zero, torch.zeros_like(abs_values), safe_values.pow(self.p))
 
     def _compute_local_score_tensor(
         self,

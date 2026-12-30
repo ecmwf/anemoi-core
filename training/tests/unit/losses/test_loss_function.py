@@ -1535,6 +1535,49 @@ def test_mse_nans() -> None:
     assert torch.isnan(out).any(), "Expected nan loss with ignore_nans=False"
 
 
+@pytest.mark.parametrize("squash", [True, False])
+def test_rmse_zero_error_has_finite_zero_gradients(squash: bool) -> None:
+    """RMSELoss should have finite zero gradients when predictions match targets."""
+    pred = torch.ones((1, 1, 1, 4, 2), dtype=torch.float64, requires_grad=True)
+    target = torch.ones((1, 1, 1, 4, 2), dtype=torch.float64)
+
+    loss = RMSELoss()(_gridded_source_view(pred), _gridded_source_view(target), squash=squash)
+    loss.sum().backward()
+
+    torch.testing.assert_close(loss, torch.zeros_like(loss))
+    assert pred.grad is not None
+    torch.testing.assert_close(pred.grad, torch.zeros_like(pred))
+
+
+def test_rmse_unsquashed_zero_and_nonzero_variable_gradients() -> None:
+    """A zero-error variable must not poison gradients of other variables in RMSELoss."""
+    pred = torch.tensor(
+        [[[[[1.0, 2.0], [1.0, 2.0], [1.0, 2.0], [1.0, 2.0]]]]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    target = torch.ones_like(pred)
+
+    loss = RMSELoss()(_gridded_source_view(pred), _gridded_source_view(target), squash=False)
+    loss.sum().backward()
+
+    torch.testing.assert_close(loss, torch.tensor([0.0, 2.0], dtype=torch.float64))
+    assert pred.grad is not None
+    expected_grad = torch.zeros_like(pred)
+    expected_grad[..., 1] = 0.5
+    torch.testing.assert_close(pred.grad, expected_grad)
+
+
+def test_rmse_nans() -> None:
+    """RMSELoss should propagate NaNs with ignore_nans=False."""
+    pred = torch.randn(1, 1, 1, 4, 2)
+    target = torch.randn(1, 1, 1, 4, 2)
+    target[..., 0, 0] = torch.nan
+
+    out = RMSELoss(ignore_nans=False)(_gridded_source_view(pred), _gridded_source_view(target))
+    assert torch.isnan(out).any(), "Expected nan loss with ignore_nans=False"
+
+
 @pytest.mark.parametrize("subgrid", [None, (0, 12)])
 def test_regular_sht_loss_schema_and_subgrid(subgrid: tuple[int, int] | None) -> None:
     from anemoi.training.schemas.training import SpectralLossSchema
