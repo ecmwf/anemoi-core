@@ -173,10 +173,14 @@ def build_graph_partition(edge_index: Adj, num_parts: int, num_nodes: tuple[int,
             "build_graph_partition requires edge_index sorted by destination node, but received unsorted edges."
         )
 
+    if num_parts < 1:
+        raise ValueError(f"num_parts must be >= 1, got {num_parts}")
+
     dst_splits = get_balanced_partition_sizes(n_dst, num_parts)
     degree_per_dst = degree(edge_index[1], num_nodes=n_dst, dtype=torch.long)
-    # use torch.split with dst_splits to match the balanced partitioning
-    edge_splits = [chunk.sum().item() for chunk in torch.split(degree_per_dst, dst_splits)]
+    # use torch.split with dst_splits to match the balanced partitioning; one device-to-host transfer for all parts
+    # (a .item() per part is one synchronisation per part)
+    edge_splits = torch.stack([chunk.sum() for chunk in torch.split(degree_per_dst, dst_splits)]).tolist()
 
     return GraphPartition(
         num_nodes=num_nodes,

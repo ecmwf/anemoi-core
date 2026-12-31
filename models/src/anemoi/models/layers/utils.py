@@ -10,6 +10,7 @@
 
 import logging
 import math
+import os
 from itertools import chain
 from typing import Optional
 
@@ -243,3 +244,33 @@ def refuse_dropout_when_sharded(module: nn.Module, model_comm_group: ProcessGrou
         return
     if model_comm_group.size() > 1:
         raise ValueError(f"Dropout is not supported when the model is sharded across {model_comm_group.size()} GPUs")
+
+
+def inference_num_chunks_from_env(name: str, default: int = 1) -> int:
+    """Read a number-of-chunks setting for inference from the environment.
+
+    Parameters
+    ----------
+    name : str
+        Environment variable, e.g. ``ANEMOI_INFERENCE_NUM_CHUNKS``.
+    default : int, optional
+        Value used when the variable is not set.
+
+    Returns
+    -------
+    int
+        The number of chunks, always >= 1.
+
+    Raises
+    ------
+    ValueError
+        If the value is not an integer >= 1 (0 or negative values used to fail much later, or silently split nothing).
+    """
+    raw = os.environ.get(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer >= 1, got {raw!r}") from None
+    if value < 1:
+        raise ValueError(f"{name} must be an integer >= 1, got {value}")
+    return value

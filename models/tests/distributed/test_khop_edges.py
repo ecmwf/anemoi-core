@@ -252,3 +252,48 @@ class TestBuildGraphPartition:
         partition = build_graph_partition(edge_index_sorted, num_parts, (10, num_dst))
         sizes = partition.dst_splits
         assert max(sizes) - min(sizes) <= 1
+
+
+class TestBuildGraphPartitionSyncs:
+    """build_graph_partition makes one ``.tolist()`` call for all parts, not one ``.item()`` per part."""
+
+    @staticmethod
+    def _count_host_reads(monkeypatch):
+        counts = {"item": 0, "tolist": 0}
+        for name in counts:
+            original = getattr(torch.Tensor, name)
+
+            def counting(self, *args, _name=name, _original=original, **kwargs):
+                counts[_name] += 1
+                return _original(self, *args, **kwargs)
+
+            monkeypatch.setattr(torch.Tensor, name, counting)
+        return counts
+
+    @pytest.mark.parametrize("num_parts", [1, 3, 8, 40])
+    def test_one_host_read_and_correct_splits(self, num_parts, monkeypatch):
+        generator = torch.Generator().manual_seed(1)
+        num_dst, num_edges = 25, 120  # num_parts=40 gives parts without destination nodes
+        dst = torch.sort(torch.randint(0, num_dst, (num_edges,), generator=generator))[0]
+        edge_index = torch.stack([torch.randint(0, 30, (num_edges,), generator=generator), dst])
+
+        with monkeypatch.context() as patch:
+            counts = self._count_host_reads(patch)
+            partition = build_graph_partition(edge_index, num_parts, (30, num_dst))
+
+        assert counts == {"item": 0, "tolist": 1}
+        assert all(isinstance(n, int) for n in partition.edge_splits)
+        degree_per_dst = torch.bincount(dst, minlength=num_dst)
+        expected = [int(c.sum()) for c in torch.split(degree_per_dst, partition.dst_splits)]
+        assert partition.edge_splits == expected
+        assert sum(partition.edge_splits) == num_edges
+
+    def test_graph_without_edges(self):
+        partition = build_graph_partition(torch.empty(2, 0, dtype=torch.long), 3, (4, 5))
+
+        assert partition.edge_splits == [0, 0, 0]
+
+    def test_rejects_non_positive_num_parts(self):
+        edge_index = torch.tensor([[0, 1], [0, 1]])
+        with pytest.raises(ValueError, match="num_parts"):
+            build_graph_partition(edge_index, 0, (2, 2))

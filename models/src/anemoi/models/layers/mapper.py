@@ -9,7 +9,6 @@
 
 
 import logging
-import os
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -36,6 +35,7 @@ from anemoi.models.layers.neighbourhood_attention import LayerSplit, Neighbourho
 from anemoi.models.layers.spherical_rotary import build_spherical_rotary
 from anemoi.models.layers.utils import (
     compute_mlp_hidden_dim,
+    inference_num_chunks_from_env,
     load_layer_kernels,
     maybe_checkpoint,
     refuse_dropout_when_sharded,
@@ -47,8 +47,8 @@ from anemoi.utils.config import DotDict
 LOGGER = logging.getLogger(__name__)
 
 # Number of chunks used in inference (https://github.com/ecmwf/anemoi-core/pull/406)
-NUM_CHUNKS_INFERENCE = int(os.environ.get("ANEMOI_INFERENCE_NUM_CHUNKS", "1"))
-NUM_CHUNKS_INFERENCE_MAPPER = int(os.environ.get("ANEMOI_INFERENCE_NUM_CHUNKS_MAPPER", NUM_CHUNKS_INFERENCE))
+NUM_CHUNKS_INFERENCE = inference_num_chunks_from_env("ANEMOI_INFERENCE_NUM_CHUNKS", 1)
+NUM_CHUNKS_INFERENCE_MAPPER = inference_num_chunks_from_env("ANEMOI_INFERENCE_NUM_CHUNKS_MAPPER", NUM_CHUNKS_INFERENCE)
 
 
 class BaseMapper(nn.Module, ABC):
