@@ -453,12 +453,12 @@ def test_from_dict_preserves_ids() -> None:
     ],
 )
 def test_metadata_device(
-    single_metadata: VariableVocabulary,
+    vocabulary: VariableVocabulary,
     variables: list[str],
     device: torch.device,
 ) -> None:
     """Verify that all metadata tensors are created on the requested device."""
-    metadata = single_metadata.get_variables(
+    metadata = vocabulary.get_variables(
         variables,
         device=device,
     )
